@@ -1,0 +1,722 @@
+// Package approval implements the account-bound SHA-256 action_digest Approval Queue,
+// atomic single-execution consumption via SQLite BEGIN IMMEDIATE, short-code lookups
+// for Official Zalo Bot commands, and owner style_memory capture on edited approvals.
+package approval
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"uuid"
+
+	"vazy/internal/policy"
+	"vazy/internal/storage"
+	"vazy/internal/task"
+	"vazy/internal/zalo"
+)
+
+const (
+	ActionSendReply      = "send_reply"
+	ActionCreateTask     = "create_task"
+	ActionUpdateTask     = "update_task"
+	ActionCreateReminder = "create_reminder"
+
+	DefaultTTL        = 24 * time.Hour
+	shortCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" // 32 chars
+)
+
+var (
+	// ErrApprovalNotFound indicates the approval item or short code does not exist.
+	ErrApprovalNotFound = errors.New("approval item not found")
+	// ErrAlreadyResolved indicates the approval item was already approved, rejected, or expired.
+	ErrAlreadyResolved = errors.New("approval item already resolved or expired")
+	// ErrDigestMismatch indicates the stored action_digest failed integrity verification.
+	ErrDigestMismatch = errors.New("approval action_digest integrity mismatch")
+	// ErrInvalidApproval indicates invalid approval action_type or payload.
+	ErrInvalidApproval = errors.New("invalid approval request")
+)
+
+var validActionTypes = []string{ActionSendReply, ActionCreateTask, ActionUpdateTask, ActionCreateReminder}
+
+// Item models an approval_queue entry matching SPEC.md §9.1 ApprovalDTO.
+type Item struct {
+	ID                   string         `json:"id"`
+	ShortCode            string         `json:"short_code"`
+	AccountID            string         `json:"account_id"`
+	AccountLabel         string         `json:"account_label"`
+	ThreadID             string         `json:"thread_id"`
+	ThreadName           string         `json:"thread_name"`
+	ActionType           string         `json:"action_type"`
+	Payload              map[string]any `json:"payload"`
+	CanonicalPayloadJSON string         `json:"-"`
+	ActionDigest         string         `json:"-"`
+	PolicyVersion        int            `json:"-"`
+	Confidence           float64        `json:"confidence"`
+	SourceQuote          string         `json:"source_quote"`
+	Status               string         `json:"status"`
+	ExpiresAt            int64          `json:"expires_at"`
+	CreatedAt            int64          `json:"created_at"`
+}
+
+// EnqueueInput specifies parameters to queue a new pending approval action.
+type EnqueueInput struct {
+	AccountID      string
+	ThreadID       string
+	ActionType     string
+	Payload        map[string]any
+	PolicyVersion  int
+	Confidence     float64
+	SourceQuote    string
+	TTL            time.Duration
+	IdempotencyKey string
+}
+
+// EventListener receives notifications when approvals are created or resolved.
+type EventListener func(ctx context.Context, eventType string, item Item)
+
+// Queue manages pending approvals, immutable SHA-256 action_digest verification,
+// atomic execution, and style_memory persistence.
+type Queue struct {
+	db        *storage.DB
+	zaloMgr   zalo.AccountManager
+	policyEng *policy.Engine
+	taskSvc   *task.Service
+	now       func() time.Time
+	onEvent   EventListener
+}
+
+// NewQueue constructs an approval Queue.
+func NewQueue(db *storage.DB, zaloMgr zalo.AccountManager, policyEng *policy.Engine, taskSvc *task.Service, nowFn func() time.Time) (*Queue, error) {
+	if db == nil {
+		return nil, errors.New("db must not be nil")
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &Queue{
+		db:        db,
+		zaloMgr:   zaloMgr,
+		policyEng: policyEng,
+		taskSvc:   taskSvc,
+		now:       nowFn,
+	}, nil
+}
+
+// SetEventListener registers a callback for approval.created and approval.resolved events.
+func (q *Queue) SetEventListener(fn EventListener) {
+	q.onEvent = fn
+}
+
+// ComputeActionDigest computes the canonical SHA-256 hex digest binding an approval to its exact account,
+// thread, action_type, canonical payload, policy version, and expiration timestamp.
+func ComputeActionDigest(accountID, threadID, actionType, canonicalPayloadJSON string, policyVersion int, expiresAt int64) string {
+	preimage := "v1|" + accountID + "|" + threadID + "|" + actionType + "|" + canonicalPayloadJSON + "|" + strconv.Itoa(policyVersion) + "|" + strconv.FormatInt(expiresAt, 10)
+	sum := sha256.Sum256([]byte(preimage))
+	return hex.EncodeToString(sum[:])
+}
+
+// CanonicalizePayload serializes payload deterministically per RFC 8785 (preserving integer formatting).
+func CanonicalizePayload(payload map[string]any) (string, error) {
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	raw, err := json.Marshal(payload, json.Deterministic(true))
+	if err != nil {
+		return "", err
+	}
+	val := jsontext.Value(raw)
+	if err := val.Canonicalize(jsontext.CanonicalizeRawInts(false)); err != nil {
+		return "", err
+	}
+	return string(val), nil
+}
+
+// Enqueue creates a pending approval item with a unique short_code and SHA-256 action_digest.
+func (q *Queue) Enqueue(ctx context.Context, in EnqueueInput) (Item, error) {
+	accountID := strings.TrimSpace(in.AccountID)
+	threadID := strings.TrimSpace(in.ThreadID)
+	actionType := strings.TrimSpace(in.ActionType)
+	if accountID == "" || threadID == "" || !slices.Contains(validActionTypes, actionType) {
+		return Item{}, fmt.Errorf("%w: invalid account_id, thread_id, or action_type", ErrInvalidApproval)
+	}
+
+	canonicalJSON, err := CanonicalizePayload(in.Payload)
+	if err != nil {
+		return Item{}, fmt.Errorf("canonicalize approval payload: %w", err)
+	}
+
+	policyVersion := in.PolicyVersion
+	if policyVersion <= 0 {
+		policyVersion = 1
+	}
+	ttl := in.TTL
+	if ttl <= 0 {
+		ttl = DefaultTTL
+	}
+	now := q.now().UTC()
+	nowUnix := now.Unix()
+	expiresAt := now.Add(ttl).Unix()
+	digest := ComputeActionDigest(accountID, threadID, actionType, canonicalJSON, policyVersion, expiresAt)
+
+	idempotencyKey := strings.TrimSpace(in.IdempotencyKey)
+	if idempotencyKey == "" {
+		idempotencyKey = uuid.NewV7().String()
+	}
+
+	shortCode, err := q.allocateUniqueShortCode(ctx)
+	if err != nil {
+		return Item{}, fmt.Errorf("allocate short_code: %w", err)
+	}
+
+	id := uuid.NewV7().String()
+	if _, err := q.db.SQL().ExecContext(ctx, `
+		INSERT INTO approval_queue (
+			id, short_code, account_id, thread_id, action_type,
+			canonical_payload_json, action_digest, policy_version,
+			confidence, source_quote, status, idempotency_key,
+			resolved_by, expires_at, created_at, resolved_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, '', ?, ?, 0)
+	`,
+		id, shortCode, accountID, threadID, actionType,
+		canonicalJSON, digest, policyVersion,
+		in.Confidence, strings.TrimSpace(in.SourceQuote), idempotencyKey,
+		expiresAt, nowUnix,
+	); err != nil {
+		return Item{}, fmt.Errorf("insert approval_queue: %w", err)
+	}
+	q.db.MarkDirty()
+
+	item, err := q.Get(ctx, id)
+	if err != nil {
+		return Item{}, err
+	}
+	if q.onEvent != nil {
+		q.onEvent(ctx, "approval.created", item)
+	}
+	return item, nil
+}
+
+// List returns approval items filtered by optional accountID and status (default "pending").
+func (q *Queue) List(ctx context.Context, accountID, status string) ([]Item, error) {
+	_, _ = q.ExpireStale(ctx)
+
+	accountID = strings.TrimSpace(accountID)
+	status = strings.TrimSpace(status)
+	query := `
+		SELECT aq.id, aq.short_code, aq.account_id, COALESCE(a.label, ''), aq.thread_id,
+		       COALESCE(tp.display_name, aq.thread_id), aq.action_type, aq.canonical_payload_json,
+		       aq.action_digest, aq.policy_version, aq.confidence, aq.source_quote,
+		       aq.status, aq.expires_at, aq.created_at
+		FROM approval_queue aq
+		LEFT JOIN zalo_accounts a ON a.id = aq.account_id
+		LEFT JOIN thread_policies tp ON tp.account_id = aq.account_id AND tp.thread_id = aq.thread_id
+		WHERE 1=1
+	`
+	var args []any
+	if accountID != "" {
+		query += ` AND aq.account_id = ?`
+		args = append(args, accountID)
+	}
+	if status != "" && status != "all" {
+		query += ` AND aq.status = ?`
+		args = append(args, status)
+	}
+	query += ` ORDER BY aq.created_at DESC LIMIT 200`
+
+	rows, err := q.db.SQL().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list approval_queue: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]Item, 0)
+	for rows.Next() {
+		item, err := scanItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// Get loads one approval item by ID.
+func (q *Queue) Get(ctx context.Context, id string) (Item, error) {
+	row := q.db.SQL().QueryRowContext(ctx, `
+		SELECT aq.id, aq.short_code, aq.account_id, COALESCE(a.label, ''), aq.thread_id,
+		       COALESCE(tp.display_name, aq.thread_id), aq.action_type, aq.canonical_payload_json,
+		       aq.action_digest, aq.policy_version, aq.confidence, aq.source_quote,
+		       aq.status, aq.expires_at, aq.created_at
+		FROM approval_queue aq
+		LEFT JOIN zalo_accounts a ON a.id = aq.account_id
+		LEFT JOIN thread_policies tp ON tp.account_id = aq.account_id AND tp.thread_id = aq.thread_id
+		WHERE aq.id = ?
+	`, strings.TrimSpace(id))
+	item, err := scanItem(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Item{}, ErrApprovalNotFound
+	}
+	return item, err
+}
+
+// GetByShortCode loads an approval item by its short_code (case-insensitive), optionally scoped by accountID.
+func (q *Queue) GetByShortCode(ctx context.Context, shortCode, accountID string) (Item, error) {
+	code := strings.ToUpper(strings.TrimSpace(shortCode))
+	if code == "" {
+		return Item{}, ErrApprovalNotFound
+	}
+	query := `
+		SELECT aq.id, aq.short_code, aq.account_id, COALESCE(a.label, ''), aq.thread_id,
+		       COALESCE(tp.display_name, aq.thread_id), aq.action_type, aq.canonical_payload_json,
+		       aq.action_digest, aq.policy_version, aq.confidence, aq.source_quote,
+		       aq.status, aq.expires_at, aq.created_at
+		FROM approval_queue aq
+		LEFT JOIN zalo_accounts a ON a.id = aq.account_id
+		LEFT JOIN thread_policies tp ON tp.account_id = aq.account_id AND tp.thread_id = aq.thread_id
+		WHERE aq.short_code = ?
+	`
+	args := []any{code}
+	if strings.TrimSpace(accountID) != "" {
+		query += ` AND aq.account_id = ?`
+		args = append(args, strings.TrimSpace(accountID))
+	}
+	item, err := scanItem(q.db.SQL().QueryRowContext(ctx, query, args...))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Item{}, ErrApprovalNotFound
+	}
+	return item, err
+}
+
+// Approve atomically claims and executes an approval item inside SQLite BEGIN IMMEDIATE.
+// Only one concurrent caller can win RowsAffected() == 1; losers fail with ErrAlreadyResolved.
+// If editedText is non-empty, status is set to 'edited_approved' and saved to style_memory (created_by_owner = 1).
+func (q *Queue) Approve(ctx context.Context, id, resolvedBy, editedText string) (Item, error) {
+	return q.approveInternal(ctx, strings.TrimSpace(id), "", resolvedBy, editedText)
+}
+
+// ApproveByShortCode resolves an approval by its short_code (used by Official Zalo Bot /approve and /edit).
+func (q *Queue) ApproveByShortCode(ctx context.Context, shortCode, boundAccountID, resolvedBy, editedText string) (Item, error) {
+	item, err := q.GetByShortCode(ctx, shortCode, boundAccountID)
+	if err != nil {
+		return Item{}, err
+	}
+	return q.approveInternal(ctx, item.ID, boundAccountID, resolvedBy, editedText)
+}
+
+func (q *Queue) approveInternal(ctx context.Context, id, expectedAccountID, resolvedBy, editedText string) (Item, error) {
+	if id == "" {
+		return Item{}, ErrApprovalNotFound
+	}
+	nowUnix := q.now().UTC().Unix()
+	trimmedEdit := strings.TrimSpace(editedText)
+
+	tx, err := q.db.BeginImmediate(ctx)
+	if err != nil {
+		return Item{}, fmt.Errorf("begin approve tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		accountID     string
+		threadID      string
+		actionType    string
+		canonJSON     string
+		storedDigest  string
+		policyVersion int
+		status        string
+		sourceQuote   string
+		expiresAt     int64
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT account_id, thread_id, action_type, canonical_payload_json, action_digest,
+		       policy_version, status, source_quote, expires_at
+		FROM approval_queue
+		WHERE id = ?
+	`, id).Scan(&accountID, &threadID, &actionType, &canonJSON, &storedDigest, &policyVersion, &status, &sourceQuote, &expiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Item{}, ErrApprovalNotFound
+	}
+	if err != nil {
+		return Item{}, fmt.Errorf("load approval in tx: %w", err)
+	}
+
+	if expectedAccountID != "" && accountID != expectedAccountID {
+		return Item{}, ErrApprovalNotFound
+	}
+	if status != "pending" {
+		return Item{}, ErrAlreadyResolved
+	}
+	if expiresAt <= nowUnix {
+		_, _ = tx.ExecContext(ctx, `UPDATE approval_queue SET status = 'expired', resolved_at = ? WHERE id = ? AND status = 'pending'`, nowUnix, id)
+		_ = tx.Commit()
+		q.db.MarkDirty()
+		return Item{}, ErrAlreadyResolved
+	}
+
+	// Recompute immutable SHA-256 action_digest BEFORE claiming the row.
+	expectedDigest := ComputeActionDigest(accountID, threadID, actionType, canonJSON, policyVersion, expiresAt)
+	if storedDigest != expectedDigest {
+		return Item{}, ErrDigestMismatch
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(canonJSON), &payload); err != nil {
+		return Item{}, fmt.Errorf("decode approval payload: %w", err)
+	}
+
+	newStatus := "approved"
+	newCanonJSON := canonJSON
+	if trimmedEdit != "" {
+		newStatus = "edited_approved"
+		payload["text"] = trimmedEdit
+		updatedCanon, err := CanonicalizePayload(payload)
+		if err != nil {
+			return Item{}, fmt.Errorf("canonicalize edited payload: %w", err)
+		}
+		newCanonJSON = updatedCanon
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE approval_queue
+		SET status = ?, canonical_payload_json = ?, resolved_by = ?, resolved_at = ?
+		WHERE id = ? AND account_id = ? AND status = 'pending' AND action_digest = ? AND expires_at > ?
+	`, newStatus, newCanonJSON, resolvedBy, nowUnix, id, accountID, expectedDigest, nowUnix)
+	if err != nil {
+		return Item{}, fmt.Errorf("claim approval row: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return Item{}, err
+	}
+	if affected != 1 {
+		return Item{}, ErrAlreadyResolved
+	}
+
+	if newStatus == "edited_approved" && actionType == ActionSendReply {
+		if err := q.insertStyleMemoryTx(ctx, tx, accountID, threadID, sourceQuote, trimmedEdit, nowUnix); err != nil {
+			return Item{}, fmt.Errorf("record style_memory: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Item{}, fmt.Errorf("commit approval claim: %w", err)
+	}
+	q.db.MarkDirty()
+
+	// Execute side-effect ONLY AFTER atomic DB claim committed.
+	if err := q.dispatchAction(ctx, accountID, threadID, actionType, payload); err != nil {
+		_, _ = q.db.SQL().ExecContext(ctx, `UPDATE approval_queue SET status = 'failed' WHERE id = ?`, id)
+		q.db.MarkDirty()
+		return Item{}, fmt.Errorf("execute approved action %s: %w", actionType, err)
+	}
+
+	updated, err := q.Get(ctx, id)
+	if err != nil {
+		return Item{}, err
+	}
+	if q.onEvent != nil {
+		q.onEvent(ctx, "approval.resolved", updated)
+	}
+	return updated, nil
+}
+
+// Reject marks a pending approval as rejected.
+func (q *Queue) Reject(ctx context.Context, id, resolvedBy string) (Item, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Item{}, ErrApprovalNotFound
+	}
+	nowUnix := q.now().UTC().Unix()
+
+	tx, err := q.db.BeginImmediate(ctx)
+	if err != nil {
+		return Item{}, fmt.Errorf("begin reject tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE approval_queue
+		SET status = 'rejected', resolved_by = ?, resolved_at = ?
+		WHERE id = ? AND status = 'pending'
+	`, resolvedBy, nowUnix, id)
+	if err != nil {
+		return Item{}, fmt.Errorf("reject approval: %w", err)
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		var exists int
+		_ = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM approval_queue WHERE id = ?)`, id).Scan(&exists)
+		if exists == 0 {
+			return Item{}, ErrApprovalNotFound
+		}
+		return Item{}, ErrAlreadyResolved
+	}
+	if err := tx.Commit(); err != nil {
+		return Item{}, err
+	}
+	q.db.MarkDirty()
+
+	updated, err := q.Get(ctx, id)
+	if err != nil {
+		return Item{}, err
+	}
+	if q.onEvent != nil {
+		q.onEvent(ctx, "approval.resolved", updated)
+	}
+	return updated, nil
+}
+
+// RejectByShortCode rejects an approval by its short_code.
+func (q *Queue) RejectByShortCode(ctx context.Context, shortCode, boundAccountID, resolvedBy string) (Item, error) {
+	item, err := q.GetByShortCode(ctx, shortCode, boundAccountID)
+	if err != nil {
+		return Item{}, err
+	}
+	return q.Reject(ctx, item.ID, resolvedBy)
+}
+
+// ExpireStale marks expired pending approvals as 'expired'.
+func (q *Queue) ExpireStale(ctx context.Context) (int64, error) {
+	nowUnix := q.now().UTC().Unix()
+	res, err := q.db.SQL().ExecContext(ctx, `
+		UPDATE approval_queue
+		SET status = 'expired', resolved_at = ?
+		WHERE status = 'pending' AND expires_at <= ?
+	`, nowUnix, nowUnix)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		q.db.MarkDirty()
+	}
+	return n, nil
+}
+
+func (q *Queue) dispatchAction(ctx context.Context, accountID, threadID, actionType string, payload map[string]any) error {
+	switch actionType {
+	case ActionSendReply:
+		if q.zaloMgr == nil {
+			return errors.New("zalo account manager is unavailable")
+		}
+		text := stringFromMap(payload, "text")
+		if strings.TrimSpace(text) == "" {
+			return fmt.Errorf("%w: empty reply text", ErrInvalidApproval)
+		}
+		threadType := stringFromMap(payload, "thread_type")
+		if threadType != "group" {
+			threadType = "user"
+		}
+		quoteID := stringFromMap(payload, "quote_msg_id")
+		zaloMsgID, err := q.zaloMgr.SendText(ctx, accountID, zalo.SendTextRequest{
+			ThreadID:   threadID,
+			ThreadType: threadType,
+			Text:       text,
+			QuoteMsgID: quoteID,
+		})
+		if err != nil {
+			return err
+		}
+		if q.policyEng != nil && zaloMsgID != "" {
+			q.policyEng.RecordBotSent(accountID, zaloMsgID)
+		}
+		q.recordBotMessage(ctx, accountID, threadID, zaloMsgID, text)
+		return nil
+
+	case ActionCreateTask:
+		if q.taskSvc == nil {
+			return errors.New("task service is unavailable")
+		}
+		_, _, err := q.taskSvc.FindOrUpsertFromAI(ctx, task.CreateInput{
+			AccountID:      accountID,
+			Title:          stringFromMap(payload, "title"),
+			Description:    stringFromMap(payload, "description"),
+			Priority:       stringFromMap(payload, "priority"),
+			RequesterUID:   stringFromMap(payload, "requester_uid"),
+			SourceThreadID: threadID,
+			SourceThreadTy: stringFromMap(payload, "thread_type"),
+			Visibility:     stringFromMap(payload, "visibility"),
+			DueAt:          int64FromMap(payload, "due_at"),
+			AuthorRole:     "ai",
+		})
+		return err
+
+	case ActionUpdateTask:
+		if q.taskSvc == nil {
+			return errors.New("task service is unavailable")
+		}
+		taskID := stringFromMap(payload, "task_id")
+		var upd task.UpdateInput
+		upd.ExpectedAccountID = accountID
+		upd.AuthorRole = "ai"
+		if st := stringFromMap(payload, "status"); st != "" {
+			upd.Status = &st
+		}
+		if note := stringFromMap(payload, "note"); note != "" {
+			upd.Note = &note
+		}
+		if pct, ok := intFromMap(payload, "progress_pct"); ok {
+			upd.ProgressPct = &pct
+		}
+		_, err := q.taskSvc.UpdateTask(ctx, taskID, upd)
+		return err
+
+	case ActionCreateReminder:
+		if q.zaloMgr == nil {
+			return errors.New("zalo account manager is unavailable")
+		}
+		threadType := stringFromMap(payload, "thread_type")
+		if threadType != "group" {
+			threadType = "user"
+		}
+		title := stringFromMap(payload, "title")
+		startAt := int64FromMap(payload, "start_at")
+		_, err := q.zaloMgr.CreateReminder(ctx, accountID, threadID, threadType, title, startAt)
+		return err
+
+	default:
+		return fmt.Errorf("%w: unsupported action_type %q", ErrInvalidApproval, actionType)
+	}
+}
+
+func (q *Queue) insertStyleMemoryTx(ctx context.Context, tx *sql.Tx, accountID, threadID, sourceQuote, approvedText string, nowUnix int64) error {
+	role := "contact"
+	pronouns := "neutral"
+	_ = tx.QueryRowContext(ctx, `
+		SELECT relation_role, pronouns_profile
+		FROM thread_policies
+		WHERE account_id = ? AND thread_id = ?
+	`, accountID, threadID).Scan(&role, &pronouns)
+
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO style_memory (id, account_id, relation_role, pronouns_profile, context_summary, approved_text, created_by_owner, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+	`, uuid.NewV7().String(), accountID, role, pronouns, sourceQuote, approvedText, nowUnix)
+	return err
+}
+
+func (q *Queue) recordBotMessage(ctx context.Context, accountID, threadID, zaloMsgID, text string) {
+	if zaloMsgID == "" {
+		zaloMsgID = "bot-" + uuid.NewV7().String()
+	}
+	msgID := uuid.NewV7().String()
+	now := q.now().UTC().Unix()
+	nowMs := q.now().UTC().UnixMilli()
+	res, err := q.db.SQL().ExecContext(ctx, `
+		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, sender_name, msg_type, content_text, is_self, is_bot_sent, sent_at, created_at)
+		VALUES (?, ?, ?, ?, 'self', 'Vazy AI', 'text', ?, 1, 1, ?, ?)
+		ON CONFLICT(account_id, zalo_msg_id) DO NOTHING
+	`, msgID, accountID, threadID, zaloMsgID, text, nowMs, now)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			_, _ = q.db.SQL().ExecContext(ctx, `
+				INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
+				VALUES (?, ?, ?, ?, '')
+			`, msgID, accountID, threadID, text)
+			q.db.MarkDirty()
+		}
+	}
+}
+
+func (q *Queue) allocateUniqueShortCode(ctx context.Context) (string, error) {
+	for range 16 {
+		code, err := generateShortCode(4)
+		if err != nil {
+			return "", err
+		}
+		var exists int
+		if err := q.db.SQL().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM approval_queue WHERE short_code = ?)`, code).Scan(&exists); err != nil {
+			return "", err
+		}
+		if exists == 0 {
+			return code, nil
+		}
+	}
+	return generateShortCode(6)
+}
+
+func generateShortCode(n int) (string, error) {
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
+		return "", err
+	}
+	out := make([]byte, n)
+	for i := range n {
+		out[i] = shortCodeAlphabet[buf[i]&31]
+	}
+	return string(out), nil
+}
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func scanItem(row scanner) (Item, error) {
+	var item Item
+	if err := row.Scan(
+		&item.ID, &item.ShortCode, &item.AccountID, &item.AccountLabel, &item.ThreadID,
+		&item.ThreadName, &item.ActionType, &item.CanonicalPayloadJSON,
+		&item.ActionDigest, &item.PolicyVersion, &item.Confidence, &item.SourceQuote,
+		&item.Status, &item.ExpiresAt, &item.CreatedAt,
+	); err != nil {
+		return Item{}, err
+	}
+	if err := json.Unmarshal([]byte(item.CanonicalPayloadJSON), &item.Payload); err != nil {
+		item.Payload = map[string]any{}
+	}
+	return item, nil
+}
+
+func stringFromMap(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s, _ := v.(string)
+	return s
+}
+
+func int64FromMap(m map[string]any, key string) int64 {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0
+	}
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	default:
+		return 0
+	}
+}
+
+func intFromMap(m map[string]any, key string) (int, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return int(n), true
+	case int64:
+		return int(n), true
+	case int:
+		return n, true
+	default:
+		return 0, false
+	}
+}

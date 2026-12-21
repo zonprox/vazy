@@ -1,0 +1,611 @@
+import AxeBuilder from "@axe-core/playwright";
+import { expect, test } from "@playwright/test";
+
+const STRICT_CSP = [
+  "default-src 'self'",
+  "script-src 'self' https://challenges.cloudflare.com",
+  "script-src-elem 'self' https://challenges.cloudflare.com",
+  "style-src 'self'",
+  "style-src-elem 'self'",
+  "img-src 'self' data: blob:",
+  "font-src 'self'",
+  "connect-src 'self' ws://127.0.0.1:4173 https://challenges.cloudflare.com",
+  "frame-src https://challenges.cloudflare.com",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+  "require-trusted-types-for 'script'",
+  "trusted-types vazy-turnstile",
+].join("; ");
+
+test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
+  test("first-run setup with Turnstile under active Trusted Types, bilingual EN/VI, and workspace navigation", async ({
+    page,
+  }) => {
+    test.setTimeout(60_000);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    let initialized = false;
+    let authenticated = false;
+
+    const accountsState = [
+      {
+        id: "acc-1",
+        zalo_uid: "1001",
+        label: "Work Zalo",
+        color_tag: "blue",
+        display_name: "Minh Nguyen",
+        avatar_url: "",
+        has_proxy: false,
+        has_session: true,
+        status: "connected",
+        last_error: "",
+        enabled: true,
+        last_connected_at: Math.floor(Date.now() / 1000) - 60,
+      },
+    ];
+
+    const providersState: Array<{
+      id: string;
+      provider_type: string;
+      display_name: string;
+      base_url: string;
+      triage_model: string;
+      reasoner_model: string;
+      embedding_model: string;
+      has_api_key: boolean;
+      is_default: boolean;
+      is_builtin: boolean;
+      enabled: boolean;
+    }> = [
+      {
+        id: "gemini",
+        provider_type: "gemini",
+        display_name: "Google Gemini",
+        base_url: "",
+        triage_model: "gemini-decision-2",
+        reasoner_model: "gemini-helium",
+        embedding_model: "gemini-embedding-2",
+        has_api_key: true,
+        is_default: true,
+        is_builtin: true,
+        enabled: true,
+      },
+      {
+        id: "openai",
+        provider_type: "openai",
+        display_name: "OpenAI",
+        base_url: "",
+        triage_model: "gpt-5-mini",
+        reasoner_model: "gpt-5",
+        embedding_model: "text-embedding-3-small",
+        has_api_key: false,
+        is_default: false,
+        is_builtin: true,
+        enabled: false,
+      },
+    ];
+
+    // Enforce strict Trusted Types CSP on HTML shell exactly as Go server does
+    await page.route("http://127.0.0.1:4173/", async (route) => {
+      const response = await route.fetch();
+      const headers = {
+        ...response.headers(),
+        "content-security-policy": STRICT_CSP,
+      };
+      await route.fulfill({ response, headers });
+    });
+
+    // Stub Turnstile external script safely
+    await page.route("https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/javascript",
+        body: `
+          window.turnstile = {
+            render: function(_el, opts) {
+              setTimeout(function() { opts.callback && opts.callback("mock-turnstile-token"); }, 20);
+              return "mock-widget-1";
+            },
+            reset: function() {},
+            remove: function() {}
+          };
+        `,
+      });
+    });
+
+    // Mock realtime WebSocket endpoint so Vite preview emits zero WS console errors
+    await page.routeWebSocket("**/api/v1/events", (ws) => {
+      ws.onMessage(() => {});
+    });
+
+    // Mock API endpoints per SPEC.md §4 & §9.1
+    await page.route("**/api/v1/**", async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const path = url.pathname;
+
+      if (path === "/api/v1/auth/status") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            initialized,
+            authenticated,
+            requires_setup_code: false,
+            turnstile_site_key: "1x00000000000000000000AA",
+            ...(authenticated
+              ? { admin: { username: "admin", display_name: "Owner", preferred_locale: "en" } }
+              : {}),
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/setup/admin" && req.method() === "POST") {
+        const body = req.postDataJSON() as { turnstile_token?: string };
+        expect(body.turnstile_token).toBe("mock-turnstile-token");
+        initialized = true;
+        authenticated = true;
+        await route.fulfill({
+          status: 201,
+          contentType: "application/json",
+          body: JSON.stringify({
+            admin: { username: "admin", display_name: "Owner", preferred_locale: "en" },
+            csrf_ok: true,
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts" && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ accounts: accountsState }),
+        });
+        return;
+      }
+
+      if (path.startsWith("/api/v1/zalo/accounts/") && path.endsWith("/logout") && req.method() === "POST") {
+        const id = path.split("/")[5];
+        const acc = accountsState.find((a) => a.id === id);
+        if (acc) {
+          acc.has_session = false;
+          acc.enabled = false;
+          acc.status = "disconnected";
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true }),
+        });
+        return;
+      }
+
+      if (path.startsWith("/api/v1/zalo/accounts/") && req.method() === "PATCH") {
+        const id = path.split("/")[5];
+        const body = req.postDataJSON() as { label?: string; color_tag?: string; proxy_url?: string; enabled?: boolean };
+        const acc = accountsState.find((a) => a.id === id);
+        if (acc) {
+          if (body.label) acc.label = body.label;
+          if (body.color_tag) acc.color_tag = body.color_tag;
+          if (body.proxy_url !== undefined) acc.has_proxy = body.proxy_url.length > 0;
+          if (body.enabled !== undefined) acc.enabled = body.enabled;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ account: acc }),
+        });
+        return;
+      }
+
+      if (path.startsWith("/api/v1/zalo/accounts/") && req.method() === "DELETE") {
+        const id = path.split("/")[5];
+        const idx = accountsState.findIndex((a) => a.id === id);
+        if (idx >= 0) accountsState.splice(idx, 1);
+        await route.fulfill({ status: 204, body: "" });
+        return;
+      }
+
+      if (path === "/api/v1/approvals") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            approvals: [
+              {
+                id: "app-1",
+                short_code: "A7K2",
+                account_id: "acc-1",
+                account_label: "Work Zalo",
+                thread_id: "t-1",
+                thread_name: "Lan Client",
+                action_type: "send_reply",
+                payload: { text: "Dạ em đã nhận thông tin và sẽ phản hồi trước 16:00 ạ." },
+                confidence: 0.92,
+                source_quote: "Khi nào xong báo chị nhé em",
+                status: "pending",
+                expires_at: Math.floor(Date.now() / 1000) + 1800,
+                created_at: Math.floor(Date.now() / 1000),
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/scopes" && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            scopes: [
+              {
+                account_id: "acc-1",
+                thread_id: "t-1",
+                thread_type: "user",
+                display_name: "Lan Client",
+                avatar_url: "",
+                labels: [],
+                mode: "copilot",
+                relation_role: "client",
+                pronouns_profile: "chi_em",
+                allow_auto_task: true,
+                allow_status_query: true,
+                confidence_threshold: 0.85,
+                takeover_until: 0,
+              },
+              {
+                account_id: "acc-1",
+                thread_id: "g-2",
+                thread_type: "group",
+                display_name: "Product Squad",
+                avatar_url: "",
+                labels: [],
+                mode: "ignore",
+                relation_role: "colleague",
+                pronouns_profile: "minh_ban",
+                allow_auto_task: false,
+                allow_status_query: false,
+                confidence_threshold: 0.85,
+                takeover_until: 0,
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path.startsWith("/api/v1/scopes/") && path.endsWith("/takeover") && req.method() === "POST") {
+        const body = req.postDataJSON() as { duration_minutes?: number };
+        const durationMinutes = Number(body.duration_minutes ?? 0);
+        const takeoverUntil =
+          durationMinutes > 0 ? Math.floor(Date.now() / 1000) + durationMinutes * 60 : 0;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ takeover_until: takeoverUntil }),
+        });
+        return;
+      }
+
+      if (path.startsWith("/api/v1/scopes/") && req.method() === "PUT") {
+        const body = req.postDataJSON() as Record<string, unknown>;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ scope: body }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/inbox/threads") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            threads: [
+              {
+                account_id: "acc-1",
+                account_label: "Work Zalo",
+                thread_id: "t-1",
+                thread_type: "user",
+                display_name: "Lan Client",
+                avatar_url: "",
+                mode: "copilot",
+                takeover_until: 0,
+                last_message: "Khi nào xong báo chị nhé em",
+                last_sent_at: Math.floor(Date.now() / 1000),
+                pending_approvals: 1,
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path.endsWith("/messages") && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            messages: [
+              {
+                id: "m-1",
+                account_id: "acc-1",
+                thread_id: "t-1",
+                zalo_msg_id: "zm-1",
+                sender_uid: "u-lan",
+                sender_name: "Lan Client",
+                msg_type: "text",
+                content_text: "Khi nào xong báo chị nhé em",
+                media_extract: "",
+                is_self: false,
+                is_bot_sent: false,
+                sent_at: Math.floor(Date.now() / 1000) - 30,
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/settings/ai" && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ providers: providersState }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/settings/ai" && req.method() === "POST") {
+        const body = req.postDataJSON() as {
+          display_name: string;
+          base_url: string;
+          triage_model: string;
+          reasoner_model: string;
+          embedding_model?: string;
+          api_key?: string;
+          enabled: boolean;
+          is_default: boolean;
+        };
+        if (body.is_default) {
+          for (const p of providersState) p.is_default = false;
+        }
+        const created = {
+          id: `compat-${providersState.length + 1}`,
+          provider_type: "openai_compatible",
+          display_name: body.display_name,
+          base_url: body.base_url,
+          triage_model: body.triage_model,
+          reasoner_model: body.reasoner_model,
+          embedding_model: body.embedding_model ?? "",
+          has_api_key: Boolean(body.api_key),
+          is_default: body.is_default,
+          is_builtin: false,
+          enabled: body.enabled,
+        };
+        providersState.push(created);
+        await route.fulfill({
+          status: 201,
+          contentType: "application/json",
+          body: JSON.stringify({ provider: created }),
+        });
+        return;
+      }
+
+      if (path.startsWith("/api/v1/settings/ai/") && req.method() === "PUT") {
+        const id = path.split("/")[5];
+        const body = req.postDataJSON() as {
+          display_name?: string;
+          base_url?: string;
+          triage_model: string;
+          reasoner_model: string;
+          embedding_model?: string;
+          api_key?: string;
+          clear_api_key?: boolean;
+          enabled: boolean;
+          is_default: boolean;
+        };
+        if (body.is_default) {
+          for (const p of providersState) p.is_default = false;
+        }
+        const target = providersState.find((p) => p.id === id);
+        if (target) {
+          if (body.display_name && !target.is_builtin) target.display_name = body.display_name;
+          if (body.base_url !== undefined) target.base_url = body.base_url;
+          target.triage_model = body.triage_model;
+          target.reasoner_model = body.reasoner_model;
+          if (body.embedding_model !== undefined) target.embedding_model = body.embedding_model;
+          if (body.clear_api_key) target.has_api_key = false;
+          else if (body.api_key) target.has_api_key = true;
+          target.enabled = body.enabled;
+          target.is_default = body.is_default;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ provider: target }),
+        });
+        return;
+      }
+
+      if (path.startsWith("/api/v1/settings/ai/") && req.method() === "DELETE") {
+        const id = path.split("/")[5];
+        const idx = providersState.findIndex((p) => p.id === id);
+        if (idx >= 0) providersState.splice(idx, 1);
+        await route.fulfill({ status: 204, body: "" });
+        return;
+      }
+
+      if (path.startsWith("/api/v1/approvals/") && path.endsWith("/approve")) {
+        await route.fulfill({ status: 204, body: "" });
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify([]),
+      });
+    });
+
+    await page.goto("/");
+
+    // Setup view rendered + Turnstile loaded under Trusted Types + canonical Muoi credit
+    await expect(page.getByRole("heading", { name: "Set up Vazy" })).toBeVisible();
+    await expect(page.locator('[data-slot="turnstile-widget"]')).toBeVisible();
+    await expect(page.locator('footer a[href="https://muoi.net"]')).toBeVisible();
+
+    // WCAG 2.2 AA Axe scan on Auth/Setup view
+    const setupAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(setupAxe.violations).toEqual([]);
+
+    // Switch language EN -> VI and back
+    await page.getByRole("button", { name: /Switch language/i }).click();
+    await expect(page.getByRole("heading", { name: "Thiết lập Vazy" })).toBeVisible();
+    await expect(page.getByText("Một sản phẩm của")).toBeVisible();
+    await page.getByRole("button", { name: /Chuyển ngôn ngữ/i }).click();
+    await expect(page.getByRole("heading", { name: "Set up Vazy" })).toBeVisible();
+    await expect(page.getByText("A product by")).toBeVisible();
+
+    // Submit setup
+    await page.getByLabel("Username").fill("admin");
+    await page.getByLabel("Display name").fill("Owner");
+    await page.getByLabel("Password").fill("VeryStrongPassword123!");
+    await page.getByRole("button", { name: "Create account" }).click();
+
+    // Should enter Inbox workspace with AppShell Muoi credit footer
+    await expect(page.getByRole("heading", { name: "Inbox" })).toBeVisible();
+    await expect(page.getByText("Khi nào xong báo chị nhé em").first()).toBeVisible();
+    await expect(
+      page.locator('footer[data-slot="app-shell-footer-credit"] a[href="https://muoi.net"]'),
+    ).toBeVisible();
+
+    // Pause AI (30m) and resume AI directly from the Inbox header toggle
+    const pauseAiBtn = page.getByRole("button", { name: "Pause AI (30m)" });
+    await expect(pauseAiBtn).toBeVisible();
+    await pauseAiBtn.click();
+    await expect(page.getByText("AI paused", { exact: true })).toBeVisible();
+    await expect(page.getByText(/AI replies paused until/)).toBeVisible();
+    const resumeAiBtn = page.getByRole("button", { name: "Resume AI" });
+    await expect(resumeAiBtn).toBeVisible();
+
+    // WCAG 2.2 AA Axe scan on Inbox (paused state)
+    const axePausedResults = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(axePausedResults.violations).toEqual([]);
+
+    await resumeAiBtn.click();
+    await expect(page.getByText("AI paused", { exact: true })).toBeHidden();
+    await expect(page.getByText(/AI replies paused until/)).toBeHidden();
+    await expect(pauseAiBtn).toBeVisible();
+
+    // WCAG 2.2 AA Axe scan on Inbox
+    const axeResults = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(axeResults.violations).toEqual([]);
+
+    const navigateTo = async (label: string, expectedHeading: string) => {
+      const trigger = page.locator('[data-sidebar="trigger"]');
+      const mobileSheet = page.locator('[data-mobile="true"]');
+      const navBtn = page.getByRole("button", { name: label, exact: true }).first();
+      if (await mobileSheet.isVisible()) {
+        await expect(mobileSheet).toBeHidden();
+      }
+      if (!(await navBtn.isVisible())) {
+        await trigger.click();
+        await expect(navBtn).toBeVisible();
+      }
+      await navBtn.click();
+      await expect(page.getByRole("heading", { name: expectedHeading })).toBeVisible();
+    };
+
+    await navigateTo("Approvals", "Approvals");
+    await expect(page.getByText("#A7K2")).toBeVisible();
+    await page.getByRole("button", { name: "Approve & send" }).click();
+    await expect(page.getByText("All caught up")).toBeVisible();
+
+    await navigateTo("Tasks", "Tasks");
+    await navigateTo("Scopes", "Scopes & Personas");
+    const groupCheckbox = page.getByRole("checkbox", {
+      name: "Allow reading messages in Product Squad",
+    });
+    await expect(groupCheckbox).not.toBeChecked();
+    await groupCheckbox.click();
+    await expect(groupCheckbox).toBeChecked();
+    const scopesAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(scopesAxe.violations).toEqual([]);
+    await navigateTo("Connections", "Connections");
+
+    // Verify account management table, edit account, sign out Zalo, and cards view
+    await expect(page.getByRole("table")).toBeVisible();
+    await expect(page.getByText("Work Zalo")).toBeVisible();
+    await page.getByRole("button", { name: "Edit" }).first().click();
+    await expect(page.getByRole("heading", { name: "Edit Zalo account" })).toBeVisible();
+    await page.getByLabel("Account name").fill("Work Primary");
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.getByText("Work Primary")).toBeVisible();
+
+    await page.getByRole("button", { name: "Actions for Work Primary" }).click();
+    await page.getByRole("menuitem", { name: "Sign out Zalo" }).click();
+    await expect(page.getByRole("heading", { name: "Sign out Work Primary?" })).toBeVisible();
+    await page.getByRole("button", { name: "Sign out Zalo" }).click();
+    await expect(page.getByText("Signed out", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Scan QR" })).toBeVisible();
+
+    // Switch to Cards view and back to Table view
+    await page.getByRole("button", { name: "Cards" }).click();
+    await expect(page.getByText("Work Primary")).toBeVisible();
+    await page.getByRole("button", { name: "Table" }).click();
+    await expect(page.getByRole("table")).toBeVisible();
+
+    const connectionsAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(connectionsAxe.violations).toEqual([]);
+
+    await navigateTo("Assistant", "Assistant & Knowledge");
+    await navigateTo("Settings", "Settings");
+    await expect(page.getByRole("table")).toBeVisible();
+    await expect(page.getByText("Google Gemini")).toBeVisible();
+
+    // Add a custom OpenAI-compatible provider with custom endpoint
+    await page.getByRole("button", { name: "Add custom endpoint" }).click();
+    await expect(page.getByRole("heading", { name: "Add OpenAI-compatible provider" })).toBeVisible();
+    await page.getByRole("button", { name: "OpenRouter" }).click();
+    await page.getByRole("button", { name: "Create" }).click();
+    await expect(page.getByText("https://openrouter.ai/api/v1")).toBeVisible();
+
+    // Delete the custom OpenAI-compatible provider
+    await page.getByRole("button", { name: "Actions for OpenRouter" }).click();
+    await page.getByRole("menuitem", { name: "Delete provider" }).click();
+    await expect(page.getByRole("heading", { name: "Delete OpenRouter?" })).toBeVisible();
+    await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await expect(page.getByText("https://openrouter.ai/api/v1")).toBeHidden();
+
+    const settingsAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(settingsAxe.violations).toEqual([]);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+});

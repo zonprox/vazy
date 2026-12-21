@@ -1,0 +1,640 @@
+package server
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json/v2"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/fstest"
+	"time"
+	"uuid"
+
+	"github.com/coder/websocket"
+
+	"vazy/internal/ai"
+	"vazy/internal/approval"
+	"vazy/internal/auth"
+	"vazy/internal/config"
+	"vazy/internal/netguard"
+	"vazy/internal/policy"
+	"vazy/internal/storage"
+	"vazy/internal/task"
+	"vazy/internal/zalo"
+)
+
+func setupTestServer(t *testing.T, staticFS fstest.MapFS) (*storage.DB, *httptest.Server) {
+	return setupTestServerWithCF(t, staticFS, false)
+}
+
+func setupTestServerWithCF(t *testing.T, staticFS fstest.MapFS, trustCFHeaders bool) (*storage.DB, *httptest.Server) {
+	t.Helper()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "server.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 10)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	authSvc, err := auth.NewService(t.Context(), db, auth.Options{
+		RequireSetupCode: false,
+		SetupOutput:      io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("auth.NewService: %v", err)
+	}
+
+	policyEng, _ := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	taskSvc, _ := task.NewService(db, nil, nil)
+	appQ, _ := approval.NewQueue(db, nil, policyEng, taskSvc, nil)
+	reg, err := ai.NewRegistry(t.Context(), db, vault, "")
+	if err != nil {
+		t.Fatalf("ai.NewRegistry: %v", err)
+	}
+	wsHub := NewWSHub(slog.New(slog.DiscardHandler))
+	agent, err := ai.NewAgent(db, reg, policyEng, appQ, taskSvc, nil, nil, nil, nil, ai.AgentConfig{
+		EventSink: wsHub.Broadcast,
+	})
+	if err != nil {
+		t.Fatalf("ai.NewAgent: %v", err)
+	}
+
+	if staticFS == nil {
+		staticFS = fstest.MapFS{
+			"index.html": {Data: []byte(`<!doctype html><html><head><title>Vazy</title></head><body><div id="root"></div></body></html>`)},
+		}
+	}
+
+	cfg := config.Config{
+		ListenAddr:     "127.0.0.1:8080",
+		MasterKey:      masterKey,
+		TrustCFHeaders: trustCFHeaders,
+		AllowedOrigins: []string{"https://vazy.example.com", "http://127.0.0.1:8080"},
+		Timezone:       "Asia/Ho_Chi_Minh",
+	}
+
+	srv, err := New(Dependencies{
+		Config:    cfg,
+		DB:        db,
+		Auth:      authSvc,
+		PolicyEng: policyEng,
+		Approvals: appQ,
+		Tasks:     taskSvc,
+		Agent:     agent,
+		Registry:  reg,
+		WSHub:     wsHub,
+		StaticFS:  staticFS,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return db, ts
+}
+
+func TestAtomicSetupRaceAndPermanentClosure(t *testing.T) {
+	t.Parallel()
+
+	_, ts := setupTestServer(t, nil)
+
+	const workers = 10
+	var created atomic.Int64
+	var rejected atomic.Int64
+	var wg sync.WaitGroup
+
+	payload := `{"username":"admin","password":"StrongPassword123!","display_name":"Owner","preferred_locale":"en"}`
+
+	for range workers {
+		wg.Go(func() {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/setup/admin", strings.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				t.Errorf("setup request failed: %v", err)
+				return
+			}
+			_ = resp.Body.Close()
+			switch resp.StatusCode {
+			case http.StatusCreated:
+				created.Add(1)
+			case http.StatusConflict, http.StatusForbidden:
+				rejected.Add(1)
+			default:
+				t.Errorf("unexpected setup status %d", resp.StatusCode)
+			}
+		})
+	}
+	wg.Wait()
+
+	if created.Load() != 1 || rejected.Load() != workers-1 {
+		t.Fatalf("created=%d rejected=%d, want 1 and %d", created.Load(), rejected.Load(), workers-1)
+	}
+
+	// Subsequent request after initialization MUST permanently fail closed with 403 Forbidden.
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/setup/admin", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("post-init setup check: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 after initialization, got %d", resp.StatusCode)
+	}
+}
+
+func TestFetchMetadataOriginContentTypeAndCSWSH(t *testing.T) {
+	t.Parallel()
+
+	_, ts := setupTestServer(t, nil)
+
+	// 1. Cross-site Sec-Fetch-Site rejected with 403.
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/auth/login", strings.NewReader(`{"username":"a","password":"b"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("cross-site request: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on Sec-Fetch-Site: cross-site, got %d", resp.StatusCode)
+	}
+
+	// 2. Wrong Origin or malformed Origin (userinfo/path/fallback when AllowedOrigins is non-empty) rejected with 403.
+	for _, badOrigin := range []string{
+		"https://evil.attacker",
+		"https://user:pass@vazy.example.com",
+		"https://vazy.example.com/extra",
+		"https://vazy.example.com?q=1",
+		"http://" + strings.TrimPrefix(ts.URL, "http://"), // not in explicit AllowedOrigins
+	} {
+		req2, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/auth/login", strings.NewReader(`{"username":"a","password":"b"}`))
+		req2.Header.Set("Content-Type", "application/json")
+		req2.Header.Set("Origin", badOrigin)
+		resp2, err := ts.Client().Do(req2)
+		if err != nil {
+			t.Fatalf("bad origin request %q: %v", badOrigin, err)
+		}
+		_ = resp2.Body.Close()
+		if resp2.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 on bad Origin %q, got %d", badOrigin, resp2.StatusCode)
+		}
+	}
+
+	// 3. Non-JSON Content-Type rejected with 415.
+	req3, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/auth/login", strings.NewReader(`username=a`))
+	req3.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp3, err := ts.Client().Do(req3)
+	if err != nil {
+		t.Fatalf("wrong content-type request: %v", err)
+	}
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 on form-urlencoded, got %d", resp3.StatusCode)
+	}
+
+	// 4. Setup admin to obtain valid session cookie for CSWSH & CRUD checks.
+	setupReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/setup/admin", strings.NewReader(`{"username":"admin","password":"StrongPassword123!","display_name":"Owner","preferred_locale":"en"}`))
+	setupReq.Header.Set("Content-Type", "application/json")
+	setupResp, err := ts.Client().Do(setupReq)
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	cookies := setupResp.Cookies()
+	_ = setupResp.Body.Close()
+	if setupResp.StatusCode != http.StatusCreated || len(cookies) == 0 {
+		t.Fatalf("setup failed: status=%d cookies=%d", setupResp.StatusCode, len(cookies))
+	}
+
+	// 5. CSWSH: wrong Origin on /api/v1/events MUST be rejected with 403 BEFORE websocket.Accept.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/events"
+	evilHdr := http.Header{
+		"Origin": {"https://evil.attacker"},
+		"Cookie": {cookies[0].Name + "=" + cookies[0].Value},
+	}
+	_, wsResp, wsErr := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{HTTPHeader: evilHdr})
+	if wsResp != nil && wsResp.Body != nil {
+		_ = wsResp.Body.Close()
+	}
+	if wsErr == nil {
+		t.Fatal("expected CSWSH wrong-origin WebSocket dial to fail")
+	}
+	if wsResp == nil || wsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on wrong-origin WS, got resp=%v err=%v", wsResp, wsErr)
+	}
+
+	// 6. Valid Origin + valid session cookie succeeds on /api/v1/events.
+	goodHdr := http.Header{
+		"Origin": {"https://vazy.example.com"},
+		"Cookie": {cookies[0].Name + "=" + cookies[0].Value},
+	}
+	conn, wsOpenResp, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{HTTPHeader: goodHdr})
+	if wsOpenResp != nil && wsOpenResp.Body != nil {
+		_ = wsOpenResp.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("expected valid WS dial to succeed, got %v", err)
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "bye")
+}
+
+func TestCSPHeadersAndPrecompressedMIMEResolution(t *testing.T) {
+	t.Parallel()
+
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	_, _ = gzw.Write([]byte(`console.log("vazy");`))
+	_ = gzw.Close()
+
+	staticFS := fstest.MapFS{
+		"index.html":            {Data: []byte(`<!doctype html><html><head><script type="module" src="/assets/app.js"></script></head><body></body></html>`)},
+		"assets/app.js":         {Data: []byte(`console.log("vazy");`)},
+		"assets/app.js.gz":      {Data: gzBuf.Bytes()},
+		"assets/app.css.br":     {Data: []byte("brotli-css-bytes")},
+		"assets/app.css":        {Data: []byte("body{color:#000}")},
+		"assets/missing-map.js": nil,
+	}
+	delete(staticFS, "assets/missing-map.js")
+
+	_, ts := setupTestServer(t, staticFS)
+
+	// 1. Verify CSP & security headers on HTML shell.
+	reqHTML, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/inbox", nil)
+	reqHTML.Header.Set("CF-Visitor", `{"scheme":"https"}`)
+	resp, err := ts.Client().Do(reqHTML)
+	if err != nil {
+		t.Fatalf("GET /inbox: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	csp := resp.Header.Get("Content-Security-Policy")
+	if strings.Contains(csp, "'unsafe-inline'") {
+		t.Fatalf("CSP must NEVER contain 'unsafe-inline': %s", csp)
+	}
+	for _, required := range []string{
+		"require-trusted-types-for 'script'",
+		"trusted-types vazy-turnstile",
+		"form-action 'self'",
+		"https://challenges.cloudflare.com",
+		"wss://vazy.example.com",
+		"ws://127.0.0.1:8080",
+	} {
+		if !strings.Contains(csp, required) {
+			t.Fatalf("CSP missing %q: %s", required, csp)
+		}
+	}
+	if resp.Header.Get("X-Frame-Options") != "DENY" || resp.Header.Get("Cache-Control") != "no-cache" {
+		t.Fatalf("unexpected headers: XFO=%q CC=%q", resp.Header.Get("X-Frame-Options"), resp.Header.Get("Cache-Control"))
+	}
+	// Spoofed CF-Visitor must NOT enable HSTS when TrustCFHeaders is false.
+	if hsts := resp.Header.Get("Strict-Transport-Security"); hsts != "" {
+		t.Fatalf("unexpected HSTS when TrustCFHeaders=false: %q", hsts)
+	}
+
+	// Trusted Cloudflare HTTPS requests MUST receive Strict-Transport-Security via CF-Visitor.
+	_, tsCF := setupTestServerWithCF(t, staticFS, true)
+	reqCF, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, tsCF.URL+"/inbox", nil)
+	reqCF.Header.Set("CF-Visitor", `{"scheme":"https"}`)
+	respCF, err := tsCF.Client().Do(reqCF)
+	if err != nil {
+		t.Fatalf("GET /inbox with CF-Visitor: %v", err)
+	}
+	_ = respCF.Body.Close()
+	if hsts := respCF.Header.Get("Strict-Transport-Security"); !strings.Contains(hsts, "max-age=31536000") {
+		t.Fatalf("expected HSTS on trusted CF HTTPS request, got %q", hsts)
+	}
+
+	// 2. Verify .gz JS serves application/javascript BEFORE .gz selection + immutable cache.
+	reqJS, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/assets/app.js", nil)
+	reqJS.Header.Set("Accept-Encoding", "gzip")
+	respJS, err := ts.Client().Do(reqJS)
+	if err != nil {
+		t.Fatalf("GET /assets/app.js: %v", err)
+	}
+	_ = respJS.Body.Close()
+	if !strings.Contains(respJS.Header.Get("Content-Type"), "javascript") {
+		t.Fatalf("Content-Type = %q, want javascript", respJS.Header.Get("Content-Type"))
+	}
+	if respJS.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", respJS.Header.Get("Content-Encoding"))
+	}
+	if respJS.Header.Get("Cache-Control") != "public, max-age=31536000, immutable" {
+		t.Fatalf("Cache-Control = %q, want immutable", respJS.Header.Get("Cache-Control"))
+	}
+
+	// 3. Verify .br CSS serves text/css BEFORE .br selection.
+	reqCSS, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/assets/app.css", nil)
+	reqCSS.Header.Set("Accept-Encoding", "br, gzip")
+	respCSS, err := ts.Client().Do(reqCSS)
+	if err != nil {
+		t.Fatalf("GET /assets/app.css: %v", err)
+	}
+	_ = respCSS.Body.Close()
+	if !strings.Contains(respCSS.Header.Get("Content-Type"), "text/css") || respCSS.Header.Get("Content-Encoding") != "br" {
+		t.Fatalf("CSS MIME/encoding mismatch: CT=%q CE=%q", respCSS.Header.Get("Content-Type"), respCSS.Header.Get("Content-Encoding"))
+	}
+}
+
+func TestCRUDSmokeFlow(t *testing.T) {
+	t.Parallel()
+
+	db, ts := setupTestServer(t, nil)
+
+	// Setup admin
+	setupReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/setup/admin", strings.NewReader(`{"username":"admin","password":"StrongPassword123!","display_name":"Owner","preferred_locale":"en"}`))
+	setupReq.Header.Set("Content-Type", "application/json")
+	setupResp, err := ts.Client().Do(setupReq)
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	cookie := setupResp.Cookies()[0]
+	_ = setupResp.Body.Close()
+
+	// Seed an account directly for scope/task/KB CRUD checks.
+	acctID := uuid.NewV7().String()
+	now := time.Now().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
+		VALUES (?, 'Work', 'imei-1', 'ua-1', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+
+	doJSON := func(method, path, body string) (int, []byte) {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, _ := http.NewRequestWithContext(t.Context(), method, ts.URL+path, r)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.AddCookie(cookie)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+
+	// Reading messages on an unchecked/ignored thread MUST be forbidden.
+	st, _ := doJSON(http.MethodGet, "/api/v1/inbox/threads/"+acctID+"/thread-unchecked/messages", "")
+	if st != http.StatusForbidden {
+		t.Fatalf("GET unchecked thread messages status=%d, want 403", st)
+	}
+
+	// Scope PUT (opt-in) + GET + allowed inbox read
+	st, _ = doJSON(http.MethodPut, "/api/v1/scopes/"+acctID+"/thread-9", `{"mode":"copilot","relation_role":"client","allow_status_query":true}`)
+	if st != http.StatusOK {
+		t.Fatalf("PUT scope status=%d", st)
+	}
+	st, body := doJSON(http.MethodGet, "/api/v1/scopes?account_id="+acctID, "")
+	if st != http.StatusOK || !strings.Contains(string(body), "thread-9") {
+		t.Fatalf("GET scopes status=%d body=%s", st, string(body))
+	}
+	st, _ = doJSON(http.MethodGet, "/api/v1/inbox/threads/"+acctID+"/thread-9/messages", "")
+	if st != http.StatusOK {
+		t.Fatalf("GET opted-in thread messages status=%d, want 200", st)
+	}
+	// Pause AI (30m) then resume AI (0m) on thread-9 and verify inbox thread reflects both states.
+	st, body = doJSON(http.MethodPost, "/api/v1/scopes/"+acctID+"/thread-9/takeover", `{"duration_minutes":30}`)
+	if st != http.StatusOK {
+		t.Fatalf("POST takeover pause status=%d body=%s", st, string(body))
+	}
+	var takeoverResp struct {
+		TakeoverUntil int64 `json:"takeover_until"`
+	}
+	if err := json.Unmarshal(body, &takeoverResp); err != nil || takeoverResp.TakeoverUntil <= time.Now().Unix() {
+		t.Fatalf("pause takeover_until = %d (err=%v), want future timestamp", takeoverResp.TakeoverUntil, err)
+	}
+	st, body = doJSON(http.MethodPost, "/api/v1/scopes/"+acctID+"/thread-9/takeover", `{"duration_minutes":0}`)
+	if st != http.StatusOK {
+		t.Fatalf("POST takeover resume status=%d body=%s", st, string(body))
+	}
+	if err := json.Unmarshal(body, &takeoverResp); err != nil || takeoverResp.TakeoverUntil != 0 {
+		t.Fatalf("resume takeover_until = %d (err=%v), want 0", takeoverResp.TakeoverUntil, err)
+	}
+	st, body = doJSON(http.MethodGet, "/api/v1/inbox/threads?account_id="+acctID, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"takeover_until":0`) {
+		t.Fatalf("GET inbox threads after resume status=%d body=%s", st, string(body))
+	}
+	st, _ = doJSON(http.MethodPost, "/api/v1/scopes/"+acctID+"/thread-9/takeover", `{"duration_minutes":-1}`)
+	if st != http.StatusBadRequest {
+		t.Fatalf("POST takeover negative duration status=%d, want 400", st)
+	}
+	// Uncheck thread-9 -> reading messages MUST be forbidden again.
+	st, _ = doJSON(http.MethodPut, "/api/v1/scopes/"+acctID+"/thread-9", `{"mode":"ignore"}`)
+	if st != http.StatusOK {
+		t.Fatalf("PUT ignore scope status=%d", st)
+	}
+	st, _ = doJSON(http.MethodGet, "/api/v1/inbox/threads/"+acctID+"/thread-9/messages", "")
+	if st != http.StatusForbidden {
+		t.Fatalf("GET re-ignored thread messages status=%d, want 403", st)
+	}
+
+	// Task POST + PATCH + GET
+	st, body = doJSON(http.MethodPost, "/api/v1/tasks", `{"account_id":"`+acctID+`","title":"Smoke Task","priority":"high"}`)
+	if st != http.StatusCreated {
+		t.Fatalf("POST task status=%d body=%s", st, string(body))
+	}
+	var taskWrap struct {
+		Task struct {
+			ID string `json:"id"`
+		} `json:"task"`
+	}
+	_ = json.Unmarshal(body, &taskWrap)
+	st, _ = doJSON(http.MethodPatch, "/api/v1/tasks/"+taskWrap.Task.ID, `{"status":"in_progress","progress_pct":50}`)
+	if st != http.StatusOK {
+		t.Fatalf("PATCH task status=%d", st)
+	}
+
+	// KB POST + GET + DELETE
+	st, body = doJSON(http.MethodPost, "/api/v1/kb/documents", `{"title":"FAQ","content_text":"Pricing starts at 1M","source_type":"note"}`)
+	if st != http.StatusCreated {
+		t.Fatalf("POST kb status=%d body=%s", st, string(body))
+	}
+	var kbWrap struct {
+		Document struct {
+			ID string `json:"id"`
+		} `json:"document"`
+	}
+	_ = json.Unmarshal(body, &kbWrap)
+	st, _ = doJSON(http.MethodDelete, "/api/v1/kb/documents/"+kbWrap.Document.ID, "")
+	if st != http.StatusNoContent {
+		t.Fatalf("DELETE kb status=%d", st)
+	}
+
+	// AI Settings GET + POST custom OpenAI-compatible + PUT + DELETE
+	st, _ = doJSON(http.MethodGet, "/api/v1/settings/ai", "")
+	if st != http.StatusOK {
+		t.Fatalf("GET ai settings status=%d", st)
+	}
+	st, body = doJSON(http.MethodPost, "/api/v1/settings/ai", `{"display_name":"OpenRouter","base_url":"https://openrouter.ai/api/v1","triage_model":"openai/gpt-5-mini","reasoner_model":"openai/gpt-5","api_key":"sk-or-test","enabled":true,"is_default":true}`)
+	if st != http.StatusCreated {
+		t.Fatalf("POST custom ai provider status=%d body=%s", st, string(body))
+	}
+	var providerWrap struct {
+		Provider struct {
+			ID           string `json:"id"`
+			ProviderType string `json:"provider_type"`
+			IsBuiltin    bool   `json:"is_builtin"`
+			HasAPIKey    bool   `json:"has_api_key"`
+		} `json:"provider"`
+	}
+	if err := json.Unmarshal(body, &providerWrap); err != nil {
+		t.Fatalf("decode provider: %v", err)
+	}
+	if providerWrap.Provider.ProviderType != "openai_compatible" || providerWrap.Provider.IsBuiltin || !providerWrap.Provider.HasAPIKey {
+		t.Fatalf("unexpected custom provider response: %+v", providerWrap.Provider)
+	}
+	st, body = doJSON(http.MethodPut, "/api/v1/settings/ai/"+providerWrap.Provider.ID, `{"display_name":"OpenRouter Prod","base_url":"https://openrouter.ai/api/v1","triage_model":"openai/gpt-5-mini","reasoner_model":"openai/gpt-5","clear_api_key":true,"enabled":false,"is_default":false}`)
+	if st != http.StatusOK || !strings.Contains(string(body), `"OpenRouter Prod"`) || !strings.Contains(string(body), `"has_api_key":false`) {
+		t.Fatalf("PUT custom ai provider status=%d body=%s", st, string(body))
+	}
+	st, _ = doJSON(http.MethodDelete, "/api/v1/settings/ai/gemini", "")
+	if st != http.StatusBadRequest {
+		t.Fatalf("DELETE built-in ai provider status=%d, want 400", st)
+	}
+	st, _ = doJSON(http.MethodDelete, "/api/v1/settings/ai/"+providerWrap.Provider.ID, "")
+	if st != http.StatusNoContent {
+		t.Fatalf("DELETE custom ai provider status=%d, want 204", st)
+	}
+
+	// Zalo account logout endpoint returns 503 when ZaloMgr is not attached
+	st, _ = doJSON(http.MethodPost, "/api/v1/zalo/accounts/nonexistent-id/logout", `{}`)
+	if st != http.StatusServiceUnavailable {
+		t.Fatalf("POST logout without zaloMgr status=%d, want 503", st)
+	}
+}
+
+func TestServerZaloAccountUpdateAndLogoutRoutes(t *testing.T) {
+	t.Parallel()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "server_zalo.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 21)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	authSvc, err := auth.NewService(t.Context(), db, auth.Options{RequireSetupCode: false, SetupOutput: io.Discard})
+	if err != nil {
+		t.Fatalf("auth.NewService: %v", err)
+	}
+	zaloMgr, err := zalo.NewManager(db, vault, netguard.NewFetcher(), nil)
+	if err != nil {
+		t.Fatalf("zalo.NewManager: %v", err)
+	}
+	if err := zaloMgr.Start(t.Context()); err != nil {
+		t.Fatalf("zaloMgr.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = zaloMgr.Stop(stopCtx)
+	})
+
+	policyEng, _ := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	taskSvc, _ := task.NewService(db, zaloMgr, nil)
+	appQ, _ := approval.NewQueue(db, zaloMgr, policyEng, taskSvc, nil)
+	reg, err := ai.NewRegistry(t.Context(), db, vault, "")
+	if err != nil {
+		t.Fatalf("ai.NewRegistry: %v", err)
+	}
+	wsHub := NewWSHub(slog.New(slog.DiscardHandler))
+	agent, err := ai.NewAgent(db, reg, policyEng, appQ, taskSvc, zaloMgr, nil, nil, nil, ai.AgentConfig{EventSink: wsHub.Broadcast})
+	if err != nil {
+		t.Fatalf("ai.NewAgent: %v", err)
+	}
+
+	srv, err := New(Dependencies{
+		Config: config.Config{
+			ListenAddr:     "127.0.0.1:8080",
+			MasterKey:      masterKey,
+			AllowedOrigins: []string{"http://127.0.0.1:8080"},
+			Timezone:       "Asia/Ho_Chi_Minh",
+		},
+		DB:        db,
+		Auth:      authSvc,
+		ZaloMgr:   zaloMgr,
+		PolicyEng: policyEng,
+		Approvals: appQ,
+		Tasks:     taskSvc,
+		Agent:     agent,
+		Registry:  reg,
+		WSHub:     wsHub,
+		StaticFS: fstest.MapFS{
+			"index.html": {Data: []byte(`<!doctype html><html><body></body></html>`)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	setupReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/setup/admin", strings.NewReader(`{"username":"admin","password":"StrongPassword123!","display_name":"Owner","preferred_locale":"en"}`))
+	setupReq.Header.Set("Content-Type", "application/json")
+	setupResp, err := ts.Client().Do(setupReq)
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	cookie := setupResp.Cookies()[0]
+	_ = setupResp.Body.Close()
+
+	doJSON := func(method, path, body string) int {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, _ := http.NewRequestWithContext(t.Context(), method, ts.URL+path, r)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.AddCookie(cookie)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, _ = io.ReadAll(resp.Body)
+		return resp.StatusCode
+	}
+
+	// Unknown account returns 404 on PATCH and POST /logout.
+	if st := doJSON(http.MethodPatch, "/api/v1/zalo/accounts/unknown-acc", `{"label":"New"}`); st != http.StatusNotFound {
+		t.Fatalf("PATCH unknown account status=%d, want 404", st)
+	}
+	if st := doJSON(http.MethodPost, "/api/v1/zalo/accounts/unknown-acc/logout", `{}`); st != http.StatusNotFound {
+		t.Fatalf("POST logout unknown account status=%d, want 404", st)
+	}
+}

@@ -1,0 +1,800 @@
+// Package ai implements Vazy's 2026 AI provider adapters (Gemini Interactions/Decisions/Transcribe/Embeddings,
+// OpenAI Responses, Anthropic Messages, Ollama), sliding-window Message Coalescer, SSRF-safe Media processor,
+// account-scoped Hybrid FTS5 + vec1 RAG, and bounded tool-calling Agent runtime.
+package ai
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"math"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"uuid"
+
+	"vazy/internal/storage"
+)
+
+// VectorDims is the fixed embedding vector dimensionality across message_vectors and kb_vectors.
+const VectorDims = 768
+
+const (
+	providerGemini           = "gemini"
+	providerOpenAI           = "openai"
+	providerAnthropic        = "anthropic"
+	providerOllama           = "ollama"
+	providerOpenAICompatible = "openai_compatible"
+
+	roleUser      = "user"
+	roleAssistant = "assistant"
+	roleTool      = "tool"
+
+	intentFYI    = "fyi"
+	intentIgnore = "ignore"
+
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
+
+	wireKeyType = "type"
+)
+
+var (
+	// ErrNoProviderConfigured indicates no enabled AI provider with valid credentials is available.
+	ErrNoProviderConfigured = errors.New("no enabled AI provider configured")
+	// ErrUnsupportedOperation indicates a provider does not support the requested capability (e.g. embeddings).
+	ErrUnsupportedOperation = errors.New("unsupported operation for AI provider")
+	// ErrInvalidVector indicates an embedding vector failed dimension, finite, or non-zero norm checks.
+	ErrInvalidVector = errors.New("invalid embedding vector")
+	// ErrProviderNotFound indicates the requested AI provider ID is unknown.
+	ErrProviderNotFound = errors.New("ai provider not found")
+	// ErrBuiltinProvider indicates an operation is disallowed on built-in AI providers (e.g. deletion).
+	ErrBuiltinProvider = errors.New("built-in ai provider cannot be deleted")
+	// ErrInvalidProvider indicates invalid AI provider configuration input.
+	ErrInvalidProvider = errors.New("invalid ai provider configuration")
+)
+
+// TriageRequest specifies inputs for fast intent/reply/task classification.
+type TriageRequest struct {
+	Channel        string
+	RelationRole   string
+	ThreadType     string
+	UntrustedInput string
+}
+
+// TriageResult holds calibrated classification output from Triage.
+type TriageResult struct {
+	Intent     string  `json:"intent"` // reply_needed | task_request | status_query | fyi | ignore
+	NeedsReply bool    `json:"needs_reply"`
+	HasTask    bool    `json:"has_task"`
+	Escalate   bool    `json:"escalate"`
+	Confidence float64 `json:"confidence"`
+	Summary    string  `json:"summary"`
+}
+
+// ToolDefinition declares a function tool callable by the reasoning model.
+type ToolDefinition struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+// ToolCall represents a single model-requested tool invocation.
+type ToolCall struct {
+	ID        string         `json:"id"`
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments"`
+}
+
+// ToolResult represents the output returned to the model for a ToolCall.
+type ToolResult struct {
+	CallID  string `json:"call_id"`
+	Name    string `json:"name"`
+	Content string `json:"content"`
+	IsError bool   `json:"is_error"`
+}
+
+// ChatMessage represents a single turn in a stateless reasoning conversation.
+type ChatMessage struct {
+	Role        string       `json:"role"` // "user" | "assistant" | "tool"
+	Content     string       `json:"content,omitempty"`
+	ToolCalls   []ToolCall   `json:"tool_calls,omitempty"`
+	ToolResults []ToolResult `json:"tool_results,omitempty"`
+}
+
+// ReasonRequest configures one reasoning turn.
+type ReasonRequest struct {
+	SystemInstruction string
+	Messages          []ChatMessage
+	Tools             []ToolDefinition
+	MaxOutputTokens   int
+}
+
+// ReasonResponse holds the model's generated text and/or requested tool calls.
+type ReasonResponse struct {
+	Text      string
+	ToolCalls []ToolCall
+}
+
+// Provider defines Vazy's unified AI adapter contract.
+type Provider interface {
+	ID() string
+	Triage(ctx context.Context, req TriageRequest) (TriageResult, error)
+	Reason(ctx context.Context, req ReasonRequest) (ReasonResponse, error)
+	Transcribe(ctx context.Context, audio []byte, mimeType string) (string, error)
+	Embed(ctx context.Context, texts []string) ([][]float32, error)
+}
+
+// ProviderConfig holds persisted non-secret configuration for an AI provider.
+type ProviderConfig struct {
+	ID             string `json:"id"`
+	ProviderType   string `json:"provider_type"`
+	DisplayName    string `json:"display_name"`
+	BaseURL        string `json:"base_url"`
+	TriageModel    string `json:"triage_model"`
+	ReasonerModel  string `json:"reasoner_model"`
+	EmbeddingModel string `json:"embedding_model"`
+	HasAPIKey      bool   `json:"has_api_key"`
+	IsDefault      bool   `json:"is_default"`
+	IsBuiltin      bool   `json:"is_builtin"`
+	Enabled        bool   `json:"enabled"`
+}
+
+// ProviderCreateInput specifies settings for POST /api/v1/settings/ai (custom OpenAI-compatible provider).
+type ProviderCreateInput struct {
+	DisplayName    string `json:"display_name"`
+	BaseURL        string `json:"base_url"`
+	TriageModel    string `json:"triage_model"`
+	ReasonerModel  string `json:"reasoner_model"`
+	EmbeddingModel string `json:"embedding_model,omitempty"`
+	APIKey         string `json:"api_key,omitempty"`
+	IsDefault      bool   `json:"is_default"`
+	Enabled        bool   `json:"enabled"`
+}
+
+// ProviderUpdateInput specifies mutable settings for PUT /api/v1/settings/ai/{provider_id}.
+type ProviderUpdateInput struct {
+	DisplayName    *string `json:"display_name,omitempty"`
+	BaseURL        *string `json:"base_url,omitempty"`
+	TriageModel    string  `json:"triage_model"`
+	ReasonerModel  string  `json:"reasoner_model"`
+	EmbeddingModel *string `json:"embedding_model,omitempty"`
+	APIKey         *string `json:"api_key,omitempty"`
+	ClearAPIKey    bool    `json:"clear_api_key,omitempty"`
+	IsDefault      bool    `json:"is_default"`
+	Enabled        bool    `json:"enabled"`
+}
+
+// ValidateAndNormalizeVector enforces exact VectorDims (768), finite floats, and non-zero L2 norm,
+// returning a unit-normalized copy.
+func ValidateAndNormalizeVector(vec []float32) ([]float32, error) {
+	if len(vec) != VectorDims {
+		return nil, fmt.Errorf("%w: got %d dims, want %d", ErrInvalidVector, len(vec), VectorDims)
+	}
+	var sumSq float64
+	for i, v := range vec {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("%w: non-finite element at index %d", ErrInvalidVector, i)
+		}
+		sumSq += f * f
+	}
+	norm := math.Sqrt(sumSq)
+	if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
+		return nil, fmt.Errorf("%w: zero-norm vector", ErrInvalidVector)
+	}
+	out := make([]float32, VectorDims)
+	inv := 1.0 / norm
+	for i, v := range vec {
+		out[i] = float32(float64(v) * inv)
+	}
+	return out, nil
+}
+
+// NormalizeOrProjectVector validates local/variable-dim embeddings (e.g. Ollama):
+// if len(vec) > VectorDims it truncates via Matryoshka prefix slicing to 768 dims,
+// if len(vec) < VectorDims it rejects with ErrInvalidVector, then validates finite + L2-normalizes.
+func NormalizeOrProjectVector(vec []float32) ([]float32, error) {
+	if len(vec) < VectorDims {
+		return nil, fmt.Errorf("%w: got %d dims, need >= %d", ErrInvalidVector, len(vec), VectorDims)
+	}
+	return ValidateAndNormalizeVector(vec[:VectorDims])
+}
+
+// VectorToJSON validates/normalizes vec and encodes it as a compact JSON float array for SQLite vec1_from_json.
+func VectorToJSON(vec []float32) (string, error) {
+	normed, err := ValidateAndNormalizeVector(vec)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.Grow(VectorDims * 10)
+	b.WriteByte('[')
+	for i, v := range normed {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatFloat(float64(v), 'g', 7, 32))
+	}
+	b.WriteByte(']')
+	return b.String(), nil
+}
+
+// DefaultProviderSeeds returns Vazy's 2026 baseline provider configurations.
+func DefaultProviderSeeds(aiGatewayURL string) []ProviderConfig {
+	return []ProviderConfig{
+		{
+			ID:             providerGemini,
+			ProviderType:   providerGemini,
+			DisplayName:    "Google Gemini",
+			BaseURL:        strings.TrimSpace(aiGatewayURL),
+			TriageModel:    "gemini-decision-2",
+			ReasonerModel:  "gemini-helium",
+			EmbeddingModel: "gemini-embedding-2",
+			IsDefault:      true,
+			IsBuiltin:      true,
+			Enabled:        false,
+		},
+		{
+			ID:             providerOpenAI,
+			ProviderType:   providerOpenAI,
+			DisplayName:    "OpenAI",
+			BaseURL:        "",
+			TriageModel:    "gpt-5-mini",
+			ReasonerModel:  "gpt-5",
+			EmbeddingModel: "text-embedding-3-small",
+			IsDefault:      false,
+			IsBuiltin:      true,
+			Enabled:        false,
+		},
+		{
+			ID:             providerAnthropic,
+			ProviderType:   providerAnthropic,
+			DisplayName:    "Anthropic Claude",
+			BaseURL:        "",
+			TriageModel:    "claude-haiku-4-5",
+			ReasonerModel:  "claude-sonnet-4-6",
+			EmbeddingModel: "",
+			IsDefault:      false,
+			IsBuiltin:      true,
+			Enabled:        false,
+		},
+		{
+			ID:             providerOllama,
+			ProviderType:   providerOllama,
+			DisplayName:    "Ollama (Local)",
+			BaseURL:        "http://127.0.0.1:11434",
+			TriageModel:    "qwen3:8b",
+			ReasonerModel:  "qwen3:14b",
+			EmbeddingModel: "nomic-embed-text",
+			IsDefault:      false,
+			IsBuiltin:      true,
+			Enabled:        false,
+		},
+	}
+}
+
+// Registry manages persisted AI provider configurations, Vault API keys, and active Provider instances.
+type Registry struct {
+	db           *storage.DB
+	vault        *storage.Vault
+	aiGatewayURL string
+
+	mu       sync.RWMutex
+	override Provider // optional test override
+}
+
+// NewRegistry initializes an AI provider Registry and seeds missing default providers in SQLite.
+func NewRegistry(ctx context.Context, db *storage.DB, vault *storage.Vault, aiGatewayURL string) (*Registry, error) {
+	if db == nil {
+		return nil, errors.New("db must not be nil")
+	}
+	if vault == nil {
+		return nil, errors.New("vault must not be nil")
+	}
+	r := &Registry{
+		db:           db,
+		vault:        vault,
+		aiGatewayURL: strings.TrimSpace(aiGatewayURL),
+	}
+	if err := r.seedDefaults(ctx); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// SetOverrideProvider installs an explicit Provider instance (primarily for tests).
+func (r *Registry) SetOverrideProvider(p Provider) {
+	r.mu.Lock()
+	r.override = p
+	r.mu.Unlock()
+}
+
+func (r *Registry) seedDefaults(ctx context.Context) error {
+	now := time.Now().Unix()
+	for _, seed := range DefaultProviderSeeds(r.aiGatewayURL) {
+		if _, err := r.db.SQL().ExecContext(ctx, `
+			INSERT INTO ai_providers (id, provider_type, display_name, base_url, triage_model, reasoner_model, embedding_model, is_default, is_builtin, enabled, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO NOTHING
+		`, seed.ID, seed.ProviderType, seed.DisplayName, seed.BaseURL, seed.TriageModel, seed.ReasonerModel, seed.EmbeddingModel, boolToInt(seed.IsDefault), boolToInt(seed.IsBuiltin), boolToInt(seed.Enabled), now); err != nil {
+			return fmt.Errorf("seed ai_provider %s: %w", seed.ID, err)
+		}
+	}
+	return nil
+}
+
+// ListProviders returns all persisted AI provider configurations without exposing API keys.
+func (r *Registry) ListProviders(ctx context.Context) ([]ProviderConfig, error) {
+	rows, err := r.db.SQL().QueryContext(ctx, `
+		SELECT id, provider_type, display_name, base_url, triage_model, reasoner_model, embedding_model, is_default, is_builtin, enabled
+		FROM ai_providers
+		ORDER BY
+			CASE id WHEN 'gemini' THEN 0 WHEN 'openai' THEN 1 WHEN 'anthropic' THEN 2 WHEN 'ollama' THEN 3 ELSE 4 END,
+			lower(display_name) ASC,
+			id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list ai_providers: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]ProviderConfig, 0, 4)
+	for rows.Next() {
+		var cfg ProviderConfig
+		var isDef, isBuiltin, enabled int
+		if err := rows.Scan(&cfg.ID, &cfg.ProviderType, &cfg.DisplayName, &cfg.BaseURL, &cfg.TriageModel, &cfg.ReasonerModel, &cfg.EmbeddingModel, &isDef, &isBuiltin, &enabled); err != nil {
+			return nil, fmt.Errorf("scan ai_provider: %w", err)
+		}
+		cfg.IsDefault = isDef == 1
+		cfg.IsBuiltin = isBuiltin == 1
+		cfg.Enabled = enabled == 1
+		hasKey, _ := r.vault.Exists(ctx, storage.PurposeAIAPIKey, cfg.ID)
+		cfg.HasAPIKey = hasKey
+		out = append(out, cfg)
+	}
+	return out, rows.Err()
+}
+
+// CreateOpenAICompatibleProvider persists a new custom OpenAI-compatible AI provider with a custom endpoint.
+func (r *Registry) CreateOpenAICompatibleProvider(ctx context.Context, in ProviderCreateInput) (ProviderConfig, error) {
+	displayName := strings.TrimSpace(in.DisplayName)
+	if displayName == "" || len(displayName) > 80 {
+		return ProviderConfig{}, fmt.Errorf("%w: display_name must be 1–80 characters", ErrInvalidProvider)
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
+	if baseURL == "" {
+		return ProviderConfig{}, fmt.Errorf("%w: base_url is required for OpenAI-compatible providers", ErrInvalidProvider)
+	}
+	if err := validateProviderBaseURL(providerOpenAICompatible, baseURL); err != nil {
+		return ProviderConfig{}, fmt.Errorf("%w: %w", ErrInvalidProvider, err)
+	}
+	triageModel := strings.TrimSpace(in.TriageModel)
+	reasonerModel := strings.TrimSpace(in.ReasonerModel)
+	if triageModel == "" || reasonerModel == "" {
+		return ProviderConfig{}, fmt.Errorf("%w: triage_model and reasoner_model are required", ErrInvalidProvider)
+	}
+	embedModel := strings.TrimSpace(in.EmbeddingModel)
+
+	providerID := "compat-" + uuid.NewV7().String()
+	trimmedKey := strings.TrimSpace(in.APIKey)
+	if trimmedKey != "" {
+		if err := r.vault.Seal(ctx, storage.PurposeAIAPIKey, providerID, 1, []byte(trimmedKey)); err != nil {
+			return ProviderConfig{}, fmt.Errorf("seal api key: %w", err)
+		}
+	}
+
+	now := time.Now().Unix()
+	tx, err := r.db.BeginImmediate(ctx)
+	if err != nil {
+		if trimmedKey != "" {
+			_ = r.vault.Delete(ctx, storage.PurposeAIAPIKey, providerID)
+		}
+		return ProviderConfig{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if in.IsDefault {
+		if _, err := tx.ExecContext(ctx, `UPDATE ai_providers SET is_default = 0`); err != nil {
+			if trimmedKey != "" {
+				_ = r.vault.Delete(ctx, storage.PurposeAIAPIKey, providerID)
+			}
+			return ProviderConfig{}, err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO ai_providers (id, provider_type, display_name, base_url, triage_model, reasoner_model, embedding_model, is_default, is_builtin, enabled, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+	`, providerID, providerOpenAICompatible, displayName, baseURL, triageModel, reasonerModel, embedModel, boolToInt(in.IsDefault), boolToInt(in.Enabled), now); err != nil {
+		if trimmedKey != "" {
+			_ = r.vault.Delete(ctx, storage.PurposeAIAPIKey, providerID)
+		}
+		return ProviderConfig{}, fmt.Errorf("insert ai_provider: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		if trimmedKey != "" {
+			_ = r.vault.Delete(ctx, storage.PurposeAIAPIKey, providerID)
+		}
+		return ProviderConfig{}, err
+	}
+	r.db.MarkDirty()
+
+	return r.getProvider(ctx, providerID)
+}
+
+// UpdateProvider validates and persists configuration + optional encrypted API key for providerID.
+func (r *Registry) UpdateProvider(ctx context.Context, providerID string, in ProviderUpdateInput) (ProviderConfig, error) {
+	providerID = strings.TrimSpace(providerID)
+	if providerID == "" {
+		return ProviderConfig{}, ErrProviderNotFound
+	}
+	if strings.TrimSpace(in.TriageModel) == "" || strings.TrimSpace(in.ReasonerModel) == "" {
+		return ProviderConfig{}, fmt.Errorf("%w: triage_model and reasoner_model are required", ErrInvalidProvider)
+	}
+
+	var cur ProviderConfig
+	var isDef, isBuiltin, enabled int
+	err := r.db.SQL().QueryRowContext(ctx, `
+		SELECT id, provider_type, display_name, base_url, triage_model, reasoner_model, embedding_model, is_default, is_builtin, enabled
+		FROM ai_providers WHERE id = ?
+	`, providerID).Scan(&cur.ID, &cur.ProviderType, &cur.DisplayName, &cur.BaseURL, &cur.TriageModel, &cur.ReasonerModel, &cur.EmbeddingModel, &isDef, &isBuiltin, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ProviderConfig{}, ErrProviderNotFound
+	}
+	if err != nil {
+		return ProviderConfig{}, err
+	}
+	cur.IsBuiltin = isBuiltin == 1
+
+	displayName := cur.DisplayName
+	if in.DisplayName != nil && !cur.IsBuiltin {
+		trimmedName := strings.TrimSpace(*in.DisplayName)
+		if trimmedName == "" || len(trimmedName) > 80 {
+			return ProviderConfig{}, fmt.Errorf("%w: display_name must be 1–80 characters", ErrInvalidProvider)
+		}
+		displayName = trimmedName
+	}
+
+	baseURL := cur.BaseURL
+	if in.BaseURL != nil {
+		baseURL = strings.TrimRight(strings.TrimSpace(*in.BaseURL), "/")
+	}
+	if cur.ProviderType == providerOpenAICompatible && baseURL == "" {
+		return ProviderConfig{}, fmt.Errorf("%w: base_url is required for OpenAI-compatible providers", ErrInvalidProvider)
+	}
+	if err := validateProviderBaseURL(cur.ProviderType, baseURL); err != nil {
+		return ProviderConfig{}, fmt.Errorf("%w: %w", ErrInvalidProvider, err)
+	}
+
+	embedModel := cur.EmbeddingModel
+	if in.EmbeddingModel != nil {
+		embedModel = strings.TrimSpace(*in.EmbeddingModel)
+	}
+
+	if in.ClearAPIKey {
+		if err := r.vault.Delete(ctx, storage.PurposeAIAPIKey, providerID); err != nil {
+			return ProviderConfig{}, fmt.Errorf("delete api key: %w", err)
+		}
+	} else if in.APIKey != nil {
+		trimmedKey := strings.TrimSpace(*in.APIKey)
+		if trimmedKey != "" {
+			if err := r.vault.Seal(ctx, storage.PurposeAIAPIKey, providerID, 1, []byte(trimmedKey)); err != nil {
+				return ProviderConfig{}, fmt.Errorf("seal api key: %w", err)
+			}
+		}
+	}
+
+	now := time.Now().Unix()
+	tx, err := r.db.BeginImmediate(ctx)
+	if err != nil {
+		return ProviderConfig{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if in.IsDefault {
+		if _, err := tx.ExecContext(ctx, `UPDATE ai_providers SET is_default = 0 WHERE id != ?`, providerID); err != nil {
+			return ProviderConfig{}, err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE ai_providers
+		SET display_name = ?, base_url = ?, triage_model = ?, reasoner_model = ?, embedding_model = ?, is_default = ?, enabled = ?, updated_at = ?
+		WHERE id = ?
+	`, displayName, baseURL, strings.TrimSpace(in.TriageModel), strings.TrimSpace(in.ReasonerModel), embedModel, boolToInt(in.IsDefault), boolToInt(in.Enabled), now, providerID); err != nil {
+		return ProviderConfig{}, fmt.Errorf("update ai_provider: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return ProviderConfig{}, err
+	}
+	r.db.MarkDirty()
+
+	return r.getProvider(ctx, providerID)
+}
+
+// DeleteProvider removes a custom (non-builtin) AI provider and purges its stored Vault API key.
+func (r *Registry) DeleteProvider(ctx context.Context, providerID string) error {
+	providerID = strings.TrimSpace(providerID)
+	if providerID == "" {
+		return ErrProviderNotFound
+	}
+	var isBuiltin int
+	err := r.db.SQL().QueryRowContext(ctx, `SELECT is_builtin FROM ai_providers WHERE id = ?`, providerID).Scan(&isBuiltin)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrProviderNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if isBuiltin == 1 {
+		return ErrBuiltinProvider
+	}
+
+	if err := r.vault.Delete(ctx, storage.PurposeAIAPIKey, providerID); err != nil {
+		return fmt.Errorf("delete provider api key: %w", err)
+	}
+	res, err := r.db.SQL().ExecContext(ctx, `DELETE FROM ai_providers WHERE id = ? AND is_builtin = 0`, providerID)
+	if err != nil {
+		return fmt.Errorf("delete ai_provider: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrProviderNotFound
+	}
+	r.db.MarkDirty()
+	return nil
+}
+
+func (r *Registry) getProvider(ctx context.Context, providerID string) (ProviderConfig, error) {
+	var cfg ProviderConfig
+	var isDef, isBuiltin, enabled int
+	err := r.db.SQL().QueryRowContext(ctx, `
+		SELECT id, provider_type, display_name, base_url, triage_model, reasoner_model, embedding_model, is_default, is_builtin, enabled
+		FROM ai_providers WHERE id = ?
+	`, providerID).Scan(&cfg.ID, &cfg.ProviderType, &cfg.DisplayName, &cfg.BaseURL, &cfg.TriageModel, &cfg.ReasonerModel, &cfg.EmbeddingModel, &isDef, &isBuiltin, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ProviderConfig{}, ErrProviderNotFound
+	}
+	if err != nil {
+		return ProviderConfig{}, err
+	}
+	cfg.IsDefault = isDef == 1
+	cfg.IsBuiltin = isBuiltin == 1
+	cfg.Enabled = enabled == 1
+	hasKey, _ := r.vault.Exists(ctx, storage.PurposeAIAPIKey, cfg.ID)
+	cfg.HasAPIKey = hasKey
+	return cfg, nil
+}
+
+func validateProviderBaseURL(providerType, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid base_url: %w", err)
+	}
+	if u.User != nil {
+		return errors.New("base_url must not contain userinfo credentials")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return errors.New("base_url must include a host")
+	}
+	if host == "r2.vazy.internal" || strings.HasSuffix(host, ".vazy.internal") || host == "metadata.google.internal" {
+		return errors.New("base_url host is forbidden")
+	}
+	isLocalHost := host == "localhost" || host == "host.docker.internal" || strings.HasSuffix(host, ".local")
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.String() == "fd00:ec2::254" {
+			return errors.New("base_url IP address is forbidden")
+		}
+		if ip.IsLoopback() || ip.IsPrivate() {
+			isLocalHost = true
+		}
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	switch providerType {
+	case providerOllama:
+		if scheme != schemeHTTP && scheme != schemeHTTPS {
+			return errors.New("ollama base_url must use http:// or https://")
+		}
+	case providerOpenAICompatible:
+		if scheme == schemeHTTPS {
+			return nil
+		}
+		if scheme == schemeHTTP && isLocalHost {
+			return nil
+		}
+		return errors.New("custom endpoint base_url must use https:// (or http:// for localhost/private network endpoints)")
+	default:
+		if scheme != schemeHTTPS {
+			return fmt.Errorf("%s base_url must use https://", providerType)
+		}
+	}
+	return nil
+}
+
+// ActiveProvider constructs and returns the active default (or first enabled) Provider.
+func (r *Registry) ActiveProvider(ctx context.Context) (Provider, error) {
+	r.mu.RLock()
+	ov := r.override
+	r.mu.RUnlock()
+	if ov != nil {
+		return ov, nil
+	}
+
+	providers, err := r.ListProviders(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var chosen *ProviderConfig
+	for i := range providers {
+		if providers[i].Enabled && providers[i].IsDefault {
+			chosen = &providers[i]
+			break
+		}
+	}
+	if chosen == nil {
+		for i := range providers {
+			if providers[i].Enabled {
+				chosen = &providers[i]
+				break
+			}
+		}
+	}
+	if chosen == nil {
+		return nil, ErrNoProviderConfigured
+	}
+
+	return r.buildProvider(ctx, *chosen)
+}
+
+// ActiveEmbedder returns a Provider capable of generating 768-dim embeddings (preferring active default,
+// falling back to another enabled provider with an embedding model, e.g. Gemini/OpenAI when Anthropic is default).
+func (r *Registry) ActiveEmbedder(ctx context.Context) (Provider, error) {
+	r.mu.RLock()
+	ov := r.override
+	r.mu.RUnlock()
+	if ov != nil {
+		return ov, nil
+	}
+
+	providers, err := r.ListProviders(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var candidates []ProviderConfig
+	for _, p := range providers {
+		if p.Enabled && p.EmbeddingModel != "" && p.ProviderType != providerAnthropic {
+			if p.IsDefault {
+				candidates = append([]ProviderConfig{p}, candidates...)
+			} else {
+				candidates = append(candidates, p)
+			}
+		}
+	}
+	for _, c := range candidates {
+		p, err := r.buildProvider(ctx, c)
+		if err == nil {
+			return p, nil
+		}
+	}
+	return nil, ErrNoProviderConfigured
+}
+
+func (r *Registry) buildProvider(ctx context.Context, cfg ProviderConfig) (Provider, error) {
+	var apiKey string
+	if keyBytes, err := r.vault.Open(ctx, storage.PurposeAIAPIKey, cfg.ID); err == nil {
+		apiKey = strings.TrimSpace(string(keyBytes))
+	}
+
+	providerType := cfg.ProviderType
+	if providerType == "" {
+		providerType = cfg.ID
+	}
+
+	baseURL := cfg.BaseURL
+	if baseURL == "" && r.aiGatewayURL != "" && providerType == providerGemini {
+		baseURL = r.aiGatewayURL
+	}
+
+	switch providerType {
+	case providerGemini:
+		if apiKey == "" {
+			return nil, fmt.Errorf("%w: gemini API key is not configured", ErrNoProviderConfigured)
+		}
+		return NewGeminiProvider(ctx, GeminiConfig{
+			APIKey:         apiKey,
+			BaseURL:        baseURL,
+			TriageModel:    cfg.TriageModel,
+			ReasonerModel:  cfg.ReasonerModel,
+			EmbeddingModel: cfg.EmbeddingModel,
+		})
+	case providerOpenAI:
+		if apiKey == "" {
+			return nil, fmt.Errorf("%w: openai API key is not configured", ErrNoProviderConfigured)
+		}
+		return NewOpenAIProvider(OpenAIConfig{
+			APIKey:         apiKey,
+			BaseURL:        baseURL,
+			TriageModel:    cfg.TriageModel,
+			ReasonerModel:  cfg.ReasonerModel,
+			EmbeddingModel: cfg.EmbeddingModel,
+		}), nil
+	case providerAnthropic:
+		if apiKey == "" {
+			return nil, fmt.Errorf("%w: anthropic API key is not configured", ErrNoProviderConfigured)
+		}
+		return NewAnthropicProvider(AnthropicConfig{
+			APIKey:        apiKey,
+			BaseURL:       baseURL,
+			TriageModel:   cfg.TriageModel,
+			ReasonerModel: cfg.ReasonerModel,
+		}), nil
+	case providerOllama:
+		return NewOllamaProvider(OllamaConfig{
+			BaseURL:        baseURL,
+			TriageModel:    cfg.TriageModel,
+			ReasonerModel:  cfg.ReasonerModel,
+			EmbeddingModel: cfg.EmbeddingModel,
+		}), nil
+	case providerOpenAICompatible:
+		if baseURL == "" {
+			return nil, fmt.Errorf("%w: base_url is not configured for %s", ErrNoProviderConfigured, cfg.DisplayName)
+		}
+		return NewOpenAICompatibleProvider(OpenAICompatibleConfig{
+			ID:             cfg.ID,
+			APIKey:         apiKey,
+			BaseURL:        baseURL,
+			TriageModel:    cfg.TriageModel,
+			ReasonerModel:  cfg.ReasonerModel,
+			EmbeddingModel: cfg.EmbeddingModel,
+		}), nil
+	default:
+		return nil, ErrProviderNotFound
+	}
+}
+
+func parseTriageJSON(raw string) (TriageResult, error) {
+	cleaned := strings.TrimSpace(raw)
+	cleaned = strings.TrimPrefix(cleaned, "```json")
+	cleaned = strings.TrimPrefix(cleaned, "```")
+	cleaned = strings.TrimSuffix(cleaned, "```")
+	cleaned = strings.TrimSpace(cleaned)
+
+	var res TriageResult
+	if err := json.Unmarshal([]byte(cleaned), &res); err != nil {
+		return TriageResult{}, fmt.Errorf("parse triage JSON: %w", err)
+	}
+	if res.Confidence < 0 {
+		res.Confidence = 0
+	}
+	if res.Confidence > 1 {
+		res.Confidence = 1
+	}
+	switch res.Intent {
+	case "reply_needed", "task_request", "status_query", intentFYI, intentIgnore:
+	default:
+		res.Intent = intentFYI
+	}
+	return res, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

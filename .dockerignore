@@ -1,0 +1,68 @@
+# VCS, CI & editors
+.git
+.gitignore
+.github
+.vscode
+.idea
+.zed
+
+# Secrets & local runtime configs
+**/.env
+**/.env.*
+**/.dev.vars
+**/.dev.vars.*
+**/.cf
+**/.wrangler
+**/.npmrc
+**/secrets
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.crt
+**/*.secret
+
+# Local data & SQLite artifacts
+data
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
+**/*.sqlite
+**/*.sqlite*
+
+# Dependencies & prebuilt artifacts (rebuilt cleanly inside Docker stages)
+**/node_modules
+**/.pnpm-store
+**/.vite
+dist
+web/dist
+internal/server/webdist
+dist-registry
+*.tsbuildinfo
+
+# Test, lint, docs & non-container deployment files
+test-results
+playwright-report
+web/test-results
+web/playwright-report
+web/blob-report
+coverage
+*.out
+*.test
+*.md
+docs/
+tests/
+.gitleaks.toml
+.golangci.yml
+compose.yaml
+cloudflare/
+cloudflare.config.ts
+tsconfig.cloudflare.json
+
+# Temp & OS files
+tmp/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

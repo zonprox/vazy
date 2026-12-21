@@ -1,0 +1,80 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "./muoi-tokens.css";
+
+@layer base {
+  body {
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  .tabular-nums,
+  time,
+  [data-slot="table-cell"] {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer utilities {
+  .density-compact {
+    --table-cell-px: --spacing(2.5);
+    --table-cell-py: --spacing(1.5);
+  }
+
+  .density-compact :is(th, td) {
+    padding-inline: var(--table-cell-px);
+    padding-block: var(--table-cell-py);
+    font-size: 0.8125rem;
+  }
+
+  .heavy-section-deferred {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 280px;
+  }
+}
+
+.base-ui-disable-scrollbar {
+  scrollbar-width: none;
+}
+
+@supports not (scrollbar-width: none) {
+  .base-ui-disable-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@supports (-webkit-backdrop-filter: none) {
+  @layer {
+    .base-ui-scroll-area-content {
+      --scroll-area-overflow-x-start: initial;
+      --scroll-area-overflow-x-end: initial;
+      --scroll-area-overflow-y-start: initial;
+      --scroll-area-overflow-y-end: initial;
+    }
+  }
+}
+
+.base-ui-hide-native-reveal::-ms-reveal {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  [data-floating-chrome] {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background-color: var(--background);
+  }
+}
+
+@media (forced-colors: active) {
+  [data-status-indicator] {
+    forced-color-adjust: none;
+    border: 1px solid CanvasText;
+  }
+}

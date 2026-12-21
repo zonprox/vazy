@@ -1,0 +1,763 @@
+import * as React from "react";
+import { cn } from "cn";
+import {
+  CircleCheckIcon,
+  KeyRoundIcon,
+  LayersIcon,
+  LayoutGridIcon,
+  LayoutListIcon,
+  LinkIcon,
+  LogOutIcon,
+  MoreHorizontalIcon,
+  PencilIcon,
+  QrCodeIcon,
+  RefreshCwIcon,
+  SearchIcon,
+  ShieldIcon,
+  TrashIcon,
+  TriangleAlertIcon,
+  UnplugIcon,
+  XIcon,
+} from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import { Separator } from "@/components/ui/separator";
+import { Spinner } from "@/components/ui/spinner";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { getAccountColorDotClass } from "@/features/connections/account-colors";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { interpolate, useI18n } from "@/i18n/context";
+import { formatRelativeTime } from "@/i18n/formatters";
+import type { AccountStatus, ZaloAccountDTO } from "@/lib/api";
+
+type AccountFilter = "all" | "connected" | "disconnected" | "attention";
+type AccountViewMode = "table" | "cards";
+
+function isAttentionStatus(status: AccountStatus): boolean {
+  return status === "paused_duplicate_session" || status === "rate_limited" || status === "error";
+}
+
+function accountHasSession(acc: ZaloAccountDTO): boolean {
+  if (acc.has_session !== undefined) return acc.has_session;
+  return Boolean(
+    acc.zalo_uid ||
+      acc.status === "connected" ||
+      acc.status === "connecting" ||
+      acc.status === "paused_duplicate_session",
+  );
+}
+
+function StatusBadge({ status }: { status: AccountStatus }) {
+  const { t } = useI18n();
+  const label = t.connections.statusLabels[status];
+  const isConnected = status === "connected";
+  const isAlert = isAttentionStatus(status);
+
+  return (
+    <Badge
+      variant={isAlert ? "destructive" : isConnected ? "secondary" : "outline"}
+      data-status-indicator=""
+    >
+      {isConnected ? (
+        <CircleCheckIcon
+          data-icon="inline-start"
+          className="text-status-live"
+          aria-hidden="true"
+        />
+      ) : isAlert ? (
+        <TriangleAlertIcon data-icon="inline-start" aria-hidden="true" />
+      ) : (
+        <UnplugIcon data-icon="inline-start" aria-hidden="true" />
+      )}
+      <span>{label}</span>
+    </Badge>
+  );
+}
+
+function AccountRowActionsMenu({
+  acc,
+  isActiveWorkspace,
+  isBusy,
+  qrStarting,
+  onSelectWorkspaceAccount,
+  onEdit,
+  onAccountAction,
+  onRestartQR,
+  onLogout,
+  onDelete,
+}: {
+  acc: ZaloAccountDTO;
+  isActiveWorkspace: boolean;
+  isBusy: boolean;
+  qrStarting: boolean;
+  onSelectWorkspaceAccount: (accountId: string | null) => void;
+  onEdit: (account: ZaloAccountDTO) => void;
+  onAccountAction: (account: ZaloAccountDTO, action: "reconnect" | "disconnect" | "sync") => void;
+  onRestartQR: (accountId: string) => void;
+  onLogout: (account: ZaloAccountDTO) => void;
+  onDelete: (account: ZaloAccountDTO) => void;
+}) {
+  const { t } = useI18n();
+  const hasSession = accountHasSession(acc);
+  const isConnected = acc.status === "connected";
+  const isConnecting = acc.status === "connecting";
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            disabled={isBusy}
+            aria-label={interpolate(t.connections.accountActionsAria, { name: acc.label })}
+          />
+        }
+      >
+        {isBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-52">
+        <DropdownMenuGroup>
+          <DropdownMenuItem
+            onClick={() => onSelectWorkspaceAccount(isActiveWorkspace ? null : acc.id)}
+          >
+            <LayersIcon aria-hidden="true" />
+            <span>
+              {isActiveWorkspace
+                ? t.connections.clearWorkspaceFilterAction
+                : t.connections.filterWorkspaceAction}
+            </span>
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={() => onEdit(acc)}>
+            <PencilIcon aria-hidden="true" />
+            <span>{t.connections.editAccountAction}</span>
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            disabled={!isConnected}
+            onClick={() => onAccountAction(acc, "sync")}
+          >
+            <RefreshCwIcon aria-hidden="true" />
+            <span>{t.connections.syncNow}</span>
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
+
+        <DropdownMenuSeparator />
+
+        <DropdownMenuGroup>
+          {isConnected || isConnecting ? (
+            <DropdownMenuItem onClick={() => onAccountAction(acc, "disconnect")}>
+              <UnplugIcon aria-hidden="true" />
+              <span>{t.connections.disconnect}</span>
+            </DropdownMenuItem>
+          ) : hasSession ? (
+            <DropdownMenuItem onClick={() => onAccountAction(acc, "reconnect")}>
+              <RefreshCwIcon aria-hidden="true" />
+              <span>{t.connections.reconnect}</span>
+            </DropdownMenuItem>
+          ) : null}
+
+          <DropdownMenuItem disabled={qrStarting} onClick={() => onRestartQR(acc.id)}>
+            <QrCodeIcon aria-hidden="true" />
+            <span>{t.connections.relinkQrAction}</span>
+          </DropdownMenuItem>
+
+          {hasSession || isConnected ? (
+            <DropdownMenuItem variant="destructive" onClick={() => onLogout(acc)}>
+              <LogOutIcon aria-hidden="true" />
+              <span>{t.connections.logoutAction}</span>
+            </DropdownMenuItem>
+          ) : null}
+        </DropdownMenuGroup>
+
+        <DropdownMenuSeparator />
+
+        <DropdownMenuGroup>
+          <DropdownMenuItem variant="destructive" onClick={() => onDelete(acc)}>
+            <TrashIcon aria-hidden="true" />
+            <span>{t.common.delete}</span>
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+export function PersonalAccountsSection({
+  accounts,
+  activeAccountId,
+  busyId,
+  qrStarting,
+  onSelectWorkspaceAccount,
+  onOpenNewQR,
+  onOpenCookieImport,
+  onRestartQR,
+  onEdit,
+  onAccountAction,
+  onLogout,
+  onDelete,
+}: {
+  accounts: ZaloAccountDTO[];
+  activeAccountId: string | null;
+  busyId: string | null;
+  qrStarting: boolean;
+  onSelectWorkspaceAccount: (accountId: string | null) => void;
+  onOpenNewQR: () => void;
+  onOpenCookieImport: () => void;
+  onRestartQR: (accountId: string) => void;
+  onEdit: (account: ZaloAccountDTO) => void;
+  onAccountAction: (account: ZaloAccountDTO, action: "reconnect" | "disconnect" | "sync") => void;
+  onLogout: (account: ZaloAccountDTO) => void;
+  onDelete: (account: ZaloAccountDTO) => void;
+}) {
+  const { locale, t } = useI18n();
+  const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const blockImeEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter" && isImeComposing(e)) {
+      e.preventDefault();
+    }
+  };
+
+  const [filter, setFilter] = React.useState<AccountFilter>("all");
+  const [query, setQuery] = React.useState("");
+  const [viewMode, setViewMode] = React.useState<AccountViewMode>("table");
+
+  const counts = React.useMemo(() => {
+    let connected = 0;
+    let disconnected = 0;
+    let attention = 0;
+    for (const acc of accounts) {
+      if (acc.status === "connected") connected++;
+      else if (isAttentionStatus(acc.status)) attention++;
+      else disconnected++;
+    }
+    return { all: accounts.length, connected, disconnected, attention };
+  }, [accounts]);
+
+  const filtered = React.useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return accounts.filter((acc) => {
+      if (filter === "connected" && acc.status !== "connected") return false;
+      if (filter === "attention" && !isAttentionStatus(acc.status)) return false;
+      if (
+        filter === "disconnected" &&
+        (acc.status === "connected" || isAttentionStatus(acc.status))
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        acc.label.toLowerCase().includes(q) ||
+        acc.display_name.toLowerCase().includes(q) ||
+        acc.zalo_uid.toLowerCase().includes(q)
+      );
+    });
+  }, [accounts, filter, query]);
+
+  if (accounts.length === 0) {
+    return (
+      <Empty>
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <LinkIcon aria-hidden="true" />
+          </EmptyMedia>
+          <EmptyTitle>{t.connections.noAccountsTitle}</EmptyTitle>
+          <EmptyDescription>{t.connections.noAccountsDescription}</EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent className="flex flex-wrap justify-center gap-2">
+          <Button type="button" variant="brand" onClick={onOpenNewQR}>
+            <QrCodeIcon data-icon="inline-start" aria-hidden="true" />
+            <span>{t.connections.addQrAction}</span>
+          </Button>
+          <Button type="button" variant="outline" onClick={onOpenCookieImport}>
+            <KeyRoundIcon data-icon="inline-start" aria-hidden="true" />
+            <span>{t.connections.importCookieAction}</span>
+          </Button>
+        </EmptyContent>
+      </Empty>
+    );
+  }
+
+  const hasDuplicateSession = filtered.some((acc) => acc.status === "paused_duplicate_session");
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <ToggleGroup
+          size="sm"
+          variant="outline"
+          spacing={0}
+          aria-label={t.connections.colStatus}
+          value={[filter]}
+          onValueChange={(vals) => {
+            const next = vals[0] as AccountFilter | undefined;
+            if (next) setFilter(next);
+          }}
+        >
+          <ToggleGroupItem value="all" className="tabular-nums">
+            {interpolate(t.connections.filterAll, { count: counts.all })}
+          </ToggleGroupItem>
+          <ToggleGroupItem value="connected" className="tabular-nums">
+            {interpolate(t.connections.filterConnected, { count: counts.connected })}
+          </ToggleGroupItem>
+          <ToggleGroupItem value="disconnected" className="tabular-nums">
+            {interpolate(t.connections.filterDisconnected, { count: counts.disconnected })}
+          </ToggleGroupItem>
+          {counts.attention > 0 ? (
+            <ToggleGroupItem value="attention" className="tabular-nums">
+              {interpolate(t.connections.filterAttention, { count: counts.attention })}
+            </ToggleGroupItem>
+          ) : null}
+        </ToggleGroup>
+
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <search className="min-w-0 flex-1 sm:w-64 sm:flex-none">
+            <InputGroup>
+              <InputGroupAddon align="inline-start">
+                <SearchIcon aria-hidden="true" />
+              </InputGroupAddon>
+              <InputGroupInput
+                type="search"
+                aria-label={t.connections.searchPlaceholder}
+                placeholder={t.connections.searchPlaceholder}
+                value={query}
+                onCompositionEnd={onCompositionEnd}
+                onKeyDown={blockImeEnter}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              {query ? (
+                <InputGroupAddon align="inline-end">
+                  <InputGroupButton
+                    size="icon-xs"
+                    aria-label={t.common.clear}
+                    onClick={() => setQuery("")}
+                  >
+                    <XIcon aria-hidden="true" />
+                  </InputGroupButton>
+                </InputGroupAddon>
+              ) : null}
+            </InputGroup>
+          </search>
+
+          <ToggleGroup
+            size="sm"
+            variant="outline"
+            spacing={0}
+            aria-label={t.connections.viewModeLabel}
+            value={[viewMode]}
+            onValueChange={(vals) => {
+              const next = vals[0] as AccountViewMode | undefined;
+              if (next) setViewMode(next);
+            }}
+          >
+            <ToggleGroupItem value="table" aria-label={t.connections.tableView}>
+              <LayoutListIcon aria-hidden="true" />
+              <span className="hidden md:inline">{t.connections.tableView}</span>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="cards" aria-label={t.connections.cardsView}>
+              <LayoutGridIcon aria-hidden="true" />
+              <span className="hidden md:inline">{t.connections.cardsView}</span>
+            </ToggleGroupItem>
+          </ToggleGroup>
+        </div>
+      </div>
+
+      {hasDuplicateSession && viewMode === "table" ? (
+        <Alert variant="destructive">
+          <TriangleAlertIcon aria-hidden="true" />
+          <AlertDescription>{t.connections.duplicateSessionAlert}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {filtered.length === 0 ? (
+        <Empty>
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <SearchIcon aria-hidden="true" />
+            </EmptyMedia>
+            <EmptyTitle>{t.connections.noAccountMatchesTitle}</EmptyTitle>
+            <EmptyDescription>{t.connections.noAccountMatchesDescription}</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setFilter("all");
+                setQuery("");
+              }}
+            >
+              {t.common.clearFilters}
+            </Button>
+          </EmptyContent>
+        </Empty>
+      ) : viewMode === "table" ? (
+        <Card className="overflow-hidden py-0">
+          <Table className="density-compact">
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t.connections.colAccount}</TableHead>
+                <TableHead>{t.connections.colStatus}</TableHead>
+                <TableHead>{t.connections.colSession}</TableHead>
+                <TableHead>{t.connections.colLastConnected}</TableHead>
+                <TableHead className="text-end">{t.common.actions}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {filtered.map((acc) => {
+                const isBusy = busyId === acc.id;
+                const hasSession = accountHasSession(acc);
+                const isActiveWorkspace = activeAccountId === acc.id;
+                const colorDot = getAccountColorDotClass(acc.color_tag);
+
+                return (
+                  <TableRow key={acc.id}>
+                    <TableCell>
+                      <div className="flex min-w-0 items-center gap-3">
+                        <Avatar className="size-9 shrink-0">
+                          {acc.avatar_url ? (
+                            <AvatarImage
+                              src={acc.avatar_url}
+                              alt={acc.display_name || acc.label}
+                            />
+                          ) : null}
+                          <AvatarFallback>{acc.label.slice(0, 2).toUpperCase()}</AvatarFallback>
+                        </Avatar>
+                        <div className="flex min-w-0 flex-col gap-0.5">
+                          <div className="flex items-center gap-2">
+                            <span
+                              aria-hidden="true"
+                              className={cn("size-2 shrink-0 rounded-full", colorDot)}
+                            />
+                            <span className="max-w-44 truncate font-medium text-foreground">
+                              {acc.label}
+                            </span>
+                            {isActiveWorkspace ? (
+                              <Badge variant="secondary">
+                                {t.connections.activeWorkspaceBadge}
+                              </Badge>
+                            ) : null}
+                          </div>
+                          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                            <span className="max-w-40 truncate">
+                              {acc.display_name || acc.zalo_uid || "—"}
+                            </span>
+                            {acc.display_name && acc.zalo_uid ? (
+                              <span className="font-mono text-muted-foreground">
+                                · {acc.zalo_uid}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+                    </TableCell>
+
+                    <TableCell>
+                      <div className="flex flex-col items-start gap-1">
+                        <StatusBadge status={acc.status} />
+                        {acc.last_error && acc.status !== "paused_duplicate_session" ? (
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <span
+                                  tabIndex={0}
+                                  className="max-w-48 truncate text-xs text-muted-foreground"
+                                />
+                              }
+                            >
+                              {acc.last_error}
+                            </TooltipTrigger>
+                            <TooltipContent side="bottom" className="max-w-xs">
+                              {acc.last_error}
+                            </TooltipContent>
+                          </Tooltip>
+                        ) : null}
+                      </div>
+                    </TableCell>
+
+                    <TableCell>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant={hasSession ? "outline" : "secondary"}>
+                          {hasSession
+                            ? t.connections.sessionSignedIn
+                            : t.connections.sessionSignedOut}
+                        </Badge>
+                        {acc.has_proxy ? (
+                          <Badge variant="outline">
+                            <ShieldIcon data-icon="inline-start" aria-hidden="true" />
+                            <span>{t.connections.proxyConfigured}</span>
+                          </Badge>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">
+                            {t.connections.directConnection}
+                          </span>
+                        )}
+                      </div>
+                    </TableCell>
+
+                    <TableCell className="text-muted-foreground tabular-nums">
+                      {acc.last_connected_at > 0
+                        ? formatRelativeTime(acc.last_connected_at, locale)
+                        : "—"}
+                    </TableCell>
+
+                    <TableCell className="text-end">
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        {!hasSession ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={isBusy || qrStarting}
+                            onClick={() => onRestartQR(acc.id)}
+                          >
+                            <QrCodeIcon data-icon="inline-start" aria-hidden="true" />
+                            <span>{t.connections.relinkQrAction}</span>
+                          </Button>
+                        ) : acc.status !== "connected" && acc.status !== "connecting" ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() => onAccountAction(acc, "reconnect")}
+                          >
+                            {isBusy ? (
+                              <Spinner data-icon="inline-start" />
+                            ) : (
+                              <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                            )}
+                            <span>{t.connections.reconnect}</span>
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() => onEdit(acc)}
+                          >
+                            <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                            <span>{t.common.edit}</span>
+                          </Button>
+                        )}
+
+                        <AccountRowActionsMenu
+                          acc={acc}
+                          isActiveWorkspace={isActiveWorkspace}
+                          isBusy={isBusy}
+                          qrStarting={qrStarting}
+                          onSelectWorkspaceAccount={onSelectWorkspaceAccount}
+                          onEdit={onEdit}
+                          onAccountAction={onAccountAction}
+                          onRestartQR={onRestartQR}
+                          onLogout={onLogout}
+                          onDelete={onDelete}
+                        />
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </Card>
+      ) : (
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {filtered.map((acc) => {
+            const isBusy = busyId === acc.id;
+            const hasSession = accountHasSession(acc);
+            const isActiveWorkspace = activeAccountId === acc.id;
+            const colorDot = getAccountColorDotClass(acc.color_tag);
+
+            return (
+              <Card key={acc.id}>
+                <CardHeader>
+                  <div className="flex min-w-0 items-center gap-3">
+                    <Avatar className="size-10 shrink-0">
+                      {acc.avatar_url ? (
+                        <AvatarImage
+                          src={acc.avatar_url}
+                          alt={acc.display_name || acc.label}
+                        />
+                      ) : null}
+                      <AvatarFallback>{acc.label.slice(0, 2).toUpperCase()}</AvatarFallback>
+                    </Avatar>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          aria-hidden="true"
+                          className={cn("size-2 shrink-0 rounded-full", colorDot)}
+                        />
+                        <CardTitle className="truncate">{acc.label}</CardTitle>
+                      </div>
+                      <CardDescription className="truncate">
+                        {acc.display_name || acc.zalo_uid || "—"}
+                      </CardDescription>
+                    </div>
+                  </div>
+                  <CardAction>
+                    <StatusBadge status={acc.status} />
+                  </CardAction>
+                </CardHeader>
+
+                <CardContent className="flex flex-1 flex-col gap-3">
+                  {acc.status === "paused_duplicate_session" ? (
+                    <Alert variant="destructive">
+                      <TriangleAlertIcon aria-hidden="true" />
+                      <AlertDescription>{t.connections.duplicateSessionAlert}</AlertDescription>
+                    </Alert>
+                  ) : null}
+
+                  {acc.last_error && acc.status !== "paused_duplicate_session" ? (
+                    <Alert>
+                      <AlertDescription className="line-clamp-3">{acc.last_error}</AlertDescription>
+                    </Alert>
+                  ) : null}
+
+                  <div className="mt-auto flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    {isActiveWorkspace ? (
+                      <Badge variant="secondary">{t.connections.activeWorkspaceBadge}</Badge>
+                    ) : null}
+                    <Badge variant={hasSession ? "outline" : "secondary"}>
+                      {hasSession
+                        ? t.connections.sessionSignedIn
+                        : t.connections.sessionSignedOut}
+                    </Badge>
+                    {acc.has_proxy ? (
+                      <Badge variant="outline">
+                        <ShieldIcon data-icon="inline-start" aria-hidden="true" />
+                        <span>{t.connections.proxyConfigured}</span>
+                      </Badge>
+                    ) : null}
+                    <span className="tabular-nums">
+                      {acc.last_connected_at > 0
+                        ? formatRelativeTime(acc.last_connected_at, locale)
+                        : "—"}
+                    </span>
+                  </div>
+                </CardContent>
+
+                <Separator />
+
+                <CardFooter className="flex flex-wrap items-center gap-2">
+                  {acc.status === "connected" ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => onAccountAction(acc, "disconnect")}
+                    >
+                      {isBusy ? (
+                        <Spinner data-icon="inline-start" />
+                      ) : (
+                        <UnplugIcon data-icon="inline-start" aria-hidden="true" />
+                      )}
+                      <span>{t.connections.disconnect}</span>
+                    </Button>
+                  ) : !hasSession ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={isBusy || qrStarting}
+                      onClick={() => onRestartQR(acc.id)}
+                    >
+                      <QrCodeIcon data-icon="inline-start" aria-hidden="true" />
+                      <span>{t.connections.relinkQrAction}</span>
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => onAccountAction(acc, "reconnect")}
+                    >
+                      {isBusy ? (
+                        <Spinner data-icon="inline-start" />
+                      ) : (
+                        <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                      )}
+                      <span>{t.connections.reconnect}</span>
+                    </Button>
+                  )}
+
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() => onEdit(acc)}
+                  >
+                    <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                    <span>{t.common.edit}</span>
+                  </Button>
+
+                  <div className="ms-auto">
+                    <AccountRowActionsMenu
+                      acc={acc}
+                      isActiveWorkspace={isActiveWorkspace}
+                      isBusy={isBusy}
+                      qrStarting={qrStarting}
+                      onSelectWorkspaceAccount={onSelectWorkspaceAccount}
+                      onEdit={onEdit}
+                      onAccountAction={onAccountAction}
+                      onRestartQR={onRestartQR}
+                      onLogout={onLogout}
+                      onDelete={onDelete}
+                    />
+                  </div>
+                </CardFooter>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

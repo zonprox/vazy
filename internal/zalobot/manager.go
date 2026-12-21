@@ -1,0 +1,850 @@
+package zalobot
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+	"uuid"
+
+	"vazy/internal/logging"
+	"vazy/internal/storage"
+)
+
+var (
+	// ErrBotNotFound indicates the requested Official Zalo Bot ID does not exist.
+	ErrBotNotFound = errors.New("zalo bot not found")
+	// ErrNoBotAvailable indicates no active Official Zalo Bot can deliver notifications.
+	ErrNoBotAvailable = errors.New("no active zalo bot configured")
+)
+
+const webhookWorkerCount = 4
+
+// BotManager supervises Official Zalo Bot Platform bots in polling or webhook mode,
+// enforcing owner allowlists, monthly quota tracking, and Vault secret isolation.
+type BotManager struct {
+	db                *storage.DB
+	vault             *storage.Vault
+	client            *Client
+	logger            *slog.Logger
+	publicWebhookBase string
+
+	webhookQueue chan queuedWebhookUpdate
+
+	mu                sync.RWMutex
+	runtimes          map[string]*botRuntime
+	unauthAuditMu     sync.Mutex
+	unauthAuditLastAt map[string]time.Time
+	handler           CommandHandler
+	onStatusChange    func(botID string, status BotStatus, reason string)
+	runCtx            context.Context
+	runCancel         context.CancelFunc
+	startCh           chan startBotReq
+	wg                sync.WaitGroup
+}
+
+type startBotReq struct {
+	rt   *botRuntime
+	done chan struct{}
+}
+
+type botRuntime struct {
+	mu sync.RWMutex
+
+	id             string
+	botZaloID      string
+	label          string
+	username       string
+	mode           BotMode
+	boundAccountID string
+	ownerIDs       []string
+	webhookURL     string
+	token          string
+	webhookSecret  string
+	status         BotStatus
+	lastError      string
+	enabled        bool
+
+	lifecycleMu sync.Mutex
+	loopCancel  context.CancelFunc
+	loopWG      sync.WaitGroup
+}
+
+// NewManager creates a BotManager backed by db, vault, and client.
+func NewManager(db *storage.DB, vault *storage.Vault, client *Client, publicWebhookBase string, logger *slog.Logger) (*BotManager, error) {
+	if db == nil {
+		return nil, errors.New("db must not be nil")
+	}
+	if vault == nil {
+		return nil, errors.New("vault must not be nil")
+	}
+	if client == nil {
+		client = NewClient(DefaultBaseURL, nil)
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	return &BotManager{
+		db:                db,
+		vault:             vault,
+		client:            client,
+		logger:            logger,
+		publicWebhookBase: strings.TrimRight(strings.TrimSpace(publicWebhookBase), "/"),
+		webhookQueue:      make(chan queuedWebhookUpdate, webhookQueueSize),
+		runtimes:          make(map[string]*botRuntime),
+		unauthAuditLastAt: make(map[string]time.Time),
+	}, nil
+}
+
+// SetCommandHandler registers M3's CommandHandler for owner slash commands & natural language.
+func (m *BotManager) SetCommandHandler(h CommandHandler) {
+	m.mu.Lock()
+	m.handler = h
+	m.mu.Unlock()
+}
+
+// SetStatusCallback registers a callback invoked when a bot's status changes (e.g., quota_paused).
+func (m *BotManager) SetStatusCallback(fn func(botID string, status BotStatus, reason string)) {
+	m.mu.Lock()
+	m.onStatusChange = fn
+	m.mu.Unlock()
+}
+
+// Start loads persisted bots from SQLite + Vault, starts webhook queue workers,
+// and starts polling bots.
+func (m *BotManager) Start(ctx context.Context) error {
+	m.mu.Lock()
+	if m.runCancel != nil {
+		m.mu.Unlock()
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	m.runCtx = runCtx
+	m.runCancel = cancel
+	startCh := make(chan startBotReq, 16)
+	m.startCh = startCh
+	m.mu.Unlock()
+
+	// Dedicated bounded webhook worker pool decoupled from bot lifecycle startup.
+	for range webhookWorkerCount {
+		m.wg.Go(func() {
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case item := <-m.webhookQueue:
+					m.processUpdate(runCtx, item.botID, item.update)
+				}
+			}
+		})
+	}
+
+	// Dedicated lifecycle supervisor ensuring synchronous bot loop startup never drops.
+	m.wg.Go(func() {
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case req := <-startCh:
+				if req.rt != nil {
+					m.startBotLoop(runCtx, req.rt)
+				}
+				close(req.done)
+			}
+		}
+	})
+
+	rows, err := m.db.SQL().QueryContext(ctx, `
+		SELECT id, bot_zalo_id, label, username, mode, COALESCE(bound_account_id, ''), owner_ids_json, webhook_url, status, last_error, enabled
+		FROM zalo_bots
+		ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return fmt.Errorf("load zalo_bots: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type row struct {
+		id, botZaloID, label, username, mode, boundAccountID, ownerJSON, webhookURL, status, lastError string
+		enabled                                                                                        int
+	}
+	var list []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.botZaloID, &r.label, &r.username, &r.mode, &r.boundAccountID, &r.ownerJSON, &r.webhookURL, &r.status, &r.lastError, &r.enabled); err != nil {
+			return fmt.Errorf("scan zalo_bot: %w", err)
+		}
+		list = append(list, r)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, r := range list {
+		var ownerIDs []string
+		_ = json.Unmarshal([]byte(r.ownerJSON), &ownerIDs)
+
+		var token, secret string
+		if tokBytes, err := m.vault.Open(ctx, storage.PurposeZaloBot, r.id); err == nil {
+			token = string(tokBytes)
+		}
+		if secBytes, err := m.vault.Open(ctx, storage.PurposeZaloBotWebhook, r.id); err == nil {
+			secret = string(secBytes)
+		}
+
+		rt := &botRuntime{
+			id:             r.id,
+			botZaloID:      r.botZaloID,
+			label:          r.label,
+			username:       r.username,
+			mode:           BotMode(r.mode),
+			boundAccountID: r.boundAccountID,
+			ownerIDs:       ownerIDs,
+			webhookURL:     r.webhookURL,
+			token:          token,
+			webhookSecret:  secret,
+			status:         BotStatus(r.status),
+			lastError:      r.lastError,
+			enabled:        r.enabled == 1,
+		}
+		m.mu.Lock()
+		m.runtimes[r.id] = rt
+		m.mu.Unlock()
+
+		if rt.enabled && rt.token != "" && rt.status != StatusQuotaPaused {
+			m.startBotLoop(runCtx, rt)
+		}
+	}
+
+	return nil
+}
+
+// Stop gracefully stops all bot pollers and webhook workers.
+func (m *BotManager) Stop(ctx context.Context) error {
+	m.mu.Lock()
+	cancel := m.runCancel
+	m.runCancel = nil
+	runtimes := make([]*botRuntime, 0, len(m.runtimes))
+	for _, rt := range m.runtimes {
+		runtimes = append(runtimes, rt)
+	}
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	for _, rt := range runtimes {
+		rt.stopLoop()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// CreateBot verifies the bot token via getMe, stores secrets in Vault, inserts into zalo_bots,
+// and starts polling or registers the webhook.
+func (m *BotManager) CreateBot(ctx context.Context, req CreateBotRequest) (BotDTO, error) {
+	label := strings.TrimSpace(req.Label)
+	token := strings.TrimSpace(req.BotToken)
+	if label == "" || token == "" {
+		return BotDTO{}, errors.New("label and bot_token are required")
+	}
+	mode := req.Mode
+	if mode == "" {
+		mode = ModePolling
+	}
+	if mode != ModePolling && mode != ModeWebhook {
+		return BotDTO{}, fmt.Errorf("invalid bot mode %q", mode)
+	}
+
+	info, err := m.client.GetMe(ctx, token)
+	if err != nil {
+		return BotDTO{}, fmt.Errorf("verify bot token with getMe: %w", err)
+	}
+	if info.ID == "" {
+		return BotDTO{}, errors.New("getMe returned empty bot id")
+	}
+
+	botID := uuid.NewV7().String()
+	now := time.Now()
+	quotaMonth := now.UTC().Format("2006-01")
+	ownerJSON, _ := json.Marshal(normalizeIDs(req.OwnerIDs))
+
+	var boundVal any
+	var boundStr string
+	if req.BoundAccountID != nil && strings.TrimSpace(*req.BoundAccountID) != "" {
+		boundStr = strings.TrimSpace(*req.BoundAccountID)
+		boundVal = boundStr
+	}
+
+	webhookSecret := strings.TrimSpace(req.WebhookSecret)
+	webhookURL := ""
+	if mode == ModeWebhook {
+		if m.publicWebhookBase == "" {
+			return BotDTO{}, errors.New("VAZY_PUBLIC_BASE_URL is required for webhook mode")
+		}
+		webhookURL = m.publicWebhookBase + "/webhooks/zalobot/" + botID
+		if webhookSecret == "" {
+			webhookSecret = generateRandomSecret()
+		} else if len(webhookSecret) < 16 {
+			return BotDTO{}, errors.New("webhook_secret must be at least 16 characters")
+		}
+	}
+
+	if err := m.vault.Seal(ctx, storage.PurposeZaloBot, botID, 1, []byte(token)); err != nil {
+		return BotDTO{}, fmt.Errorf("seal bot token: %w", err)
+	}
+	if webhookSecret != "" {
+		if err := m.vault.Seal(ctx, storage.PurposeZaloBotWebhook, botID, 1, []byte(webhookSecret)); err != nil {
+			return BotDTO{}, fmt.Errorf("seal webhook secret: %w", err)
+		}
+	}
+
+	if _, err := m.db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_bots (id, bot_zalo_id, label, username, mode, bound_account_id, owner_ids_json, webhook_url, monthly_sent_count, quota_month, status, last_error, enabled, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', 1, ?, ?)
+	`, botID, info.ID, label, info.AccountName, string(mode), boundVal, string(ownerJSON), webhookURL, quotaMonth, string(StatusDisconnected), now.Unix(), now.Unix()); err != nil {
+		_ = m.vault.Delete(ctx, storage.PurposeZaloBot, botID)
+		_ = m.vault.Delete(ctx, storage.PurposeZaloBotWebhook, botID)
+		return BotDTO{}, fmt.Errorf("insert zalo_bot: %w", err)
+	}
+	m.db.MarkDirty()
+
+	rt := &botRuntime{
+		id:             botID,
+		botZaloID:      info.ID,
+		label:          label,
+		username:       info.AccountName,
+		mode:           mode,
+		boundAccountID: boundStr,
+		ownerIDs:       normalizeIDs(req.OwnerIDs),
+		webhookURL:     webhookURL,
+		token:          token,
+		webhookSecret:  webhookSecret,
+		status:         StatusDisconnected,
+		enabled:        true,
+	}
+
+	m.mu.Lock()
+	m.runtimes[botID] = rt
+	m.mu.Unlock()
+
+	if mode == ModeWebhook {
+		if err := m.client.SetWebhook(ctx, token, webhookURL, webhookSecret); err != nil {
+			m.setBotStatus(ctx, rt, StatusError, err.Error())
+			return BotDTO{}, fmt.Errorf("register webhook: %w", err)
+		}
+		m.setBotStatus(ctx, rt, StatusRunning, "")
+	} else {
+		m.enqueueBotStart(ctx, rt)
+	}
+
+	return m.GetBot(ctx, botID)
+}
+
+// UpdateBot updates bot configuration, switching cleanly between polling and webhook modes.
+func (m *BotManager) UpdateBot(ctx context.Context, botID string, req UpdateBotRequest) (BotDTO, error) {
+	rt, err := m.getRuntime(botID)
+	if err != nil {
+		return BotDTO{}, err
+	}
+
+	rt.stopLoop()
+	now := time.Now().Unix()
+
+	rt.mu.Lock()
+	if req.Label != nil && strings.TrimSpace(*req.Label) != "" {
+		rt.label = strings.TrimSpace(*req.Label)
+	}
+	if req.Mode != nil && (*req.Mode == ModePolling || *req.Mode == ModeWebhook) {
+		rt.mode = *req.Mode
+	}
+	if req.ClearBinding {
+		rt.boundAccountID = ""
+	} else if req.BoundAccountID != nil {
+		rt.boundAccountID = strings.TrimSpace(*req.BoundAccountID)
+	}
+	if req.OwnerIDs != nil {
+		rt.ownerIDs = normalizeIDs(*req.OwnerIDs)
+	}
+	if req.WebhookSecret != nil && strings.TrimSpace(*req.WebhookSecret) != "" {
+		sec := strings.TrimSpace(*req.WebhookSecret)
+		if len(sec) < 16 {
+			rt.mu.Unlock()
+			return BotDTO{}, errors.New("webhook_secret must be at least 16 characters")
+		}
+		rt.webhookSecret = sec
+		if err := m.vault.Seal(ctx, storage.PurposeZaloBotWebhook, botID, 1, []byte(rt.webhookSecret)); err != nil {
+			rt.mu.Unlock()
+			return BotDTO{}, err
+		}
+	}
+	if req.Enabled != nil {
+		rt.enabled = *req.Enabled
+	}
+	if rt.mode == ModeWebhook && m.publicWebhookBase != "" {
+		rt.webhookURL = m.publicWebhookBase + "/webhooks/zalobot/" + botID
+		if rt.webhookSecret == "" {
+			rt.webhookSecret = generateRandomSecret()
+			_ = m.vault.Seal(ctx, storage.PurposeZaloBotWebhook, botID, 1, []byte(rt.webhookSecret))
+		}
+	}
+
+	ownerJSON, _ := json.Marshal(rt.ownerIDs)
+	var boundVal any
+	if rt.boundAccountID != "" {
+		boundVal = rt.boundAccountID
+	}
+	enabledInt := 0
+	if rt.enabled {
+		enabledInt = 1
+	}
+	mode := rt.mode
+	webhookURL := rt.webhookURL
+	webhookSecret := rt.webhookSecret
+	token := rt.token
+	enabled := rt.enabled
+	label := rt.label
+	rt.mu.Unlock()
+
+	if _, err := m.db.SQL().ExecContext(ctx, `
+		UPDATE zalo_bots
+		SET label = ?, mode = ?, bound_account_id = ?, owner_ids_json = ?, webhook_url = ?, enabled = ?, updated_at = ?
+		WHERE id = ?
+	`, label, string(mode), boundVal, string(ownerJSON), webhookURL, enabledInt, now, botID); err != nil {
+		return BotDTO{}, fmt.Errorf("update zalo_bot: %w", err)
+	}
+	m.db.MarkDirty()
+
+	if enabled {
+		if mode == ModeWebhook {
+			if webhookURL == "" {
+				return BotDTO{}, errors.New("VAZY_PUBLIC_BASE_URL is required for webhook mode")
+			}
+			if err := m.client.SetWebhook(ctx, token, webhookURL, webhookSecret); err != nil {
+				m.setBotStatus(ctx, rt, StatusError, err.Error())
+				return BotDTO{}, err
+			}
+			m.setBotStatus(ctx, rt, StatusRunning, "")
+		} else {
+			m.enqueueBotStart(ctx, rt)
+		}
+	} else {
+		m.setBotStatus(ctx, rt, StatusDisconnected, "")
+	}
+
+	return m.GetBot(ctx, botID)
+}
+
+func (m *BotManager) enqueueBotStart(ctx context.Context, rt *botRuntime) {
+	m.mu.RLock()
+	startCh := m.startCh
+	runCtx := m.runCtx
+	m.mu.RUnlock()
+	if startCh == nil || runCtx == nil {
+		return
+	}
+	req := startBotReq{rt: rt, done: make(chan struct{})}
+	select {
+	case startCh <- req:
+	case <-runCtx.Done():
+		return
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-req.done:
+	case <-runCtx.Done():
+	case <-ctx.Done():
+	}
+}
+
+// DeleteBot stops the bot, deletes webhook if configured, purges Vault secrets, and removes the row.
+func (m *BotManager) DeleteBot(ctx context.Context, botID string) error {
+	rt, err := m.getRuntime(botID)
+	if err == nil {
+		rt.stopLoop()
+		rt.mu.RLock()
+		mode := rt.mode
+		token := rt.token
+		rt.mu.RUnlock()
+		if mode == ModeWebhook && token != "" {
+			_ = m.client.DeleteWebhook(ctx, token)
+		}
+	}
+
+	m.mu.Lock()
+	delete(m.runtimes, botID)
+	m.mu.Unlock()
+
+	_ = m.vault.Delete(ctx, storage.PurposeZaloBot, botID)
+	_ = m.vault.Delete(ctx, storage.PurposeZaloBotWebhook, botID)
+
+	res, err := m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_bots WHERE id = ?`, botID)
+	if err != nil {
+		return fmt.Errorf("delete zalo_bot: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrBotNotFound
+	}
+	m.db.MarkDirty()
+	return nil
+}
+
+// TestBotWebhook runs testWebhook for botID.
+func (m *BotManager) TestBotWebhook(ctx context.Context, botID string) (WebhookTestResult, error) {
+	rt, err := m.getRuntime(botID)
+	if err != nil {
+		return WebhookTestResult{}, err
+	}
+	rt.mu.RLock()
+	token := rt.token
+	rt.mu.RUnlock()
+	return m.client.TestWebhook(ctx, token)
+}
+
+// ListBots returns all registered Official Zalo Bots.
+func (m *BotManager) ListBots(ctx context.Context) ([]BotDTO, error) {
+	rows, err := m.db.SQL().QueryContext(ctx, `
+		SELECT id, bot_zalo_id, label, username, mode, bound_account_id, owner_ids_json, webhook_url, monthly_sent_count, quota_month, status, last_error, enabled
+		FROM zalo_bots
+		ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []BotDTO
+	for rows.Next() {
+		dto, err := scanBotDTO(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, dto)
+	}
+	return out, rows.Err()
+}
+
+// GetBot returns one Official Zalo Bot DTO by ID.
+func (m *BotManager) GetBot(ctx context.Context, botID string) (BotDTO, error) {
+	row := m.db.SQL().QueryRowContext(ctx, `
+		SELECT id, bot_zalo_id, label, username, mode, bound_account_id, owner_ids_json, webhook_url, monthly_sent_count, quota_month, status, last_error, enabled
+		FROM zalo_bots WHERE id = ?
+	`, botID)
+	dto, err := scanBotDTO(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return BotDTO{}, ErrBotNotFound
+	}
+	return dto, err
+}
+
+// SendBotMessage sends a message through botID and tracks monthly quota + 429 handling.
+func (m *BotManager) SendBotMessage(ctx context.Context, botID string, req SendMessageRequest) error {
+	rt, err := m.getRuntime(botID)
+	if err != nil {
+		return err
+	}
+	rt.mu.RLock()
+	token := rt.token
+	status := rt.status
+	enabled := rt.enabled
+	rt.mu.RUnlock()
+	if !enabled || token == "" {
+		return errors.New("bot is disabled or missing token")
+	}
+	if status == StatusQuotaPaused {
+		return ErrQuotaExceeded
+	}
+
+	msgs, err := m.client.SendMessage(ctx, token, req)
+	if len(msgs) > 0 {
+		m.incrementMonthlySent(ctx, botID, len(msgs))
+	}
+	if err != nil {
+		if errors.Is(err, ErrQuotaExceeded) {
+			m.setBotStatus(ctx, rt, StatusQuotaPaused, "429 quota exceeded")
+		}
+		return err
+	}
+	return nil
+}
+
+// SendNotification delivers a proactive alert/brief/approval prompt to all owners
+// via the bot bound to accountID (or the unified bot where bound_account_id IS NULL).
+func (m *BotManager) SendNotification(ctx context.Context, accountID string, text string, parseMode string) error {
+	rt := m.selectBotForAccount(accountID)
+	if rt == nil {
+		return ErrNoBotAvailable
+	}
+	rt.mu.RLock()
+	botID := rt.id
+	owners := append([]string(nil), rt.ownerIDs...)
+	rt.mu.RUnlock()
+	if len(owners) == 0 {
+		return errors.New("bot has no configured owner_ids")
+	}
+
+	var firstErr error
+	for _, ownerID := range owners {
+		if err := m.SendBotMessage(ctx, botID, SendMessageRequest{
+			ChatID:    ownerID,
+			Text:      text,
+			ParseMode: parseMode,
+		}); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// Client returns the underlying typed Official Zalo Bot Platform HTTP client.
+func (m *BotManager) Client() *Client {
+	return m.client
+}
+
+func (m *BotManager) selectBotForAccount(accountID string) *botRuntime {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var unified *botRuntime
+	for _, rt := range m.runtimes {
+		rt.mu.RLock()
+		enabled := rt.enabled
+		status := rt.status
+		bound := rt.boundAccountID
+		rt.mu.RUnlock()
+		if !enabled || status == StatusQuotaPaused {
+			continue
+		}
+		if accountID != "" && bound == accountID {
+			return rt
+		}
+		if bound == "" && unified == nil {
+			unified = rt
+		}
+	}
+	return unified
+}
+
+func (m *BotManager) startBotLoop(parentCtx context.Context, rt *botRuntime) {
+	rt.lifecycleMu.Lock()
+	defer rt.lifecycleMu.Unlock()
+
+	rt.stopLoopLocked()
+
+	rt.mu.Lock()
+	if !rt.enabled || rt.token == "" || rt.status == StatusQuotaPaused {
+		rt.mu.Unlock()
+		return
+	}
+	mode := rt.mode
+	token := rt.token
+	webhookURL := rt.webhookURL
+	webhookSecret := rt.webhookSecret
+	botID := rt.id
+
+	loopCtx, cancel := context.WithCancel(parentCtx)
+	rt.loopCancel = cancel
+	rt.mu.Unlock()
+
+	if mode == ModeWebhook {
+		rt.loopWG.Go(func() {
+			if webhookURL != "" {
+				if err := m.client.SetWebhook(loopCtx, token, webhookURL, webhookSecret); err != nil && loopCtx.Err() == nil {
+					m.setBotStatus(parentCtx, rt, StatusError, err.Error())
+					return
+				}
+			}
+			m.setBotStatus(parentCtx, rt, StatusRunning, "")
+			<-loopCtx.Done()
+		})
+		return
+	}
+
+	m.setBotStatus(parentCtx, rt, StatusRunning, "")
+	poller := NewPoller(
+		botID,
+		token,
+		m.client,
+		m.logger,
+		func(ctx context.Context, updates []Update) {
+			for _, u := range updates {
+				m.processUpdate(ctx, botID, u)
+			}
+		},
+		func(ctx context.Context) {
+			m.setBotStatus(ctx, rt, StatusQuotaPaused, "429 quota exceeded")
+		},
+		func(ctx context.Context, err error) {
+			m.logger.Warn("zalobot polling error", "bot_id", botID, "error", err)
+		},
+	)
+
+	rt.loopWG.Go(func() {
+		poller.Run(loopCtx)
+	})
+}
+
+func (rt *botRuntime) stopLoop() {
+	rt.lifecycleMu.Lock()
+	defer rt.lifecycleMu.Unlock()
+	rt.stopLoopLocked()
+}
+
+func (rt *botRuntime) stopLoopLocked() {
+	rt.mu.Lock()
+	cancel := rt.loopCancel
+	rt.loopCancel = nil
+	rt.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	rt.loopWG.Wait()
+}
+
+func (m *BotManager) setBotStatus(ctx context.Context, rt *botRuntime, status BotStatus, reason string) {
+	rt.mu.RLock()
+	token := rt.token
+	rt.mu.RUnlock()
+
+	sanitized := logging.SanitizeString(RedactToken(reason, token))
+	rt.mu.Lock()
+	rt.status = status
+	rt.lastError = sanitized
+	rt.mu.Unlock()
+
+	_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_bots SET status = ?, last_error = ?, updated_at = ? WHERE id = ?`, string(status), sanitized, time.Now().Unix(), rt.id)
+	m.db.MarkDirty()
+
+	m.mu.RLock()
+	cb := m.onStatusChange
+	m.mu.RUnlock()
+	if cb != nil {
+		cb(rt.id, status, sanitized)
+	}
+}
+
+func (m *BotManager) incrementMonthlySent(ctx context.Context, botID string, count int) {
+	month := time.Now().UTC().Format("2006-01")
+	_, _ = m.db.SQL().ExecContext(ctx, `
+		UPDATE zalo_bots
+		SET monthly_sent_count = CASE WHEN quota_month = ? THEN monthly_sent_count + ? ELSE ? END,
+		    quota_month = ?,
+		    updated_at = ?
+		WHERE id = ?
+	`, month, count, count, month, time.Now().Unix(), botID)
+	m.db.MarkDirty()
+}
+
+func (m *BotManager) recordAudit(ctx context.Context, eventType, accountID, actor, summary string) {
+	var acct any
+	if strings.TrimSpace(accountID) != "" {
+		acct = accountID
+	}
+	_, _ = m.db.SQL().ExecContext(ctx, `
+		INSERT INTO audit_logs (id, event_type, account_id, actor, summary, metadata_json, created_at)
+		VALUES (?, ?, ?, ?, ?, '{}', ?)
+	`, uuid.NewV7().String(), eventType, acct, actor, logging.SanitizeString(RedactToken(summary, "")), time.Now().Unix())
+	m.db.MarkDirty()
+}
+
+func (m *BotManager) getRuntime(botID string) (*botRuntime, error) {
+	m.mu.RLock()
+	rt, ok := m.runtimes[botID]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, ErrBotNotFound
+	}
+	return rt, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanBotDTO(s rowScanner) (BotDTO, error) {
+	var (
+		dto        BotDTO
+		mode       string
+		boundAcct  sql.NullString
+		ownersJSON string
+		status     string
+		enabled    int
+	)
+	if err := s.Scan(
+		&dto.ID,
+		&dto.BotZaloID,
+		&dto.Label,
+		&dto.Username,
+		&mode,
+		&boundAcct,
+		&ownersJSON,
+		&dto.WebhookURL,
+		&dto.MonthlySentCount,
+		&dto.QuotaMonth,
+		&status,
+		&dto.LastError,
+		&enabled,
+	); err != nil {
+		return BotDTO{}, err
+	}
+	dto.Mode = BotMode(mode)
+	dto.Status = BotStatus(status)
+	dto.Enabled = enabled == 1
+	if boundAcct.Valid && boundAcct.String != "" {
+		v := boundAcct.String
+		dto.BoundAccountID = &v
+	}
+	_ = json.Unmarshal([]byte(ownersJSON), &dto.OwnerIDs)
+	if dto.OwnerIDs == nil {
+		dto.OwnerIDs = []string{}
+	}
+	return dto, nil
+}
+
+func normalizeIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func generateRandomSecret() string {
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return uuid.NewV4().String()
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// VerifyHTTPClient is unused directly by callers; kept internal to ensure webhook constant-time check only.
+var _ = http.MethodPost

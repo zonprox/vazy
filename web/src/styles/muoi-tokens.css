@@ -1,0 +1,196 @@
+/* Muoi Design Standard v2.0.0 — Hardened b1VlIttI (base-luma) Semantic Token Sheet */
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/geist-mono";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-heading: var(--font-sans);
+  --font-mono: "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-destructive-text: var(--destructive-text);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-input-border: var(--input-border);
+  --color-ring: var(--ring);
+  --color-brand: var(--brand);
+  --color-status-live: var(--status-live);
+  --color-qr-canvas: var(--qr-canvas);
+
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+:root {
+  color-scheme: light dark;
+
+  --background: light-dark(oklch(1 0 0), oklch(0.145 0 0));
+  --surface: light-dark(oklch(0.97 0 0), oklch(0.18 0 0));
+  --foreground: light-dark(oklch(0.145 0 0), oklch(0.985 0 0));
+  --card: light-dark(oklch(1 0 0), oklch(0.205 0 0));
+  --card-foreground: light-dark(oklch(0.145 0 0), oklch(0.985 0 0));
+  --popover: light-dark(oklch(1 0 0), oklch(0.205 0 0));
+  --popover-foreground: light-dark(oklch(0.145 0 0), oklch(0.985 0 0));
+
+  /* Default monochrome neutral primary (Layer 2 apps may override --primary/--primary-foreground) */
+  --primary: light-dark(oklch(0.205 0 0), oklch(0.922 0 0));
+  --primary-foreground: light-dark(oklch(0.985 0 0), oklch(0.205 0 0));
+  --secondary: light-dark(oklch(0.96 0 0), oklch(0.269 0 0));
+  --secondary-foreground: light-dark(oklch(0.205 0 0), oklch(0.985 0 0));
+  --muted: light-dark(oklch(0.97 0 0), oklch(0.269 0 0));
+  --muted-foreground: light-dark(oklch(0.515 0 0), oklch(0.708 0 0));
+  --accent: light-dark(oklch(0.96 0 0), oklch(0.269 0 0));
+  --accent-foreground: light-dark(oklch(0.205 0 0), oklch(0.985 0 0));
+
+  --destructive: light-dark(oklch(0.535 0.215 27), oklch(0.65 0.20 24));
+  --destructive-foreground: oklch(1 0 0);
+  --destructive-text: light-dark(oklch(0.535 0.215 27), oklch(0.84 0.08 24));
+
+  --border: light-dark(oklch(0.90 0 0), oklch(1 0 0 / 12%));
+  --input: light-dark(oklch(0.922 0 0), oklch(1 0 0 / 15%));
+  --input-border: light-dark(oklch(0.64 0 0), oklch(1 0 0 / 30%));
+  --ring: light-dark(oklch(0.556 0 0), oklch(0.65 0 0));
+
+  --brand: light-dark(oklch(0.522 0.177 256), oklch(0.669 0.18 252));
+  --status-live: light-dark(oklch(0.568 0.152 148), oklch(0.756 0.208 147));
+  --qr-canvas: oklch(1 0 0);
+
+  /* Perceptually balanced sRGB-safe chromatic chart palette (>= 4.4:1 light / >= 6.4:1 dark) */
+  --chart-1: light-dark(oklch(0.563 0.193 256), oklch(0.69 0.16 254));
+  --chart-2: light-dark(oklch(0.55 0.10 175), oklch(0.72 0.12 175));
+  --chart-3: light-dark(oklch(0.58 0.125 70), oklch(0.78 0.13 75));
+  --chart-4: light-dark(oklch(0.54 0.19 305), oklch(0.72 0.16 305));
+  --chart-5: light-dark(oklch(0.56 0.19 12), oklch(0.71 0.16 12));
+
+  --sidebar: var(--surface);
+  --sidebar-foreground: var(--foreground);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-accent: var(--accent);
+  --sidebar-accent-foreground: var(--accent-foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+
+  --radius: 0.625rem;
+  accent-color: var(--primary);
+  scrollbar-color: light-dark(oklch(0.6 0 0), oklch(0.55 0 0)) transparent;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+}
+
+.dark {
+  color-scheme: dark;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply font-sans antialiased motion-safe:scroll-smooth;
+    font-optical-sizing: auto;
+    font-kerning: normal;
+  }
+  @media (min-width: 64rem) and (hover: hover) {
+    html {
+      scrollbar-gutter: stable;
+    }
+  }
+  body {
+    @apply bg-background text-foreground min-h-dvh;
+    overflow-wrap: break-word;
+  }
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-heading);
+    text-wrap: balance;
+  }
+  p {
+    text-wrap: pretty;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  [data-floating-chrome],
+  [data-slot="popover-content"],
+  [data-slot="dialog-content"],
+  [data-slot="alert-dialog-content"],
+  [data-slot="alert-dialog-overlay"],
+  [data-slot="drawer-popup"],
+  [data-slot="sheet-content"],
+  [data-slot="dropdown-menu-content"],
+  [data-slot="dropdown-menu-sub-content"],
+  [data-slot="select-content"],
+  [data-slot="toast"] {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background-color: var(--popover);
+  }
+
+  [data-slot="alert-dialog-overlay"] {
+    background-color: oklch(0 0 0 / 55%);
+  }
+
+  [data-floating-chrome] {
+    background-color: var(--background);
+  }
+}
+
+@media (prefers-contrast: more) {
+  html {
+    --border: light-dark(oklch(0.58 0 0), oklch(1 0 0 / 32%));
+    --muted-foreground: light-dark(oklch(0.38 0 0), oklch(0.84 0 0));
+  }
+}
+
+@media (forced-colors: active) {
+  :where(a:any-link, button, [role="tab"]):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}

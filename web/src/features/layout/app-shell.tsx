@@ -1,0 +1,675 @@
+import * as React from "react";
+import { cn } from "cn";
+import {
+  BotIcon,
+  CheckCheckIcon,
+  ChevronsUpDownIcon,
+  GlobeIcon,
+  InboxIcon,
+  LayersIcon,
+  ListTodoIcon,
+  LogOutIcon,
+  MoonIcon,
+  PlugIcon,
+  SettingsIcon,
+  SlidersHorizontalIcon,
+  SunIcon,
+  UsersIcon,
+  WifiIcon,
+  WifiOffIcon,
+  XIcon,
+} from "lucide-react";
+import { BRAND_CREDIT_URL, BrandCredit } from "@/components/brand-credit";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbLink,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from "@/components/ui/breadcrumb";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Kbd } from "@/components/ui/kbd";
+import { Separator } from "@/components/ui/separator";
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuBadge,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarRail,
+  SidebarSeparator,
+  SidebarTrigger,
+  useSidebar,
+} from "@/components/ui/sidebar";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import { VazyMark } from "@/components/vazy-brand";
+import { getAccountColorDotClass } from "@/features/connections/account-colors";
+import { interpolate, useI18n } from "@/i18n/context";
+import { api, type Locale, type ZaloAccountDTO } from "@/lib/api";
+import { useColorScheme } from "@/lib/theme";
+import { type AppRoute, useWorkspace } from "@/lib/workspace-context";
+
+type NavGroupId = "workspace" | "manage";
+
+interface NavItem {
+  id: AppRoute;
+  group: NavGroupId;
+  label: string;
+  icon: React.ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
+  badge?: number;
+}
+
+function SidebarAccountSwitcher({
+  accounts,
+  activeAccountId,
+  setActiveAccountId,
+  navigate,
+}: {
+  accounts: ZaloAccountDTO[];
+  activeAccountId: string | null;
+  setActiveAccountId: (id: string | null) => void;
+  navigate: (next: AppRoute) => void;
+}) {
+  const { isMobile, setOpenMobile } = useSidebar();
+  const { t } = useI18n();
+
+  const activeAccount = React.useMemo(
+    () => accounts.find((acc) => acc.id === activeAccountId) ?? null,
+    [accounts, activeAccountId],
+  );
+
+  const connectedCount = React.useMemo(
+    () => accounts.filter((acc) => acc.status === "connected").length,
+    [accounts],
+  );
+
+  const sublabel = activeAccount
+    ? t.connections.statusLabels[activeAccount.status]
+    : accounts.length > 0
+      ? `${connectedCount}/${accounts.length} · ${t.connections.statusLabels.connected}`
+      : t.connections.noAccountsTitle;
+
+  return (
+    <SidebarMenu>
+      <SidebarMenuItem>
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={
+              <SidebarMenuButton
+                size="lg"
+                aria-label={t.nav.accountSwitcherLabel}
+                className="data-open:bg-sidebar-accent data-open:text-sidebar-accent-foreground group-data-[collapsible=icon]:justify-center"
+              />
+            }
+          >
+            {activeAccount ? (
+              <Avatar className="size-8 shrink-0">
+                {activeAccount.avatar_url ? (
+                  <AvatarImage
+                    src={activeAccount.avatar_url}
+                    alt={activeAccount.display_name || activeAccount.label}
+                  />
+                ) : null}
+                <AvatarFallback>
+                  {activeAccount.label.slice(0, 2).toUpperCase()}
+                </AvatarFallback>
+              </Avatar>
+            ) : (
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-sidebar-accent text-sidebar-accent-foreground">
+                <LayersIcon aria-hidden="true" />
+              </div>
+            )}
+            <div className="grid min-w-0 flex-1 text-start text-sm leading-tight group-data-[collapsible=icon]:hidden">
+              <span className="truncate font-medium">
+                {activeAccount ? activeAccount.label : t.common.allAccounts}
+              </span>
+              <span className="truncate text-xs text-muted-foreground tabular-nums">
+                {sublabel}
+              </span>
+            </div>
+            <ChevronsUpDownIcon
+              className="ms-auto group-data-[collapsible=icon]:hidden"
+              aria-hidden="true"
+            />
+          </DropdownMenuTrigger>
+
+          <DropdownMenuContent
+            className="min-w-60"
+            side={isMobile ? "bottom" : "right"}
+            align="start"
+            sideOffset={6}
+          >
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>{t.nav.accountScope}</DropdownMenuLabel>
+              <DropdownMenuRadioGroup
+                value={activeAccountId ?? "__all"}
+                onValueChange={(val) => {
+                  setActiveAccountId(val === "__all" ? null : val);
+                  if (isMobile) setOpenMobile(false);
+                }}
+              >
+                <DropdownMenuRadioItem value="__all">
+                  <LayersIcon aria-hidden="true" />
+                  <span className="truncate">{t.common.allAccounts}</span>
+                </DropdownMenuRadioItem>
+                {accounts.map((acc) => (
+                  <DropdownMenuRadioItem key={acc.id} value={acc.id}>
+                    <Avatar className="size-5 shrink-0">
+                      {acc.avatar_url ? <AvatarImage src={acc.avatar_url} alt="" /> : null}
+                      <AvatarFallback>{acc.label.slice(0, 2).toUpperCase()}</AvatarFallback>
+                    </Avatar>
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <span className="flex items-center gap-1.5 truncate">
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "size-1.5 shrink-0 rounded-full",
+                            getAccountColorDotClass(acc.color_tag),
+                          )}
+                        />
+                        <span className="truncate">{acc.label}</span>
+                      </span>
+                      <span className="truncate text-xs text-muted-foreground">
+                        {t.connections.statusLabels[acc.status]}
+                      </span>
+                    </div>
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuGroup>
+
+            <DropdownMenuSeparator />
+
+            <DropdownMenuGroup>
+              <DropdownMenuItem
+                onClick={() => {
+                  navigate("connections");
+                  if (isMobile) setOpenMobile(false);
+                }}
+              >
+                <UsersIcon aria-hidden="true" />
+                <span>{t.nav.manageAccounts}</span>
+              </DropdownMenuItem>
+            </DropdownMenuGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </SidebarMenuItem>
+    </SidebarMenu>
+  );
+}
+
+function SidebarNavList({
+  navItems,
+  route,
+  navigate,
+}: {
+  navItems: NavItem[];
+  route: AppRoute;
+  navigate: (next: AppRoute) => void;
+}) {
+  const { isMobile, setOpenMobile } = useSidebar();
+  const { t } = useI18n();
+
+  return (
+    <SidebarMenu>
+      {navItems.map((item) => {
+        const Icon = item.icon;
+        const tooltipLabel =
+          item.badge !== undefined
+            ? `${item.label} (${interpolate(t.nav.pendingBadge, { count: item.badge })})`
+            : item.label;
+        return (
+          <SidebarMenuItem key={item.id}>
+            <SidebarMenuButton
+              isActive={route === item.id}
+              aria-current={route === item.id ? "page" : undefined}
+              tooltip={tooltipLabel}
+              onClick={() => {
+                navigate(item.id);
+                if (isMobile) {
+                  setOpenMobile(false);
+                }
+              }}
+            >
+              <Icon aria-hidden={true} />
+              <span>{item.label}</span>
+            </SidebarMenuButton>
+            {item.badge !== undefined ? (
+              <SidebarMenuBadge
+                aria-label={interpolate(t.nav.pendingBadge, { count: item.badge })}
+              >
+                {item.badge}
+              </SidebarMenuBadge>
+            ) : null}
+          </SidebarMenuItem>
+        );
+      })}
+    </SidebarMenu>
+  );
+}
+
+function SidebarUserMenu({
+  displayName,
+  username,
+  initials,
+  navigate,
+  signOut,
+}: {
+  displayName: string;
+  username: string;
+  initials: string;
+  navigate: (next: AppRoute) => void;
+  signOut: () => Promise<void>;
+}) {
+  const { isMobile, setOpenMobile } = useSidebar();
+  const { t } = useI18n();
+
+  return (
+    <SidebarMenu>
+      <SidebarMenuItem>
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={
+              <SidebarMenuButton
+                size="lg"
+                aria-label={t.nav.userMenuLabel}
+                className="data-open:bg-sidebar-accent data-open:text-sidebar-accent-foreground group-data-[collapsible=icon]:justify-center"
+              />
+            }
+          >
+            <Avatar className="size-8 shrink-0 group-data-[collapsible=icon]:size-7">
+              <AvatarFallback>{initials}</AvatarFallback>
+            </Avatar>
+            <div className="grid min-w-0 flex-1 text-start text-sm leading-tight group-data-[collapsible=icon]:hidden">
+              <span className="truncate font-medium">{displayName}</span>
+              <span className="truncate text-xs text-muted-foreground">@{username}</span>
+            </div>
+            <ChevronsUpDownIcon
+              className="ms-auto group-data-[collapsible=icon]:hidden"
+              aria-hidden="true"
+            />
+          </DropdownMenuTrigger>
+
+          <DropdownMenuContent
+            className="min-w-56"
+            side={isMobile ? "bottom" : "right"}
+            align="end"
+            sideOffset={6}
+          >
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="font-normal">
+                <div className="flex items-center gap-2.5 text-start text-sm">
+                  <Avatar className="size-8 shrink-0">
+                    <AvatarFallback>{initials}</AvatarFallback>
+                  </Avatar>
+                  <div className="grid min-w-0 flex-1 leading-tight">
+                    <span className="truncate font-medium text-foreground">{displayName}</span>
+                    <span className="truncate text-xs text-muted-foreground">@{username}</span>
+                  </div>
+                </div>
+              </DropdownMenuLabel>
+            </DropdownMenuGroup>
+
+            <DropdownMenuSeparator />
+
+            <DropdownMenuGroup>
+              <DropdownMenuItem
+                onClick={() => {
+                  navigate("settings");
+                  if (isMobile) setOpenMobile(false);
+                }}
+              >
+                <SettingsIcon aria-hidden="true" />
+                <span>{t.nav.settings}</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                variant="destructive"
+                onClick={() => {
+                  if (isMobile) setOpenMobile(false);
+                  void signOut();
+                }}
+              >
+                <LogOutIcon aria-hidden="true" />
+                <span>{t.common.signOut}</span>
+              </DropdownMenuItem>
+            </DropdownMenuGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </SidebarMenuItem>
+    </SidebarMenu>
+  );
+}
+
+export function AppShell({ children }: { children: React.ReactNode }) {
+  const {
+    admin,
+    accounts,
+    activeAccountId,
+    setActiveAccountId,
+    pendingCount,
+    wsConnected,
+    route,
+    navigate,
+    signOut,
+  } = useWorkspace();
+  const { locale, setLocale, t } = useI18n();
+  const { isDark, toggle: toggleTheme } = useColorScheme();
+
+  const navItems = React.useMemo<NavItem[]>(
+    () => [
+      { id: "inbox", group: "workspace", label: t.nav.inbox, icon: InboxIcon },
+      {
+        id: "approvals",
+        group: "workspace",
+        label: t.nav.approvals,
+        icon: CheckCheckIcon,
+        ...(pendingCount > 0 ? { badge: pendingCount } : {}),
+      },
+      { id: "tasks", group: "workspace", label: t.nav.tasks, icon: ListTodoIcon },
+      { id: "assistant", group: "workspace", label: t.nav.assistant, icon: BotIcon },
+      { id: "scopes", group: "manage", label: t.nav.scopes, icon: SlidersHorizontalIcon },
+      { id: "connections", group: "manage", label: t.nav.connections, icon: PlugIcon },
+      { id: "settings", group: "manage", label: t.nav.settings, icon: SettingsIcon },
+    ],
+    [t, pendingCount],
+  );
+
+  const workspaceNavItems = React.useMemo(
+    () => navItems.filter((item) => item.group === "workspace"),
+    [navItems],
+  );
+  const manageNavItems = React.useMemo(
+    () => navItems.filter((item) => item.group === "manage"),
+    [navItems],
+  );
+
+  const currentNav = navItems.find((item) => item.id === route) ?? navItems[0];
+  const currentGroupLabel =
+    currentNav?.group === "manage" ? t.nav.manageGroup : t.nav.workspaceGroup;
+  const activeAccount = React.useMemo(
+    () => accounts.find((acc) => acc.id === activeAccountId) ?? null,
+    [accounts, activeAccountId],
+  );
+
+  const handleToggleLocale = async () => {
+    const next: Locale = locale === "en" ? "vi" : "en";
+    setLocale(next);
+    try {
+      await api.auth.updateLocale(next);
+    } catch {
+      // Preference still stored locally
+    }
+  };
+
+  const displayName = admin?.display_name || admin?.username || t.common.appName;
+  const username = admin?.username || "admin";
+  const initials = displayName.slice(0, 2).toUpperCase();
+
+  return (
+    <TooltipProvider>
+      <SidebarProvider>
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:start-4 focus:z-50 focus:rounded-xl focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-foreground focus:shadow-md focus:ring-2 focus:ring-ring focus:outline-none"
+        >
+          {t.common.skipToContent}
+        </a>
+
+        <Sidebar variant="inset" collapsible="icon">
+          <SidebarHeader className="gap-2">
+            <SidebarMenu>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip={t.common.appName}
+                  onClick={() => navigate("inbox")}
+                >
+                  <VazyMark />
+                  <span className="font-heading text-base font-semibold tracking-tight">
+                    {t.common.appName}
+                  </span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            </SidebarMenu>
+
+            <SidebarAccountSwitcher
+              accounts={accounts}
+              activeAccountId={activeAccountId}
+              setActiveAccountId={setActiveAccountId}
+              navigate={navigate}
+            />
+          </SidebarHeader>
+
+          <SidebarSeparator />
+
+          <SidebarContent>
+            <nav aria-label={t.common.sidebarTitle} className="flex flex-col">
+              <SidebarGroup>
+                <SidebarGroupLabel>{t.nav.workspaceGroup}</SidebarGroupLabel>
+                <SidebarGroupContent>
+                  <SidebarNavList navItems={workspaceNavItems} route={route} navigate={navigate} />
+                </SidebarGroupContent>
+              </SidebarGroup>
+
+              <SidebarGroup>
+                <SidebarGroupLabel>{t.nav.manageGroup}</SidebarGroupLabel>
+                <SidebarGroupContent>
+                  <SidebarNavList navItems={manageNavItems} route={route} navigate={navigate} />
+                </SidebarGroupContent>
+              </SidebarGroup>
+            </nav>
+          </SidebarContent>
+
+          <SidebarSeparator />
+
+          <SidebarFooter>
+            <SidebarUserMenu
+              displayName={displayName}
+              username={username}
+              initials={initials}
+              navigate={navigate}
+              signOut={signOut}
+            />
+          </SidebarFooter>
+
+          <SidebarRail />
+        </Sidebar>
+
+        <SidebarInset>
+          <header
+            data-floating-chrome=""
+            className="sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur-md sm:px-6 md:rounded-t-2xl"
+          >
+            <Tooltip>
+              <TooltipTrigger render={<SidebarTrigger />} />
+              <TooltipContent side="bottom">
+                <span>{t.common.toggleSidebar}</span>
+                <Kbd>⌘B</Kbd>
+              </TooltipContent>
+            </Tooltip>
+
+            <Separator orientation="vertical" className="mx-1 data-vertical:h-4 data-vertical:self-center" />
+
+            <Breadcrumb className="min-w-0">
+              <BreadcrumbList className="flex-nowrap">
+                <BreadcrumbItem className="hidden sm:inline-flex">
+                  <BreadcrumbLink
+                    render={
+                      <button
+                        type="button"
+                        className="cursor-pointer"
+                        onClick={() =>
+                          navigate(currentNav?.group === "manage" ? "connections" : "inbox")
+                        }
+                      />
+                    }
+                  >
+                    {currentGroupLabel}
+                  </BreadcrumbLink>
+                </BreadcrumbItem>
+                <BreadcrumbSeparator className="hidden sm:inline-flex" />
+                <BreadcrumbItem className="min-w-0">
+                  <BreadcrumbPage className="truncate font-medium">
+                    {currentNav?.label}
+                  </BreadcrumbPage>
+                </BreadcrumbItem>
+              </BreadcrumbList>
+            </Breadcrumb>
+
+            {activeAccount ? (
+              <Badge variant="secondary" className="hidden max-w-52 gap-1.5 md:inline-flex">
+                <button
+                  type="button"
+                  onClick={() => navigate("connections")}
+                  aria-label={`${activeAccount.label} · ${t.nav.manageAccounts}`}
+                  className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-full focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "size-2 shrink-0 rounded-full",
+                      getAccountColorDotClass(activeAccount.color_tag),
+                    )}
+                  />
+                  <span className="truncate">{activeAccount.label}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={t.common.allAccounts}
+                  onClick={() => setActiveAccountId(null)}
+                  className="inline-flex size-4 shrink-0 items-center justify-center rounded-full hover:bg-foreground/10 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none [&_svg]:size-3"
+                >
+                  <XIcon aria-hidden="true" />
+                </button>
+              </Badge>
+            ) : null}
+
+            <div className="ms-auto flex items-center gap-1.5 sm:gap-2">
+              {pendingCount > 0 && route !== "approvals" ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => navigate("approvals")}
+                  aria-label={`${t.nav.approvals}: ${interpolate(t.nav.pendingBadge, { count: pendingCount })}`}
+                >
+                  <CheckCheckIcon data-icon="inline-start" aria-hidden="true" />
+                  <span className="tabular-nums">{pendingCount}</span>
+                </Button>
+              ) : null}
+
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Badge
+                      variant={wsConnected ? "secondary" : "outline"}
+                      data-status-indicator=""
+                      tabIndex={0}
+                    />
+                  }
+                >
+                  {wsConnected ? (
+                    <WifiIcon
+                      data-icon="inline-start"
+                      className="text-status-live"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <WifiOffIcon
+                      data-icon="inline-start"
+                      className="text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>{wsConnected ? t.common.live : t.common.offline}</span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {wsConnected ? t.nav.liveStatusTooltip : t.nav.offlineStatusTooltip}
+                </TooltipContent>
+              </Tooltip>
+
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => void handleToggleLocale()}
+                aria-label={`${t.common.languageLabel} ${locale.toUpperCase()}`}
+              >
+                <GlobeIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{locale.toUpperCase()}</span>
+              </Button>
+
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      onClick={toggleTheme}
+                      aria-label={t.common.switchThemeLabel}
+                    />
+                  }
+                >
+                  {isDark ? <SunIcon aria-hidden="true" /> : <MoonIcon aria-hidden="true" />}
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{t.common.switchThemeLabel}</TooltipContent>
+              </Tooltip>
+            </div>
+          </header>
+
+          <main
+            id="main-content"
+            tabIndex={-1}
+            className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-6 p-4 outline-none sm:p-6"
+          >
+            {children}
+          </main>
+
+          <Separator className="mt-auto" />
+          <footer
+            data-slot="app-shell-footer-credit"
+            className="shrink-0 px-4 py-3 text-center"
+          >
+            <BrandCredit
+              layout="inline"
+              copyright={interpolate(t.common.brandCopyright, {
+                year: String(new Date().getFullYear()),
+              })}
+              prefix={t.common.brandCreditPrefix}
+              brand={t.common.brandCreditName}
+              href={BRAND_CREDIT_URL}
+              opensInNewTabLabel={t.common.opensInNewTab}
+            />
+          </footer>
+        </SidebarInset>
+      </SidebarProvider>
+    </TooltipProvider>
+  );
+}

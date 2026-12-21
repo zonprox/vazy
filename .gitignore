@@ -1,0 +1,73 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.secret
+.npmrc
+
+# Local data, SQLite databases & backups
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite*
+*.bak
+
+# Dependencies & package caches
+node_modules/
+**/node_modules/
+.pnpm-store/
+
+# Build & compiled artifacts
+dist/
+web/dist/
+internal/server/webdist/*
+!internal/server/webdist/.gitkeep
+dist-registry/
+.vite/
+.cf/
+.wrangler/
+/vazy
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.prof
+*.tsbuildinfo
+coverage/
+
+# Test & QA artifacts
+test-results/
+playwright-report/
+web/test-results/
+web/playwright-report/
+web/blob-report/
+playwright/.cache/
+
+# Logs, temp & editor/OS files
+tmp/
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.iml
+.zed/
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini

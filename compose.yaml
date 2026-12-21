@@ -1,0 +1,54 @@
+services:
+  vazy:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    stop_grace_period: 20s
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${VAZY_PORT:-8080}:8080"
+    volumes:
+      - vazy_data:/data
+    environment:
+      VAZY_LISTEN_ADDR: 0.0.0.0:8080
+      VAZY_DATA_DIR: /data
+      VAZY_TZ: ${VAZY_TZ:-Asia/Ho_Chi_Minh}
+      VAZY_MASTER_KEY: ${VAZY_MASTER_KEY:-}
+      VAZY_REQUIRE_SETUP_CODE: ${VAZY_REQUIRE_SETUP_CODE:-true}
+      VAZY_TRUST_CF_HEADERS: ${VAZY_TRUST_CF_HEADERS:-false}
+      VAZY_REQUIRE_TURNSTILE: ${VAZY_REQUIRE_TURNSTILE:-false}
+      TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
+      TURNSTILE_SECRET: ${TURNSTILE_SECRET:-}
+      VAZY_TURNSTILE_HOSTNAMES: ${VAZY_TURNSTILE_HOSTNAMES:-}
+      VAZY_ALLOWED_ORIGINS: ${VAZY_ALLOWED_ORIGINS:-http://127.0.0.1:${VAZY_PORT:-8080},http://localhost:${VAZY_PORT:-8080}}
+      VAZY_PUBLIC_BASE_URL: ${VAZY_PUBLIC_BASE_URL:-}
+      VAZY_AI_GATEWAY_URL: ${VAZY_AI_GATEWAY_URL:-}
+      VAZY_MORNING_BRIEF_CRON: ${VAZY_MORNING_BRIEF_CRON:-08:00}
+      VAZY_EOD_DIGEST_CRON: ${VAZY_EOD_DIGEST_CRON:-17:30}
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    profiles:
+      - webhook
+    restart: unless-stopped
+    read_only: true
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      vazy:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  vazy_data:
