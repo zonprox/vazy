@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected behavior in Vazy
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in **Vazy**. Never paste `VAZY_MASTER_KEY`, session cookies, Official Zalo Bot tokens, Turnstile secrets, AI API keys, or SQLite `.db` files in public issues.
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment Target
+      options:
+        - Standalone Docker Compose
+        - Cloudflare Native (cf deploy)
+        - Local Go / Vite Development
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or Commit SHA
+      placeholder: "e.g., v0.1.0 or git commit hash"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear and concise summary of the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Configure...
+        2. Run...
+        3. Observe...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (Redacted)
+      description: Optional redacted excerpts from container logs or browser console. Remove any personal names, UIDs, cookies, or tokens before pasting.
+      render: text

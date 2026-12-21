@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/zonprox/vazy/security/advisories/new
+    about: Report authentication, vault, SSRF, CSP, or session vulnerabilities privately without opening a public issue.
+  - name: Architecture & Protocol Documentation
+    url: https://github.com/zonprox/vazy/blob/main/docs/architecture.md
+    about: Review Vazy's system architecture, deployment topologies, and clean-room wire specifications.

@@ -26,7 +26,7 @@
   - Mandatory Go 1.25–1.27 stdlib usage: `encoding/json/v2` (no legacy `encoding/json` v1), stdlib `uuid` (`uuid.NewV7()`, `uuid.NewV4()` — no `github.com/google/uuid`), `testing/synctest` (deterministic virtual-clock tests, zero flaky sleeps), `sync.WaitGroup.Go`, `net/http.ServeMux` method+path routing, Go 1.27 generic methods, `new(expr)`, `log/slog` with secret-redacting `ReplaceAttr`.
   - Pure-Go dependencies only:
     - `github.com/coder/websocket` (`v1.8.17+`)
-    - `github.com/ncruces/go-sqlite3` (`v0.39.0+`, WAL + built-in FTS5) + `github.com/asg017/sqlite-vec-go-bindings` (`v0.1.6+`)
+    - `github.com/ncruces/go-sqlite3` (`v0.39.0+`, WAL + built-in `ext/fts5` & `ext/vec1` via pure-Go WASM)
     - `github.com/tetratelabs/wazero` (`v1.12.0+`, shared by SQLite and Sync v2 `libzproto`)
     - `github.com/klauspost/compress` (`v1.21.0+`, Zstd for Sync v2) + `google.golang.org/protobuf` (`v1.36.12+`)
     - `golang.org/x/crypto` (`v0.62.0+`, Argon2id) + `golang.org/x/sync` (`v0.25.0+`)
@@ -48,12 +48,12 @@
    - Mutually exclusive **Long Polling** (`getUpdates`, default inside Docker NAT; error `408` is normal idle cycle) and **Webhook** (`POST /webhooks/zalobot/{bot_id}`, constant-time `X-Bot-Api-Secret-Token` verification, immediate `<2s` `200 OK` ack + async worker queue).
    - Strict **Owner Allowlist (`owner_ids` matching `from.id`)**: reject all unauthorized Zalo users before reaching command parsing or AI routing.
 3. **AI Agent, Task Hub & Multi-Account Scope Policy Engine (`internal/ai/`, `internal/task/`, `internal/policy/`):**
-   - Per-account, per-thread 4-level scope policy (`ignore` / `observe` / `copilot` / `autonomous`), Vietnamese-aware Contact Personas, per-`(account_id, thread_id)` sliding **Message Coalescer** (reset on typing events), 2-tier AI router (calibrated `gemini-decision-2` / fast triage -> tool-calling reasoner + account-scoped Hybrid SQLite FTS5/`sqlite-vec` RAG), task deduplication, and proactive scheduler (Morning Brief, EOD Digest, Outbound Commitment nudges delivered via Official Zalo Bot + UI).
+   - Per-account, per-thread 4-level scope policy (`ignore` / `observe` / `copilot` / `autonomous`), Vietnamese-aware Contact Personas, per-`(account_id, thread_id)` sliding **Message Coalescer** (reset on typing events), 2-tier AI router (calibrated `gemini-decision-2` / fast triage -> tool-calling reasoner + account-scoped Hybrid SQLite `FTS5`/`vec1` RAG), task deduplication, and proactive scheduler (Morning Brief, EOD Digest, Outbound Commitment nudges delivered via Official Zalo Bot + UI).
 
 ## UI & Design Invariants (Strict Compliance with [DESIGN.md](./DESIGN.md))
 
-1. **Private Muoi Registry & Official `shadcn` Chat Primitives:**
-   - Bootstrap core tokens, hardened controls, `useImeEnterGuard`, `turnstile-widget`, and `contrast-audit` directly from `../muoi/dist-registry/` (never expose `dist-registry/` under `public/` or `/r/*`).
+1. **Hardened Muoi Primitives & Official `shadcn` Chat Primitives:**
+   - Use the hardened Muoi tokens (`web/src/styles/muoi-tokens.css`), UI primitives (`web/src/components/ui/`), `useImeEnterGuard`, `turnstile-widget`, and `contrast-audit` vendored in-repo (never expose `dist-registry/` under `public/` or `/r/*`).
    - Compose chat/inbox and assistant activity streams using official `shadcn` chat primitives (`MessageScroller`, `Message`, `MessageGroup`, `Bubble`, `BubbleReactions`, `Attachment`, `Marker`, `Trace`, `CodeBlock`) — never hand-rolled bubble `div`s or `ResizeObserver` stick-to-bottom hooks.
    - Follow `@base-ui/react` exact APIs (`render` prop + `nativeButton={false}` on non-button elements, `Select` `items` prop + `{ value: null }` placeholder, `ToggleGroup` array values + `multiple` prop, `toast.add()`, `Button` + `Spinner` + `data-icon`, `FieldSet`/`FieldGroup`/`Field`).
 2. **Two-Layer Material Model & OKLCH WCAG 2.2 AA:**
@@ -76,7 +76,7 @@
    - Enforce strict cross-account (`account_id = ?`) and cross-requester privacy isolation at the SQLite query boundary before constructing LLM prompts; isolate untrusted text/OCR/voice/PDF channels from system instructions; restrict Style Memory and Knowledge Base writes to owner-authenticated actions only.
 3. **SSRF-Hardened Media Fetcher & Vault Hygiene:**
    - Validate resolved binary IP addresses inside a custom Go `DialContext` on every outbound media download (blocking loopback, RFC1918, link-local, multicast, IPv4-mapped IPv6), enforce `https://`, byte caps via `io.LimitReader`, and MIME magic-byte checks.
-   - Keep Vault encryption master key (`VAZY_MASTER_KEY` / `/run/secrets/vazy_master_key`) independent from the admin login password so password changes never break stored Zalo sessions or Bot tokens. Encrypt persisted credentials/keys/proxy URLs at rest in `/data` with AES-256-GCM + Argon2id-derived key and explicit AAD context binding (`purpose|key_version|entity_id`). Redact all secrets and strip control characters in `log/slog`.
+   - Keep Vault encryption master key (`VAZY_MASTER_KEY` / `VAZY_MASTER_KEY_FILE` / `/run/secrets/vazy_master_key`) independent from the admin login password so password changes never break stored Zalo sessions or Bot tokens. Encrypt persisted credentials/keys/proxy URLs at rest in `/data` with AES-256-GCM + HKDF-SHA256-derived key and explicit AAD context binding (`purpose|key_version|entity_id`). Redact all secrets and strip control characters in `log/slog`.
 4. **Strict Browser Headers (Turnstile-Aware Trusted Types):** Serve Web UI with SHA-256 CSP (`script-src 'sha256-...' 'strict-dynamic' https://challenges.cloudflare.com`, `frame-src https://challenges.cloudflare.com`, `connect-src 'self'`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`, `require-trusted-types-for 'script'`, `trusted-types vazy-turnstile` permitting ONLY exact `https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit` script URLs, zero `'unsafe-inline'`, zero `createHTML`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy: camera=(), geolocation=(), microphone=()`.
 
 ## Mandatory Verification Gate
@@ -84,5 +84,5 @@
 Before reporting completion on any code change:
 
 - **Go Backend:** `go test -race ./...`, `go vet ./...`, `golangci-lint run`, `gosec ./...`, `govulncheck ./...`, `go build ./...`
-- **Web Frontend (`web/`):** `pnpm test:tokens`, `pnpm test:i18n`, `pnpm check`, `pnpm build`, and Playwright E2E (Desktop + Mobile, WCAG 2.2 AA, zero console errors, CSP/Trusted Types/Turnstile header verification)
-- **Docker & Cloudflare Stack:** `docker compose config --quiet`, `docker build` (verify non-root UID `65532`, `read_only` FS, `linux/amd64` cross-build, image size), container `/healthz` readiness check, and `cf` config typecheck/dry-run (`pnpm check` on `cloudflare.config.ts` + `cloudflare/worker.ts`).
+- **Web Frontend (`web/`):** `pnpm --dir web test:tokens`, `pnpm --dir web test:i18n`, `pnpm --dir web check`, `pnpm --dir web build`, sync `web/dist/` to `internal/server/webdist/`, `node --test web/tests/zero-legacy-banlist.test.ts`, and Playwright E2E (Desktop + Mobile, WCAG 2.2 AA, zero console errors, CSP/Trusted Types/Turnstile header verification)
+- **Docker & Cloudflare Stack:** `docker compose config --quiet`, `docker build` (verify non-root UID `65532`, `read_only` FS, `linux/amd64` cross-build, image size), container `/healthz` readiness check, and `cf` config typecheck (`pnpm check:cf` on `cloudflare.config.ts` + `cloudflare/worker.ts`).

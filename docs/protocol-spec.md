@@ -2,6 +2,8 @@
 
 This document defines the clean-room wire specifications implemented by `internal/zalo/` (Personal Zalo Web/WS) and `internal/zalobot/` (Official Zalo Bot Platform). All external protocol quirks and legacy symmetric primitives (`MD5`, `AES-CBC`, server key typos) are strictly quarantined inside `internal/zalo/crypto` and `internal/zalo/wire` and never leak into domain, storage, or UI layers.
 
+Related documents: [Architecture](architecture.md) · [Security Policy](../SECURITY.md)
+
 ---
 
 ## 1. Personal Zalo Clean-Room Wire Protocol (`internal/zalo/`)

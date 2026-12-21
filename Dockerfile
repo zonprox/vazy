@@ -30,7 +30,8 @@ RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
 FROM gcr.io/distroless/static-debian13:nonroot AS runtime
 LABEL org.opencontainers.image.title="Vazy" \
       org.opencontainers.image.description="Multi-account Personal Zalo & Official Zalo Bot AI Assistant" \
-      org.opencontainers.image.source="https://github.com/vazy/vazy"
+      org.opencontainers.image.source="https://github.com/zonprox/vazy" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 WORKDIR /app
 COPY --link --from=go-build --chown=65532:65532 /out/vazy /vazy
 COPY --link --from=go-build --chown=65532:65532 /out/data /data

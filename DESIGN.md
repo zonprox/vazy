@@ -56,7 +56,7 @@ accessibility:
 
 # Muoi Design Standard (`shadcn/ui` × Apple HIG · Zero Legacy)
 
-Single source of truth for every product in the **Muoi** ecosystem (**muoi.net**, **An Vy**, **Signy**, **Zaly**, and future Web, Apple Native, and Desktop applications).
+Single source of truth for every product in the **Muoi** ecosystem (**muoi.net**, **An Vy**, **Signy**, **Zaly**, **Vazy**, and future Web, Apple Native, and Desktop applications).
 
 Built on two modern pillars with **zero legacy patterns**:
 
@@ -301,31 +301,16 @@ The following legacy patterns are **strictly forbidden** across all Muoi reposit
 
 ---
 
-## 7. Bootstrap, Private Registry & Verification Gate
+## 7. Bootstrap, Vendored Primitives & Verification Gate
 
-### Bootstrapping a New Muoi Web App
+### Bootstrapping a Muoi Web App
 
 > [!CAUTION]
-> Never emit `dist-registry/` inside `public/` or expose `/r/*` endpoints publicly. Build and consume the private registry strictly from the internal `muoi` repository (`pnpm registry:build` → `dist-registry/`).
+> Never emit `dist-registry/` inside `public/` or expose `/r/*` endpoints publicly. In open-source repositories like Vazy, hardened Muoi tokens (`web/src/styles/muoi-tokens.css`), UI primitives (`web/src/components/ui/`), `useImeEnterGuard`, `turnstile-widget`, and `contrast-audit` are vendored directly in-repo.
 
 ```bash
-# 1. Initialize with the mandatory Base UI + base-luma preset
+# Initialize with the mandatory Base UI + base-luma preset
 pnpm dlx shadcn@latest init --base base --preset b1VlIttI --no-monorepo
-
-# 2. Install hardened Muoi theme, UI primitives, and shared utilities from ../muoi/dist-registry/
-pnpm dlx shadcn@latest add \
-  ../muoi/dist-registry/theme.json \
-  ../muoi/dist-registry/button.json \
-  ../muoi/dist-registry/input.json \
-  ../muoi/dist-registry/input-group.json \
-  ../muoi/dist-registry/field.json \
-  ../muoi/dist-registry/card.json \
-  ../muoi/dist-registry/dialog.json \
-  ../muoi/dist-registry/drawer.json \
-  ../muoi/dist-registry/popover.json \
-  ../muoi/dist-registry/table.json \
-  ../muoi/dist-registry/use-ime-enter-guard.json \
-  ../muoi/dist-registry/contrast-audit.json
 ```
 
 For existing repositories with custom patches, **never** run blind `shadcn apply b1VlIttI`; always inspect with `--diff`:
@@ -341,6 +326,6 @@ Every Muoi web and native release must clear all five checks before shipping:
 
 1. **Token & Contrast Gate:** `pnpm test:tokens` — 100% sRGB in-gamut OKLCH tokens and WCAG 2.2 AA contrast in Light & Dark modes (`>= 4.5:1` text, `>= 3.0:1` UI boundaries).
 2. **Type & Static Gate:** `pnpm check` (TypeScript strict / Astro check / Swift strict concurrency / Cargo clippy) with **0 errors, 0 warnings**.
-3. **Security & CSP Gate:** Strict SHA-256 CSP (`require-trusted-types-for 'script'`, `trusted-types 'none'`, `frame-ancestors 'none'`, zero `'unsafe-inline'` in scripts/styles), `rel="noopener noreferrer"` on external links, zero leaked internal identifiers.
+3. **Security & CSP Gate:** Strict SHA-256 CSP (`require-trusted-types-for 'script'`, `trusted-types 'none'` or a tightly scoped policy such as `vazy-turnstile` when embedding Cloudflare Turnstile, `frame-ancestors 'none'`, zero `'unsafe-inline'` in scripts/styles, zero `createHTML`), `rel="noopener noreferrer"` on external links, zero leaked internal identifiers.
 4. **Accessibility & E2E Gate:** `pnpm test:e2e` across Desktop & Mobile viewports verifying keyboard navigation, focus restoration, `44×44px` touch targets, `0` DevTools Audits issues, and `0` console warnings/errors.
 5. **Performance Gate:** Lighthouse **100 / 100 / 100 / 100** (Performance, Accessibility, Best Practices, SEO) on both Mobile and Desktop (`LCP <= 2.5s`, `INP <= 200ms`, `CLS = 0`).
