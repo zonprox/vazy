@@ -1,0 +1,977 @@
+import * as React from "react";
+import {
+  AlertCircleIcon,
+  CheckCircle2Icon,
+  CheckIcon,
+  ChevronsUpDownIcon,
+  PlugZapIcon,
+  RefreshCwIcon,
+} from "lucide-react";
+import { PasswordInput } from "@/components/password-input";
+import {
+  ResponsiveDialog,
+  ResponsiveDialogBody,
+  ResponsiveDialogContent,
+  ResponsiveDialogDescription,
+  ResponsiveDialogFooter,
+  ResponsiveDialogHeader,
+  ResponsiveDialogTitle,
+} from "@/components/responsive-dialog";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Field,
+  FieldDescription,
+  FieldError,
+  FieldGroup,
+  FieldLabel,
+  FieldLegend,
+  FieldSet,
+  FieldTitle,
+} from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Separator } from "@/components/ui/separator";
+import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
+import { toast } from "@/components/ui/toast";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { isBuiltinProvider, resolveProviderType } from "@/features/settings/ai-provider-helpers";
+import { interpolate, useI18n } from "@/i18n/context";
+import {
+  api,
+  type AIProviderDTO,
+  type AIProviderModelDTO,
+  type AIProviderProbeInput,
+  type AIProviderTestResultDTO,
+  type AIProviderType,
+} from "@/lib/api";
+
+interface ProviderPreset {
+  id: string;
+  label: string;
+  displayName: string;
+  baseUrl: string;
+  triageModel: string;
+  reasonerModel: string;
+  embeddingModel: string;
+}
+
+const COMPAT_PRESETS: readonly ProviderPreset[] = [
+  {
+    id: "custom",
+    label: "",
+    displayName: "",
+    baseUrl: "",
+    triageModel: "",
+    reasonerModel: "",
+    embeddingModel: "",
+  },
+  {
+    id: "openrouter",
+    label: "OpenRouter",
+    displayName: "OpenRouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    triageModel: "openai/gpt-5-mini",
+    reasonerModel: "openai/gpt-5",
+    embeddingModel: "openai/text-embedding-3-small",
+  },
+  {
+    id: "deepseek",
+    label: "DeepSeek",
+    displayName: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    triageModel: "deepseek-chat",
+    reasonerModel: "deepseek-reasoner",
+    embeddingModel: "",
+  },
+  {
+    id: "groq",
+    label: "Groq",
+    displayName: "Groq",
+    baseUrl: "https://api.groq.com/openai/v1",
+    triageModel: "llama-3.3-70b-versatile",
+    reasonerModel: "llama-3.3-70b-versatile",
+    embeddingModel: "",
+  },
+  {
+    id: "lmstudio",
+    label: "LM Studio",
+    displayName: "LM Studio",
+    baseUrl: "http://127.0.0.1:1234/v1",
+    triageModel: "qwen3-8b",
+    reasonerModel: "qwen3-14b",
+    embeddingModel: "",
+  },
+];
+
+interface FieldErrors {
+  displayName?: string;
+  baseUrl?: string;
+  triageModel?: string;
+  reasonerModel?: string;
+}
+
+function isValidHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (parsed.protocol === "https:" || parsed.protocol === "http:") && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function ModelPickerInput({
+  id,
+  inputRef,
+  value,
+  disabled,
+  required,
+  invalid,
+  describedBy,
+  models,
+  preferKind,
+  onChange,
+  onBlur,
+  onCompositionEnd,
+  blockImeEnter,
+}: {
+  id: string;
+  inputRef?: React.RefObject<HTMLInputElement | null>;
+  value: string;
+  disabled?: boolean;
+  required?: boolean;
+  invalid?: boolean;
+  describedBy?: string | undefined;
+  models: readonly AIProviderModelDTO[];
+  preferKind: "chat" | "embedding";
+  onChange: (next: string) => void;
+  onBlur?: () => void;
+  onCompositionEnd: React.CompositionEventHandler<HTMLElement>;
+  blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = React.useState(false);
+  const [search, setSearch] = React.useState("");
+
+  const orderedModels = React.useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = q
+      ? models.filter(
+          (m) =>
+            m.id.toLowerCase().includes(q) ||
+            (m.display_name?.toLowerCase().includes(q) ?? false) ||
+            (m.owned_by?.toLowerCase().includes(q) ?? false),
+        )
+      : [...models];
+    return list.sort((a, b) => {
+      const aMatch = (a.kind ?? "chat") === preferKind ? 0 : 1;
+      const bMatch = (b.kind ?? "chat") === preferKind ? 0 : 1;
+      if (aMatch !== bMatch) return aMatch - bMatch;
+      return a.id.localeCompare(b.id);
+    });
+  }, [models, preferKind, search]);
+
+  if (models.length === 0 || disabled) {
+    return (
+      <Input
+        ref={inputRef}
+        id={id}
+        required={required}
+        disabled={disabled}
+        autoCorrect="off"
+        autoCapitalize="none"
+        spellCheck={false}
+        className="font-mono text-xs"
+        value={value}
+        aria-invalid={invalid}
+        aria-describedby={describedBy}
+        onCompositionEnd={onCompositionEnd}
+        onKeyDown={blockImeEnter}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={onBlur}
+      />
+    );
+  }
+
+  return (
+    <InputGroup data-disabled={disabled ? true : undefined}>
+      <InputGroupInput
+        ref={inputRef}
+        id={id}
+        required={required}
+        disabled={disabled}
+        autoCorrect="off"
+        autoCapitalize="none"
+        spellCheck={false}
+        className="font-mono text-xs"
+        value={value}
+        aria-invalid={invalid}
+        aria-describedby={describedBy}
+        onCompositionEnd={onCompositionEnd}
+        onKeyDown={blockImeEnter}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={onBlur}
+      />
+      <InputGroupAddon align="inline-end">
+        <Popover
+          open={open}
+          onOpenChange={(nextOpen) => {
+            setOpen(nextOpen);
+            if (!nextOpen) setSearch("");
+          }}
+        >
+          <PopoverTrigger
+            render={
+              <InputGroupButton
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={t.settings.pickModelAria}
+              />
+            }
+          >
+            <ChevronsUpDownIcon aria-hidden="true" />
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-80 gap-2 p-2">
+            <Input
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder={t.settings.searchModelsPlaceholder}
+              className="h-8 text-xs"
+              value={search}
+              onCompositionEnd={onCompositionEnd}
+              onKeyDown={blockImeEnter}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {orderedModels.length === 0 ? (
+              <p className="px-2 py-4 text-center text-xs text-muted-foreground">
+                {t.settings.noModelsMatch}
+              </p>
+            ) : (
+              <ScrollArea className="max-h-56">
+                <div className="flex flex-col gap-0.5 pe-2">
+                  {orderedModels.map((model) => {
+                    const selected = value.trim() === model.id;
+                    return (
+                      <Button
+                        key={model.id}
+                        type="button"
+                        variant={selected ? "secondary" : "ghost"}
+                        size="sm"
+                        className="h-auto w-full justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left font-normal"
+                        onClick={() => {
+                          onChange(model.id);
+                          setOpen(false);
+                          setSearch("");
+                        }}
+                      >
+                        <span className="flex min-w-0 flex-col">
+                          <span className="truncate font-mono text-xs text-foreground">
+                            {model.id}
+                          </span>
+                          {model.display_name && model.display_name !== model.id ? (
+                            <span className="truncate text-xs text-muted-foreground">
+                              {model.display_name}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          {model.kind === "embedding" ? (
+                            <Badge variant="outline">{t.settings.modelKindEmbedding}</Badge>
+                          ) : null}
+                          {selected ? <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" /> : null}
+                        </span>
+                      </Button>
+                    );
+                  })}
+                </div>
+              </ScrollArea>
+            )}
+          </PopoverContent>
+        </Popover>
+      </InputGroupAddon>
+    </InputGroup>
+  );
+}
+
+export function AIProviderDialog({
+  open,
+  mode,
+  provider,
+  onOpenChange,
+  onSaved,
+  onCompositionEnd,
+  blockImeEnter,
+}: {
+  open: boolean;
+  mode: "create" | "edit";
+  provider: AIProviderDTO | null;
+  onOpenChange: (open: boolean) => void;
+  onSaved: () => Promise<void>;
+  onCompositionEnd: React.CompositionEventHandler<HTMLElement>;
+  blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+}) {
+  const { t } = useI18n();
+  const nameRef = React.useRef<HTMLInputElement | null>(null);
+  const baseUrlRef = React.useRef<HTMLInputElement | null>(null);
+  const triageRef = React.useRef<HTMLInputElement | null>(null);
+  const reasonerRef = React.useRef<HTMLInputElement | null>(null);
+
+  const [presetId, setPresetId] = React.useState("custom");
+  const [displayName, setDisplayName] = React.useState("");
+  const [baseUrl, setBaseUrl] = React.useState("");
+  const [triageModel, setTriageModel] = React.useState("");
+  const [reasonerModel, setReasonerModel] = React.useState("");
+  const [embeddingModel, setEmbeddingModel] = React.useState("");
+  const [apiKey, setApiKey] = React.useState("");
+  const [clearApiKey, setClearApiKey] = React.useState(false);
+  const [enabled, setEnabled] = React.useState(true);
+  const [isDefault, setIsDefault] = React.useState(false);
+  const [errors, setErrors] = React.useState<FieldErrors>({});
+  const [submitting, setSubmitting] = React.useState(false);
+
+  const [fetchedModels, setFetchedModels] = React.useState<AIProviderModelDTO[]>([]);
+  const [fetchingModels, setFetchingModels] = React.useState(false);
+  const [modelsError, setModelsError] = React.useState<string | null>(null);
+  const [testingConnection, setTestingConnection] = React.useState(false);
+  const [testResult, setTestResult] = React.useState<AIProviderTestResultDTO | null>(null);
+
+  const isCreate = mode === "create";
+  const providerType: AIProviderType =
+    isCreate || !provider ? "openai_compatible" : resolveProviderType(provider);
+  const builtin = !isCreate && provider !== null && isBuiltinProvider(provider);
+  const isCustomCompatible = providerType === "openai_compatible";
+  const supportsEmbeddings = providerType !== "anthropic";
+  const requiresApiKey =
+    providerType === "gemini" || providerType === "openai" || providerType === "anthropic";
+
+  React.useEffect(() => {
+    if (!open) return;
+    setErrors({});
+    setApiKey("");
+    setClearApiKey(false);
+    setFetchedModels([]);
+    setModelsError(null);
+    setTestResult(null);
+    setFetchingModels(false);
+    setTestingConnection(false);
+    if (isCreate || !provider) {
+      setPresetId("custom");
+      setDisplayName("");
+      setBaseUrl("");
+      setTriageModel("");
+      setReasonerModel("");
+      setEmbeddingModel("");
+      setEnabled(true);
+      setIsDefault(false);
+    } else {
+      setDisplayName(provider.display_name);
+      setBaseUrl(provider.base_url);
+      setTriageModel(provider.triage_model);
+      setReasonerModel(provider.reasoner_model);
+      setEmbeddingModel(provider.embedding_model);
+      setEnabled(provider.enabled);
+      setIsDefault(provider.is_default);
+    }
+  }, [open, isCreate, provider]);
+
+  const applyPreset = (id: string) => {
+    setPresetId(id);
+    setFetchedModels([]);
+    setModelsError(null);
+    setTestResult(null);
+    const preset = COMPAT_PRESETS.find((p) => p.id === id);
+    if (!preset || id === "custom") return;
+    setDisplayName(preset.displayName);
+    setBaseUrl(preset.baseUrl);
+    setTriageModel(preset.triageModel);
+    setReasonerModel(preset.reasonerModel);
+    setEmbeddingModel(preset.embeddingModel);
+    setErrors({});
+  };
+
+  const clearFieldError = (key: keyof FieldErrors) => {
+    setErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const buildProbePayload = (): AIProviderProbeInput | null => {
+    const trimmedBaseUrl = baseUrl.trim();
+    const trimmedKey = apiKey.trim();
+    const hasEffectiveKey = trimmedKey.length > 0 || (!isCreate && Boolean(provider?.has_api_key) && !clearApiKey);
+
+    if (isCustomCompatible && (!trimmedBaseUrl || !isValidHttpUrl(trimmedBaseUrl))) {
+      setErrors((prev) => ({ ...prev, baseUrl: t.settings.fetchModelsNeedEndpoint }));
+      baseUrlRef.current?.focus();
+      return null;
+    }
+    if (!isCustomCompatible && trimmedBaseUrl && !isValidHttpUrl(trimmedBaseUrl)) {
+      setErrors((prev) => ({ ...prev, baseUrl: t.settings.customEndpointRequired }));
+      baseUrlRef.current?.focus();
+      return null;
+    }
+    if (requiresApiKey && !hasEffectiveKey) {
+      setModelsError(t.settings.fetchModelsNeedKey);
+      return null;
+    }
+
+    const payload: AIProviderProbeInput = {
+      provider_type: providerType,
+      ...(trimmedBaseUrl ? { base_url: trimmedBaseUrl } : {}),
+      ...(trimmedKey ? { api_key: trimmedKey } : {}),
+      ...(clearApiKey ? { clear_api_key: true } : {}),
+      ...(triageModel.trim() ? { triage_model: triageModel.trim() } : {}),
+      ...(reasonerModel.trim() ? { reasoner_model: reasonerModel.trim() } : {}),
+    };
+    if (!isCreate && provider) {
+      payload.provider_id = provider.id;
+    }
+    return payload;
+  };
+
+  const handleFetchModels = async () => {
+    setModelsError(null);
+    const payload = buildProbePayload();
+    if (!payload) return;
+
+    setFetchingModels(true);
+    try {
+      const res = await api.settings.fetchProviderModels(payload);
+      if (!res.ok) {
+        setFetchedModels([]);
+        setModelsError(res.error ?? t.common.errorGeneric);
+        return;
+      }
+      setFetchedModels(res.models);
+      if (res.models.length === 0) {
+        setModelsError(t.settings.noModelsReturned);
+        return;
+      }
+
+      const firstChat = res.models.find((m) => (m.kind ?? "chat") === "chat") ?? res.models[0];
+      const firstEmbed = res.models.find((m) => m.kind === "embedding");
+      if (firstChat && !triageModel.trim()) {
+        setTriageModel(firstChat.id);
+        clearFieldError("triageModel");
+      }
+      if (firstChat && !reasonerModel.trim()) {
+        setReasonerModel(firstChat.id);
+        clearFieldError("reasonerModel");
+      }
+      if (supportsEmbeddings && firstEmbed && !embeddingModel.trim()) {
+        setEmbeddingModel(firstEmbed.id);
+      }
+    } catch (err) {
+      setFetchedModels([]);
+      setModelsError(err instanceof Error ? err.message : t.common.errorGeneric);
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    setModelsError(null);
+    setTestResult(null);
+    const payload = buildProbePayload();
+    if (!payload) return;
+
+    setTestingConnection(true);
+    try {
+      const res = await api.settings.testProvider(payload);
+      setTestResult(res);
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        provider_type: providerType,
+        endpoint: baseUrl.trim(),
+        models_count: 0,
+        latency_ms: 0,
+        message: err instanceof Error ? err.message : t.common.errorGeneric,
+      });
+    } finally {
+      setTestingConnection(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const nextErrors: FieldErrors = {};
+
+    const trimmedName = displayName.trim();
+    const trimmedBaseUrl = baseUrl.trim();
+    const trimmedTriage = triageModel.trim();
+    const trimmedReasoner = reasonerModel.trim();
+    const trimmedEmbed = embeddingModel.trim();
+
+    if (!builtin && !trimmedName) {
+      nextErrors.displayName = t.settings.providerNameRequired;
+    }
+    if (isCustomCompatible) {
+      if (!trimmedBaseUrl || !isValidHttpUrl(trimmedBaseUrl)) {
+        nextErrors.baseUrl = t.settings.customEndpointRequired;
+      }
+    } else if (trimmedBaseUrl && !isValidHttpUrl(trimmedBaseUrl)) {
+      nextErrors.baseUrl = t.settings.customEndpointRequired;
+    }
+    if (!trimmedTriage) {
+      nextErrors.triageModel = t.settings.modelRequired;
+    }
+    if (!trimmedReasoner) {
+      nextErrors.reasonerModel = t.settings.modelRequired;
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setErrors(nextErrors);
+      if (nextErrors.displayName) nameRef.current?.focus();
+      else if (nextErrors.baseUrl) baseUrlRef.current?.focus();
+      else if (nextErrors.triageModel) triageRef.current?.focus();
+      else if (nextErrors.reasonerModel) reasonerRef.current?.focus();
+      return;
+    }
+
+    setErrors({});
+    setSubmitting(true);
+    try {
+      if (isCreate) {
+        await api.settings.createProvider({
+          display_name: trimmedName,
+          base_url: trimmedBaseUrl,
+          triage_model: trimmedTriage,
+          reasoner_model: trimmedReasoner,
+          ...(trimmedEmbed ? { embedding_model: trimmedEmbed } : {}),
+          ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+          enabled,
+          is_default: isDefault,
+        });
+        toast.add({ title: t.settings.providerCreatedToast, type: "success" });
+      } else if (provider) {
+        await api.settings.updateProvider(provider.id, {
+          ...(!builtin ? { display_name: trimmedName } : {}),
+          base_url: trimmedBaseUrl,
+          triage_model: trimmedTriage,
+          reasoner_model: trimmedReasoner,
+          ...(supportsEmbeddings ? { embedding_model: trimmedEmbed } : { embedding_model: "" }),
+          ...(clearApiKey
+            ? { clear_api_key: true }
+            : apiKey.trim()
+              ? { api_key: apiKey.trim() }
+              : {}),
+          enabled,
+          is_default: isDefault,
+        });
+        toast.add({ title: t.settings.providerUpdatedToast, type: "success" });
+      }
+      onOpenChange(false);
+      await onSaved();
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <ResponsiveDialog open={open} onOpenChange={onOpenChange}>
+      <ResponsiveDialogContent closeLabel={t.common.close} className="sm:max-w-lg">
+        <ResponsiveDialogHeader>
+          <ResponsiveDialogTitle>
+            {isCreate
+              ? t.settings.createProviderDialogTitle
+              : interpolate(t.settings.editProviderDialogTitle, {
+                  name: provider?.display_name ?? "",
+                })}
+          </ResponsiveDialogTitle>
+          <ResponsiveDialogDescription>
+            {isCreate
+              ? t.settings.createProviderDialogDescription
+              : t.settings.editProviderDialogDescription}
+          </ResponsiveDialogDescription>
+        </ResponsiveDialogHeader>
+
+        <ResponsiveDialogBody>
+          <form id="ai-provider-form" onSubmit={handleSubmit} noValidate>
+            <FieldGroup className="gap-4">
+              {isCreate ? (
+                <Field>
+                  <FieldTitle id="provider-preset-label">{t.settings.providerPresetLabel}</FieldTitle>
+                  <ToggleGroup
+                    size="sm"
+                    variant="outline"
+                    spacing={1}
+                    aria-labelledby="provider-preset-label"
+                    className="flex-wrap"
+                    value={[presetId]}
+                    onValueChange={(vals) => {
+                      const next = vals[0];
+                      if (next) applyPreset(next);
+                    }}
+                  >
+                    {COMPAT_PRESETS.map((preset) => (
+                      <ToggleGroupItem key={preset.id} value={preset.id}>
+                        {preset.id === "custom" ? t.settings.presetCustom : preset.label}
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
+                </Field>
+              ) : null}
+
+              {!builtin ? (
+                <Field data-invalid={errors.displayName ? true : undefined}>
+                  <FieldLabel htmlFor="ai-provider-name">{t.settings.providerNameField}</FieldLabel>
+                  <Input
+                    ref={nameRef}
+                    id="ai-provider-name"
+                    required
+                    placeholder={t.settings.providerNamePlaceholder}
+                    value={displayName}
+                    aria-invalid={Boolean(errors.displayName)}
+                    aria-describedby={errors.displayName ? "ai-provider-name-error" : undefined}
+                    onCompositionEnd={onCompositionEnd}
+                    onKeyDown={blockImeEnter}
+                    onChange={(e) => {
+                      setDisplayName(e.target.value);
+                      if (e.target.value.trim()) clearFieldError("displayName");
+                    }}
+                    onBlur={() => {
+                      if (!displayName.trim()) {
+                        setErrors((prev) => ({
+                          ...prev,
+                          displayName: t.settings.providerNameRequired,
+                        }));
+                      }
+                    }}
+                  />
+                  {errors.displayName ? (
+                    <FieldError id="ai-provider-name-error">{errors.displayName}</FieldError>
+                  ) : null}
+                </Field>
+              ) : null}
+
+              <Field data-invalid={errors.baseUrl ? true : undefined}>
+                <FieldLabel htmlFor="ai-provider-base-url">
+                  {isCustomCompatible ? t.settings.customEndpointField : t.settings.baseUrlField}
+                </FieldLabel>
+                <Input
+                  ref={baseUrlRef}
+                  id="ai-provider-base-url"
+                  type="url"
+                  inputMode="url"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  required={isCustomCompatible}
+                  placeholder={t.settings.customEndpointPlaceholder}
+                  className="font-mono text-xs"
+                  value={baseUrl}
+                  aria-invalid={Boolean(errors.baseUrl)}
+                  aria-describedby={
+                    [
+                      isCustomCompatible ? "ai-provider-base-url-hint" : null,
+                      errors.baseUrl ? "ai-provider-base-url-error" : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" ") || undefined
+                  }
+                  onCompositionEnd={onCompositionEnd}
+                  onKeyDown={blockImeEnter}
+                  onChange={(e) => {
+                    setBaseUrl(e.target.value);
+                    setTestResult(null);
+                    setModelsError(null);
+                    const val = e.target.value.trim();
+                    if ((!isCustomCompatible && !val) || isValidHttpUrl(val)) {
+                      clearFieldError("baseUrl");
+                    }
+                  }}
+                  onBlur={() => {
+                    const val = baseUrl.trim();
+                    if ((isCustomCompatible && !val) || (val && !isValidHttpUrl(val))) {
+                      setErrors((prev) => ({
+                        ...prev,
+                        baseUrl: t.settings.customEndpointRequired,
+                      }));
+                    }
+                  }}
+                />
+                {isCustomCompatible ? (
+                  <FieldDescription id="ai-provider-base-url-hint">
+                    {t.settings.customEndpointHint}
+                  </FieldDescription>
+                ) : null}
+                {errors.baseUrl ? (
+                  <FieldError id="ai-provider-base-url-error">{errors.baseUrl}</FieldError>
+                ) : null}
+              </Field>
+
+              <Field data-disabled={clearApiKey ? true : undefined}>
+                <FieldLabel htmlFor="ai-provider-key">{t.settings.apiKeyField}</FieldLabel>
+                <PasswordInput
+                  id="ai-provider-key"
+                  autoComplete="off"
+                  disabled={clearApiKey}
+                  className="font-mono text-xs"
+                  value={apiKey}
+                  onCompositionEnd={onCompositionEnd}
+                  onKeyDown={blockImeEnter}
+                  onChange={(e) => {
+                    setApiKey(e.target.value);
+                    setTestResult(null);
+                    setModelsError(null);
+                  }}
+                />
+                {!isCreate && provider?.has_api_key ? (
+                  <FieldDescription>{t.settings.apiKeyConfiguredHint}</FieldDescription>
+                ) : isCustomCompatible || providerType === "ollama" ? (
+                  <FieldDescription>{t.settings.apiKeyOptionalHint}</FieldDescription>
+                ) : null}
+              </Field>
+
+              {!isCreate && provider?.has_api_key ? (
+                <Field orientation="horizontal">
+                  <Checkbox
+                    id="ai-provider-clear-key"
+                    checked={clearApiKey}
+                    onCheckedChange={(checked) => {
+                      const next = Boolean(checked);
+                      setClearApiKey(next);
+                      setTestResult(null);
+                      setModelsError(null);
+                      if (next) setApiKey("");
+                    }}
+                  />
+                  <FieldLabel htmlFor="ai-provider-clear-key" className="font-normal">
+                    {t.settings.clearApiKeyLabel}
+                  </FieldLabel>
+                </Field>
+              ) : null}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={fetchingModels || testingConnection || submitting}
+                  onClick={() => void handleFetchModels()}
+                >
+                  {fetchingModels ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                  )}
+                  <span>
+                    {fetchingModels ? t.settings.fetchingModels : t.settings.fetchModelsAction}
+                  </span>
+                </Button>
+
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={testingConnection || fetchingModels || submitting}
+                  onClick={() => void handleTestConnection()}
+                >
+                  {testingConnection ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <PlugZapIcon data-icon="inline-start" aria-hidden="true" />
+                  )}
+                  <span>
+                    {testingConnection
+                      ? t.settings.testingConnection
+                      : t.settings.testConnectionAction}
+                  </span>
+                </Button>
+
+                {fetchedModels.length > 0 ? (
+                  <Badge variant="secondary" className="tabular-nums">
+                    {interpolate(t.settings.modelsLoadedBadge, { count: fetchedModels.length })}
+                  </Badge>
+                ) : null}
+              </div>
+
+              {modelsError ? (
+                <Alert variant="destructive">
+                  <AlertCircleIcon aria-hidden="true" />
+                  <AlertTitle>{t.settings.fetchModelsFailedTitle}</AlertTitle>
+                  <AlertDescription>{modelsError}</AlertDescription>
+                </Alert>
+              ) : null}
+
+              {testResult ? (
+                <Alert variant={testResult.ok ? "default" : "destructive"}>
+                  {testResult.ok ? (
+                    <CheckCircle2Icon aria-hidden="true" />
+                  ) : (
+                    <AlertCircleIcon aria-hidden="true" />
+                  )}
+                  <AlertTitle className="tabular-nums">
+                    {testResult.ok
+                      ? interpolate(t.settings.connectionVerifiedTitle, {
+                          ms: testResult.latency_ms,
+                        })
+                      : t.settings.connectionFailedTitle}
+                  </AlertTitle>
+                  <AlertDescription>
+                    {testResult.ok
+                      ? testResult.model
+                        ? interpolate(t.settings.connectionVerifiedModelDetail, {
+                            model: testResult.model,
+                          })
+                        : interpolate(t.settings.connectionVerifiedCountDetail, {
+                            count: testResult.models_count,
+                          })
+                      : testResult.message}
+                  </AlertDescription>
+                </Alert>
+              ) : null}
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field data-invalid={errors.triageModel ? true : undefined}>
+                  <FieldLabel htmlFor="ai-provider-triage">{t.settings.triageModelField}</FieldLabel>
+                  <ModelPickerInput
+                    id="ai-provider-triage"
+                    inputRef={triageRef}
+                    required
+                    value={triageModel}
+                    invalid={Boolean(errors.triageModel)}
+                    describedBy={errors.triageModel ? "ai-provider-triage-error" : undefined}
+                    models={fetchedModels}
+                    preferKind="chat"
+                    onCompositionEnd={onCompositionEnd}
+                    blockImeEnter={blockImeEnter}
+                    onChange={(next) => {
+                      setTriageModel(next);
+                      setTestResult(null);
+                      if (next.trim()) clearFieldError("triageModel");
+                    }}
+                    onBlur={() => {
+                      if (!triageModel.trim()) {
+                        setErrors((prev) => ({
+                          ...prev,
+                          triageModel: t.settings.modelRequired,
+                        }));
+                      }
+                    }}
+                  />
+                  {errors.triageModel ? (
+                    <FieldError id="ai-provider-triage-error">{errors.triageModel}</FieldError>
+                  ) : null}
+                </Field>
+
+                <Field data-invalid={errors.reasonerModel ? true : undefined}>
+                  <FieldLabel htmlFor="ai-provider-reasoner">
+                    {t.settings.reasonerModelField}
+                  </FieldLabel>
+                  <ModelPickerInput
+                    id="ai-provider-reasoner"
+                    inputRef={reasonerRef}
+                    required
+                    value={reasonerModel}
+                    invalid={Boolean(errors.reasonerModel)}
+                    describedBy={errors.reasonerModel ? "ai-provider-reasoner-error" : undefined}
+                    models={fetchedModels}
+                    preferKind="chat"
+                    onCompositionEnd={onCompositionEnd}
+                    blockImeEnter={blockImeEnter}
+                    onChange={(next) => {
+                      setReasonerModel(next);
+                      setTestResult(null);
+                      if (next.trim()) clearFieldError("reasonerModel");
+                    }}
+                    onBlur={() => {
+                      if (!reasonerModel.trim()) {
+                        setErrors((prev) => ({
+                          ...prev,
+                          reasonerModel: t.settings.modelRequired,
+                        }));
+                      }
+                    }}
+                  />
+                  {errors.reasonerModel ? (
+                    <FieldError id="ai-provider-reasoner-error">{errors.reasonerModel}</FieldError>
+                  ) : null}
+                </Field>
+              </div>
+
+              <Field data-disabled={!supportsEmbeddings ? true : undefined}>
+                <FieldLabel htmlFor="ai-provider-embed">
+                  {t.settings.embeddingModelField}
+                </FieldLabel>
+                <ModelPickerInput
+                  id="ai-provider-embed"
+                  disabled={!supportsEmbeddings}
+                  value={supportsEmbeddings ? embeddingModel : ""}
+                  models={fetchedModels}
+                  preferKind="embedding"
+                  onCompositionEnd={onCompositionEnd}
+                  blockImeEnter={blockImeEnter}
+                  onChange={setEmbeddingModel}
+                />
+                <FieldDescription>
+                  {supportsEmbeddings
+                    ? t.settings.embeddingOptionalHint
+                    : t.settings.embeddingUnsupportedHint}
+                </FieldDescription>
+              </Field>
+
+              <Separator />
+
+              <FieldSet className="gap-3">
+                <FieldLegend variant="label">{t.settings.providerStatusLegend}</FieldLegend>
+                <FieldGroup className="gap-3">
+                  <Field orientation="horizontal" className="items-center justify-between">
+                    <FieldLabel htmlFor="ai-provider-enabled">{t.settings.enabledLabel}</FieldLabel>
+                    <Switch
+                      id="ai-provider-enabled"
+                      checked={enabled}
+                      onCheckedChange={setEnabled}
+                    />
+                  </Field>
+
+                  <Field orientation="horizontal" className="items-center justify-between">
+                    <FieldLabel htmlFor="ai-provider-default">
+                      {t.settings.defaultProviderLabel}
+                    </FieldLabel>
+                    <Switch
+                      id="ai-provider-default"
+                      checked={isDefault}
+                      onCheckedChange={(checked) => {
+                        setIsDefault(checked);
+                        if (checked) setEnabled(true);
+                      }}
+                    />
+                  </Field>
+                </FieldGroup>
+              </FieldSet>
+            </FieldGroup>
+          </form>
+        </ResponsiveDialogBody>
+
+        <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+          <Button type="submit" form="ai-provider-form" variant="brand" disabled={submitting}>
+            {submitting ? <Spinner data-icon="inline-start" /> : null}
+            <span>{isCreate ? t.common.create : t.common.save}</span>
+          </Button>
+        </ResponsiveDialogFooter>
+      </ResponsiveDialogContent>
+    </ResponsiveDialog>
+  );
+}

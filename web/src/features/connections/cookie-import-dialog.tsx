@@ -1,0 +1,271 @@
+import * as React from "react";
+import { ChevronDownIcon } from "lucide-react";
+import {
+  ResponsiveDialog,
+  ResponsiveDialogBody,
+  ResponsiveDialogContent,
+  ResponsiveDialogDescription,
+  ResponsiveDialogFooter,
+  ResponsiveDialogHeader,
+  ResponsiveDialogTitle,
+} from "@/components/responsive-dialog";
+import { Button } from "@/components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
+import { toast } from "@/components/ui/toast";
+import { useI18n } from "@/i18n/context";
+import { api } from "@/lib/api";
+
+export function CookieImportDialog({
+  open,
+  onOpenChange,
+  onImported,
+  onCompositionEnd,
+  blockImeEnter,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onImported: () => Promise<void>;
+  onCompositionEnd: React.CompositionEventHandler<HTMLElement>;
+  blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+}) {
+  const { t } = useI18n();
+  const labelRef = React.useRef<HTMLInputElement | null>(null);
+  const cookiesRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const imeiRef = React.useRef<HTMLInputElement | null>(null);
+  const uaRef = React.useRef<HTMLInputElement | null>(null);
+
+  const [label, setLabel] = React.useState("");
+  const [proxy, setProxy] = React.useState("");
+  const [cookiesJson, setCookiesJson] = React.useState("");
+  const [imei, setImei] = React.useState("");
+  const [userAgent, setUserAgent] = React.useState("");
+  const [advancedOpen, setAdvancedOpen] = React.useState(false);
+  const [errors, setErrors] = React.useState<{
+    label?: string;
+    cookiesJson?: string;
+    imei?: string;
+    userAgent?: string;
+  }>({});
+  const [submitting, setSubmitting] = React.useState(false);
+
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const nextErrors: {
+      label?: string;
+      cookiesJson?: string;
+      imei?: string;
+      userAgent?: string;
+    } = {};
+    if (!label.trim()) nextErrors.label = t.connections.accountLabelRequired;
+    if (!cookiesJson.trim()) nextErrors.cookiesJson = t.connections.cookiesJsonField;
+    if (!imei.trim()) nextErrors.imei = t.connections.imeiField;
+    if (!userAgent.trim()) nextErrors.userAgent = t.connections.userAgentField;
+
+    if (Object.keys(nextErrors).length > 0) {
+      setErrors(nextErrors);
+      if (nextErrors.label) labelRef.current?.focus();
+      else if (nextErrors.cookiesJson) cookiesRef.current?.focus();
+      else if (nextErrors.imei) imeiRef.current?.focus();
+      else if (nextErrors.userAgent) uaRef.current?.focus();
+      return;
+    }
+
+    setErrors({});
+    setSubmitting(true);
+    try {
+      await api.accounts.importCookie({
+        label: label.trim(),
+        cookies_json: cookiesJson.trim(),
+        imei: imei.trim(),
+        user_agent: userAgent.trim(),
+        ...(proxy.trim() ? { proxy_url: proxy.trim() } : {}),
+      });
+      toast.add({ title: t.connections.accountImportedToast, type: "success" });
+      onOpenChange(false);
+      setLabel("");
+      setCookiesJson("");
+      setImei("");
+      setUserAgent("");
+      setProxy("");
+      setAdvancedOpen(false);
+      await onImported();
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <ResponsiveDialog open={open} onOpenChange={onOpenChange}>
+      <ResponsiveDialogContent closeLabel={t.common.close}>
+        <ResponsiveDialogHeader>
+          <ResponsiveDialogTitle>{t.connections.cookieDialogTitle}</ResponsiveDialogTitle>
+          <ResponsiveDialogDescription>
+            {t.connections.cookieDialogDescription}
+          </ResponsiveDialogDescription>
+        </ResponsiveDialogHeader>
+
+        <ResponsiveDialogBody>
+          <form id="cookie-import-form" onSubmit={handleSubmit} noValidate>
+            <FieldGroup>
+              <Field data-invalid={errors.label ? true : undefined}>
+                <FieldLabel htmlFor="cookie-label">{t.connections.accountLabelField}</FieldLabel>
+                <Input
+                  ref={labelRef}
+                  id="cookie-label"
+                  required
+                  value={label}
+                  aria-invalid={Boolean(errors.label)}
+                  aria-describedby={errors.label ? "cookie-label-error" : undefined}
+                  onCompositionEnd={onCompositionEnd}
+                  onKeyDown={blockImeEnter}
+                  onChange={(e) => {
+                    setLabel(e.target.value);
+                    if (errors.label && e.target.value.trim()) {
+                      setErrors((prev) => {
+                        const next = { ...prev };
+                        delete next.label;
+                        return next;
+                      });
+                    }
+                  }}
+                />
+                {errors.label ? (
+                  <FieldError id="cookie-label-error">{errors.label}</FieldError>
+                ) : null}
+              </Field>
+              <Field data-invalid={errors.cookiesJson ? true : undefined}>
+                <FieldLabel htmlFor="cookie-json">{t.connections.cookiesJsonField}</FieldLabel>
+                <Textarea
+                  ref={cookiesRef}
+                  id="cookie-json"
+                  required
+                  rows={3}
+                  className="font-mono text-xs"
+                  value={cookiesJson}
+                  aria-invalid={Boolean(errors.cookiesJson)}
+                  aria-describedby={errors.cookiesJson ? "cookie-json-error" : undefined}
+                  onChange={(e) => {
+                    setCookiesJson(e.target.value);
+                    if (errors.cookiesJson && e.target.value.trim()) {
+                      setErrors((prev) => {
+                        const next = { ...prev };
+                        delete next.cookiesJson;
+                        return next;
+                      });
+                    }
+                  }}
+                />
+                {errors.cookiesJson ? (
+                  <FieldError id="cookie-json-error">{errors.cookiesJson}</FieldError>
+                ) : null}
+              </Field>
+              <Field data-invalid={errors.imei ? true : undefined}>
+                <FieldLabel htmlFor="cookie-imei">{t.connections.imeiField}</FieldLabel>
+                <Input
+                  ref={imeiRef}
+                  id="cookie-imei"
+                  required
+                  className="font-mono text-xs"
+                  value={imei}
+                  aria-invalid={Boolean(errors.imei)}
+                  aria-describedby={errors.imei ? "cookie-imei-error" : undefined}
+                  onCompositionEnd={onCompositionEnd}
+                  onKeyDown={blockImeEnter}
+                  onChange={(e) => {
+                    setImei(e.target.value);
+                    if (errors.imei && e.target.value.trim()) {
+                      setErrors((prev) => {
+                        const next = { ...prev };
+                        delete next.imei;
+                        return next;
+                      });
+                    }
+                  }}
+                />
+                {errors.imei ? <FieldError id="cookie-imei-error">{errors.imei}</FieldError> : null}
+              </Field>
+              <Field data-invalid={errors.userAgent ? true : undefined}>
+                <FieldLabel htmlFor="cookie-ua">{t.connections.userAgentField}</FieldLabel>
+                <Input
+                  ref={uaRef}
+                  id="cookie-ua"
+                  required
+                  value={userAgent}
+                  aria-invalid={Boolean(errors.userAgent)}
+                  aria-describedby={errors.userAgent ? "cookie-ua-error" : undefined}
+                  onCompositionEnd={onCompositionEnd}
+                  onKeyDown={blockImeEnter}
+                  onChange={(e) => {
+                    setUserAgent(e.target.value);
+                    if (errors.userAgent && e.target.value.trim()) {
+                      setErrors((prev) => {
+                        const next = { ...prev };
+                        delete next.userAgent;
+                        return next;
+                      });
+                    }
+                  }}
+                />
+                {errors.userAgent ? (
+                  <FieldError id="cookie-ua-error">{errors.userAgent}</FieldError>
+                ) : null}
+              </Field>
+              <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+                <CollapsibleTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="w-full justify-between px-2"
+                    />
+                  }
+                >
+                  <span>{t.connections.advancedOptionsLabel}</span>
+                  <ChevronDownIcon
+                    data-icon="inline-end"
+                    aria-hidden="true"
+                    className={advancedOpen ? "rotate-180 transition-transform" : "transition-transform"}
+                  />
+                </CollapsibleTrigger>
+                <CollapsibleContent className="pt-2">
+                  <Field>
+                    <FieldLabel htmlFor="cookie-proxy">{t.connections.proxyUrlField}</FieldLabel>
+                    <Input
+                      id="cookie-proxy"
+                      placeholder={t.connections.proxyPlaceholder}
+                      value={proxy}
+                      onCompositionEnd={onCompositionEnd}
+                      onKeyDown={blockImeEnter}
+                      onChange={(e) => setProxy(e.target.value)}
+                    />
+                  </Field>
+                </CollapsibleContent>
+              </Collapsible>
+            </FieldGroup>
+          </form>
+        </ResponsiveDialogBody>
+
+        <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+          <Button type="submit" form="cookie-import-form" variant="brand" disabled={submitting}>
+            {submitting ? <Spinner data-icon="inline-start" /> : null}
+            <span>{t.connections.importCookieAction}</span>
+          </Button>
+        </ResponsiveDialogFooter>
+      </ResponsiveDialogContent>
+    </ResponsiveDialog>
+  );
+}

@@ -1,0 +1,190 @@
+import * as React from "react";
+import { CSPProvider } from "@base-ui/react/csp-provider";
+import { LoadErrorAlert } from "@/components/load-error-alert";
+import { Spinner } from "@/components/ui/spinner";
+import { Toaster } from "@/components/ui/toast";
+import { I18nProvider, useI18n } from "@/i18n/context";
+import type { Messages } from "@/i18n/schema";
+import type { Locale } from "@/lib/api";
+import { ROUTE_LOADERS } from "@/lib/route-loaders";
+import { WorkspaceProvider, useWorkspace } from "@/lib/workspace-context";
+
+const AuthViews = React.lazy(() =>
+  import("@/features/auth/auth-views").then((m) => ({ default: m.AuthViews })),
+);
+const AppShell = React.lazy(() =>
+  import("@/features/layout/app-shell").then((m) => ({ default: m.AppShell })),
+);
+
+const InboxView = React.lazy(ROUTE_LOADERS.inbox);
+const ContactsView = React.lazy(ROUTE_LOADERS.contacts);
+const ApprovalsView = React.lazy(ROUTE_LOADERS.approvals);
+const TasksView = React.lazy(ROUTE_LOADERS.tasks);
+const ScopesView = React.lazy(ROUTE_LOADERS.scopes);
+const ConnectionsView = React.lazy(ROUTE_LOADERS.connections);
+const AssistantView = React.lazy(ROUTE_LOADERS.assistant);
+const SettingsView = React.lazy(ROUTE_LOADERS.settings);
+
+interface RouteErrorBoundaryProps {
+  resetKey: string;
+  fallbackMessage: string;
+  children: React.ReactNode;
+}
+
+interface RouteErrorBoundaryState {
+  error: Error | null;
+}
+
+class RouteErrorBoundary extends React.Component<
+  RouteErrorBoundaryProps,
+  RouteErrorBoundaryState
+> {
+  override state: RouteErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): RouteErrorBoundaryState {
+    return { error };
+  }
+
+  override componentDidUpdate(prevProps: RouteErrorBoundaryProps) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error !== null) {
+      this.setState({ error: null });
+    }
+  }
+
+  private handleRetry = () => {
+    this.setState({ error: null });
+  };
+
+  override render() {
+    if (this.state.error !== null) {
+      return (
+        <div className="mx-auto w-full max-w-md py-12">
+          <LoadErrorAlert
+            message={this.state.error.message || this.props.fallbackMessage}
+            onRetry={this.handleRetry}
+          />
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function FullScreenLoading() {
+  const { t } = useI18n();
+  return (
+    <div className="flex min-h-dvh items-center justify-center bg-background text-foreground">
+      <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+        <Spinner />
+        <span>{t.common.loading}</span>
+      </div>
+    </div>
+  );
+}
+
+function RouteContent() {
+  const { route } = useWorkspace();
+  const { t } = useI18n();
+
+  const view = (() => {
+    switch (route) {
+      case "inbox":
+        return <InboxView />;
+      case "contacts":
+        return <ContactsView />;
+      case "approvals":
+        return <ApprovalsView />;
+      case "tasks":
+        return <TasksView />;
+      case "scopes":
+        return <ScopesView />;
+      case "connections":
+        return <ConnectionsView />;
+      case "assistant":
+        return <AssistantView />;
+      case "settings":
+        return <SettingsView />;
+    }
+  })();
+
+  return (
+    <RouteErrorBoundary resetKey={route} fallbackMessage={t.common.errorGeneric}>
+      <React.Suspense
+        fallback={
+          <div
+            role="status"
+            className="flex items-center gap-2 py-12 text-sm text-muted-foreground"
+          >
+            <Spinner />
+            <span>{t.common.loading}</span>
+          </div>
+        }
+      >
+        {view}
+      </React.Suspense>
+    </RouteErrorBoundary>
+  );
+}
+
+function RootRouter() {
+  const { authStatus, authLoading, authError, refreshAuth } = useWorkspace();
+  const { setLocale } = useI18n();
+
+  const adminLocale = authStatus?.admin?.preferred_locale;
+  React.useEffect(() => {
+    if (adminLocale === "en" || adminLocale === "vi") {
+      setLocale(adminLocale);
+    }
+  }, [adminLocale, setLocale]);
+
+  if (authLoading && authStatus === null) {
+    return <FullScreenLoading />;
+  }
+
+  if (authError && authStatus === null) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-background p-6 text-foreground">
+        <div className="w-full max-w-md">
+          <LoadErrorAlert message={authError} onRetry={() => void refreshAuth()} />
+        </div>
+      </div>
+    );
+  }
+
+  if (!authStatus || !authStatus.initialized || !authStatus.authenticated) {
+    return (
+      <React.Suspense fallback={<FullScreenLoading />}>
+        <AuthViews />
+      </React.Suspense>
+    );
+  }
+
+  return (
+    <React.Suspense fallback={<FullScreenLoading />}>
+      <AppShell>
+        <RouteContent />
+      </AppShell>
+    </React.Suspense>
+  );
+}
+
+export function App({
+  initialLocale,
+  initialMessages,
+}: {
+  initialLocale: Locale;
+  initialMessages: Messages;
+}) {
+  return (
+    <CSPProvider disableStyleElements>
+      <I18nProvider initialLocale={initialLocale} initialMessages={initialMessages}>
+        <WorkspaceProvider>
+          <RootRouter />
+          <Toaster />
+        </WorkspaceProvider>
+      </I18nProvider>
+    </CSPProvider>
+  );
+}
+
+export default App;

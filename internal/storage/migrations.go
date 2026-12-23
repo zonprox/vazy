@@ -1,0 +1,697 @@
+package storage
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+type migration struct {
+	version int
+	sql     string
+}
+
+var migrations = []migration{
+	{
+		version: 1,
+		sql: `
+CREATE TABLE IF NOT EXISTS admin_accounts (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    username TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    preferred_locale TEXT NOT NULL DEFAULT 'en' CHECK (preferred_locale IN ('en', 'vi')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS operator_sessions (
+    session_hash TEXT PRIMARY KEY,
+    admin_id INTEGER NOT NULL REFERENCES admin_accounts(id) ON DELETE CASCADE,
+    user_agent_hash TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_operator_sessions_expires ON operator_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    admin_id INTEGER REFERENCES admin_accounts(id) ON DELETE SET NULL,
+    event_type TEXT NOT NULL,
+    account_id TEXT,
+    actor TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS vault_secrets (
+    key_id TEXT PRIMARY KEY,
+    purpose TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    key_version INTEGER NOT NULL DEFAULT 1,
+    nonce_12b BLOB NOT NULL CHECK (length(nonce_12b) = 12),
+    ciphertext BLOB NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_purpose_entity ON vault_secrets(purpose, entity_id);
+
+CREATE TABLE IF NOT EXISTS zalo_accounts (
+    id TEXT PRIMARY KEY,
+    zalo_uid TEXT UNIQUE,
+    label TEXT NOT NULL,
+    color_tag TEXT NOT NULL DEFAULT 'blue',
+    display_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    imei TEXT NOT NULL,
+    user_agent TEXT NOT NULL,
+    has_proxy INTEGER NOT NULL DEFAULT 0 CHECK (has_proxy IN (0, 1)),
+    status TEXT NOT NULL DEFAULT 'disconnected' CHECK (status IN ('disconnected', 'qr_pending', 'connecting', 'connected', 'paused_duplicate_session', 'rate_limited', 'error')),
+    last_error TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    last_connected_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS zalo_bots (
+    id TEXT PRIMARY KEY,
+    bot_zalo_id TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'polling' CHECK (mode IN ('polling', 'webhook')),
+    bound_account_id TEXT REFERENCES zalo_accounts(id) ON DELETE SET NULL,
+    owner_ids_json TEXT NOT NULL DEFAULT '[]',
+    webhook_url TEXT NOT NULL DEFAULT '',
+    monthly_sent_count INTEGER NOT NULL DEFAULT 0,
+    quota_month TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'disconnected' CHECK (status IN ('disconnected', 'running', 'quota_paused', 'error')),
+    last_error TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS thread_policies (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    thread_type TEXT NOT NULL CHECK (thread_type IN ('user', 'group')),
+    display_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    mode TEXT NOT NULL DEFAULT 'ignore' CHECK (mode IN ('ignore', 'observe', 'copilot', 'autonomous')),
+    relation_role TEXT NOT NULL DEFAULT 'contact',
+    pronouns_profile TEXT NOT NULL DEFAULT 'neutral',
+    allow_auto_task INTEGER NOT NULL DEFAULT 0 CHECK (allow_auto_task IN (0, 1)),
+    allow_status_query INTEGER NOT NULL DEFAULT 0 CHECK (allow_status_query IN (0, 1)),
+    confidence_threshold REAL NOT NULL DEFAULT 0.85,
+    takeover_until INTEGER NOT NULL DEFAULT 0,
+    quiet_hours_json TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, thread_id)
+);
+CREATE INDEX IF NOT EXISTS idx_thread_policies_mode ON thread_policies(account_id, mode);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    zalo_msg_id TEXT NOT NULL,
+    cli_msg_id TEXT NOT NULL DEFAULT '',
+    sender_uid TEXT NOT NULL,
+    sender_name TEXT NOT NULL DEFAULT '',
+    msg_type TEXT NOT NULL DEFAULT 'text',
+    content_text TEXT NOT NULL DEFAULT '',
+    media_extract TEXT NOT NULL DEFAULT '',
+    raw_meta_json TEXT NOT NULL DEFAULT '{}',
+    is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1)),
+    is_bot_sent INTEGER NOT NULL DEFAULT 0 CHECK (is_bot_sent IN (0, 1)),
+    sent_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (account_id, zalo_msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_thread_time ON messages(account_id, thread_id, sent_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
+    msg_id UNINDEXED,
+    account_id UNINDEXED,
+    thread_id UNINDEXED,
+    content_text,
+    media_extract,
+    tokenize = 'unicode61 remove_diacritics 0'
+);
+
+CREATE TABLE IF NOT EXISTS message_vector_index (
+    vec_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+    msg_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_msg_vec_scope ON message_vector_index(account_id, thread_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS message_vectors USING vec1;
+INSERT INTO message_vectors(cmd, vector) VALUES('rebuild', '{index:"flat", distance:"cos"}');
+
+CREATE TABLE IF NOT EXISTS kb_documents (
+    id TEXT PRIMARY KEY,
+    account_id TEXT REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    content_text TEXT NOT NULL,
+    created_by_admin_id INTEGER NOT NULL REFERENCES admin_accounts(id),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kb_vector_index (
+    vec_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+    chunk_id TEXT NOT NULL UNIQUE,
+    doc_id TEXT NOT NULL REFERENCES kb_documents(id) ON DELETE CASCADE,
+    account_id TEXT,
+    chunk_text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_kb_vec_doc ON kb_vector_index(doc_id, account_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS kb_vectors USING vec1;
+INSERT INTO kb_vectors(cmd, vector) VALUES('rebuild', '{index:"flat", distance:"cos"}');
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'in_progress', 'waiting', 'done', 'overdue', 'archived')),
+    progress_pct INTEGER NOT NULL DEFAULT 0 CHECK (progress_pct BETWEEN 0 AND 100),
+    priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high', 'urgent')),
+    requester_uid TEXT NOT NULL DEFAULT '',
+    assignee_uid TEXT NOT NULL DEFAULT '',
+    source_thread_id TEXT NOT NULL DEFAULT '',
+    source_msg_id TEXT NOT NULL DEFAULT '',
+    visibility TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'shared')),
+    zalo_reminder_id TEXT NOT NULL DEFAULT '',
+    due_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_acl ON tasks(account_id, status, requester_uid, source_thread_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS task_updates (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    author_role TEXT NOT NULL CHECK (author_role IN ('owner', 'ai', 'contact')),
+    note TEXT NOT NULL,
+    progress_pct INTEGER NOT NULL CHECK (progress_pct BETWEEN 0 AND 100),
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_updates_task ON task_updates(task_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS approval_queue (
+    id TEXT PRIMARY KEY,
+    short_code TEXT NOT NULL UNIQUE,
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    action_type TEXT NOT NULL CHECK (action_type IN ('send_reply', 'create_task', 'update_task', 'create_reminder')),
+    canonical_payload_json TEXT NOT NULL,
+    action_digest TEXT NOT NULL,
+    policy_version INTEGER NOT NULL DEFAULT 1,
+    confidence REAL NOT NULL DEFAULT 0.0,
+    source_quote TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'edited_approved', 'rejected', 'expired', 'failed')),
+    idempotency_key TEXT NOT NULL UNIQUE,
+    resolved_by TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_pending ON approval_queue(account_id, status, expires_at);
+
+CREATE TABLE IF NOT EXISTS style_memory (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    relation_role TEXT NOT NULL,
+    pronouns_profile TEXT NOT NULL,
+    context_summary TEXT NOT NULL,
+    approved_text TEXT NOT NULL,
+    created_by_owner INTEGER NOT NULL DEFAULT 1 CHECK (created_by_owner = 1),
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_providers (
+    id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    base_url TEXT NOT NULL DEFAULT '',
+    triage_model TEXT NOT NULL,
+    reasoner_model TEXT NOT NULL,
+    embedding_model TEXT NOT NULL DEFAULT '',
+    is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    updated_at INTEGER NOT NULL
+);
+`,
+	},
+	{
+		version: 2,
+		sql: `
+CREATE TABLE thread_policies_v2 (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    thread_type TEXT NOT NULL CHECK (thread_type IN ('user', 'group')),
+    display_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    mode TEXT NOT NULL DEFAULT 'ignore' CHECK (mode IN ('ignore', 'observe', 'copilot', 'autonomous')),
+    relation_role TEXT NOT NULL DEFAULT 'contact',
+    pronouns_profile TEXT NOT NULL DEFAULT 'neutral',
+    allow_auto_task INTEGER NOT NULL DEFAULT 0 CHECK (allow_auto_task IN (0, 1)),
+    allow_status_query INTEGER NOT NULL DEFAULT 0 CHECK (allow_status_query IN (0, 1)),
+    confidence_threshold REAL NOT NULL DEFAULT 0.85,
+    takeover_until INTEGER NOT NULL DEFAULT 0,
+    quiet_hours_json TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, thread_id)
+);
+
+INSERT INTO thread_policies_v2 (
+    account_id, thread_id, thread_type, display_name, avatar_url, labels_json,
+    mode, relation_role, pronouns_profile, allow_auto_task, allow_status_query,
+    confidence_threshold, takeover_until, quiet_hours_json, updated_at
+)
+SELECT
+    account_id, thread_id, thread_type, display_name, avatar_url, labels_json,
+    mode, relation_role, pronouns_profile, allow_auto_task, allow_status_query,
+    confidence_threshold, takeover_until, quiet_hours_json, updated_at
+FROM thread_policies;
+
+DROP TABLE thread_policies;
+ALTER TABLE thread_policies_v2 RENAME TO thread_policies;
+CREATE INDEX IF NOT EXISTS idx_thread_policies_mode ON thread_policies(account_id, mode);
+`,
+	},
+	{
+		version: 3,
+		sql: `
+ALTER TABLE ai_providers ADD COLUMN provider_type TEXT NOT NULL DEFAULT 'openai_compatible'
+    CHECK (provider_type IN ('gemini', 'openai', 'anthropic', 'ollama', 'openai_compatible'));
+ALTER TABLE ai_providers ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0
+    CHECK (is_builtin IN (0, 1));
+
+UPDATE ai_providers SET provider_type = 'gemini', is_builtin = 1 WHERE id = 'gemini';
+UPDATE ai_providers SET provider_type = 'openai', is_builtin = 1 WHERE id = 'openai';
+UPDATE ai_providers SET provider_type = 'anthropic', is_builtin = 1 WHERE id = 'anthropic';
+UPDATE ai_providers SET provider_type = 'ollama', is_builtin = 1 WHERE id = 'ollama';
+`,
+	},
+	{
+		version: 4,
+		sql: `
+ALTER TABLE messages ADD COLUMN reply_to_msg_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN reply_quote_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE messages ADD COLUMN mentions_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE messages ADD COLUMN styles_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE messages ADD COLUMN reactions_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE messages ADD COLUMN is_recalled INTEGER NOT NULL DEFAULT 0 CHECK (is_recalled IN (0, 1));
+ALTER TABLE messages ADD COLUMN is_deleted_local INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted_local IN (0, 1));
+ALTER TABLE messages ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'sent' CHECK (delivery_status IN ('sending', 'sent', 'delivered', 'seen', 'failed'));
+ALTER TABLE messages ADD COLUMN seen_by_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE messages ADD COLUMN ttl_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN urgency INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN real_msg_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN zalo_cmd INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN zalo_st INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN zalo_at INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS zalo_conversations (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    thread_type TEXT NOT NULL CHECK (thread_type IN ('user', 'group')),
+    display_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    is_my_cloud INTEGER NOT NULL DEFAULT 0 CHECK (is_my_cloud IN (0, 1)),
+    is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
+    pin_order INTEGER NOT NULL DEFAULT 0,
+    mute_until INTEGER NOT NULL DEFAULT 0,
+    is_archived INTEGER NOT NULL DEFAULT 0 CHECK (is_archived IN (0, 1)),
+    is_hidden INTEGER NOT NULL DEFAULT 0 CHECK (is_hidden IN (0, 1)),
+    unread_marked INTEGER NOT NULL DEFAULT 0 CHECK (unread_marked IN (0, 1)),
+    unread_count INTEGER NOT NULL DEFAULT 0,
+    auto_delete_ttl_ms INTEGER NOT NULL DEFAULT 0,
+    last_msg_id TEXT NOT NULL DEFAULT '',
+    last_cli_msg_id TEXT NOT NULL DEFAULT '',
+    last_sender_uid TEXT NOT NULL DEFAULT '',
+    last_msg_preview TEXT NOT NULL DEFAULT '',
+    last_msg_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, thread_id)
+);
+CREATE INDEX IF NOT EXISTS idx_zalo_conv_sort ON zalo_conversations(account_id, is_pinned DESC, last_msg_at DESC);
+
+CREATE TABLE IF NOT EXISTS zalo_labels (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    label_id TEXT NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    text_key TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT '',
+    emoji TEXT NOT NULL DEFAULT '',
+    offset INTEGER NOT NULL DEFAULT 0,
+    conversations_json TEXT NOT NULL DEFAULT '[]',
+    version INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, label_id)
+);
+`,
+	},
+	{
+		version: 5,
+		sql: `
+CREATE TABLE IF NOT EXISTS zalo_contacts (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    zalo_name TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    alias TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    phone_number TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    cover_url TEXT NOT NULL DEFAULT '',
+    gender INTEGER NOT NULL DEFAULT 0,
+    dob TEXT NOT NULL DEFAULT '',
+    bio_status TEXT NOT NULL DEFAULT '',
+    is_friend INTEGER NOT NULL DEFAULT 0 CHECK (is_friend IN (0, 1)),
+    is_close_friend INTEGER NOT NULL DEFAULT 0 CHECK (is_close_friend IN (0, 1)),
+    is_blocked INTEGER NOT NULL DEFAULT 0 CHECK (is_blocked IN (0, 1)),
+    is_feed_blocked INTEGER NOT NULL DEFAULT 0 CHECK (is_feed_blocked IN (0, 1)),
+    is_online INTEGER NOT NULL DEFAULT 0 CHECK (is_online IN (0, 1)),
+    last_online_at INTEGER NOT NULL DEFAULT 0,
+    global_id TEXT NOT NULL DEFAULT '',
+    biz_pkg_json TEXT NOT NULL DEFAULT '{}',
+    extra_json TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_zalo_contacts_friend ON zalo_contacts(account_id, is_friend, is_online, display_name);
+
+CREATE TABLE IF NOT EXISTS zalo_friend_requests (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('received', 'sent', 'recommendation')),
+    display_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    source INTEGER NOT NULL DEFAULT 0,
+    is_seen INTEGER NOT NULL DEFAULT 0 CHECK (is_seen IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, user_id, direction)
+);
+
+CREATE TABLE IF NOT EXISTS zalo_groups (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    group_type INTEGER NOT NULL DEFAULT 1,
+    avatar_url TEXT NOT NULL DEFAULT '',
+    creator_uid TEXT NOT NULL DEFAULT '',
+    admin_uids_json TEXT NOT NULL DEFAULT '[]',
+    settings_json TEXT NOT NULL DEFAULT '{}',
+    invite_link TEXT NOT NULL DEFAULT '',
+    invite_link_enabled INTEGER NOT NULL DEFAULT 0 CHECK (invite_link_enabled IN (0, 1)),
+    total_members INTEGER NOT NULL DEFAULT 0,
+    max_members INTEGER NOT NULL DEFAULT 0,
+    global_id TEXT NOT NULL DEFAULT '',
+    extra_json TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, group_id)
+);
+
+CREATE TABLE IF NOT EXISTS zalo_group_members (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'deputy', 'member')),
+    display_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending', 'blocked')),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, group_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_zalo_group_members_status ON zalo_group_members(account_id, group_id, status);
+
+CREATE TABLE IF NOT EXISTS zalo_group_invites (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL,
+    group_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    inviter_uid TEXT NOT NULL DEFAULT '',
+    total_members INTEGER NOT NULL DEFAULT 0,
+    raw_json TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, group_id)
+);
+
+CREATE TABLE IF NOT EXISTS zalo_boards (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    board_id TEXT NOT NULL,
+    board_type TEXT NOT NULL CHECK (board_type IN ('note', 'poll', 'pinned_msg', 'reminder')),
+    title TEXT NOT NULL DEFAULT '',
+    creator_uid TEXT NOT NULL DEFAULT '',
+    is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
+    is_closed INTEGER NOT NULL DEFAULT 0 CHECK (is_closed IN (0, 1)),
+    start_at INTEGER NOT NULL DEFAULT 0,
+    repeat_mode INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, thread_id, board_id)
+);
+CREATE INDEX IF NOT EXISTS idx_zalo_boards_thread ON zalo_boards(account_id, thread_id, board_type, updated_at DESC);
+`,
+	},
+	{
+		version: 6,
+		sql: `
+CREATE TABLE IF NOT EXISTS zalo_quick_messages (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    qm_id TEXT NOT NULL,
+    keyword TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    media_json TEXT NOT NULL DEFAULT '{}',
+    version INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, qm_id)
+);
+
+CREATE TABLE IF NOT EXISTS zalo_bank_accounts (
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    bank_account_id TEXT NOT NULL,
+    bin TEXT NOT NULL DEFAULT '',
+    bank_name TEXT NOT NULL DEFAULT '',
+    bank_number TEXT NOT NULL DEFAULT '',
+    holder_name TEXT NOT NULL DEFAULT '',
+    is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, bank_account_id)
+);
+
+CREATE TABLE IF NOT EXISTS zalo_account_state (
+    account_id TEXT PRIMARY KEY REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    zalo_settings_json TEXT NOT NULL DEFAULT '{}',
+    is_business INTEGER NOT NULL DEFAULT 0 CHECK (is_business IN (0, 1)),
+    biz_pkg_json TEXT NOT NULL DEFAULT '{}',
+    auto_replies_json TEXT NOT NULL DEFAULT '[]',
+    catalogs_json TEXT NOT NULL DEFAULT '[]',
+    linked_devices_json TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE approval_queue_v6 (
+    id TEXT PRIMARY KEY,
+    short_code TEXT NOT NULL UNIQUE,
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    action_type TEXT NOT NULL CHECK (action_type IN ('send_reply', 'quote_reply', 'add_reaction', 'create_task', 'update_task', 'create_reminder', 'create_poll', 'create_note', 'send_link')),
+    canonical_payload_json TEXT NOT NULL,
+    action_digest TEXT NOT NULL,
+    policy_version INTEGER NOT NULL DEFAULT 1,
+    confidence REAL NOT NULL DEFAULT 0.0,
+    source_quote TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'edited_approved', 'rejected', 'expired', 'failed')),
+    idempotency_key TEXT NOT NULL UNIQUE,
+    resolved_by TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT INTO approval_queue_v6 (
+    id, short_code, account_id, thread_id, action_type, canonical_payload_json,
+    action_digest, policy_version, confidence, source_quote, status, idempotency_key,
+    resolved_by, expires_at, created_at, resolved_at
+)
+SELECT
+    id, short_code, account_id, thread_id, action_type, canonical_payload_json,
+    action_digest, policy_version, confidence, source_quote, status, idempotency_key,
+    resolved_by, expires_at, created_at, resolved_at
+FROM approval_queue;
+
+DROP TABLE approval_queue;
+ALTER TABLE approval_queue_v6 RENAME TO approval_queue;
+CREATE INDEX IF NOT EXISTS idx_approvals_pending ON approval_queue(account_id, status, expires_at);
+`,
+	},
+	{
+		version: 7,
+		sql: `
+-- Performance indexes eliminating full-table scans on hot message, task, approval, and friend-request paths.
+CREATE INDEX IF NOT EXISTS idx_messages_zalo_msg_id
+    ON messages(account_id, zalo_msg_id) WHERE zalo_msg_id != '';
+
+CREATE INDEX IF NOT EXISTS idx_messages_cli_msg_id
+    ON messages(account_id, cli_msg_id) WHERE cli_msg_id != '';
+
+CREATE INDEX IF NOT EXISTS idx_tasks_due_active
+    ON tasks(due_at) WHERE due_at > 0 AND status IN ('new', 'in_progress', 'waiting');
+
+CREATE INDEX IF NOT EXISTS idx_tasks_reminder
+    ON tasks(account_id, zalo_reminder_id) WHERE zalo_reminder_id != '';
+
+CREATE INDEX IF NOT EXISTS idx_tasks_thread
+    ON tasks(account_id, source_thread_id, updated_at DESC) WHERE source_thread_id != '';
+
+CREATE INDEX IF NOT EXISTS idx_approvals_status_thread
+    ON approval_queue(status, account_id, thread_id);
+
+CREATE INDEX IF NOT EXISTS idx_zalo_friend_requests_dir
+    ON zalo_friend_requests(account_id, direction, updated_at DESC);
+`,
+	},
+	{
+		version: 8,
+		sql: `
+ALTER TABLE zalo_conversations ADD COLUMN priority_bucket TEXT NOT NULL DEFAULT ''
+    CHECK (priority_bucket IN ('', 'priority', 'other'));
+`,
+	},
+	{
+		version: 9,
+		sql: `
+-- Purge legacy stored Zalo control packets (chat.delete, chat.undo, chat.reaction)
+-- from messages and message_fts, and repair polluted conversation previews.
+DELETE FROM message_fts
+WHERE msg_id IN (
+    SELECT id FROM messages
+    WHERE LOWER(TRIM(msg_type)) IN ('chat.delete', 'chat.del', 'chat.undo', 'chat.reaction')
+       OR ((TRIM(content_text) LIKE '[%' OR TRIM(content_text) LIKE '"[%')
+           AND (content_text LIKE '%"clientDelMsgId%' OR content_text LIKE '%"globalDelMsgId%'))
+       OR ((TRIM(content_text) LIKE '{%' OR TRIM(content_text) LIKE '"{%')
+           AND (content_text LIKE '%"clientDelMsgId%'
+                OR content_text LIKE '%"globalDelMsgId%'
+                OR (content_text LIKE '%"deleteMsg%' AND (content_text LIKE '%"globalMsgId%' OR content_text LIKE '%"cliMsgId%'))
+                OR (content_text LIKE '%"rMsg%' AND (content_text LIKE '%"rIcon%' OR content_text LIKE '%"rType%'))))
+);
+
+DELETE FROM messages
+WHERE LOWER(TRIM(msg_type)) IN ('chat.delete', 'chat.del', 'chat.undo', 'chat.reaction')
+   OR ((TRIM(content_text) LIKE '[%' OR TRIM(content_text) LIKE '"[%')
+       AND (content_text LIKE '%"clientDelMsgId%' OR content_text LIKE '%"globalDelMsgId%'))
+   OR ((TRIM(content_text) LIKE '{%' OR TRIM(content_text) LIKE '"{%')
+       AND (content_text LIKE '%"clientDelMsgId%'
+            OR content_text LIKE '%"globalDelMsgId%'
+            OR (content_text LIKE '%"deleteMsg%' AND (content_text LIKE '%"globalMsgId%' OR content_text LIKE '%"cliMsgId%'))
+            OR (content_text LIKE '%"rMsg%' AND (content_text LIKE '%"rIcon%' OR content_text LIKE '%"rType%'))));
+
+UPDATE zalo_conversations
+SET last_msg_preview = COALESCE((
+        SELECT m.content_text FROM messages m
+        WHERE m.account_id = zalo_conversations.account_id
+          AND m.thread_id = zalo_conversations.thread_id
+          AND m.is_deleted_local = 0
+        ORDER BY m.sent_at DESC LIMIT 1
+    ), ''),
+    last_msg_id = COALESCE((
+        SELECT m.zalo_msg_id FROM messages m
+        WHERE m.account_id = zalo_conversations.account_id
+          AND m.thread_id = zalo_conversations.thread_id
+          AND m.is_deleted_local = 0
+        ORDER BY m.sent_at DESC LIMIT 1
+    ), '')
+WHERE (TRIM(last_msg_preview) LIKE '[%' OR TRIM(last_msg_preview) LIKE '"[%'
+       OR TRIM(last_msg_preview) LIKE '{%' OR TRIM(last_msg_preview) LIKE '"{%')
+  AND (last_msg_preview LIKE '%"clientDelMsgId%'
+       OR last_msg_preview LIKE '%"globalDelMsgId%'
+       OR (last_msg_preview LIKE '%"deleteMsg%' AND (last_msg_preview LIKE '%"globalMsgId%' OR last_msg_preview LIKE '%"cliMsgId%'))
+       OR (last_msg_preview LIKE '%"rMsg%' AND (last_msg_preview LIKE '%"rIcon%' OR last_msg_preview LIKE '%"rType%')));
+`,
+	},
+	{
+		version: 10,
+		sql: `
+-- Performance covering indexes for hot inbox, message, scope, friend, and group queries,
+-- plus cleanup of poisoned display_name = thread_id placeholders.
+CREATE INDEX IF NOT EXISTS idx_messages_thread_visible
+    ON messages(account_id, thread_id, is_deleted_local, sent_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_messages_thread_sender
+    ON messages(account_id, thread_id, sender_uid, is_self, sent_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_zalo_conversations_inbox
+    ON zalo_conversations(account_id, is_hidden, is_my_cloud DESC, is_pinned DESC, pin_order ASC, last_msg_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_zalo_contacts_friends
+    ON zalo_contacts(account_id, is_friend, user_id);
+
+CREATE INDEX IF NOT EXISTS idx_zalo_groups_account
+    ON zalo_groups(account_id, updated_at DESC);
+
+UPDATE thread_policies
+SET display_name = ''
+WHERE display_name = thread_id;
+
+UPDATE zalo_conversations
+SET display_name = ''
+WHERE display_name = thread_id;
+`,
+	},
+}
+
+func (d *DB) migrate(ctx context.Context) error {
+	if _, err := d.sqlDB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY,
+			applied_at INTEGER NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	var current int
+	if err := d.sqlDB.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
+		return fmt.Errorf("query current migration version: %w", err)
+	}
+
+	for _, m := range migrations {
+		if m.version <= current {
+			continue
+		}
+		tx, err := d.BeginImmediate(ctx)
+		if err != nil {
+			return fmt.Errorf("begin migration %d: %w", m.version, err)
+		}
+		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("apply migration %d: %w", m.version, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, time.Now().Unix()); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration %d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %d: %w", m.version, err)
+		}
+		d.MarkDirty()
+	}
+
+	return nil
+}

@@ -1,0 +1,14 @@
+title = "Vazy gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public Zalo Web ParamsEncryptor v2 static AES-256-CBC protocol constant"
+condition = "AND"
+regexes = ['''3FC4F0D2AB50057BCE0D90D9187A22B1''']
+paths = [
+  '''(?:^|/)docs/protocol-spec\.md$''',
+  '''(?:^|/)internal/zalo/crypto/crypto\.go$''',
+  '''(?:^|/)internal/zalo/crypto/crypto_test\.go$''',
+]

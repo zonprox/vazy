@@ -1,0 +1,3166 @@
+package zalo
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"uuid"
+
+	"golang.org/x/sync/singleflight"
+
+	"vazy/internal/logging"
+	"vazy/internal/netguard"
+	"vazy/internal/storage"
+	"vazy/internal/zalo/antiban"
+	"vazy/internal/zalo/api"
+	"vazy/internal/zalo/auth"
+	"vazy/internal/zalo/crypto"
+	"vazy/internal/zalo/syncv2"
+	"vazy/internal/zalo/wire"
+	"vazy/internal/zalo/ws"
+)
+
+const (
+	eventBufferSize     = 512
+	defaultColorTag     = "blue"
+	keepAliveInterval   = 4 * time.Minute
+	defaultSyncWait     = 2 * time.Second
+	typingThrottleTTL   = 4 * time.Second
+	friendsCacheTTL     = 30 * time.Second
+	unresolvedThreadTTL = 15 * time.Minute
+	maxTypingCacheSize  = 1024
+	maxUnresolvedCache  = 2048
+	maxProxyURLLength   = 512
+	cloudHistoryEmpty   = 0
+	defaultThreadUser   = "user"
+	defaultThreadGroup  = "group"
+	statusQRDeclined    = "declined"
+	statusQRExpired     = "expired"
+	statusQRError       = "error"
+	statusQRConfirmed   = "confirmed"
+	defaultSyncEndpoint = "https://chat.zalo.me"
+
+	boardTypeNote      = "note"
+	boardTypePoll      = "poll"
+	boardTypeReminder  = "reminder"
+	deliveryStatusSeen = "seen"
+	deliveryStatusDel  = "delivered"
+)
+
+var (
+	// ErrAccountNotFound indicates the requested account ID does not exist.
+	ErrAccountNotFound = errors.New("zalo account not found")
+	// ErrAccountNotConnected indicates an operation requires a connected/authenticated runtime.
+	ErrAccountNotConnected = errors.New("zalo account not connected")
+	// ErrInvalidProxyURL indicates a malformed or unsupported proxy URL.
+	ErrInvalidProxyURL = errors.New("invalid proxy URL")
+)
+
+var _ AccountManager = (*Manager)(nil)
+
+// Manager supervises N isolated Personal Zalo AccountRuntimes.
+type Manager struct {
+	db        *storage.DB
+	vault     *storage.Vault
+	fetcher   *netguard.Fetcher
+	logger    *slog.Logger
+	discovery *auth.VersionDiscovery
+	syncv2    *syncv2.Runner
+
+	events chan IncomingEvent
+
+	mu                sync.RWMutex
+	runtimes          map[string]*accountRuntime
+	endpoints         auth.Endpoints
+	keepAliveInterval time.Duration
+	syncWaitTimeout   time.Duration
+	runCtx            context.Context
+	runCancel         context.CancelFunc
+	startCh           chan *accountRuntime
+	qrCh              chan qrJob
+	wg                sync.WaitGroup
+
+	typingMu     sync.Mutex
+	lastTypingAt map[string]time.Time
+	now          func() time.Time
+}
+
+type qrJob struct {
+	rt         *accountRuntime
+	ep         auth.Endpoints
+	jar        http.CookieJar
+	httpClient *http.Client
+	rawUpdates chan auth.QRUpdate
+	qrOut      chan QRSession
+}
+
+type accountRuntime struct {
+	mu sync.RWMutex
+
+	accountID string
+	zaloUID   string
+	label     string
+	colorTag  string
+	imei      string
+	userAgent string
+	proxyURL  string
+	status    AccountStatus
+	lastError string
+	enabled   bool
+
+	jar            http.CookieJar
+	httpClient     *http.Client
+	limiter        *antiban.Limiter
+	session        *auth.PersistedSession
+	apiClient      *api.Client
+	wsListener     *ws.Listener
+	syncWaiters    map[string]chan []byte
+	lastSyncCursor string
+
+	friendsSF      singleflight.Group
+	friendsCache   []UserInfo
+	friendsCacheAt time.Time
+
+	unresolvedMu sync.Mutex
+	unresolvedAt map[string]time.Time
+
+	lifecycleMu sync.Mutex
+	connCancel  context.CancelFunc
+	connWG      sync.WaitGroup
+
+	qrSeq    uint64
+	qrCancel context.CancelFunc
+}
+
+// NewManager creates a Personal Zalo AccountManager backed by db, vault, and fetcher.
+func NewManager(db *storage.DB, vault *storage.Vault, fetcher *netguard.Fetcher, logger *slog.Logger) (*Manager, error) {
+	if db == nil {
+		return nil, errors.New("db must not be nil")
+	}
+	if vault == nil {
+		return nil, errors.New("vault must not be nil")
+	}
+	if fetcher == nil {
+		fetcher = netguard.NewFetcher()
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	return &Manager{
+		db:                db,
+		vault:             vault,
+		fetcher:           fetcher,
+		logger:            logger,
+		discovery:         auth.NewVersionDiscovery(),
+		syncv2:            syncv2.NewRunner(fetcher),
+		events:            make(chan IncomingEvent, eventBufferSize),
+		runtimes:          make(map[string]*accountRuntime),
+		endpoints:         auth.DefaultEndpoints(),
+		keepAliveInterval: keepAliveInterval,
+		syncWaitTimeout:   defaultSyncWait,
+		lastTypingAt:      make(map[string]time.Time),
+		now:               time.Now,
+	}, nil
+}
+
+// SetKeepAliveInterval overrides the keepAlive ticker interval (primarily for tests).
+func (m *Manager) SetKeepAliveInterval(d time.Duration) {
+	m.mu.Lock()
+	m.keepAliveInterval = d
+	m.mu.Unlock()
+}
+
+// SetSyncWaitTimeout overrides the Sync v2 WS correlation timeout (primarily for tests).
+func (m *Manager) SetSyncWaitTimeout(d time.Duration) {
+	m.mu.Lock()
+	m.syncWaitTimeout = d
+	m.mu.Unlock()
+}
+
+// SetEndpoints overrides Zalo authentication/bootstrap URLs (for offline testing).
+func (m *Manager) SetEndpoints(ep auth.Endpoints) {
+	m.mu.Lock()
+	m.endpoints = ep
+	m.mu.Unlock()
+}
+
+// SetSyncV2WASMFetcher overrides Sync v2 WASM loading (for offline testing).
+func (m *Manager) SetSyncV2WASMFetcher(fn syncv2.WASMFetcher) {
+	m.syncv2.SetWASMFetcher(fn)
+}
+
+// SetNowFunc overrides the wall clock function (primarily for deterministic testing).
+func (m *Manager) SetNowFunc(fn func() time.Time) {
+	if fn == nil {
+		fn = time.Now
+	}
+	m.typingMu.Lock()
+	m.now = fn
+	m.typingMu.Unlock()
+}
+
+func (m *Manager) currentTime() time.Time {
+	m.typingMu.Lock()
+	fn := m.now
+	m.typingMu.Unlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
+}
+
+// Events returns the unified incoming event stream across all managed accounts.
+func (m *Manager) Events() <-chan IncomingEvent {
+	return m.events
+}
+
+// Start loads persisted accounts from SQLite + Vault and starts enabled runtimes.
+func (m *Manager) Start(ctx context.Context) error {
+	m.mu.Lock()
+	if m.runCancel != nil {
+		m.mu.Unlock()
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	m.runCtx = runCtx
+	m.runCancel = cancel
+	startCh := make(chan *accountRuntime, 32)
+	qrCh := make(chan qrJob, 16)
+	m.startCh = startCh
+	m.qrCh = qrCh
+	m.mu.Unlock()
+
+	m.wg.Go(func() {
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case rt := <-startCh:
+				if rt != nil {
+					m.startRuntimeLoops(runCtx, rt)
+				}
+			case job := <-qrCh:
+				m.runQRJob(runCtx, job)
+			}
+		}
+	})
+
+	// Sweep orphaned never-connected accounts left from prior failed or interrupted QR attempts.
+	m.cleanupOrphanedUnlinkedAccounts(ctx)
+
+	rows, err := m.db.SQL().QueryContext(ctx, `
+		SELECT id, COALESCE(zalo_uid, ''), label, color_tag, imei, user_agent, has_proxy, status, last_error, enabled
+		FROM zalo_accounts
+		ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return fmt.Errorf("load zalo_accounts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type rowData struct {
+		id        string
+		uid       string
+		label     string
+		colorTag  string
+		imei      string
+		userAgent string
+		hasProxy  int
+		status    string
+		lastError string
+		enabled   int
+	}
+	var loaded []rowData
+	for rows.Next() {
+		var r rowData
+		if err := rows.Scan(&r.id, &r.uid, &r.label, &r.colorTag, &r.imei, &r.userAgent, &r.hasProxy, &r.status, &r.lastError, &r.enabled); err != nil {
+			return fmt.Errorf("scan zalo_account: %w", err)
+		}
+		loaded = append(loaded, r)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate zalo_accounts: %w", err)
+	}
+
+	startedIdx := 0
+	for _, r := range loaded {
+		var proxyURL string
+		if r.hasProxy == 1 {
+			if pBytes, err := m.vault.Open(ctx, storage.PurposeZaloProxy, r.id); err == nil {
+				proxyURL = string(pBytes)
+			}
+		}
+		initStatus := AccountStatus(r.status)
+		if r.enabled == 1 && initStatus == StatusConnected {
+			// Process restarted: socket is not live until 1/1 handshake completes.
+			initStatus = StatusConnecting
+		}
+		rt, err := newAccountRuntime(r.id, r.uid, r.label, r.colorTag, r.imei, r.userAgent, proxyURL, initStatus, r.lastError, r.enabled == 1)
+		if err != nil {
+			m.logger.Warn("failed to initialize runtime", "account_id", r.id, "error", err)
+			continue
+		}
+
+		if sessBytes, err := m.vault.Open(ctx, storage.PurposeZaloSession, r.id); err == nil {
+			if sess, decErr := auth.UnmarshalSession(sessBytes); decErr == nil {
+				ep := m.getEndpoints()
+				auth.RestoreCookies(rt.jar, sess.Cookies, ep.ChatBaseURL, ep.IDBaseURL, ep.JRBaseURL, ep.WPABaseURL, "https://zalo.me")
+				if apiClient, cliErr := api.NewClient(rt.httpClient, rt.limiter, sess); cliErr == nil {
+					if ep.WPABaseURL != "" && ep.WPABaseURL != auth.DefaultEndpoints().WPABaseURL {
+						apiClient.SetFallbackBaseURL(ep.WPABaseURL)
+					}
+					rt.session = &sess
+					rt.apiClient = apiClient
+				}
+				if sess.Send2MeID != "" {
+					m.seedMyCloudConversation(ctx, r.id, sess.Send2MeID)
+				}
+			}
+		}
+
+		m.mu.Lock()
+		m.runtimes[r.id] = rt
+		kaInt := m.keepAliveInterval
+		m.mu.Unlock()
+
+		rt.mu.RLock()
+		shouldStart := rt.enabled && rt.session != nil && rt.status != StatusPausedDuplicateSession
+		rt.mu.RUnlock()
+
+		// Never auto-reconnect accounts paused due to DuplicateConnection (3000) / KickConnection (3003).
+		// Stagger additional accounts on startup to prevent multi-account burst spikes.
+		if shouldStart {
+			if startedIdx == 0 || kaInt < time.Second {
+				m.startRuntimeLoops(runCtx, rt)
+			} else {
+				delay := time.Duration(startedIdx) * 2 * time.Second
+				targetRT := rt
+				m.wg.Go(func() {
+					t := time.NewTimer(delay)
+					defer t.Stop()
+					select {
+					case <-runCtx.Done():
+						return
+					case <-t.C:
+						m.startRuntimeLoops(runCtx, targetRT)
+					}
+				})
+			}
+			startedIdx++
+		}
+	}
+
+	return nil
+}
+
+// Stop gracefully shuts down all active account runtimes.
+func (m *Manager) Stop(ctx context.Context) error {
+	m.mu.Lock()
+	cancel := m.runCancel
+	m.runCancel = nil
+	runtimes := make([]*accountRuntime, 0, len(m.runtimes))
+	for _, rt := range m.runtimes {
+		runtimes = append(runtimes, rt)
+	}
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	for _, rt := range runtimes {
+		rt.stopLoops()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// StartQRLogin creates a pending account record and runs the 2-layer QR login flow.
+func (m *Manager) StartQRLogin(ctx context.Context, label string, proxyURL string) (string, <-chan QRSession, error) {
+	return m.StartQRLoginWithColor(ctx, label, defaultColorTag, proxyURL)
+}
+
+// StartQRLoginWithColor creates a pending account record with color_tag and streams QR updates.
+func (m *Manager) StartQRLoginWithColor(ctx context.Context, label, colorTag, proxyURL string) (string, <-chan QRSession, error) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return "", nil, errors.New("account label must not be empty")
+	}
+	if strings.TrimSpace(colorTag) == "" {
+		colorTag = defaultColorTag
+	}
+	if err := ValidateProxyURL(proxyURL); err != nil {
+		return "", nil, err
+	}
+
+	accountID := uuid.NewV7().String()
+	ua := auth.DefaultUserAgent
+	imei := crypto.GenerateIMEI(ua)
+	now := m.currentTime().Unix()
+
+	hasProxyInt := 0
+	if strings.TrimSpace(proxyURL) != "" {
+		hasProxyInt = 1
+	}
+
+	if _, err := m.db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_accounts (id, label, color_tag, imei, user_agent, has_proxy, status, enabled, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+	`, accountID, label, colorTag, imei, ua, hasProxyInt, string(StatusQRPending), now, now); err != nil {
+		return "", nil, fmt.Errorf("insert pending zalo_account: %w", err)
+	}
+	m.db.MarkDirty()
+
+	cleanupPending := func(reqCtx context.Context) {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), 5*time.Second)
+		defer cancel()
+		_ = m.vault.Delete(cleanupCtx, storage.PurposeZaloSession, accountID)
+		_ = m.vault.Delete(cleanupCtx, storage.PurposeZaloProxy, accountID)
+		_, _ = m.db.SQL().ExecContext(cleanupCtx, `DELETE FROM zalo_accounts WHERE id = ? AND (zalo_uid IS NULL OR zalo_uid = '')`, accountID)
+		m.mu.Lock()
+		delete(m.runtimes, accountID)
+		m.mu.Unlock()
+		m.db.MarkDirty()
+	}
+
+	if hasProxyInt == 1 {
+		if err := m.vault.Seal(ctx, storage.PurposeZaloProxy, accountID, 1, []byte(strings.TrimSpace(proxyURL))); err != nil {
+			cleanupPending(ctx)
+			return "", nil, fmt.Errorf("seal proxy_url: %w", err)
+		}
+	}
+
+	rt, err := newAccountRuntime(accountID, "", label, colorTag, imei, ua, strings.TrimSpace(proxyURL), StatusQRPending, "", true)
+	if err != nil {
+		cleanupPending(ctx)
+		return "", nil, err
+	}
+
+	m.mu.Lock()
+	m.runtimes[accountID] = rt
+	ep := m.endpoints
+	qrCh := m.qrCh
+	m.mu.Unlock()
+
+	id, out, err := m.dispatchQRJob(ctx, accountID, rt, ep, rt.jar, rt.httpClient, qrCh)
+	if err != nil {
+		cleanupPending(ctx)
+		return "", nil, err
+	}
+	return id, out, nil
+}
+
+// RestartQRLogin cancels any prior QR login attempt for an existing account,
+// creates a temporary isolated CookieJar + HTTP client (swapped into rt only upon confirmed finalization),
+// and streams a new QR session.
+func (m *Manager) RestartQRLogin(ctx context.Context, accountID string) (string, <-chan QRSession, error) {
+	rt, err := m.getRuntime(accountID)
+	if err != nil {
+		return "", nil, err
+	}
+	rt.stopQR()
+	rt.stopLoops()
+
+	rt.mu.RLock()
+	proxyURL := rt.proxyURL
+	rt.mu.RUnlock()
+
+	jar, jarErr := auth.NewIsolatedCookieJar()
+	if jarErr != nil {
+		return "", nil, fmt.Errorf("create cookie jar: %w", jarErr)
+	}
+	httpClient, cliErr := buildIsolatedHTTPClient(jar, proxyURL)
+	if cliErr != nil {
+		return "", nil, cliErr
+	}
+
+	rt.mu.Lock()
+	rt.status = StatusQRPending
+	rt.lastError = ""
+	rt.enabled = true
+	rt.mu.Unlock()
+
+	if _, err := m.db.SQL().ExecContext(ctx, `
+		UPDATE zalo_accounts SET status = ?, last_error = '', enabled = 1, updated_at = ? WHERE id = ?
+	`, string(StatusQRPending), m.currentTime().Unix(), accountID); err != nil {
+		return "", nil, fmt.Errorf("reset zalo_account qr status: %w", err)
+	}
+	m.db.MarkDirty()
+
+	m.mu.RLock()
+	ep := m.endpoints
+	qrCh := m.qrCh
+	m.mu.RUnlock()
+
+	return m.dispatchQRJob(ctx, accountID, rt, ep, jar, httpClient, qrCh)
+}
+
+func (m *Manager) dispatchQRJob(
+	ctx context.Context,
+	accountID string,
+	rt *accountRuntime,
+	ep auth.Endpoints,
+	jar http.CookieJar,
+	httpClient *http.Client,
+	qrCh chan qrJob,
+) (string, <-chan QRSession, error) {
+	rawUpdates := make(chan auth.QRUpdate, 16)
+	qrOut := make(chan QRSession, 16)
+	job := qrJob{
+		rt:         rt,
+		ep:         ep,
+		jar:        jar,
+		httpClient: httpClient,
+		rawUpdates: rawUpdates,
+		qrOut:      qrOut,
+	}
+
+	if qrCh != nil {
+		select {
+		case qrCh <- job:
+			return accountID, qrOut, nil
+		case <-ctx.Done():
+			close(qrOut)
+			return "", nil, ctx.Err()
+		}
+	}
+
+	// Fallback when Manager.Start has not been invoked (e.g., direct unit call).
+	m.runQRJob(ctx, job)
+	return accountID, qrOut, nil
+}
+
+func (m *Manager) runQRJob(parentCtx context.Context, job qrJob) {
+	rt := job.rt
+
+	// Guard against running QR login for an account deleted while job was queued.
+	m.mu.RLock()
+	active := m.runtimes[rt.accountID] == rt
+	m.mu.RUnlock()
+	if !active {
+		close(job.qrOut)
+		return
+	}
+
+	rt.stopQR()
+
+	qrCtx, qrCancel := context.WithCancel(parentCtx)
+
+	rt.mu.Lock()
+	rt.qrSeq++
+	mySeq := rt.qrSeq
+	rt.qrCancel = qrCancel
+	httpClient := job.httpClient
+	if httpClient == nil {
+		httpClient = rt.httpClient
+	}
+	userAgent := rt.userAgent
+	accountID := rt.accountID
+	rt.mu.Unlock()
+
+	m.wg.Go(func() {
+		auth.RunQRLoginWithLogger(qrCtx, httpClient, job.ep, userAgent, m.discovery, m.logger, job.rawUpdates)
+	})
+
+	m.wg.Go(func() {
+		defer close(job.qrOut)
+		defer qrCancel()
+		defer func() {
+			rt.mu.Lock()
+			if rt.qrSeq == mySeq {
+				rt.qrCancel = nil
+			}
+			rt.mu.Unlock()
+		}()
+		for u := range job.rawUpdates {
+			errMsg := u.ErrorMsg
+			if errMsg == "" && u.Err != nil {
+				errMsg = u.Err.Error()
+			}
+			qrMsg := QRSession{
+				SessionID:    u.SessionID,
+				QRPNGData:    u.QRPNGData,
+				Status:       u.Status,
+				ExpiresAt:    u.ExpiresAt,
+				DisplayName:  u.DisplayName,
+				AvatarURL:    u.AvatarURL,
+				ErrorMessage: errMsg,
+			}
+
+			switch u.Status {
+			case statusQRConfirmed:
+				if u.Session != nil {
+					if !rt.isCurrentQRSeq(mySeq) {
+						continue
+					}
+					if err := m.finalizeAuthenticatedSessionWithClient(parentCtx, rt, *u.Session, job.jar, httpClient); err != nil {
+						m.logger.Error("failed to finalize QR session", "account_id", accountID, "error", err)
+						qrMsg.Status = statusQRError
+						qrMsg.ErrorMessage = err.Error()
+						select {
+						case job.qrOut <- qrMsg:
+						case <-parentCtx.Done():
+							return
+						}
+						if !m.cleanupFailedNewAccount(parentCtx, rt) {
+							m.setRuntimeStatus(parentCtx, rt, StatusError, err.Error())
+						}
+						continue
+					}
+					m.enqueueRuntimeStart(rt)
+				}
+				select {
+				case job.qrOut <- qrMsg:
+				case <-parentCtx.Done():
+					return
+				}
+			case statusQRDeclined, statusQRExpired, statusQRError:
+				select {
+				case job.qrOut <- qrMsg:
+				case <-parentCtx.Done():
+					return
+				}
+				if errors.Is(u.Err, context.Canceled) || !rt.isCurrentQRSeq(mySeq) {
+					continue
+				}
+				m.logger.Warn("QR login terminated", "account_id", accountID, "status", u.Status, "error", errMsg)
+				if !m.cleanupFailedNewAccount(parentCtx, rt) {
+					m.setRuntimeStatus(parentCtx, rt, StatusError, errMsg)
+				}
+			default:
+				select {
+				case job.qrOut <- qrMsg:
+				case <-parentCtx.Done():
+					return
+				}
+			}
+		}
+	})
+}
+
+// ImportCookieSession imports an existing browser cookie export + imei + User-Agent and starts the runtime.
+func (m *Manager) ImportCookieSession(ctx context.Context, label, cookiesJSON, imei, userAgent, proxyURL string) (string, error) {
+	return m.ImportCookieSessionWithColor(ctx, label, defaultColorTag, cookiesJSON, imei, userAgent, proxyURL)
+}
+
+// ImportCookieSessionWithColor imports an existing browser cookie export with color_tag.
+func (m *Manager) ImportCookieSessionWithColor(ctx context.Context, label, colorTag, cookiesJSON, imei, userAgent, proxyURL string) (string, error) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return "", errors.New("account label must not be empty")
+	}
+	if strings.TrimSpace(colorTag) == "" {
+		colorTag = defaultColorTag
+	}
+	if err := ValidateProxyURL(proxyURL); err != nil {
+		return "", err
+	}
+	cookies, err := auth.ParseImportedCookiesJSON(cookiesJSON)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(userAgent) == "" {
+		userAgent = auth.DefaultUserAgent
+	}
+	if strings.TrimSpace(imei) == "" {
+		imei = crypto.GenerateIMEI(userAgent)
+	}
+
+	accountID := uuid.NewV7().String()
+	rt, err := newAccountRuntime(accountID, "", label, colorTag, imei, userAgent, strings.TrimSpace(proxyURL), StatusConnecting, "", true)
+	if err != nil {
+		return "", err
+	}
+
+	ep := m.getEndpoints()
+	auth.RestoreCookies(rt.jar, cookies, ep.ChatBaseURL, ep.IDBaseURL, ep.JRBaseURL, ep.WPABaseURL, "https://zalo.me")
+
+	sess, err := auth.BootstrapSession(ctx, rt.httpClient, ep, imei, userAgent, m.discovery)
+	if err != nil {
+		return "", fmt.Errorf("bootstrap imported cookie session: %w", err)
+	}
+
+	now := m.currentTime().Unix()
+	hasProxyInt := 0
+	if strings.TrimSpace(proxyURL) != "" {
+		hasProxyInt = 1
+	}
+
+	if _, err := m.db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, color_tag, display_name, avatar_url, imei, user_agent, has_proxy, status, enabled, last_connected_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+	`, accountID, nullableString(sess.UID), label, colorTag, sess.DisplayName, sess.AvatarURL, sess.IMEI, sess.UserAgent, hasProxyInt, string(StatusConnecting), now, now, now); err != nil {
+		return "", fmt.Errorf("insert imported zalo_account: %w", err)
+	}
+	m.db.MarkDirty()
+
+	if hasProxyInt == 1 {
+		if err := m.vault.Seal(ctx, storage.PurposeZaloProxy, accountID, 1, []byte(strings.TrimSpace(proxyURL))); err != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = m.DeleteAccount(cleanupCtx, accountID)
+			return "", fmt.Errorf("seal proxy_url: %w", err)
+		}
+	}
+
+	m.mu.Lock()
+	m.runtimes[accountID] = rt
+	m.mu.Unlock()
+
+	if err := m.finalizeAuthenticatedSession(ctx, rt, sess); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = m.DeleteAccount(cleanupCtx, accountID)
+		return "", err
+	}
+	m.enqueueRuntimeStart(rt)
+
+	return accountID, nil
+}
+
+// ReconnectAccount manually restarts the WebSocket and keep-alive loops for accountID.
+func (m *Manager) ReconnectAccount(ctx context.Context, accountID string) error {
+	rt, err := m.getRuntime(accountID)
+	if err != nil {
+		return err
+	}
+	rt.stopLoops()
+
+	rt.mu.Lock()
+	rt.enabled = true
+	sess := rt.session
+	rt.mu.Unlock()
+
+	if sess == nil {
+		sessBytes, err := m.vault.Open(ctx, storage.PurposeZaloSession, accountID)
+		if err != nil {
+			return fmt.Errorf("%w: no stored session", ErrAccountNotConnected)
+		}
+		parsed, err := auth.UnmarshalSession(sessBytes)
+		if err != nil {
+			return err
+		}
+		ep := m.getEndpoints()
+		auth.RestoreCookies(rt.jar, parsed.Cookies, ep.ChatBaseURL, ep.IDBaseURL, ep.JRBaseURL, ep.WPABaseURL, "https://zalo.me")
+		apiClient, err := api.NewClient(rt.httpClient, rt.limiter, parsed)
+		if err != nil {
+			return err
+		}
+		if ep.WPABaseURL != "" && ep.WPABaseURL != auth.DefaultEndpoints().WPABaseURL {
+			apiClient.SetFallbackBaseURL(ep.WPABaseURL)
+		}
+		rt.mu.Lock()
+		rt.session = &parsed
+		rt.apiClient = apiClient
+		rt.mu.Unlock()
+	}
+
+	_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET enabled = 1, updated_at = ? WHERE id = ?`, m.currentTime().Unix(), accountID)
+	m.db.MarkDirty()
+	m.setRuntimeStatus(ctx, rt, StatusConnecting, "")
+	m.enqueueRuntimeStart(rt)
+	return nil
+}
+
+// DisconnectAccount stops an account's WebSocket and keep-alive loops without deleting it.
+func (m *Manager) DisconnectAccount(ctx context.Context, accountID string) error {
+	rt, err := m.getRuntime(accountID)
+	if err != nil {
+		return err
+	}
+	rt.stopLoops()
+
+	rt.mu.Lock()
+	rt.enabled = false
+	if rt.apiClient != nil {
+		rt.apiClient.SetWSTransport(nil)
+	}
+	rt.mu.Unlock()
+
+	if _, err := m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET enabled = 0, updated_at = ? WHERE id = ?`, m.currentTime().Unix(), accountID); err != nil {
+		return fmt.Errorf("update zalo_account enabled: %w", err)
+	}
+	m.db.MarkDirty()
+	m.setRuntimeStatus(ctx, rt, StatusDisconnected, "")
+	return nil
+}
+
+// LogoutAccount terminates the remote Zalo web session, purges saved session credentials from Vault,
+// and resets the runtime to disconnected while preserving the account record, scopes, messages, and tasks.
+func (m *Manager) LogoutAccount(ctx context.Context, accountID string) error {
+	rt, err := m.getRuntime(accountID)
+	if err != nil {
+		return err
+	}
+	rt.stopQR()
+	rt.stopLoops()
+
+	rt.mu.RLock()
+	sess := rt.session
+	client := rt.httpClient
+	proxyURL := rt.proxyURL
+	rt.mu.RUnlock()
+
+	if sess == nil {
+		if sessBytes, openErr := m.vault.Open(ctx, storage.PurposeZaloSession, accountID); openErr == nil {
+			if parsed, parseErr := auth.UnmarshalSession(sessBytes); parseErr == nil {
+				sess = &parsed
+			}
+		}
+	}
+
+	if sess != nil && client != nil {
+		logoutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = auth.Logout(logoutCtx, client, m.getEndpoints(), *sess)
+		cancel()
+	}
+
+	if err := m.vault.Delete(ctx, storage.PurposeZaloSession, accountID); err != nil {
+		return fmt.Errorf("purge zalo session: %w", err)
+	}
+
+	freshJar, jarErr := auth.NewIsolatedCookieJar()
+	if jarErr != nil {
+		return fmt.Errorf("create fresh cookie jar: %w", jarErr)
+	}
+	freshClient, cliErr := buildIsolatedHTTPClient(freshJar, proxyURL)
+	if cliErr != nil {
+		return fmt.Errorf("rebuild http client: %w", cliErr)
+	}
+
+	rt.mu.Lock()
+	if rt.apiClient != nil {
+		rt.apiClient.SetWSTransport(nil)
+	}
+	rt.jar = freshJar
+	rt.httpClient = freshClient
+	rt.session = nil
+	rt.apiClient = nil
+	rt.enabled = false
+	rt.status = StatusDisconnected
+	rt.lastError = ""
+	rt.mu.Unlock()
+
+	if _, err := m.db.SQL().ExecContext(ctx, `
+		UPDATE zalo_accounts
+		SET enabled = 0, status = ?, last_error = '', updated_at = ?
+		WHERE id = ?
+	`, string(StatusDisconnected), m.currentTime().Unix(), accountID); err != nil {
+		return fmt.Errorf("update zalo_account after logout: %w", err)
+	}
+	m.db.MarkDirty()
+
+	m.emitEvent(ctx, IncomingEvent{
+		AccountID: accountID,
+		Type:      EventStatusChange,
+		NewStatus: StatusDisconnected,
+		Reason:    "logged_out",
+	})
+	return nil
+}
+
+// DeleteAccount terminates loops, purges Vault secrets, and deletes the account row.
+func (m *Manager) DeleteAccount(ctx context.Context, accountID string) error {
+	rt, err := m.getRuntime(accountID)
+	if err == nil {
+		rt.stopQR()
+		rt.stopLoops()
+		rt.mu.RLock()
+		sess := rt.session
+		client := rt.httpClient
+		rt.mu.RUnlock()
+		if sess != nil && client != nil {
+			_ = auth.Logout(ctx, client, m.getEndpoints(), *sess)
+		}
+	}
+
+	m.mu.Lock()
+	delete(m.runtimes, accountID)
+	m.mu.Unlock()
+
+	_ = m.vault.Delete(ctx, storage.PurposeZaloSession, accountID)
+	_ = m.vault.Delete(ctx, storage.PurposeZaloProxy, accountID)
+
+	res, err := m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_accounts WHERE id = ?`, accountID)
+	if err != nil {
+		return fmt.Errorf("delete zalo_account: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 && err == nil {
+		return ErrAccountNotFound
+	}
+	m.db.MarkDirty()
+	return nil
+}
+
+func (m *Manager) cleanupFailedNewAccount(ctx context.Context, rt *accountRuntime) bool {
+	if rt == nil {
+		return false
+	}
+	rt.mu.RLock()
+	accountID := rt.accountID
+	alreadyLinked := rt.zaloUID != "" || rt.session != nil
+	rt.mu.RUnlock()
+	if alreadyLinked {
+		return false
+	}
+
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	m.mu.Lock()
+	if cur, ok := m.runtimes[accountID]; ok && cur == rt {
+		delete(m.runtimes, accountID)
+	}
+	m.mu.Unlock()
+
+	_ = m.vault.Delete(cleanupCtx, storage.PurposeZaloSession, accountID)
+	_ = m.vault.Delete(cleanupCtx, storage.PurposeZaloProxy, accountID)
+
+	res, err := m.db.SQL().ExecContext(cleanupCtx, `
+		DELETE FROM zalo_accounts WHERE id = ? AND (zalo_uid IS NULL OR zalo_uid = '')
+	`, accountID)
+	if err != nil {
+		m.logger.Warn("failed to auto-delete unlinked zalo account", "account_id", accountID, "error", err)
+		return false
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		m.db.MarkDirty()
+		m.logger.Info("auto-deleted failed unlinked zalo account", "account_id", accountID)
+		m.emitEvent(cleanupCtx, IncomingEvent{
+			AccountID: accountID,
+			Type:      EventStatusChange,
+			NewStatus: StatusDisconnected,
+			Reason:    "auto_removed",
+		})
+	}
+	return true
+}
+
+func (m *Manager) listOrphanedUnlinkedAccountIDs(ctx context.Context) []string {
+	rows, err := m.db.SQL().QueryContext(ctx, `
+		SELECT id FROM zalo_accounts
+		WHERE (zalo_uid IS NULL OR zalo_uid = '') AND status IN ('qr_pending', 'error')
+	`)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func (m *Manager) cleanupOrphanedUnlinkedAccounts(ctx context.Context) {
+	for _, id := range m.listOrphanedUnlinkedAccountIDs(ctx) {
+		_ = m.vault.Delete(ctx, storage.PurposeZaloSession, id)
+		_ = m.vault.Delete(ctx, storage.PurposeZaloProxy, id)
+		if _, err := m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_accounts WHERE id = ? AND (zalo_uid IS NULL OR zalo_uid = '')`, id); err == nil {
+			m.db.MarkDirty()
+			m.logger.Info("cleaned orphaned unlinked zalo account on startup", "account_id", id)
+		}
+	}
+}
+
+// UpdateProxy updates or clears an account's encrypted HTTP/SOCKS5 proxy URL and rebuilds its HTTP client.
+func (m *Manager) UpdateProxy(ctx context.Context, accountID string, proxyURL string) error {
+	if err := ValidateProxyURL(proxyURL); err != nil {
+		return err
+	}
+	rt, err := m.getRuntime(accountID)
+	if err != nil {
+		return err
+	}
+
+	trimmed := strings.TrimSpace(proxyURL)
+	hasProxy := 0
+	if trimmed != "" {
+		hasProxy = 1
+		if err := m.vault.Seal(ctx, storage.PurposeZaloProxy, accountID, 1, []byte(trimmed)); err != nil {
+			return fmt.Errorf("seal proxy_url: %w", err)
+		}
+	} else {
+		if err := m.vault.Delete(ctx, storage.PurposeZaloProxy, accountID); err != nil {
+			return fmt.Errorf("delete proxy_url: %w", err)
+		}
+	}
+
+	if _, err := m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET has_proxy = ?, updated_at = ? WHERE id = ?`, hasProxy, m.currentTime().Unix(), accountID); err != nil {
+		return fmt.Errorf("update zalo_accounts has_proxy: %w", err)
+	}
+	m.db.MarkDirty()
+
+	rt.stopLoops()
+
+	rt.mu.Lock()
+	rt.proxyURL = trimmed
+	newClient, err := buildIsolatedHTTPClient(rt.jar, trimmed)
+	if err != nil {
+		rt.mu.Unlock()
+		return err
+	}
+	rt.httpClient = newClient
+	if rt.session != nil {
+		if apiClient, cliErr := api.NewClient(newClient, rt.limiter, *rt.session); cliErr == nil {
+			ep := m.getEndpoints()
+			if ep.WPABaseURL != "" && ep.WPABaseURL != auth.DefaultEndpoints().WPABaseURL {
+				apiClient.SetFallbackBaseURL(ep.WPABaseURL)
+			}
+			rt.apiClient = apiClient
+		}
+	}
+	shouldStart := rt.enabled && rt.session != nil && rt.status != StatusPausedDuplicateSession
+	rt.mu.Unlock()
+
+	if shouldStart {
+		m.enqueueRuntimeStart(rt)
+	}
+	return nil
+}
+
+// ListAccounts returns all persisted Personal Zalo accounts (non-secret DTOs).
+func (m *Manager) ListAccounts(ctx context.Context) ([]AccountDTO, error) {
+	rows, err := m.db.SQL().QueryContext(ctx, `
+		SELECT id, COALESCE(zalo_uid, ''), label, color_tag, display_name, avatar_url, has_proxy, status, last_error, enabled, last_connected_at
+		FROM zalo_accounts
+		ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list zalo_accounts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []AccountDTO
+	for rows.Next() {
+		var dto AccountDTO
+		var hasProxy, enabled int
+		var status string
+		if err := rows.Scan(&dto.ID, &dto.ZaloUID, &dto.Label, &dto.ColorTag, &dto.DisplayName, &dto.AvatarURL, &hasProxy, &status, &dto.LastError, &enabled, &dto.LastConnectedAt); err != nil {
+			return nil, fmt.Errorf("scan zalo_account: %w", err)
+		}
+		dto.HasProxy = hasProxy == 1
+		hasSession, _ := m.vault.Exists(ctx, storage.PurposeZaloSession, dto.ID)
+		dto.HasSession = hasSession
+		dto.Enabled = enabled == 1
+		dto.Status = AccountStatus(status)
+		out = append(out, dto)
+	}
+	return out, rows.Err()
+}
+
+// GetAccount returns one persisted Personal Zalo account DTO.
+func (m *Manager) GetAccount(ctx context.Context, accountID string) (AccountDTO, error) {
+	var dto AccountDTO
+	var hasProxy, enabled int
+	var status string
+	err := m.db.SQL().QueryRowContext(ctx, `
+		SELECT id, COALESCE(zalo_uid, ''), label, color_tag, display_name, avatar_url, has_proxy, status, last_error, enabled, last_connected_at
+		FROM zalo_accounts WHERE id = ?
+	`, accountID).Scan(&dto.ID, &dto.ZaloUID, &dto.Label, &dto.ColorTag, &dto.DisplayName, &dto.AvatarURL, &hasProxy, &status, &dto.LastError, &enabled, &dto.LastConnectedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AccountDTO{}, ErrAccountNotFound
+	}
+	if err != nil {
+		return AccountDTO{}, err
+	}
+	dto.HasProxy = hasProxy == 1
+	hasSession, _ := m.vault.Exists(ctx, storage.PurposeZaloSession, dto.ID)
+	dto.HasSession = hasSession
+	dto.Enabled = enabled == 1
+	dto.Status = AccountStatus(status)
+	return dto, nil
+}
+
+// UpdateAccountMetadata updates label, color_tag, proxy_url, or enabled state.
+func (m *Manager) UpdateAccountMetadata(ctx context.Context, accountID string, label, colorTag, proxyURL *string, enabled *bool) (AccountDTO, error) {
+	cur, err := m.GetAccount(ctx, accountID)
+	if err != nil {
+		return AccountDTO{}, err
+	}
+	now := m.currentTime().Unix()
+
+	var trimmedLabel string
+	if label != nil {
+		trimmedLabel = strings.TrimSpace(*label)
+		if trimmedLabel == "" || len(trimmedLabel) > 80 {
+			return AccountDTO{}, errors.New("account label must be 1–80 characters")
+		}
+		if _, err := m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET label = ?, updated_at = ? WHERE id = ?`, trimmedLabel, now, accountID); err != nil {
+			return AccountDTO{}, fmt.Errorf("update zalo_account label: %w", err)
+		}
+	}
+
+	var trimmedColor string
+	if colorTag != nil {
+		trimmedColor = strings.TrimSpace(*colorTag)
+		if trimmedColor == "" {
+			trimmedColor = defaultColorTag
+		}
+		if _, err := m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET color_tag = ?, updated_at = ? WHERE id = ?`, trimmedColor, now, accountID); err != nil {
+			return AccountDTO{}, fmt.Errorf("update zalo_account color_tag: %w", err)
+		}
+	}
+
+	if rt, rtErr := m.getRuntime(accountID); rtErr == nil {
+		rt.mu.Lock()
+		if trimmedLabel != "" {
+			rt.label = trimmedLabel
+		}
+		if trimmedColor != "" {
+			rt.colorTag = trimmedColor
+		}
+		rt.mu.Unlock()
+	}
+
+	if proxyURL != nil {
+		if err := m.UpdateProxy(ctx, accountID, *proxyURL); err != nil {
+			return AccountDTO{}, err
+		}
+	}
+	if enabled != nil {
+		if *enabled {
+			if err := m.ReconnectAccount(ctx, accountID); err != nil {
+				return AccountDTO{}, err
+			}
+		} else {
+			if err := m.DisconnectAccount(ctx, accountID); err != nil {
+				return AccountDTO{}, err
+			}
+		}
+	}
+	m.db.MarkDirty()
+	updated, err := m.GetAccount(ctx, accountID)
+	if err != nil {
+		return AccountDTO{}, err
+	}
+	if enabled == nil && (updated.Label != cur.Label || updated.ColorTag != cur.ColorTag || updated.HasProxy != cur.HasProxy) {
+		m.emitEvent(ctx, IncomingEvent{
+			AccountID: accountID,
+			Type:      EventStatusChange,
+			NewStatus: updated.Status,
+			Reason:    "metadata_updated",
+		})
+	}
+	return updated, nil
+}
+
+// KeepAlive pings the Zalo keep-alive endpoint to keep the account session fresh.
+func (m *Manager) KeepAlive(ctx context.Context, accountID string) error {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return err
+	}
+	return cli.KeepAlive(ctx)
+}
+
+// LostFocus notifies Zalo that the user closed or unfocused a thread view.
+func (m *Manager) LostFocus(ctx context.Context, accountID, threadID, threadType string) error {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return err
+	}
+	return cli.LostFocus(ctx, threadID, threadType)
+}
+
+// EncryptGlobalID encrypts a raw user/group ID into a Zalo Global ID.
+func (m *Manager) EncryptGlobalID(ctx context.Context, accountID, id string) (string, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return "", err
+	}
+	return cli.EncryptGlobalID(ctx, id)
+}
+
+// DecryptGlobalID resolves encrypted Zalo Global IDs back to plain user/group IDs.
+func (m *Manager) DecryptGlobalID(ctx context.Context, accountID string, globalIDs []string) (map[string]string, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.DecryptGlobalID(ctx, globalIDs)
+}
+
+// SyncMessages triggers a correlated Sync v2 RPC frame (cmd 590 -> 592) via WSTransport.
+func (m *Manager) SyncMessages(ctx context.Context, accountID, cursor string) (jsontext.Value, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return nil, err
+	}
+	res, err := cli.SyncMessages(ctx, cursor)
+	if err != nil {
+		if errors.Is(err, api.ErrWSNotConnected) || errors.Is(err, ws.ErrNotConnected) {
+			return nil, fmt.Errorf("%w: %w", ErrAccountNotConnected, err)
+		}
+		return nil, err
+	}
+	return res, nil
+}
+
+// TriggerSyncV2 runs serialized Sync v2 execution via WS RPC correlation (590 -> 592) and WASM protobuf decode.
+func (m *Manager) TriggerSyncV2(ctx context.Context, accountID string) error {
+	rt, err := m.getRuntime(accountID)
+	if err != nil {
+		return err
+	}
+	rt.mu.RLock()
+	sess := rt.session
+	client := rt.httpClient
+	apiClient := rt.apiClient
+	listener := rt.wsListener
+	cursor := rt.lastSyncCursor
+	selfUID := rt.zaloUID
+	rt.mu.RUnlock()
+	if sess == nil {
+		return ErrAccountNotConnected
+	}
+
+	var chunkBytes []byte
+	if apiClient != nil && listener != nil {
+		m.mu.RLock()
+		waitTimeout := m.syncWaitTimeout
+		m.mu.RUnlock()
+		if waitTimeout <= 0 {
+			waitTimeout = defaultSyncWait
+		}
+		waitCtx, waitCancel := context.WithTimeout(ctx, waitTimeout)
+		rawResp, rpcErr := apiClient.SyncMessages(waitCtx, cursor)
+		waitCancel()
+		if rpcErr == nil && len(rawResp) > 0 {
+			chunkBytes = extractSyncChunkBytes(rawResp)
+		} else if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+
+	ep := m.getEndpoints()
+	chatURL := ep.ChatBaseURL
+	if chatURL == "" {
+		chatURL = defaultSyncEndpoint
+	}
+	gidBase := ep.WPABaseURL
+	if urls, ok := sess.ServiceMapV3["chat"]; ok && len(urls) > 0 && urls[0] != "" {
+		gidBase = urls[0]
+	}
+
+	chunk, _, err := m.syncv2.RunAccount(ctx, syncv2.AccountContext{
+		AccountID:  accountID,
+		HTTPClient: client,
+		ChatURL:    chatURL,
+		GIDBaseURL: gidBase,
+		ZpwEnk:     sess.ZpwEnk,
+		IMEI:       sess.IMEI,
+		UserAgent:  sess.UserAgent,
+		APIVersion: sess.APIVersion,
+		APIType:    sess.APIType,
+		ChunkData:  chunkBytes,
+	})
+	if err != nil {
+		return err
+	}
+
+	if chunk.NextCursor != "" {
+		rt.mu.Lock()
+		rt.lastSyncCursor = chunk.NextCursor
+		rt.mu.Unlock()
+	}
+	m.emitSyncMessages(ctx, accountID, selfUID, chunk)
+	return nil
+}
+
+func extractSyncChunkBytes(raw []byte) []byte {
+	var frame struct {
+		Chunk string `json:"chunk"`
+		Data  string `json:"data"`
+	}
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil
+	}
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		return nil
+	}
+	b64 := frame.Chunk
+	if b64 == "" {
+		b64 = frame.Data
+	}
+	if b64 == "" {
+		return nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil
+	}
+	return decoded
+}
+
+func (m *Manager) emitSyncMessages(ctx context.Context, accountID, selfUID string, chunk syncv2.SyncChunk) {
+	for _, msg := range chunk.Messages {
+		threadID := msg.ThreadID
+		if threadID == "" {
+			threadID = msg.GlobalID
+		}
+		threadType := msg.ThreadType
+		if threadType != defaultThreadGroup {
+			threadType = defaultThreadUser
+		}
+		if ctrl, isCtrl := ParseControlMessage("", []byte(msg.Content)); isCtrl {
+			m.applyParsedControlMessage(ctx, accountID, selfUID, threadID, threadType, msg.SenderUID, msg.MsgID, msg.CliMsgID, msg.Timestamp, ctrl, true)
+			continue
+		}
+		text, attachments, isEncrypted := ParseWireContentFull(msgTypeText, []byte(msg.Content))
+		msgType := msgTypeText
+		preview := FormatContentPreview(text, attachments)
+		if isEncrypted {
+			msgType = MsgTypeE2EE
+			text = ""
+			attachments = nil
+			preview = ""
+		}
+		isSelf := msg.SenderUID != "" && msg.SenderUID == selfUID
+		ev := IncomingEvent{
+			AccountID:    accountID,
+			Type:         EventMessage,
+			ThreadID:     threadID,
+			ThreadType:   threadType,
+			ZaloMsgID:    msg.MsgID,
+			CliMsgID:     msg.CliMsgID,
+			SenderUID:    msg.SenderUID,
+			MsgType:      msgType,
+			Text:         text,
+			Attachments:  attachments,
+			IsEncrypted:  isEncrypted,
+			IsSelf:       isSelf,
+			IsHistorical: true,
+			TimestampMs:  msg.Timestamp,
+			Status:       msg.Status,
+		}
+		m.upsertConversationFromMessage(ctx, accountID, threadID, threadType, msg.MsgID, msg.CliMsgID, msg.SenderUID, "", preview, msg.Timestamp, true, isSelf)
+		m.persistHistoricalMessageDB(ctx, ev)
+		m.emitEvent(ctx, ev)
+	}
+}
+
+// --- Internal runtime supervision helpers ---
+
+func newAccountRuntime(
+	accountID, zaloUID, label, colorTag, imei, userAgent, proxyURL string,
+	status AccountStatus,
+	lastError string,
+	enabled bool,
+) (*accountRuntime, error) {
+	jar, err := auth.NewIsolatedCookieJar()
+	if err != nil {
+		return nil, fmt.Errorf("create cookie jar: %w", err)
+	}
+	httpClient, err := buildIsolatedHTTPClient(jar, proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	return &accountRuntime{
+		accountID:   accountID,
+		zaloUID:     zaloUID,
+		label:       label,
+		colorTag:    colorTag,
+		imei:        imei,
+		userAgent:   userAgent,
+		proxyURL:    proxyURL,
+		status:      status,
+		lastError:   lastError,
+		enabled:     enabled,
+		jar:         jar,
+		httpClient:  httpClient,
+		limiter:     antiban.NewLimiter(antiban.DefaultConfig()),
+		syncWaiters: make(map[string]chan []byte),
+	}, nil
+}
+
+func (rt *accountRuntime) isCurrentQRSeq(seq uint64) bool {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	return rt.qrSeq == seq
+}
+
+func (rt *accountRuntime) stopQR() {
+	rt.mu.Lock()
+	cancel := rt.qrCancel
+	rt.qrCancel = nil
+	rt.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (rt *accountRuntime) stopLoops() {
+	rt.lifecycleMu.Lock()
+	defer rt.lifecycleMu.Unlock()
+	rt.stopLoopsLocked()
+}
+
+func (rt *accountRuntime) stopLoopsLocked() {
+	rt.mu.Lock()
+	cancel := rt.connCancel
+	rt.connCancel = nil
+	rt.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	rt.connWG.Wait()
+}
+
+func (m *Manager) finalizeAuthenticatedSession(ctx context.Context, rt *accountRuntime, sess auth.PersistedSession) error {
+	return m.finalizeAuthenticatedSessionWithClient(ctx, rt, sess, nil, nil)
+}
+
+func (m *Manager) finalizeAuthenticatedSessionWithClient(
+	ctx context.Context,
+	rt *accountRuntime,
+	sess auth.PersistedSession,
+	newJar http.CookieJar,
+	newClient *http.Client,
+) error {
+	rt.mu.RLock()
+	prevUID := rt.zaloUID
+	activeClient := rt.httpClient
+	rt.mu.RUnlock()
+
+	if prevUID != "" && sess.UID != "" && sess.UID != prevUID {
+		return fmt.Errorf("relink UID mismatch: account is linked to %s, scanned %s", prevUID, sess.UID)
+	}
+	if newClient != nil {
+		activeClient = newClient
+	}
+
+	sessRaw, err := auth.MarshalSession(sess)
+	if err != nil {
+		return err
+	}
+
+	apiClient, err := api.NewClient(activeClient, rt.limiter, sess)
+	if err != nil {
+		return err
+	}
+	ep := m.getEndpoints()
+	if ep.WPABaseURL != "" && ep.WPABaseURL != auth.DefaultEndpoints().WPABaseURL {
+		apiClient.SetFallbackBaseURL(ep.WPABaseURL)
+	}
+
+	now := m.currentTime().Unix()
+	res, err := m.db.SQL().ExecContext(ctx, `
+		UPDATE zalo_accounts
+		SET zalo_uid = ?, display_name = ?, avatar_url = ?, imei = ?, user_agent = ?, status = ?, last_error = '', last_connected_at = ?, updated_at = ?
+		WHERE id = ?
+	`, nullableString(sess.UID), sess.DisplayName, sess.AvatarURL, sess.IMEI, sess.UserAgent, string(StatusConnecting), now, now, rt.accountID)
+	if err != nil {
+		return fmt.Errorf("update zalo_account session metadata: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrAccountNotFound
+	}
+
+	if err := m.vault.Seal(ctx, storage.PurposeZaloSession, rt.accountID, 1, sessRaw); err != nil {
+		return fmt.Errorf("seal session in vault: %w", err)
+	}
+	m.db.MarkDirty()
+
+	rt.mu.Lock()
+	if newJar != nil {
+		rt.jar = newJar
+	}
+	if newClient != nil {
+		rt.httpClient = newClient
+	}
+	rt.zaloUID = sess.UID
+	rt.imei = sess.IMEI
+	rt.userAgent = sess.UserAgent
+	rt.session = &sess
+	rt.apiClient = apiClient
+	rt.status = StatusConnecting
+	rt.lastError = ""
+	rt.mu.Unlock()
+
+	if sess.Send2MeID != "" {
+		m.seedMyCloudConversation(ctx, rt.accountID, sess.Send2MeID)
+	}
+
+	return nil
+}
+
+func (m *Manager) seedMyCloudConversation(ctx context.Context, accountID, send2MeID string) {
+	id := strings.TrimSpace(send2MeID)
+	if accountID == "" || id == "" {
+		return
+	}
+	now := m.currentTime().Unix()
+	if _, err := m.db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_conversations (
+			account_id, thread_id, thread_type, display_name, is_my_cloud, is_pinned, pin_order, updated_at
+		) VALUES (?, ?, 'user', 'My Cloud', 1, 1, 0, ?)
+		ON CONFLICT(account_id, thread_id) DO UPDATE SET
+			is_my_cloud = 1,
+			is_pinned = 1,
+			display_name = CASE WHEN zalo_conversations.display_name = '' THEN 'My Cloud' ELSE zalo_conversations.display_name END,
+			updated_at = excluded.updated_at
+	`, accountID, id, now); err != nil {
+		m.logger.Warn("failed to seed My Cloud conversation", "account_id", accountID, "error", err)
+		return
+	}
+	m.db.MarkDirty()
+}
+
+func (m *Manager) enqueueRuntimeStart(rt *accountRuntime) {
+	m.mu.RLock()
+	ch := m.startCh
+	ctx := m.runCtx
+	m.mu.RUnlock()
+	if ch == nil || ctx == nil {
+		return
+	}
+	select {
+	case ch <- rt:
+	case <-ctx.Done():
+	}
+}
+
+func (m *Manager) startRuntimeLoops(parentCtx context.Context, rt *accountRuntime) {
+	rt.lifecycleMu.Lock()
+	defer rt.lifecycleMu.Unlock()
+
+	rt.stopLoopsLocked()
+
+	rt.mu.Lock()
+	if rt.session == nil || len(rt.session.ZpwWS) == 0 {
+		rt.mu.Unlock()
+		return
+	}
+	sess := *rt.session
+	httpClient := rt.httpClient
+	apiClient := rt.apiClient
+	loopCtx, cancel := context.WithCancel(parentCtx)
+	rt.connCancel = cancel
+
+	hbInterval := 30 * time.Second
+	if sess.PingIntervalMs >= 15_000 && sess.PingIntervalMs <= 120_000 {
+		hbInterval = time.Duration(sess.PingIntervalMs) * time.Millisecond
+	}
+
+	listener, err := ws.NewListener(ws.Options{
+		AccountID:          rt.accountID,
+		WSURLs:             sess.ZpwWS,
+		HTTPClient:         httpClient,
+		UserAgent:          sess.UserAgent,
+		APIVersion:         sess.APIVersion,
+		APIType:            sess.APIType,
+		HeartbeatInterval:  hbInterval,
+		CloseAndRetryCodes: sess.CloseAndRetryCodes,
+		Logger:             m.logger,
+		OnEvent: func(ev ws.Event) {
+			m.handleWSEvent(loopCtx, rt, ev)
+		},
+	})
+	if err != nil {
+		rt.connCancel = nil
+		rt.mu.Unlock()
+		cancel()
+		m.setRuntimeStatus(parentCtx, rt, StatusError, err.Error())
+		return
+	}
+	rt.wsListener = listener
+	if apiClient != nil {
+		apiClient.SetWSTransport(listener)
+	}
+	rt.mu.Unlock()
+
+	m.mu.RLock()
+	kaInterval := m.keepAliveInterval
+	m.mu.RUnlock()
+	if kaInterval <= 0 {
+		kaInterval = keepAliveInterval
+	}
+	if kaInterval == keepAliveInterval && sess.KeepAliveSec >= 60 && sess.KeepAliveSec <= 900 {
+		kaInterval = time.Duration(sess.KeepAliveSec) * time.Second
+	}
+
+	rt.connWG.Go(func() {
+		defer func() {
+			rt.mu.Lock()
+			if rt.wsListener == listener {
+				rt.wsListener = nil
+				if rt.apiClient != nil {
+					rt.apiClient.SetWSTransport(nil)
+				}
+			}
+			rt.mu.Unlock()
+			cancel()
+		}()
+		err := listener.Run(loopCtx)
+		if errors.Is(err, ws.ErrDuplicateSession) {
+			cancel()
+			m.logger.Warn("zalo duplicate/kick session detected; auto-reconnect disabled", "account_id", rt.accountID, "error", err)
+			m.setRuntimeStatus(parentCtx, rt, StatusPausedDuplicateSession, logging.SanitizeString(err.Error()))
+		}
+	})
+
+	rt.connWG.Go(func() {
+		ticker := time.NewTicker(kaInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-ticker.C:
+				var kaErr error
+				if apiClient != nil && len(sess.ServiceMapV3["chat"]) > 0 && kaInterval >= time.Second {
+					kaErr = apiClient.KeepAlive(loopCtx)
+				} else {
+					kaErr = auth.KeepAlive(loopCtx, httpClient, m.getEndpoints(), sess)
+				}
+				if kaErr != nil && loopCtx.Err() == nil {
+					m.logger.Warn("zalo keepAlive failed", "account_id", rt.accountID, "error", kaErr)
+				}
+			}
+		}
+	})
+}
+
+func (m *Manager) handleWSEvent(ctx context.Context, rt *accountRuntime, ev ws.Event) {
+	rt.mu.RLock()
+	selfUID := rt.zaloUID
+	rt.mu.RUnlock()
+
+	switch ev.Kind {
+	case ws.EventKindConnected:
+		var svcKeys []string
+		rt.mu.RLock()
+		if rt.apiClient != nil {
+			smap := rt.apiClient.Session().ServiceMapV3
+			svcKeys = make([]string, 0, len(smap))
+			for k := range smap {
+				svcKeys = append(svcKeys, k)
+			}
+			slices.Sort(svcKeys)
+		}
+		rt.mu.RUnlock()
+		m.logger.Info("zalo WebSocket connected", "account_id", rt.accountID, "service_map_names", strings.Join(svcKeys, ","))
+		m.setRuntimeStatus(ctx, rt, StatusConnected, "")
+	case ws.EventKindCipherKey:
+		// Internal handshake key acknowledgement; EventKindConnected emits StatusConnected.
+	case ws.EventKindDisconnected, ws.EventKindClosed:
+		if ev.CloseCode == int(wire.CmdDuplicateConn) || ev.CloseCode == wire.CloseKickConn {
+			m.setRuntimeStatus(ctx, rt, StatusPausedDuplicateSession, logging.SanitizeString(ev.Reason))
+			return
+		}
+		m.setRuntimeStatus(ctx, rt, StatusDisconnected, logging.SanitizeString(ev.Reason))
+	case ws.EventKindError:
+		m.logger.Warn("zalo WebSocket frame/connection error", "account_id", rt.accountID, "cmd", ev.Cmd, "reason", logging.SanitizeString(ev.Reason))
+	case ws.EventKindDuplicateSession:
+		m.setRuntimeStatus(ctx, rt, StatusPausedDuplicateSession, logging.SanitizeString(ev.Reason))
+	case ws.EventKindMessage:
+		m.emitMessageBatches(ctx, rt.accountID, selfUID, ev.Content, false)
+	case ws.EventKindOldMessages:
+		if count := m.emitMessageBatchesCount(ctx, rt.accountID, selfUID, ev.Content, true); count > 0 {
+			m.emitEvent(ctx, IncomingEvent{
+				AccountID:   rt.accountID,
+				Type:        EventSyncEvent,
+				SubType:     "old_messages",
+				TimestampMs: m.currentTime().UnixMilli(),
+			})
+		}
+		m.applyHistoricalControlContent(ctx, rt.accountID, selfUID, ev.Content, ev.IsGroup)
+	case ws.EventKindUndo:
+		m.handleUndoWSEvent(ctx, rt.accountID, ev)
+	case ws.EventKindDelete:
+		m.handleDeleteWSEvent(ctx, rt.accountID, selfUID, ev)
+	case ws.EventKindReaction, ws.EventKindOldReactions:
+		m.handleReactionWSEvent(ctx, rt.accountID, selfUID, ev, ev.Kind == ws.EventKindOldReactions)
+	case ws.EventKindTyping:
+		m.handleTypingWSEvent(ctx, rt.accountID, ev)
+	case ws.EventKindSeenMessages, ws.EventKindDeliveredMessages, ws.EventKindReceipt:
+		m.handleReceiptWSEvent(ctx, rt.accountID, selfUID, ev)
+	case ws.EventKindUploadAttachment:
+		m.handleUploadWSEvent(ctx, rt.accountID, ev)
+	case ws.EventKindFriendEvent:
+		m.handleFriendWSEvent(ctx, rt.accountID, ev)
+	case ws.EventKindGroupEvent:
+		m.handleGroupWSEvent(ctx, rt.accountID, ev)
+	case ws.EventKindSyncEvent:
+		m.handleSyncControlWSEvent(ctx, rt.accountID, ev)
+	case ws.EventKindUnreadCleared:
+		m.handleUnreadClearedWSEvent(ctx, rt.accountID, ev)
+	case ws.EventKindNotice:
+		if ev.Control != nil {
+			m.handleSyncControlWSEvent(ctx, rt.accountID, ev)
+		}
+	case ws.EventKindSyncV2:
+		m.handleSyncV2Event(ctx, rt, selfUID, ev)
+	}
+}
+
+func (m *Manager) handleUndoWSEvent(ctx context.Context, accountID string, ev ws.Event) {
+	actions := ev.Content.UndoActions()
+	if len(actions) == 0 {
+		actions = ev.Content.Actions
+	}
+	m.applyUndoActions(ctx, accountID, actions, ev.IsGroup, false)
+}
+
+func (m *Manager) handleDeleteWSEvent(ctx context.Context, accountID, selfUID string, ev ws.Event) {
+	m.applyDeleteActions(ctx, accountID, selfUID, ev.Content.Deletes, ev.IsGroup, false)
+}
+
+func (m *Manager) applyHistoricalControlContent(ctx context.Context, accountID, selfUID string, content wire.WSContentWire, isGroupDefault bool) {
+	if undos := content.UndoActions(); len(undos) > 0 {
+		m.applyUndoActions(ctx, accountID, undos, isGroupDefault, true)
+	}
+	if len(content.Deletes) > 0 {
+		m.applyDeleteActions(ctx, accountID, selfUID, content.Deletes, isGroupDefault, true)
+	}
+	if len(content.Reactions) > 0 {
+		m.handleReactionWSEvent(ctx, accountID, selfUID, ws.Event{
+			IsGroup: isGroupDefault,
+			Content: content,
+		}, true)
+	}
+}
+
+func (m *Manager) applyUndoActions(ctx context.Context, accountID string, actions []wire.WSActionWire, isGroupDefault, isHistorical bool) {
+	tt := defaultThreadUser
+	if isGroupDefault {
+		tt = defaultThreadGroup
+	}
+	for _, a := range actions {
+		msgID := normalizeControlID(string(a.MsgID))
+		cliID := normalizeControlID(string(a.CliMsgID))
+		m.markMessageRecalledDB(ctx, accountID, msgID, cliID)
+		if isHistorical {
+			continue
+		}
+		m.emitEvent(ctx, IncomingEvent{
+			AccountID:   accountID,
+			Type:        EventUndo,
+			ThreadID:    string(a.IDTo),
+			ThreadType:  tt,
+			ZaloMsgID:   msgID,
+			CliMsgID:    cliID,
+			SenderUID:   string(a.UIDFrom),
+			SubType:     "undo",
+			TimestampMs: int64(a.TS),
+		})
+	}
+}
+
+func (m *Manager) applyDeleteActions(ctx context.Context, accountID, selfUID string, deletes []wire.WSDeleteWire, isGroupDefault, isHistorical bool) {
+	for _, d := range deletes {
+		msgID := normalizeControlID(string(d.GlobalDelMsgID))
+		cliID := normalizeControlID(string(d.ClientDelMsgID))
+		if msgID == "" && cliID == "" {
+			continue
+		}
+		affectedThreadID := m.markMessageDeletedLocalDB(ctx, accountID, msgID, cliID)
+		if isHistorical {
+			continue
+		}
+		tt := defaultThreadUser
+		if isGroupDefault || d.IsGroup {
+			tt = defaultThreadGroup
+		}
+		sender := string(d.UIDFrom)
+		if sender == "0" {
+			sender = selfUID
+		}
+		tid := affectedThreadID
+		if tid == "" {
+			tid = string(d.DestID)
+			if tid == "" {
+				tid = string(d.UIDTo)
+			}
+			if tt == defaultThreadUser && (tid == "" || tid == selfUID) && sender != "" && sender != selfUID {
+				tid = sender
+			}
+		}
+		m.emitEvent(ctx, IncomingEvent{
+			AccountID:   accountID,
+			Type:        EventDelete,
+			ThreadID:    tid,
+			ThreadType:  tt,
+			ZaloMsgID:   msgID,
+			CliMsgID:    cliID,
+			SenderUID:   sender,
+			SubType:     "delete",
+			TimestampMs: int64(d.TS),
+		})
+	}
+}
+
+func (m *Manager) applyParsedControlMessage(
+	ctx context.Context,
+	accountID, selfUID, threadID, threadType, senderUID, fallbackMsgID, fallbackCliID string,
+	ts int64,
+	ctrl ControlMessage,
+	isHistorical bool,
+) {
+	isGroup := threadType == defaultThreadGroup
+	switch ctrl.Kind {
+	case ControlKindDelete:
+		deletes := make([]wire.WSDeleteWire, 0, len(ctrl.DeleteTargets))
+		for _, dt := range ctrl.DeleteTargets {
+			deletes = append(deletes, wire.WSDeleteWire{
+				GlobalDelMsgID: wire.FlexibleString(dt.GlobalMsgID),
+				ClientDelMsgID: wire.FlexibleString(dt.CliMsgID),
+				UIDFrom:        wire.FlexibleString(firstNonEmptyString(dt.UIDFrom, senderUID)),
+				UIDTo:          wire.FlexibleString(firstNonEmptyString(dt.UIDTo, threadID)),
+				DestID:         wire.FlexibleString(firstNonEmptyString(dt.DestID, dt.UIDTo, threadID)),
+				ActionType:     dt.ActionType,
+				Type:           dt.Type,
+				IsGroup:        isGroup,
+				TS:             wire.FlexibleInt64(ts),
+			})
+		}
+		m.applyDeleteActions(ctx, accountID, selfUID, deletes, isGroup, isHistorical)
+	case ControlKindUndo:
+		targetMsgID := firstNonEmptyString(ctrl.UndoMsgID, normalizeControlID(fallbackMsgID))
+		targetCliID := firstNonEmptyString(ctrl.UndoCliMsgID, normalizeControlID(fallbackCliID))
+		m.applyUndoActions(ctx, accountID, []wire.WSActionWire{{
+			ActionType: "chat.undo",
+			MsgID:      wire.FlexibleString(targetMsgID),
+			CliMsgID:   wire.FlexibleString(targetCliID),
+			UIDFrom:    wire.FlexibleString(senderUID),
+			IDTo:       wire.FlexibleString(threadID),
+			TS:         wire.FlexibleInt64(ts),
+		}}, isGroup, isHistorical)
+	case ControlKindReaction:
+		for _, rt := range ctrl.ReactTargets {
+			m.applyMessageReactionDB(ctx, accountID, rt.GlobalMsgID, rt.CliMsgID, senderUID, ctrl.ReactIcon, ctrl.ReactType, ts)
+		}
+	case ControlKindNone:
+	}
+}
+
+func (m *Manager) handleReactionWSEvent(ctx context.Context, accountID, selfUID string, ev ws.Event, isHistorical bool) {
+	for _, r := range ev.Content.Reactions {
+		tt := defaultThreadUser
+		tid := string(r.IDTo)
+		switch {
+		case r.GroupID != "":
+			tt = defaultThreadGroup
+			tid = string(r.GroupID)
+		case ev.IsGroup:
+			tt = defaultThreadGroup
+		case tid == selfUID && string(r.UIDFrom) != "" && string(r.UIDFrom) != selfUID:
+			tid = string(r.UIDFrom)
+		}
+		sender := string(r.UIDFrom)
+		if sender == "0" {
+			sender = selfUID
+		}
+		msgID := string(r.MsgID)
+		cliID := string(r.CliMsgID)
+		m.applyMessageReactionDB(ctx, accountID, msgID, cliID, sender, r.Icon, r.RType, int64(r.TS))
+		m.emitEvent(ctx, IncomingEvent{
+			AccountID:    accountID,
+			Type:         EventReaction,
+			ThreadID:     tid,
+			ThreadType:   tt,
+			ZaloMsgID:    msgID,
+			CliMsgID:     cliID,
+			SenderUID:    sender,
+			Text:         r.Icon,
+			SubType:      strconv.Itoa(r.RType),
+			IsHistorical: isHistorical,
+			TimestampMs:  int64(r.TS),
+		})
+	}
+}
+
+func (m *Manager) handleTypingWSEvent(ctx context.Context, accountID string, ev ws.Event) {
+	if t := ev.Content.Typing; t != nil {
+		m.emitEvent(ctx, IncomingEvent{
+			AccountID:   accountID,
+			Type:        EventTyping,
+			ThreadID:    string(t.UID),
+			ThreadType:  defaultThreadUser,
+			SenderUID:   string(t.UID),
+			TimestampMs: int64(t.TS),
+		})
+	}
+	if gt := ev.Content.GroupTyping; gt != nil {
+		m.emitEvent(ctx, IncomingEvent{
+			AccountID:   accountID,
+			Type:        EventTyping,
+			ThreadID:    string(gt.GroupID),
+			ThreadType:  defaultThreadGroup,
+			SenderUID:   string(gt.UID),
+			TimestampMs: int64(gt.TS),
+		})
+	}
+}
+
+func (m *Manager) handleReceiptWSEvent(ctx context.Context, accountID, selfUID string, ev ws.Event) {
+	for _, rc := range ev.Content.Receipts {
+		evType := EventDelivered
+		deliveryStatus := deliveryStatusDel
+		if ev.Kind == ws.EventKindSeenMessages || rc.Status == 2 || rc.Seen == 1 {
+			evType = EventSeen
+			deliveryStatus = deliveryStatusSeen
+		}
+		tt := defaultThreadUser
+		if ev.IsGroup || rc.GroupID != "" {
+			tt = defaultThreadGroup
+		}
+		tid := string(rc.IDTo)
+		if rc.GroupID != "" {
+			tid = string(rc.GroupID)
+		} else if tid == "" && len(rc.DeliveredUIDs) > 0 {
+			tid = string(rc.DeliveredUIDs[0])
+		}
+		ts := int64(rc.TS)
+		if ts == 0 {
+			ts = int64(rc.MSTs)
+		}
+		msgID := string(rc.MsgID)
+
+		actorUIDs := make([]string, 0, 2)
+		if evType == EventSeen && len(rc.SeenUIDs) > 0 {
+			for _, u := range rc.SeenUIDs {
+				if s := string(u); s != "" && s != selfUID {
+					actorUIDs = append(actorUIDs, s)
+				}
+			}
+		} else if evType == EventDelivered && len(rc.DeliveredUIDs) > 0 {
+			for _, u := range rc.DeliveredUIDs {
+				if s := string(u); s != "" && s != selfUID {
+					actorUIDs = append(actorUIDs, s)
+				}
+			}
+		}
+		if len(actorUIDs) == 0 {
+			sender := string(rc.UIDFrom)
+			if sender == "0" {
+				sender = selfUID
+			}
+			actorUIDs = append(actorUIDs, sender)
+		}
+
+		for _, sender := range actorUIDs {
+			m.updateMessageDeliveryDB(ctx, accountID, msgID, deliveryStatus, sender, ts)
+			m.emitEvent(ctx, IncomingEvent{
+				AccountID:   accountID,
+				Type:        evType,
+				ThreadID:    tid,
+				ThreadType:  tt,
+				ZaloMsgID:   msgID,
+				SenderUID:   sender,
+				Status:      rc.Status,
+				TimestampMs: ts,
+			})
+		}
+	}
+}
+
+func (m *Manager) handleUploadWSEvent(ctx context.Context, accountID string, ev ws.Event) {
+	if ev.Control == nil {
+		return
+	}
+	c := ev.Control
+	m.emitEvent(ctx, IncomingEvent{
+		AccountID:    accountID,
+		Type:         EventUploadProgress,
+		SubType:      attKindFile,
+		ClientFileID: string(c.ClientFileID),
+		FileID:       string(c.FileID),
+		FileURL:      c.FileURL,
+		RawPayload:   c.RawData,
+		TimestampMs:  int64(c.TS),
+	})
+}
+
+func (m *Manager) handleFriendWSEvent(ctx context.Context, accountID string, ev ws.Event) {
+	if ev.Control == nil {
+		return
+	}
+	c := ev.Control
+	target := string(c.TargetUID)
+	if target == "" {
+		target = string(c.ActorUID)
+	}
+	now := m.currentTime().Unix()
+
+	switch c.SubType {
+	case wire.FriendSubTypeAdd:
+		if target != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `
+				INSERT INTO zalo_contacts (account_id, user_id, is_friend, updated_at)
+				VALUES (?, ?, 1, ?)
+				ON CONFLICT(account_id, user_id) DO UPDATE SET is_friend = 1, updated_at = excluded.updated_at
+			`, accountID, target, now)
+			_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND user_id = ?`, accountID, target)
+			m.db.MarkDirty()
+		}
+	case wire.FriendSubTypeRemove:
+		if target != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_contacts SET is_friend = 0, updated_at = ? WHERE account_id = ? AND user_id = ?`, now, accountID, target)
+			m.db.MarkDirty()
+		}
+	case wire.FriendSubTypeRequest:
+		if target != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `
+				INSERT INTO zalo_friend_requests (account_id, user_id, direction, created_at, updated_at)
+				VALUES (?, ?, 'received', ?, ?)
+				ON CONFLICT(account_id, user_id, direction) DO UPDATE SET updated_at = excluded.updated_at
+			`, accountID, target, now, now)
+			m.db.MarkDirty()
+		}
+	case wire.FriendSubTypeUndoRequest, wire.FriendSubTypeRejectRequest:
+		if target != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND user_id = ?`, accountID, target)
+			m.db.MarkDirty()
+		}
+	case wire.FriendSubTypeSeenFriendReq:
+		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_friend_requests SET is_seen = 1, updated_at = ? WHERE account_id = ? AND direction = 'received'`, now, accountID)
+		m.db.MarkDirty()
+	case wire.FriendSubTypeBlock:
+		if target != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `
+				INSERT INTO zalo_contacts (account_id, user_id, is_blocked, updated_at)
+				VALUES (?, ?, 1, ?)
+				ON CONFLICT(account_id, user_id) DO UPDATE SET is_blocked = 1, updated_at = excluded.updated_at
+			`, accountID, target, now)
+			m.db.MarkDirty()
+		}
+	case wire.FriendSubTypeUnblock:
+		if target != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_contacts SET is_blocked = 0, updated_at = ? WHERE account_id = ? AND user_id = ?`, now, accountID, target)
+			m.db.MarkDirty()
+		}
+	case wire.FriendSubTypeBlockCall, wire.FriendSubTypeUnblockCall:
+		// Emitted to realtime listeners; call-block state is not stored separately.
+	case wire.FriendSubTypePinCreate:
+		if target != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_conversations SET is_pinned = 1, updated_at = ? WHERE account_id = ? AND thread_id = ?`, now, accountID, target)
+			m.db.MarkDirty()
+		}
+	case wire.FriendSubTypePinUnpin:
+		if target != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_conversations SET is_pinned = 0, updated_at = ? WHERE account_id = ? AND thread_id = ?`, now, accountID, target)
+			m.db.MarkDirty()
+		}
+	case wire.FriendSubTypeAlias:
+		if target != "" && len(c.RawData) > 0 {
+			var aliasData struct {
+				Alias string `json:"alias"`
+			}
+			if json.Unmarshal(c.RawData, &aliasData) == nil {
+				m.syncContactAlias(ctx, accountID, target, aliasData.Alias, now)
+			}
+		}
+	}
+
+	m.emitEvent(ctx, IncomingEvent{
+		AccountID:   accountID,
+		Type:        EventFriendEvent,
+		ThreadID:    target,
+		ThreadType:  defaultThreadUser,
+		SubType:     c.SubType,
+		ActorUID:    string(c.ActorUID),
+		TargetUID:   string(c.TargetUID),
+		TargetUIDs:  c.TargetUIDs,
+		RawPayload:  c.RawData,
+		TimestampMs: int64(c.TS),
+	})
+}
+
+func (m *Manager) handleGroupWSEvent(ctx context.Context, accountID string, ev ws.Event) {
+	if ev.Control == nil {
+		return
+	}
+	c := ev.Control
+	gid := string(c.GroupID)
+	now := m.currentTime().Unix()
+
+	if gid != "" {
+		switch c.SubType {
+		case wire.GroupSubTypeJoin:
+			for _, uid := range c.TargetUIDs {
+				_, _ = m.db.SQL().ExecContext(ctx, `
+					INSERT INTO zalo_group_members (account_id, group_id, user_id, role, status, updated_at)
+					VALUES (?, ?, ?, 'member', 'active', ?)
+					ON CONFLICT(account_id, group_id, user_id) DO UPDATE SET status = 'active', updated_at = excluded.updated_at
+				`, accountID, gid, uid, now)
+			}
+			m.db.MarkDirty()
+		case wire.GroupSubTypeLeave, wire.GroupSubTypeRemoveMember:
+			targets := c.TargetUIDs
+			if len(targets) == 0 && c.TargetUID != "" {
+				targets = []string{string(c.TargetUID)}
+			}
+			for _, uid := range targets {
+				_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_group_members WHERE account_id = ? AND group_id = ? AND user_id = ?`, accountID, gid, uid)
+			}
+			m.db.MarkDirty()
+		case wire.GroupSubTypeAddAdmin:
+			for _, uid := range c.TargetUIDs {
+				_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_group_members SET role = 'deputy', updated_at = ? WHERE account_id = ? AND group_id = ? AND user_id = ?`, now, accountID, gid, uid)
+			}
+			m.db.MarkDirty()
+		case wire.GroupSubTypeRemoveAdmin:
+			for _, uid := range c.TargetUIDs {
+				_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_group_members SET role = 'member', updated_at = ? WHERE account_id = ? AND group_id = ? AND user_id = ?`, now, accountID, gid, uid)
+			}
+			m.db.MarkDirty()
+		case wire.GroupSubTypeBlockMember:
+			for _, uid := range c.TargetUIDs {
+				_, _ = m.db.SQL().ExecContext(ctx, `
+					INSERT INTO zalo_group_members (account_id, group_id, user_id, role, status, updated_at)
+					VALUES (?, ?, ?, 'member', 'blocked', ?)
+					ON CONFLICT(account_id, group_id, user_id) DO UPDATE SET status = 'blocked', updated_at = excluded.updated_at
+				`, accountID, gid, uid, now)
+			}
+			m.db.MarkDirty()
+		case wire.GroupSubTypeUnblockMember:
+			for _, uid := range c.TargetUIDs {
+				_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_group_members WHERE account_id = ? AND group_id = ? AND user_id = ? AND status = 'blocked'`, accountID, gid, uid)
+			}
+			m.db.MarkDirty()
+		case wire.GroupSubTypeJoinRequest:
+			for _, uid := range c.TargetUIDs {
+				_, _ = m.db.SQL().ExecContext(ctx, `
+					INSERT INTO zalo_group_members (account_id, group_id, user_id, role, status, updated_at)
+					VALUES (?, ?, ?, 'member', 'pending', ?)
+					ON CONFLICT(account_id, group_id, user_id) DO UPDATE SET status = 'pending', updated_at = excluded.updated_at
+				`, accountID, gid, uid, now)
+			}
+			m.db.MarkDirty()
+		case wire.GroupSubTypeUpdate:
+			if len(c.RawData) > 0 {
+				var gUpd struct {
+					Name string `json:"groupName"`
+					Desc string `json:"desc"`
+				}
+				if json.Unmarshal(c.RawData, &gUpd) == nil && gUpd.Name != "" {
+					_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_groups SET name = ?, description = ?, updated_at = ? WHERE account_id = ? AND group_id = ?`, gUpd.Name, gUpd.Desc, now, accountID, gid)
+					_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_conversations SET display_name = ?, updated_at = ? WHERE account_id = ? AND thread_id = ?`, gUpd.Name, now, accountID, gid)
+					m.db.MarkDirty()
+				}
+			}
+		case wire.GroupSubTypeDisperse:
+			_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_group_members WHERE account_id = ? AND group_id = ?`, accountID, gid)
+			_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_groups WHERE account_id = ? AND group_id = ?`, accountID, gid)
+			_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_conversations WHERE account_id = ? AND thread_id = ?`, accountID, gid)
+			m.db.MarkDirty()
+		}
+	}
+
+	m.emitEvent(ctx, IncomingEvent{
+		AccountID:   accountID,
+		Type:        EventGroupEvent,
+		ThreadID:    gid,
+		ThreadType:  defaultThreadGroup,
+		SubType:     c.SubType,
+		ActorUID:    string(c.ActorUID),
+		TargetUID:   string(c.TargetUID),
+		TargetUIDs:  c.TargetUIDs,
+		RawPayload:  c.RawData,
+		TimestampMs: int64(c.TS),
+	})
+}
+
+func (m *Manager) handleSyncControlWSEvent(ctx context.Context, accountID string, ev ws.Event) {
+	if ev.Control == nil {
+		return
+	}
+	c := ev.Control
+	m.emitEvent(ctx, IncomingEvent{
+		AccountID:   accountID,
+		Type:        EventSyncEvent,
+		SubType:     c.SubType,
+		ActorUID:    string(c.ActorUID),
+		TargetUID:   string(c.TargetUID),
+		RawPayload:  c.RawData,
+		TimestampMs: int64(c.TS),
+	})
+}
+
+func (m *Manager) handleUnreadClearedWSEvent(ctx context.Context, accountID string, ev ws.Event) {
+	now := m.currentTime().Unix()
+	for _, uc := range ev.Content.UnreadCleared {
+		tid := string(uc.ThreadID)
+		if tid == "" {
+			tid = string(uc.GroupID)
+		}
+		if tid == "" {
+			tid = string(uc.ID)
+		}
+		tt := defaultThreadUser
+		if ev.IsGroup || uc.GroupID != "" {
+			tt = defaultThreadGroup
+		}
+		if tid != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `
+				UPDATE zalo_conversations
+				SET unread_count = 0, unread_marked = 0, updated_at = ?
+				WHERE account_id = ? AND thread_id = ?
+			`, now, accountID, tid)
+			m.db.MarkDirty()
+		}
+		m.emitEvent(ctx, IncomingEvent{
+			AccountID:   accountID,
+			Type:        EventUnreadCleared,
+			ThreadID:    tid,
+			ThreadType:  tt,
+			TimestampMs: int64(uc.TS),
+		})
+	}
+}
+
+func (m *Manager) emitMessageBatches(ctx context.Context, accountID, selfUID string, content wire.WSContentWire, isHistorical bool) {
+	m.emitMessageBatchesCount(ctx, accountID, selfUID, content, isHistorical)
+}
+
+func (m *Manager) emitMessageBatchesCount(ctx context.Context, accountID, selfUID string, content wire.WSContentWire, isHistorical bool) int {
+	total := 0
+	processBatch := func(msgs []wire.WSMessageWire, threadType string) {
+		for _, msg := range msgs {
+			sender := string(msg.UIDFrom)
+			if sender == "0" {
+				sender = selfUID
+			}
+			toID := string(msg.IDTo)
+			threadID := toID
+			if threadType == defaultThreadUser && sender != "" && sender != selfUID {
+				threadID = sender
+			}
+			if ctrl, isCtrl := ParseControlMessage(msg.MsgType, msg.Content); isCtrl {
+				m.applyParsedControlMessage(ctx, accountID, selfUID, threadID, threadType, sender, string(msg.MsgID), string(msg.CliMsgID), int64(msg.TS), ctrl, isHistorical)
+				continue
+			}
+			text, attachments, isEncrypted := ParseWireContentFull(msg.MsgType, msg.Content)
+			msgType := msg.MsgType
+			preview := FormatContentPreview(text, attachments)
+			if isEncrypted {
+				msgType = MsgTypeE2EE
+				text = ""
+				attachments = nil
+				preview = ""
+			}
+			mentions := parseWireMentions(msg.Mentions)
+			quoteID, replyQuote := parseWireQuote(msg.Quote)
+			styles := parseWireStyles(msg.ParamsExt, msg.PropertyExt, msg.Content)
+			isSelf := sender != "" && sender == selfUID
+
+			subType := ""
+			if msg.SubType != 0 {
+				subType = strconv.Itoa(msg.SubType)
+			}
+
+			ev := IncomingEvent{
+				AccountID:    accountID,
+				Type:         EventMessage,
+				ThreadID:     threadID,
+				ThreadType:   threadType,
+				ZaloMsgID:    string(msg.MsgID),
+				CliMsgID:     string(msg.CliMsgID),
+				RealMsgID:    string(msg.RealMsgID),
+				SenderUID:    sender,
+				SenderName:   msg.DName,
+				MsgType:      msgType,
+				Text:         text,
+				Mentions:     mentions,
+				Styles:       styles,
+				Attachments:  attachments,
+				QuoteMsgID:   quoteID,
+				ReplyQuote:   replyQuote,
+				IsEncrypted:  isEncrypted,
+				IsSelf:       isSelf,
+				IsHistorical: isHistorical,
+				TimestampMs:  int64(msg.TS),
+				At:           int64(msg.At),
+				Status:       msg.Status,
+				SubType:      subType,
+				TTL:          int64(msg.TTL),
+				PropertyExt:  msg.PropertyExt,
+			}
+
+			m.upsertConversationFromMessage(ctx, accountID, threadID, threadType, string(msg.MsgID), string(msg.CliMsgID), sender, msg.DName, preview, int64(msg.TS), isHistorical, isSelf)
+			if isHistorical {
+				m.persistHistoricalMessageDB(ctx, ev)
+			}
+			m.emitEvent(ctx, ev)
+			total++
+		}
+	}
+	processBatch(content.Msgs, defaultThreadUser)
+	processBatch(content.GroupMsgs, defaultThreadGroup)
+	return total
+}
+
+func (m *Manager) persistHistoricalMessageDB(ctx context.Context, ev IncomingEvent) {
+	if m.db == nil || ev.AccountID == "" || ev.ThreadID == "" || ev.ZaloMsgID == "" {
+		return
+	}
+	msgID := uuid.NewV7().String()
+	now := m.currentTime().UTC().Unix()
+	sentAt := ev.TimestampMs
+	if sentAt == 0 {
+		sentAt = now * 1000
+	}
+	msgType := strings.TrimSpace(ev.MsgType)
+	if msgType == "" {
+		msgType = msgTypeText
+	}
+	if IsControlMessage(msgType, ev.Text) {
+		return
+	}
+	isEncrypted := ev.IsEncrypted || IsEncryptedMsgType(msgType) || IsEncryptedE2EEPayload(ev.Text)
+	contentText := ev.Text
+	atts := ev.Attachments
+	if isEncrypted {
+		msgType = MsgTypeE2EE
+		contentText = ""
+		atts = nil
+	}
+	rawMeta, _ := json.Marshal(atts)
+	attsJSON := marshalHistoricalAttachmentsJSON(atts)
+	mentionsJSON := "[]"
+	if len(ev.Mentions) > 0 {
+		if b, err := json.Marshal(ev.Mentions); err == nil {
+			mentionsJSON = string(b)
+		}
+	}
+	stylesJSON := "[]"
+	if len(ev.Styles) > 0 {
+		if b, err := json.Marshal(ev.Styles); err == nil {
+			stylesJSON = string(b)
+		}
+	}
+	replyQuoteJSON := "{}"
+	if ev.ReplyQuote != nil {
+		qText, qEnc := SanitizeQuoteText(ev.ReplyQuote.Text)
+		if ev.ReplyQuote.IsEncrypted || qEnc {
+			qText = ""
+			qEnc = true
+		}
+		qMap := map[string]any{
+			"msg_id":     ev.ReplyQuote.MsgID,
+			"sender_uid": ev.ReplyQuote.OwnerUID,
+			msgTypeText:  qText,
+			"ts":         ev.ReplyQuote.Timestamp,
+		}
+		if qEnc {
+			qMap["is_encrypted"] = true
+		}
+		if b, err := json.Marshal(qMap); err == nil {
+			replyQuoteJSON = string(b)
+		}
+	}
+
+	res, err := m.db.SQL().ExecContext(ctx, `
+		INSERT INTO messages (
+			id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name,
+			msg_type, content_text, media_extract, raw_meta_json, is_self, is_bot_sent, sent_at, created_at,
+			reply_to_msg_id, reply_quote_json, mentions_json, styles_json, attachments_json, ttl_ms, urgency, real_msg_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+		ON CONFLICT(account_id, zalo_msg_id) DO NOTHING
+	`, msgID, ev.AccountID, ev.ThreadID, ev.ZaloMsgID, ev.CliMsgID, ev.SenderUID, ev.SenderName,
+		msgType, contentText, string(rawMeta), boolToInt(ev.IsSelf), sentAt, now,
+		ev.QuoteMsgID, replyQuoteJSON, mentionsJSON, stylesJSON, attsJSON, ev.TTL, ev.RealMsgID)
+	if err != nil {
+		m.logger.Warn("failed to persist historical message", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", err)
+		return
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return
+	}
+	if !isEncrypted && strings.TrimSpace(contentText) != "" {
+		var mode string
+		if qErr := m.db.SQL().QueryRowContext(ctx, `SELECT mode FROM thread_policies WHERE account_id = ? AND thread_id = ?`, ev.AccountID, ev.ThreadID).Scan(&mode); qErr == nil && mode != "" && mode != "ignore" {
+			_, _ = m.db.SQL().ExecContext(ctx, `
+				INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
+				VALUES (?, ?, ?, ?, '')
+			`, msgID, ev.AccountID, ev.ThreadID, contentText)
+		}
+	}
+	m.db.MarkDirty()
+}
+
+func marshalHistoricalAttachmentsJSON(atts []AttachmentMeta) string {
+	if len(atts) == 0 {
+		return "[]"
+	}
+	out := make([]map[string]any, 0, len(atts))
+	for _, a := range atts {
+		kind := strings.ToLower(strings.TrimSpace(a.Type))
+		switch kind {
+		case attKindPhoto, "img", attKindImage:
+			kind = attKindImage
+		case attKindVideo:
+			kind = attKindVideo
+		case attKindVoice, attKindAudio:
+			kind = attKindAudio
+		case attKindSticker, attKindGIF, attKindLink, "card", "bank_card", boardTypePoll, boardTypeNote, boardTypeReminder, attKindFile:
+			// valid canonical kind
+		default:
+			mime := strings.ToLower(strings.TrimSpace(a.MIME))
+			switch {
+			case strings.HasPrefix(mime, "image/"):
+				kind = attKindImage
+			case strings.HasPrefix(mime, "video/"):
+				kind = attKindVideo
+			case strings.HasPrefix(mime, "audio/"):
+				kind = attKindAudio
+			default:
+				kind = attKindFile
+			}
+		}
+		item := map[string]any{"kind": kind}
+		if a.URL != "" {
+			item["url"] = a.URL
+		}
+		if a.ThumbURL != "" {
+			item["thumb_url"] = a.ThumbURL
+		}
+		if a.FileName != "" {
+			item["file_name"] = a.FileName
+		}
+		if a.FileSize > 0 {
+			item["file_size"] = a.FileSize
+		}
+		if a.MIME != "" {
+			item["mime_type"] = a.MIME
+		}
+		if a.Width > 0 {
+			item["width"] = a.Width
+		}
+		if a.Height > 0 {
+			item["height"] = a.Height
+		}
+		if a.Duration > 0 {
+			item["duration_ms"] = a.Duration
+		}
+		if a.StickerID > 0 {
+			item["sticker_id"] = a.StickerID
+		}
+		if a.StickerCat > 0 {
+			item["sticker_cat_id"] = a.StickerCat
+		}
+		out = append(out, item)
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func (m *Manager) upsertConversationFromMessage(
+	ctx context.Context,
+	accountID, threadID, threadType, zaloMsgID, cliMsgID, senderUID, senderName, preview string,
+	msgAt int64,
+	isHistorical, isSelf bool,
+) {
+	if accountID == "" || threadID == "" {
+		return
+	}
+	if threadType != defaultThreadGroup {
+		threadType = defaultThreadUser
+	}
+	displayName := ""
+	if threadType == defaultThreadUser && !isSelf {
+		displayName = sanitizeThreadDisplayName(threadID, senderName)
+	}
+	now := m.currentTime().Unix()
+	unreadInc := 0
+	if !isHistorical && !isSelf {
+		unreadInc = 1
+	}
+	trimmedPreview := preview
+	if len([]rune(trimmedPreview)) > 160 {
+		trimmedPreview = string([]rune(trimmedPreview)[:160])
+	}
+	if _, err := m.db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_conversations (
+			account_id, thread_id, thread_type, display_name, unread_count, last_msg_id, last_cli_msg_id,
+			last_sender_uid, last_msg_preview, last_msg_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(account_id, thread_id) DO UPDATE SET
+			thread_type = CASE WHEN excluded.thread_type = 'group' THEN 'group' ELSE zalo_conversations.thread_type END,
+			display_name = CASE
+				WHEN (zalo_conversations.display_name = '' OR zalo_conversations.display_name = zalo_conversations.thread_id) AND excluded.display_name != '' THEN excluded.display_name
+				ELSE zalo_conversations.display_name
+			END,
+			unread_count = zalo_conversations.unread_count + ?,
+			last_msg_id = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_id ELSE zalo_conversations.last_msg_id END,
+			last_cli_msg_id = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_cli_msg_id ELSE zalo_conversations.last_cli_msg_id END,
+			last_sender_uid = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_sender_uid ELSE zalo_conversations.last_sender_uid END,
+			last_msg_preview = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_preview ELSE zalo_conversations.last_msg_preview END,
+			last_msg_at = MAX(zalo_conversations.last_msg_at, excluded.last_msg_at),
+			updated_at = excluded.updated_at
+	`, accountID, threadID, threadType, displayName, unreadInc, zaloMsgID, cliMsgID, senderUID, trimmedPreview, msgAt, now, unreadInc); err != nil {
+		m.logger.Warn("failed to upsert zalo_conversation from message", "account_id", accountID, "thread_id", threadID, "error", err)
+		return
+	}
+	m.db.MarkDirty()
+}
+
+func (m *Manager) markMessageRecalledDB(ctx context.Context, accountID, zaloMsgID, cliMsgID string) {
+	if m.db == nil || accountID == "" || (zaloMsgID == "" && cliMsgID == "") {
+		return
+	}
+	res, err := m.db.SQL().ExecContext(ctx, `
+		UPDATE messages SET is_recalled = 1
+		WHERE account_id = ? AND ((? != '' AND zalo_msg_id = ?) OR (? != '' AND cli_msg_id = ?))
+	`, accountID, zaloMsgID, zaloMsgID, cliMsgID, cliMsgID)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			m.db.MarkDirty()
+		}
+	}
+}
+
+func (m *Manager) markMessageDeletedLocalDB(ctx context.Context, accountID, zaloMsgID, cliMsgID string) string {
+	if m.db == nil || accountID == "" || (zaloMsgID == "" && cliMsgID == "") {
+		return ""
+	}
+	msgIDs, threadIDs := m.findActiveMessagesForDeleteDB(ctx, accountID, zaloMsgID, cliMsgID)
+	if len(msgIDs) == 0 {
+		return ""
+	}
+	for _, id := range msgIDs {
+		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE messages SET is_deleted_local = 1 WHERE id = ? AND account_id = ?`, id, accountID)
+		_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM message_fts WHERE msg_id = ? AND account_id = ?`, id, accountID)
+	}
+	for _, tid := range threadIDs {
+		m.refreshConversationLastMessageDB(ctx, accountID, tid)
+	}
+	m.db.MarkDirty()
+	if len(threadIDs) > 0 {
+		return threadIDs[0]
+	}
+	return ""
+}
+
+func (m *Manager) findActiveMessagesForDeleteDB(ctx context.Context, accountID, zaloMsgID, cliMsgID string) ([]string, []string) {
+	rows, err := m.db.SQL().QueryContext(ctx, `
+		SELECT id, thread_id
+		FROM messages
+		WHERE account_id = ? AND is_deleted_local = 0
+		  AND ((? != '' AND zalo_msg_id = ?) OR (? != '' AND cli_msg_id = ?))
+	`, accountID, zaloMsgID, zaloMsgID, cliMsgID, cliMsgID)
+	if err != nil {
+		return nil, nil
+	}
+	defer func() { _ = rows.Close() }()
+	var (
+		msgIDs    []string
+		threadIDs []string
+		seenTid   = make(map[string]struct{})
+	)
+	for rows.Next() {
+		var id, tid string
+		if rows.Scan(&id, &tid) == nil {
+			msgIDs = append(msgIDs, id)
+			if tid != "" {
+				if _, ok := seenTid[tid]; !ok {
+					seenTid[tid] = struct{}{}
+					threadIDs = append(threadIDs, tid)
+				}
+			}
+		}
+	}
+	return msgIDs, threadIDs
+}
+
+func (m *Manager) refreshConversationLastMessageDB(ctx context.Context, accountID, threadID string) {
+	if m.db == nil || accountID == "" || threadID == "" {
+		return
+	}
+	now := m.currentTime().Unix()
+	zMsgID, cliID, senderUID, preview, sentAt, found := m.queryLatestVisibleMessageDB(ctx, accountID, threadID)
+	if len([]rune(preview)) > 160 {
+		preview = string([]rune(preview)[:160])
+	}
+	if found {
+		_, _ = m.db.SQL().ExecContext(ctx, `
+			UPDATE zalo_conversations
+			SET last_msg_id = ?, last_cli_msg_id = ?, last_sender_uid = ?, last_msg_preview = ?, last_msg_at = ?, updated_at = ?
+			WHERE account_id = ? AND thread_id = ?
+		`, zMsgID, cliID, senderUID, preview, sentAt, now, accountID, threadID)
+		return
+	}
+	_, _ = m.db.SQL().ExecContext(ctx, `
+		UPDATE zalo_conversations
+		SET last_msg_id = '', last_cli_msg_id = '', last_msg_preview = '', updated_at = ?
+		WHERE account_id = ? AND thread_id = ?
+	`, now, accountID, threadID)
+}
+
+func (m *Manager) queryLatestVisibleMessageDB(ctx context.Context, accountID, threadID string) (string, string, string, string, int64, bool) {
+	rows, err := m.db.SQL().QueryContext(ctx, `
+		SELECT zalo_msg_id, cli_msg_id, sender_uid, msg_type, content_text, attachments_json, is_recalled, sent_at
+		FROM messages
+		WHERE account_id = ? AND thread_id = ? AND is_deleted_local = 0
+		ORDER BY sent_at DESC
+		LIMIT 10
+	`, accountID, threadID)
+	if err != nil {
+		return "", "", "", "", 0, false
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			zm, cm, su, mt, ct, attsJSON string
+			isRecalled                   int
+			sa                           int64
+		)
+		if rows.Scan(&zm, &cm, &su, &mt, &ct, &attsJSON, &isRecalled, &sa) != nil {
+			continue
+		}
+		if IsControlMessage(mt, ct) {
+			continue
+		}
+		var preview string
+		if isRecalled == 0 && !IsEncryptedMsgType(mt) && !IsEncryptedE2EEPayload(ct) {
+			cleanText, parsedAtts, enc := ParseWireContentFull(mt, []byte(ct))
+			if !enc {
+				preview = FormatContentPreview(cleanText, parsedAtts)
+				if preview == "" && attsJSON != "" && attsJSON != "[]" {
+					var stored []struct {
+						Kind     string `json:"kind"`
+						Type     string `json:"type"`
+						FileName string `json:"file_name"`
+						URL      string `json:"url"`
+					}
+					if json.Unmarshal([]byte(attsJSON), &stored) == nil && len(stored) > 0 {
+						preview = FormatContentPreview("", []AttachmentMeta{{
+							Type:     firstNonEmptyString(stored[0].Kind, stored[0].Type),
+							FileName: stored[0].FileName,
+							URL:      stored[0].URL,
+						}})
+					}
+				}
+			}
+		}
+		return zm, cm, su, preview, sa, true
+	}
+	return "", "", "", "", 0, false
+}
+
+func (m *Manager) applyMessageReactionDB(ctx context.Context, accountID, zaloMsgID, cliMsgID, senderUID, icon string, rType int, ts int64) {
+	if accountID == "" || (zaloMsgID == "" && cliMsgID == "") {
+		return
+	}
+	var msgRowID, rawReacts string
+	err := m.db.SQL().QueryRowContext(ctx, `
+		SELECT id, reactions_json FROM messages
+		WHERE account_id = ? AND ((? != '' AND zalo_msg_id = ?) OR (? != '' AND cli_msg_id = ?))
+		LIMIT 1
+	`, accountID, zaloMsgID, zaloMsgID, cliMsgID, cliMsgID).Scan(&msgRowID, &rawReacts)
+	if err != nil {
+		return
+	}
+	type storedReaction struct {
+		UID   string `json:"uid"`
+		Icon  string `json:"icon"`
+		RType int    `json:"r_type,omitempty"`
+		TS    int64  `json:"ts,omitempty"`
+	}
+	var list []storedReaction
+	if rawReacts != "" && rawReacts != "[]" {
+		_ = json.Unmarshal([]byte(rawReacts), &list)
+	}
+	filtered := make([]storedReaction, 0, len(list)+1)
+	for _, it := range list {
+		if it.UID == senderUID {
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	if icon != "" && !strings.EqualFold(icon, "NONE") && rType != -1 {
+		filtered = append(filtered, storedReaction{
+			UID:   senderUID,
+			Icon:  icon,
+			RType: rType,
+			TS:    ts,
+		})
+	}
+	encoded, mErr := json.Marshal(filtered)
+	if mErr != nil {
+		return
+	}
+	if _, uErr := m.db.SQL().ExecContext(ctx, `UPDATE messages SET reactions_json = ? WHERE id = ? AND account_id = ?`, string(encoded), msgRowID, accountID); uErr == nil {
+		m.db.MarkDirty()
+	}
+}
+
+func (m *Manager) updateMessageDeliveryDB(ctx context.Context, accountID, zaloMsgID, status, actorUID string, ts int64) {
+	if accountID == "" || zaloMsgID == "" {
+		return
+	}
+	if status == deliveryStatusSeen && actorUID != "" {
+		var rowID, rawSeen string
+		if err := m.db.SQL().QueryRowContext(ctx, `SELECT id, seen_by_json FROM messages WHERE account_id = ? AND zalo_msg_id = ? LIMIT 1`, accountID, zaloMsgID).Scan(&rowID, &rawSeen); err == nil {
+			type seenEntry struct {
+				UID string `json:"uid"`
+				TS  int64  `json:"ts"`
+			}
+			var seenList []seenEntry
+			if rawSeen != "" && rawSeen != "[]" {
+				_ = json.Unmarshal([]byte(rawSeen), &seenList)
+			}
+			found := false
+			for i := range seenList {
+				if seenList[i].UID == actorUID {
+					seenList[i].TS = ts
+					found = true
+					break
+				}
+			}
+			if !found {
+				seenList = append(seenList, seenEntry{UID: actorUID, TS: ts})
+			}
+			if encoded, mErr := json.Marshal(seenList); mErr == nil {
+				_, _ = m.db.SQL().ExecContext(ctx, `UPDATE messages SET delivery_status = ?, seen_by_json = ? WHERE id = ? AND account_id = ?`, status, string(encoded), rowID, accountID)
+				m.db.MarkDirty()
+				return
+			}
+		}
+	}
+	res, err := m.db.SQL().ExecContext(ctx, `UPDATE messages SET delivery_status = ? WHERE account_id = ? AND zalo_msg_id = ?`, status, accountID, zaloMsgID)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			m.db.MarkDirty()
+		}
+	}
+}
+
+func (m *Manager) handleSyncV2Event(ctx context.Context, rt *accountRuntime, selfUID string, ev ws.Event) {
+	if len(ev.Content.Msgs) > 0 || len(ev.Content.GroupMsgs) > 0 {
+		m.emitMessageBatches(ctx, rt.accountID, selfUID, ev.Content, true)
+	}
+	if ev.Content.HasControlActivity() {
+		m.applyHistoricalControlContent(ctx, rt.accountID, selfUID, ev.Content, ev.IsGroup)
+	}
+
+	var frame struct {
+		ReqID string `json:"reqId"`
+		Chunk string `json:"chunk"`
+		Data  string `json:"data"`
+	}
+	if len(ev.RawJSON) > 0 && ev.RawJSON[0] == '{' {
+		_ = json.Unmarshal(ev.RawJSON, &frame)
+	}
+	b64Chunk := frame.Chunk
+	if b64Chunk == "" {
+		b64Chunk = frame.Data
+	}
+	if b64Chunk == "" {
+		return
+	}
+	chunkBytes, err := base64.StdEncoding.DecodeString(b64Chunk)
+	if err != nil {
+		m.logger.Warn("invalid base64 SyncV2 chunk", "account_id", rt.accountID, "error", err)
+		return
+	}
+
+	rt.mu.Lock()
+	var waiter chan []byte
+	if frame.ReqID != "" {
+		waiter = rt.syncWaiters[frame.ReqID]
+	} else if len(rt.syncWaiters) == 1 {
+		for _, ch := range rt.syncWaiters {
+			waiter = ch
+		}
+	}
+	sess := rt.session
+	client := rt.httpClient
+	rt.mu.Unlock()
+
+	if waiter != nil {
+		select {
+		case waiter <- chunkBytes:
+		default:
+		}
+		return
+	}
+
+	if sess == nil {
+		return
+	}
+	ep := m.getEndpoints()
+	gidBase := ep.WPABaseURL
+	if urls, ok := sess.ServiceMapV3["chat"]; ok && len(urls) > 0 && urls[0] != "" {
+		gidBase = urls[0]
+	}
+	chunk, _, runErr := m.syncv2.RunAccount(ctx, syncv2.AccountContext{
+		AccountID:  rt.accountID,
+		HTTPClient: client,
+		GIDBaseURL: gidBase,
+		ZpwEnk:     sess.ZpwEnk,
+		IMEI:       sess.IMEI,
+		UserAgent:  sess.UserAgent,
+		APIVersion: sess.APIVersion,
+		APIType:    sess.APIType,
+		ChunkData:  chunkBytes,
+	})
+	if runErr != nil {
+		m.logger.Warn("unsolicited SyncV2 decode failed", "account_id", rt.accountID, "error", runErr)
+		return
+	}
+	if chunk.NextCursor != "" {
+		rt.mu.Lock()
+		rt.lastSyncCursor = chunk.NextCursor
+		rt.mu.Unlock()
+	}
+	m.emitSyncMessages(ctx, rt.accountID, selfUID, chunk)
+}
+
+func (m *Manager) setRuntimeStatus(ctx context.Context, rt *accountRuntime, status AccountStatus, reason string) {
+	now := m.currentTime().Unix()
+	rt.mu.Lock()
+	if rt.status == status && (rt.lastError == reason || status == StatusPausedDuplicateSession) {
+		rt.mu.Unlock()
+		return
+	}
+	rt.status = status
+	rt.lastError = reason
+	if status == StatusPausedDuplicateSession {
+		rt.enabled = false
+	}
+	rt.mu.Unlock()
+
+	switch status {
+	case StatusConnected:
+		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET status = ?, last_error = '', last_connected_at = ?, updated_at = ? WHERE id = ?`, string(status), now, now, rt.accountID)
+	case StatusPausedDuplicateSession:
+		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET status = ?, last_error = ?, enabled = 0, updated_at = ? WHERE id = ?`, string(status), reason, now, rt.accountID)
+	case StatusDisconnected, StatusQRPending, StatusConnecting, StatusRateLimited, StatusError:
+		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET status = ?, last_error = ?, updated_at = ? WHERE id = ?`, string(status), reason, now, rt.accountID)
+	}
+	m.db.MarkDirty()
+
+	m.emitEvent(ctx, IncomingEvent{
+		AccountID:   rt.accountID,
+		Type:        EventStatusChange,
+		NewStatus:   status,
+		Reason:      reason,
+		TimestampMs: m.currentTime().UnixMilli(),
+	})
+}
+
+func (m *Manager) emitEvent(ctx context.Context, ev IncomingEvent) {
+	select {
+	case m.events <- ev:
+	case <-ctx.Done():
+	default:
+		m.logger.Warn("zalo event buffer full; dropping event", "account_id", ev.AccountID, "type", ev.Type)
+	}
+}
+
+func (m *Manager) getRuntime(accountID string) (*accountRuntime, error) {
+	m.mu.RLock()
+	rt, ok := m.runtimes[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, ErrAccountNotFound
+	}
+	return rt, nil
+}
+
+func (m *Manager) getAPIClient(accountID string) (*api.Client, error) {
+	rt, err := m.getRuntime(accountID)
+	if err != nil {
+		return nil, err
+	}
+	rt.mu.RLock()
+	cli := rt.apiClient
+	rt.mu.RUnlock()
+	if cli == nil {
+		return nil, ErrAccountNotConnected
+	}
+	return cli, nil
+}
+
+func (m *Manager) getEndpoints() auth.Endpoints {
+	m.mu.RLock()
+	ep := m.endpoints
+	m.mu.RUnlock()
+	return ep
+}
+
+// ValidateProxyURL validates an optional HTTP, HTTPS, SOCKS5, or SOCKS5H proxy URL.
+func ValidateProxyURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if len(trimmed) > maxProxyURLLength {
+		return fmt.Errorf("%w: proxy URL exceeds %d chars", ErrInvalidProxyURL, maxProxyURLLength)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return fmt.Errorf("%w: control characters prohibited", ErrInvalidProxyURL)
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidProxyURL, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, scheme) {
+		return fmt.Errorf("%w: unsupported scheme %q (expected http, https, socks5, or socks5h)", ErrInvalidProxyURL, u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return fmt.Errorf("%w: missing host", ErrInvalidProxyURL)
+	}
+	if host == "r2.vazy.internal" || strings.HasSuffix(host, ".vazy.internal") ||
+		host == "metadata.google.internal" || host == "metadata.goog" {
+		return fmt.Errorf("%w: internal or cloud metadata host prohibited", ErrInvalidProxyURL)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.Equal(net.ParseIP("fd00:ec2::254")) {
+			return fmt.Errorf("%w: link-local or cloud metadata IP prohibited", ErrInvalidProxyURL)
+		}
+	}
+	return nil
+}
+
+func buildIsolatedHTTPClient(jar http.CookieJar, proxyURL string) (*http.Client, error) {
+	var proxyFn func(*http.Request) (*url.URL, error)
+	if strings.TrimSpace(proxyURL) != "" {
+		if err := ValidateProxyURL(proxyURL); err != nil {
+			return nil, err
+		}
+		parsed, err := url.Parse(strings.TrimSpace(proxyURL))
+		if err != nil {
+			return nil, err
+		}
+		proxyFn = http.ProxyURL(parsed)
+	}
+
+	baseDialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		Proxy:                 proxyFn,
+		DialContext:           dialZaloMetadataSafe(baseDialer),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
+	return &http.Client{
+		Jar:       jar,
+		Transport: transport,
+		Timeout:   45 * time.Second,
+	}, nil
+}
+
+// dialZaloMetadataSafe resolves hostnames at dial time, rejects cloud metadata / link-local /
+// internal *.vazy.internal targets (preventing DNS-rebinding bypasses of ValidateProxyURL),
+// and prefers IPv4 addresses before IPv6 so IPv4-only VPSes never stall on dead IPv6 routes.
+func dialZaloMetadataSafe(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	awsIMDSv6 := net.ParseIP("fd00:ec2::254")
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		lowerHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if lowerHost == "r2.vazy.internal" || strings.HasSuffix(lowerHost, ".vazy.internal") ||
+			lowerHost == "metadata.google.internal" || lowerHost == "metadata.goog" {
+			return nil, fmt.Errorf("%w: internal or cloud metadata host prohibited", ErrInvalidProxyURL)
+		}
+		var ips []net.IP
+		if parsed := net.ParseIP(lowerHost); parsed != nil {
+			ips = []net.IP{parsed}
+		} else {
+			addrs, lErr := net.DefaultResolver.LookupIPAddr(ctx, lowerHost)
+			if lErr != nil {
+				return nil, lErr
+			}
+			for _, a := range addrs {
+				ips = append(ips, a.IP)
+			}
+		}
+		var v4, v6 []net.IP
+		for _, ip := range ips {
+			if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || (awsIMDSv6 != nil && ip.Equal(awsIMDSv6)) {
+				return nil, fmt.Errorf("%w: link-local or cloud metadata IP prohibited", ErrInvalidProxyURL)
+			}
+			if ip4 := ip.To4(); ip4 != nil {
+				v4 = append(v4, ip4)
+			} else {
+				v6 = append(v6, ip)
+			}
+		}
+		ordered := make([]net.IP, 0, len(v4)+len(v6))
+		ordered = append(ordered, v4...)
+		ordered = append(ordered, v6...)
+		var lastErr error
+		for _, ip := range ordered {
+			conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dErr == nil {
+				return conn, nil
+			}
+			lastErr = dErr
+		}
+		if lastErr == nil {
+			return nil, fmt.Errorf("no dialable address for %s", host)
+		}
+		return nil, lastErr
+	}
+}
+
+func parseWireMentions(raw jsontext.Value) []Mention {
+	if len(raw) == 0 {
+		return nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == jsonNullLiteral {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			trimmed = strings.TrimSpace(s)
+		}
+	}
+	if !strings.HasPrefix(trimmed, "[") {
+		return nil
+	}
+	var items []struct {
+		UID  wire.FlexibleString `json:"uid"`
+		Pos  int                 `json:"pos"`
+		Len  int                 `json:"len"`
+		Type int                 `json:"type"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil || len(items) == 0 {
+		return nil
+	}
+	out := make([]Mention, len(items))
+	for i, it := range items {
+		out[i] = Mention{UID: string(it.UID), Pos: it.Pos, Len: it.Len, Type: it.Type}
+	}
+	return out
+}
+
+func parseWireQuote(raw jsontext.Value) (string, *QuoteSpec) {
+	if len(raw) == 0 {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == jsonNullLiteral {
+		return "", nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			trimmed = strings.TrimSpace(s)
+		}
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return "", nil
+	}
+	var q struct {
+		MsgID       wire.FlexibleString `json:"msgId"`
+		GlobalMsgID wire.FlexibleString `json:"globalMsgId"`
+		CliMsgID    wire.FlexibleString `json:"cliMsgId"`
+		OwnerID     wire.FlexibleString `json:"ownerId"`
+		MsgType     int                 `json:"msgType"`
+		TS          wire.FlexibleInt64  `json:"ts"`
+		Msg         string              `json:"msg"`
+		Attach      string              `json:"attach"`
+		TTL         int64               `json:"ttl"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &q); err != nil {
+		return "", nil
+	}
+	id := string(q.GlobalMsgID)
+	if id == "" {
+		id = string(q.MsgID)
+	}
+	if id == "" && q.CliMsgID == "" && q.Msg == "" {
+		return "", nil
+	}
+	cleanText, isEncrypted := SanitizeQuoteText(q.Msg)
+	return id, &QuoteSpec{
+		MsgID:       id,
+		CliMsgID:    string(q.CliMsgID),
+		OwnerUID:    string(q.OwnerID),
+		MsgType:     q.MsgType,
+		Timestamp:   int64(q.TS),
+		Text:        cleanText,
+		Attach:      q.Attach,
+		TTL:         q.TTL,
+		IsEncrypted: isEncrypted,
+	}
+}
+
+func parseWireStyles(candidates ...jsontext.Value) []TextStyle {
+	for _, raw := range candidates {
+		if len(raw) == 0 {
+			continue
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if strings.HasPrefix(trimmed, "\"") {
+			var s string
+			if err := json.Unmarshal(raw, &s); err == nil {
+				trimmed = strings.TrimSpace(s)
+			}
+		}
+		if !strings.HasPrefix(trimmed, "{") {
+			continue
+		}
+		var obj struct {
+			Styles []TextStyle `json:"styles"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && len(obj.Styles) > 0 {
+			return obj.Styles
+		}
+	}
+	return nil
+}
+
+func nullableString(s string) any {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return s
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

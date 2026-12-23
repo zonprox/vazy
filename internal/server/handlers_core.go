@@ -1,0 +1,1760 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json/v2"
+	"errors"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"vazy/internal/ai"
+	"vazy/internal/approval"
+	"vazy/internal/policy"
+	"vazy/internal/task"
+	"vazy/internal/zalo"
+	"vazy/internal/zalo/api"
+)
+
+const (
+	paramAccountID        = "account_id"
+	keyAction             = "action"
+	mimeAudioAAC          = "audio/aac"
+	keyAvatarURL          = "avatar_url"
+	keyBin                = "bin"
+	keyBoardID            = "board_id"
+	keyBoardType          = "board_type"
+	keyContent            = "content"
+	keyCreatedAt          = "created_at"
+	keyCreatorUID         = "creator_uid"
+	keyDescription        = "description"
+	keyDirection          = "direction"
+	keyDisplayName        = "display_name"
+	keyEmoji              = "emoji"
+	keyEnabled            = "enabled"
+	keyFile               = "file"
+	keyFriends            = "friends"
+	threadTypeGroup       = "group"
+	keyGroupID            = "group_id"
+	mimeImageJPEG         = "image/jpeg"
+	mimeImagePNG          = "image/png"
+	mimeImageWebP         = "image/webp"
+	keyIsClosed           = "is_closed"
+	keyIsPinned           = "is_pinned"
+	keyIsSeen             = "is_seen"
+	keyLink               = "link"
+	keyMessage            = "message"
+	keyMessages           = "messages"
+	keyName               = "name"
+	keyNote               = "note"
+	keyOwner              = "owner"
+	keyPayload            = "payload"
+	keyPhoneNumber        = "phone_number"
+	keyPoll               = "poll"
+	keyReminder           = "reminder"
+	keyRepeatMode         = "repeat_mode"
+	keySelf               = "self"
+	keySettings           = "settings"
+	keySource             = "source"
+	keyStartAt            = "start_at"
+	keySubType            = "sub_type"
+	keyText               = "text"
+	keyThreadID           = "thread_id"
+	keyThumbURL           = "thumb_url"
+	keyTitle              = "title"
+	keyTotalMembers       = "total_members"
+	keyTotalProducts      = "total_products"
+	keyUpdatedAt          = "updated_at"
+	keyURL                = "url"
+	threadTypeUser        = "user"
+	keyUserID             = "user_id"
+	keyUsers              = "users"
+	mimeVideoMP4          = "video/mp4"
+	wsEventMessageUpdated = "zalo.message_updated"
+	keyZaloMsgID          = "zalo_msg_id"
+	kindVideo             = "video"
+	kindAudio             = "audio"
+	kindImage             = "image"
+	kindSticker           = "sticker"
+	keySupported          = "supported"
+	keyAlias              = "alias"
+	keyOriginalName       = "original_name"
+	keySenderName         = "sender_name"
+	keySenderAlias        = "sender_alias"
+	keySenderOriginalName = "sender_original_name"
+	keyIsEncrypted        = "is_encrypted"
+	keyHydrated           = "hydrated"
+	keyScope              = "scope"
+	keyGroups             = "groups"
+	keyMode               = "mode"
+	eventScopesUpdated    = "zalo.scopes_updated"
+	eventSyncProgress     = "zalo.sync_progress"
+)
+
+// --- Scopes & Personas ---
+
+const (
+	threadHydrationCooldown  = 2 * time.Minute
+	threadHydrationBgTimeout = 35 * time.Second
+)
+
+type threadHydrator interface {
+	HydrateUnnamedThreads(ctx context.Context, accountID string, maxThreads int) int
+}
+
+func (s *Server) resetHydrationCooldown(accountID string) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return
+	}
+	s.hydrateMu.Lock()
+	delete(s.hydrateLastAt, accountID)
+	s.hydrateMu.Unlock()
+}
+
+func (s *Server) runUnnamedThreadHydration(bgCtx context.Context, accountID string, hydrator threadHydrator) {
+	defer func() {
+		s.hydrateMu.Lock()
+		delete(s.hydrateInFlight, accountID)
+		s.hydrateMu.Unlock()
+	}()
+	hCtx, cancel := context.WithTimeout(bgCtx, threadHydrationBgTimeout)
+	defer cancel()
+	hydrated := hydrator.HydrateUnnamedThreads(hCtx, accountID, 100)
+	if hydrated > 0 && s.wsHub != nil {
+		nowMs := time.Now().UTC().UnixMilli()
+		s.wsHub.Broadcast(ai.RealtimeEvent{
+			Type:      eventScopesUpdated,
+			AccountID: accountID,
+			Timestamp: nowMs,
+			Payload: map[string]any{
+				keyHydrated: hydrated,
+			},
+		})
+		s.wsHub.Broadcast(ai.RealtimeEvent{
+			Type:      eventConvUpdated,
+			AccountID: accountID,
+			Timestamp: nowMs,
+			Payload: map[string]any{
+				keyAction:   "hydrate",
+				keyHydrated: hydrated,
+			},
+		})
+	}
+}
+
+func (s *Server) triggerUnnamedThreadHydrationAsync(accountID string) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || s.zaloMgr == nil || s.bgCtx == nil || s.bgCtx.Err() != nil {
+		return
+	}
+	hydrator, ok := s.zaloMgr.(threadHydrator)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	s.hydrateMu.Lock()
+	if s.hydrateInFlight[accountID] {
+		s.hydrateMu.Unlock()
+		return
+	}
+	if lastAt, seen := s.hydrateLastAt[accountID]; seen && now.Sub(lastAt) < threadHydrationCooldown {
+		s.hydrateMu.Unlock()
+		return
+	}
+	s.hydrateInFlight[accountID] = true
+	s.hydrateLastAt[accountID] = now
+	s.hydrateMu.Unlock()
+
+	s.bgWG.Go(func() {
+		s.runUnnamedThreadHydration(s.bgCtx, accountID, hydrator)
+	})
+}
+
+func (s *Server) handleListScopes(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.URL.Query().Get(paramAccountID))
+	scopes, err := s.policyEng.ListScopes(r.Context(), accountID)
+	if err != nil {
+		s.writeInternalError(w, "scopes_list_failed", "Failed to load scopes", err)
+		return
+	}
+	unnamedAccounts := make(map[string]struct{})
+	for i := range scopes {
+		if scopes[i].AvatarURL != "" {
+			scopes[i].AvatarURL = s.signMediaURL(scopes[i].AccountID, scopes[i].AvatarURL, false)
+		}
+		if dn := strings.TrimSpace(scopes[i].DisplayName); dn == "" || dn == scopes[i].ThreadID {
+			unnamedAccounts[scopes[i].AccountID] = struct{}{}
+		}
+	}
+	for acctID := range unnamedAccounts {
+		s.triggerUnnamedThreadHydrationAsync(acctID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"scopes": scopes})
+}
+
+func (s *Server) handleGetScope(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.PathValue(paramAccountID))
+	threadID := strings.TrimSpace(r.PathValue(keyThreadID))
+	if accountID == "" || threadID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_scope", "account_id and thread_id are required")
+		return
+	}
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	fallbackType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	scope, found, err := s.policyEng.GetScope(r.Context(), accountID, threadID, fallbackType)
+	if err != nil {
+		if errors.Is(err, policy.ErrInvalidScope) {
+			writeError(w, http.StatusBadRequest, "invalid_scope", err.Error())
+			return
+		}
+		s.writeInternalError(w, "scope_get_failed", "Failed to load scope", err)
+		return
+	}
+	if scope.AvatarURL != "" {
+		scope.AvatarURL = s.signMediaURL(scope.AccountID, scope.AvatarURL, false)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{keyScope: scope, "found": found})
+}
+
+func (s *Server) handleUpdateScope(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.PathValue(paramAccountID))
+	threadID := strings.TrimSpace(r.PathValue(keyThreadID))
+	var req policy.ScopeUpdate
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	updated, err := s.policyEng.UpsertScope(r.Context(), accountID, threadID, req)
+	if err != nil {
+		if errors.Is(err, policy.ErrInvalidScope) {
+			writeError(w, http.StatusBadRequest, "invalid_scope", err.Error())
+			return
+		}
+		s.writeInternalError(w, "scope_update_failed", "Failed to update scope", err)
+		return
+	}
+	convDisplayName := strings.TrimSpace(updated.DisplayName)
+	if convDisplayName == updated.ThreadID {
+		convDisplayName = ""
+	}
+	_, _ = s.db.SQL().ExecContext(r.Context(), `
+		INSERT INTO zalo_conversations (account_id, thread_id, thread_type, display_name, avatar_url, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(account_id, thread_id) DO UPDATE SET
+			thread_type = CASE WHEN excluded.thread_type = 'group' THEN 'group' ELSE zalo_conversations.thread_type END,
+			display_name = CASE
+				WHEN excluded.display_name != '' AND excluded.display_name != excluded.thread_id THEN excluded.display_name
+				WHEN zalo_conversations.display_name = zalo_conversations.thread_id THEN ''
+				ELSE zalo_conversations.display_name
+			END,
+			avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE zalo_conversations.avatar_url END,
+			updated_at = excluded.updated_at
+	`, updated.AccountID, updated.ThreadID, updated.ThreadType, convDisplayName, s.unwrapMediaURL(updated.AccountID, updated.AvatarURL), time.Now().UTC().Unix())
+	s.db.MarkDirty()
+	if updated.AvatarURL != "" {
+		updated.AvatarURL = s.signMediaURL(updated.AccountID, updated.AvatarURL, false)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{keyScope: updated})
+}
+
+func (s *Server) handleTriggerTakeover(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.PathValue(paramAccountID))
+	threadID := strings.TrimSpace(r.PathValue(keyThreadID))
+	var req struct {
+		DurationMinutes int `json:"duration_minutes"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if req.DurationMinutes < 0 || req.DurationMinutes > 7*24*60 {
+		writeError(w, http.StatusBadRequest, "invalid_duration", "duration_minutes must be between 0 and 10080")
+		return
+	}
+	until, err := s.policyEng.TriggerTakeover(r.Context(), accountID, threadID, threadTypeUser, time.Duration(req.DurationMinutes)*time.Minute)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "takeover_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"takeover_until": until})
+}
+
+// --- Unified Inbox (Owner Messenger UI, decoupled from AI ignore gating) ---
+
+type richMessageAttachment struct {
+	ID          string         `json:"id,omitempty"`
+	FileID      string         `json:"file_id,omitempty"`
+	Kind        string         `json:"kind"`
+	TypeAlt     string         `json:"type,omitempty"`
+	URL         string         `json:"url,omitempty"`
+	ThumbURL    string         `json:"thumb_url,omitempty"`
+	FileName    string         `json:"file_name,omitempty"`
+	FileSize    int64          `json:"file_size,omitempty"`
+	MIME        string         `json:"mime_type,omitempty"`
+	MIMEAlt     string         `json:"mime,omitempty"`
+	Width       int            `json:"width,omitempty"`
+	Height      int            `json:"height,omitempty"`
+	DurationMs  int            `json:"duration_ms,omitempty"`
+	DurationAlt int            `json:"duration,omitempty"`
+	Title       string         `json:"title,omitempty"`
+	Description string         `json:"description,omitempty"`
+	Href        string         `json:"href,omitempty"`
+	StickerID   int            `json:"sticker_id,omitempty"`
+	StickerCat  int            `json:"sticker_cat_id,omitempty"`
+	Payload     map[string]any `json:"payload,omitempty"`
+}
+
+type reactionSummaryDTO struct {
+	RIcon      string   `json:"r_icon"`
+	Count      int      `json:"count"`
+	SenderUIDs []string `json:"sender_uids"`
+	BySelf     bool     `json:"by_self,omitempty"`
+}
+
+func (s *Server) accountExists(ctx context.Context, accountID string) bool {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return false
+	}
+	var exists int
+	if err := s.db.SQL().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM zalo_accounts WHERE id = ?)`, accountID).Scan(&exists); err != nil {
+		return false
+	}
+	return exists == 1
+}
+
+func (s *Server) resolveThreadType(ctx context.Context, accountID, threadID, hint string) string {
+	if hint == threadTypeGroup {
+		return threadTypeGroup
+	}
+	if hint == threadTypeUser {
+		return threadTypeUser
+	}
+	var tt string
+	if err := s.db.SQL().QueryRowContext(ctx, `
+		SELECT thread_type FROM zalo_conversations WHERE account_id = ? AND thread_id = ?
+	`, accountID, threadID).Scan(&tt); err == nil && (tt == threadTypeUser || tt == threadTypeGroup) {
+		return tt
+	}
+	if err := s.db.SQL().QueryRowContext(ctx, `
+		SELECT thread_type FROM thread_policies WHERE account_id = ? AND thread_id = ?
+	`, accountID, threadID).Scan(&tt); err == nil && (tt == threadTypeUser || tt == threadTypeGroup) {
+		return tt
+	}
+	return threadTypeUser
+}
+
+func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.URL.Query().Get(paramAccountID))
+	filter := strings.TrimSpace(r.URL.Query().Get("filter"))
+	labelID := strings.TrimSpace(r.URL.Query().Get("label_id"))
+	hiddenPin := strings.TrimSpace(r.Header.Get("X-Zalo-Hidden-Pin"))
+
+	if filter == "hidden" && hiddenPin == "" {
+		writeError(w, http.StatusForbidden, "hidden_pin_required", "Hidden chat PIN is required")
+		return
+	}
+
+	query := `
+		SELECT
+			zc.account_id,
+			COALESCE(a.label, ''),
+			zc.thread_id,
+			CASE WHEN zg.group_id IS NOT NULL THEN 'group' ELSE zc.thread_type END,
+			COALESCE(
+				NULLIF(NULLIF(TRIM(zct.alias), ''), zc.thread_id),
+				NULLIF(NULLIF(NULLIF(TRIM(zg.name), ''), zc.thread_id), 'Group ' || zc.thread_id),
+				NULLIF(NULLIF(TRIM(zc.display_name), ''), zc.thread_id),
+				NULLIF(NULLIF(TRIM(zct.display_name), ''), zc.thread_id),
+				NULLIF(NULLIF(TRIM(zct.zalo_name), ''), zc.thread_id),
+				NULLIF(NULLIF(TRIM(tp.display_name), ''), zc.thread_id),
+				NULLIF(NULLIF(TRIM(zg.name), ''), zc.thread_id),
+				COALESCE((
+					SELECT NULLIF(NULLIF(TRIM(m.sender_name), ''), zc.thread_id)
+					FROM messages m
+					WHERE m.account_id = zc.account_id
+					  AND m.thread_id = zc.thread_id
+					  AND m.sender_uid = zc.thread_id
+					  AND m.is_self = 0
+					  AND TRIM(m.sender_name) != ''
+					  AND TRIM(m.sender_name) != zc.thread_id
+					ORDER BY m.sent_at DESC LIMIT 1
+				), ''),
+				zc.thread_id
+			),
+			CASE WHEN zg.group_id IS NULL THEN COALESCE(NULLIF(NULLIF(TRIM(zct.alias), ''), zc.thread_id), '') ELSE '' END,
+			CASE WHEN zg.group_id IS NULL THEN COALESCE(NULLIF(NULLIF(TRIM(zct.zalo_name), ''), zc.thread_id), '') ELSE '' END,
+			COALESCE(NULLIF(zg.avatar_url, ''), NULLIF(zc.avatar_url, ''), NULLIF(zct.avatar_url, ''), COALESCE(tp.avatar_url, '')),
+			COALESCE(tp.mode, 'ignore'),
+			COALESCE(tp.takeover_until, 0),
+			COALESCE(NULLIF(zc.last_msg_preview, ''), COALESCE((
+				SELECT m.content_text FROM messages m
+				WHERE m.account_id = zc.account_id AND m.thread_id = zc.thread_id AND m.is_deleted_local = 0
+				ORDER BY m.sent_at DESC LIMIT 1
+			), '')),
+			COALESCE((
+				SELECT m.msg_type FROM messages m
+				WHERE m.account_id = zc.account_id AND m.thread_id = zc.thread_id AND m.is_deleted_local = 0
+				ORDER BY m.sent_at DESC LIMIT 1
+			), ''),
+			CASE WHEN zc.last_msg_at > 0 THEN zc.last_msg_at ELSE COALESCE((
+				SELECT m.sent_at FROM messages m
+				WHERE m.account_id = zc.account_id AND m.thread_id = zc.thread_id AND m.is_deleted_local = 0
+				ORDER BY m.sent_at DESC LIMIT 1
+			), 0) END AS last_sent_at,
+			COALESCE(ap.pending_count, 0),
+			zc.is_my_cloud,
+			zc.is_pinned,
+			zc.pin_order,
+			zc.mute_until,
+			zc.is_archived,
+			zc.is_hidden,
+			zc.unread_marked,
+			zc.unread_count,
+			zc.auto_delete_ttl_ms,
+			zc.last_sender_uid,
+			COALESCE(tp.labels_json, '[]'),
+			COALESCE(zct.is_friend, 0),
+			COALESCE(zc.priority_bucket, '')
+		FROM zalo_conversations zc
+		LEFT JOIN zalo_accounts a ON a.id = zc.account_id
+		LEFT JOIN zalo_groups zg ON zg.account_id = zc.account_id AND zg.group_id = zc.thread_id
+		LEFT JOIN thread_policies tp ON tp.account_id = zc.account_id AND tp.thread_id = zc.thread_id
+		LEFT JOIN zalo_contacts zct ON zct.account_id = zc.account_id AND zct.user_id = zc.thread_id AND zg.group_id IS NULL AND zc.thread_type = 'user'
+		LEFT JOIN (
+			SELECT account_id, thread_id, COUNT(*) AS pending_count
+			FROM approval_queue
+			WHERE status = 'pending'
+			GROUP BY account_id, thread_id
+		) ap ON ap.account_id = zc.account_id AND ap.thread_id = zc.thread_id
+		WHERE 1=1
+	`
+	var args []any
+	switch filter {
+	case "hidden":
+		query += ` AND zc.is_hidden = 1`
+	case "archived":
+		query += ` AND zc.is_archived = 1 AND zc.is_hidden = 0`
+	case "unread":
+		query += ` AND zc.is_hidden = 0 AND (zc.unread_count > 0 OR zc.unread_marked = 1)`
+	case keyGroups:
+		query += ` AND zc.is_hidden = 0 AND zc.thread_type = 'group'`
+	default:
+		query += ` AND zc.is_hidden = 0`
+	}
+	if accountID != "" {
+		query += ` AND zc.account_id = ?`
+		args = append(args, accountID)
+	}
+	query += ` ORDER BY zc.is_my_cloud DESC, zc.is_pinned DESC, zc.pin_order ASC, last_sent_at DESC, zc.updated_at DESC LIMIT 400`
+
+	rows, err := s.db.SQL().QueryContext(r.Context(), query, args...)
+	if err != nil {
+		s.writeInternalError(w, "inbox_threads_failed", "Failed to load inbox threads", err)
+		return
+	}
+	defer func() { _ = rows.Close() }()
+
+	// Build account+thread -> label IDs lookup from zalo_labels.
+	threadLabelMap := s.loadThreadLabelsIndex(r.Context(), accountID)
+
+	type threadDTO struct {
+		AccountID            string   `json:"account_id"`
+		AccountLabel         string   `json:"account_label"`
+		ThreadID             string   `json:"thread_id"`
+		ThreadType           string   `json:"thread_type"`
+		DisplayName          string   `json:"display_name"`
+		Alias                string   `json:"alias,omitempty"`
+		OriginalName         string   `json:"original_name,omitempty"`
+		AvatarURL            string   `json:"avatar_url"`
+		Mode                 string   `json:"mode"`
+		TakeoverUntil        int64    `json:"takeover_until"`
+		LastMessage          string   `json:"last_message"`
+		LastMessageEncrypted bool     `json:"last_message_encrypted,omitempty"`
+		LastSentAt           int64    `json:"last_sent_at"`
+		PendingApprovals     int      `json:"pending_approvals"`
+		IsMyCloud            bool     `json:"is_my_cloud"`
+		IsPinned             bool     `json:"is_pinned"`
+		PinOrder             int      `json:"pin_order"`
+		MuteUntil            int64    `json:"mute_until"`
+		IsArchived           bool     `json:"is_archived"`
+		IsHidden             bool     `json:"is_hidden"`
+		IsFriend             bool     `json:"is_friend"`
+		Bucket               string   `json:"bucket"`
+		UnreadMarked         bool     `json:"unread_marked"`
+		UnreadCount          int      `json:"unread_count"`
+		AutoDeleteTTLMs      int64    `json:"auto_delete_ttl_ms"`
+		Labels               []string `json:"labels"`
+		LastSenderUID        string   `json:"last_sender_uid,omitempty"`
+	}
+	threads := make([]threadDTO, 0)
+	for rows.Next() {
+		var t threadDTO
+		var isMyCloud, isPinned, isArchived, isHidden, unreadMarked, isFriend int
+		var lastMsgType, tpLabelsJSON, priorityBucket string
+		if err := rows.Scan(
+			&t.AccountID, &t.AccountLabel, &t.ThreadID, &t.ThreadType,
+			&t.DisplayName, &t.Alias, &t.OriginalName, &t.AvatarURL, &t.Mode, &t.TakeoverUntil,
+			&t.LastMessage, &lastMsgType, &t.LastSentAt, &t.PendingApprovals,
+			&isMyCloud, &isPinned, &t.PinOrder, &t.MuteUntil,
+			&isArchived, &isHidden, &unreadMarked, &t.UnreadCount,
+			&t.AutoDeleteTTLMs, &t.LastSenderUID, &tpLabelsJSON, &isFriend, &priorityBucket,
+		); err != nil {
+			s.writeInternalError(w, "inbox_scan_failed", "Failed to load inbox threads", err)
+			return
+		}
+		t.IsMyCloud = isMyCloud == 1
+		t.IsPinned = isPinned == 1
+		t.IsArchived = isArchived == 1
+		t.IsHidden = isHidden == 1
+		t.IsFriend = isFriend == 1
+		t.UnreadMarked = unreadMarked == 1
+		switch priorityBucket {
+		case bucketPriority, bucketOther:
+			t.Bucket = priorityBucket
+		default:
+			if t.IsArchived || (t.ThreadType == threadTypeUser && !t.IsFriend && !t.IsMyCloud && !t.IsPinned) {
+				t.Bucket = bucketOther
+			} else {
+				t.Bucket = bucketPriority
+			}
+		}
+		if filter == bucketPriority && t.Bucket != bucketPriority {
+			continue
+		}
+		if filter == bucketOther && t.Bucket != bucketOther {
+			continue
+		}
+		t.AvatarURL = s.signMediaURL(t.AccountID, t.AvatarURL, false)
+		trimmedMsg := strings.TrimSpace(t.LastMessage)
+		switch {
+		case zalo.IsControlMessage("", trimmedMsg) || (trimmedMsg == "" && zalo.IsControlMessage(lastMsgType, "")):
+			t.LastMessage, t.LastMessageEncrypted = s.resolveLatestVisiblePreview(r.Context(), t.AccountID, t.ThreadID)
+		case zalo.IsEncryptedE2EEPayload(trimmedMsg) || (trimmedMsg == "" && zalo.IsEncryptedMsgType(lastMsgType)):
+			t.LastMessage = ""
+			t.LastMessageEncrypted = true
+		case strings.HasPrefix(trimmedMsg, "{") || strings.HasPrefix(trimmedMsg, "\"{") ||
+			strings.HasPrefix(trimmedMsg, "[") || strings.HasPrefix(trimmedMsg, "\"["):
+			cleanText, parsedAtts, enc := zalo.ParseWireContentFull(lastMsgType, []byte(trimmedMsg))
+			if enc {
+				t.LastMessage = ""
+				t.LastMessageEncrypted = true
+			} else if len(parsedAtts) > 0 || cleanText != trimmedMsg {
+				t.LastMessage = zalo.FormatContentPreview(cleanText, parsedAtts)
+			}
+		}
+
+		extraLabels := threadLabelMap[t.AccountID+"|"+t.ThreadID]
+		if (tpLabelsJSON == "" || tpLabelsJSON == "[]") && len(extraLabels) == 0 {
+			t.Labels = []string{}
+		} else {
+			labelSet := make(map[string]struct{}, len(extraLabels)+2)
+			if tpLabelsJSON != "" && tpLabelsJSON != "[]" {
+				var tpLabels []string
+				_ = json.Unmarshal([]byte(tpLabelsJSON), &tpLabels)
+				for _, l := range tpLabels {
+					if l != "" {
+						labelSet[l] = struct{}{}
+					}
+				}
+			}
+			for _, l := range extraLabels {
+				labelSet[l] = struct{}{}
+			}
+			t.Labels = make([]string, 0, len(labelSet))
+			for l := range labelSet {
+				t.Labels = append(t.Labels, l)
+			}
+			slices.Sort(t.Labels)
+		}
+
+		if labelID != "" && !slices.Contains(t.Labels, labelID) {
+			continue
+		}
+		threads = append(threads, t)
+	}
+	if err := rows.Err(); err != nil {
+		s.writeInternalError(w, "inbox_threads_failed", "Failed to load inbox threads", err)
+		return
+	}
+	unnamedAccounts := make(map[string]struct{})
+	for i := range threads {
+		if dn := strings.TrimSpace(threads[i].DisplayName); dn == "" || dn == threads[i].ThreadID {
+			unnamedAccounts[threads[i].AccountID] = struct{}{}
+		}
+	}
+	for acctID := range unnamedAccounts {
+		s.triggerUnnamedThreadHydrationAsync(acctID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"threads": threads})
+}
+
+func (s *Server) resolveLatestVisiblePreview(ctx context.Context, accountID, threadID string) (string, bool) {
+	rows, err := s.db.SQL().QueryContext(ctx, `
+		SELECT msg_type, content_text, attachments_json, is_recalled
+		FROM messages
+		WHERE account_id = ? AND thread_id = ? AND is_deleted_local = 0
+		ORDER BY sent_at DESC
+		LIMIT 15
+	`, accountID, threadID)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var mt, ct, attsJSON string
+		var isRecalled int
+		if rows.Scan(&mt, &ct, &attsJSON, &isRecalled) != nil {
+			continue
+		}
+		if zalo.IsControlMessage(mt, ct) {
+			continue
+		}
+		if isRecalled == 1 {
+			return "", false
+		}
+		if zalo.IsEncryptedMsgType(mt) || zalo.IsEncryptedE2EEPayload(ct) {
+			return "", true
+		}
+		cleanText, parsedAtts, enc := zalo.ParseWireContentFull(mt, []byte(ct))
+		if enc {
+			return "", true
+		}
+		preview := zalo.FormatContentPreview(cleanText, parsedAtts)
+		if preview == "" && attsJSON != "" && attsJSON != "[]" {
+			var atts []richMessageAttachment
+			if json.Unmarshal([]byte(attsJSON), &atts) == nil && len(atts) > 0 {
+				kind := atts[0].Kind
+				if kind == "" {
+					kind = atts[0].TypeAlt
+				}
+				preview = zalo.FormatContentPreview("", []zalo.AttachmentMeta{{
+					Type:     kind,
+					FileName: atts[0].FileName,
+					URL:      atts[0].URL,
+				}})
+			}
+		}
+		return preview, false
+	}
+	return "", false
+}
+
+func (s *Server) loadThreadLabelsIndex(ctx context.Context, accountID string) map[string][]string {
+	out := make(map[string][]string)
+	query := `SELECT account_id, label_id, conversations_json FROM zalo_labels`
+	var args []any
+	if accountID != "" {
+		query += ` WHERE account_id = ?`
+		args = append(args, accountID)
+	}
+	rows, err := s.db.SQL().QueryContext(ctx, query, args...)
+	if err != nil {
+		return out
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var aid, lid, convJSON string
+		if rows.Scan(&aid, &lid, &convJSON) == nil {
+			var convs []string
+			if json.Unmarshal([]byte(convJSON), &convs) == nil {
+				for _, tid := range convs {
+					key := aid + "|" + tid
+					out[key] = append(out[key], lid)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) handleListThreadMessages(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.PathValue(paramAccountID))
+	threadID := strings.TrimSpace(r.PathValue(keyThreadID))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	if threadID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_thread_id", "thread_id is required")
+		return
+	}
+
+	messages, err := s.loadThreadMessagesDTO(r.Context(), accountID, threadID, 200, 0)
+	if err != nil {
+		s.writeInternalError(w, "messages_list_failed", "Failed to load messages", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{keyMessages: messages})
+}
+
+type contactNameEntry struct {
+	alias        string
+	originalName string
+	displayName  string
+}
+
+func (s *Server) loadContactNamesMap(ctx context.Context, accountID string) map[string]contactNameEntry {
+	out := make(map[string]contactNameEntry)
+	rows, err := s.db.SQL().QueryContext(ctx, `
+		SELECT user_id, alias, zalo_name, display_name
+		FROM zalo_contacts
+		WHERE account_id = ?
+	`, accountID)
+	if err != nil {
+		return out
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var uid, alias, zaloName, displayName string
+		if rows.Scan(&uid, &alias, &zaloName, &displayName) == nil && uid != "" {
+			out[uid] = contactNameEntry{
+				alias:        strings.TrimSpace(alias),
+				originalName: strings.TrimSpace(zaloName),
+				displayName:  strings.TrimSpace(displayName),
+			}
+		}
+	}
+	return out
+}
+
+func applyContactNamesToMessage(dto map[string]any, senderUID, fallbackName string, contacts map[string]contactNameEntry) {
+	if c, ok := contacts[senderUID]; ok {
+		switch {
+		case c.alias != "":
+			dto[keySenderName] = c.alias
+			dto[keySenderAlias] = c.alias
+		case c.displayName != "":
+			dto[keySenderName] = c.displayName
+		case c.originalName != "":
+			dto[keySenderName] = c.originalName
+		}
+		if c.originalName != "" {
+			dto[keySenderOriginalName] = c.originalName
+		} else if fb := strings.TrimSpace(fallbackName); fb != "" && c.alias != "" && !strings.EqualFold(fb, c.alias) {
+			dto[keySenderOriginalName] = fb
+		}
+	}
+	if rq, ok := dto["reply_quote"].(map[string]any); ok {
+		qUID, _ := rq["sender_uid"].(string)
+		if c, ok := contacts[strings.TrimSpace(qUID)]; ok {
+			switch {
+			case c.alias != "":
+				rq[keySenderName] = c.alias
+				rq[keySenderAlias] = c.alias
+			case c.displayName != "":
+				rq[keySenderName] = c.displayName
+			case c.originalName != "":
+				rq[keySenderName] = c.originalName
+			}
+			if c.originalName != "" {
+				rq[keySenderOriginalName] = c.originalName
+			}
+		}
+	}
+}
+
+func (s *Server) loadContactNamesForUIDs(ctx context.Context, accountID string, uids []string) map[string]contactNameEntry {
+	out := make(map[string]contactNameEntry, len(uids))
+	if len(uids) == 0 {
+		return out
+	}
+	const chunkSize = 200
+	queryChunk := func(chunk []string) {
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, accountID)
+		for i, u := range chunk {
+			placeholders[i] = "?"
+			args = append(args, u)
+		}
+		rows, err := s.db.SQL().QueryContext(ctx, `
+			SELECT user_id, alias, zalo_name, display_name
+			FROM zalo_contacts
+			WHERE account_id = ? AND user_id IN (`+strings.Join(placeholders, ",")+`)
+		`, args...)
+		if err != nil {
+			return
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var uid, alias, zaloName, displayName string
+			if rows.Scan(&uid, &alias, &zaloName, &displayName) == nil && uid != "" {
+				out[uid] = contactNameEntry{
+					alias:        strings.TrimSpace(alias),
+					originalName: strings.TrimSpace(zaloName),
+					displayName:  strings.TrimSpace(displayName),
+				}
+			}
+		}
+	}
+	for chunk := range slices.Chunk(uids, chunkSize) {
+		queryChunk(chunk)
+	}
+	return out
+}
+
+func (s *Server) loadThreadMessagesDTO(ctx context.Context, accountID, threadID string, limit int, beforeSentAt int64) ([]map[string]any, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var ownUID string
+	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COALESCE(zalo_uid, '') FROM zalo_accounts WHERE id = ?`, accountID).Scan(&ownUID)
+
+	innerQuery := `
+		SELECT id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name,
+		       msg_type, content_text, media_extract, is_self, is_bot_sent, sent_at,
+		       reply_to_msg_id, reply_quote_json, mentions_json, styles_json,
+		       attachments_json, raw_meta_json, reactions_json,
+		       is_recalled, is_deleted_local, delivery_status, seen_by_json, ttl_ms, urgency
+		FROM messages
+		WHERE account_id = ? AND thread_id = ? AND is_deleted_local = 0
+	`
+	args := []any{accountID, threadID}
+	if beforeSentAt > 0 {
+		innerQuery += ` AND sent_at < ?`
+		args = append(args, beforeSentAt)
+	}
+	innerQuery += ` ORDER BY sent_at DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.SQL().QueryContext(ctx, `SELECT * FROM (`+innerQuery+`) ORDER BY sent_at ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	type pendingMsg struct {
+		dto        map[string]any
+		senderUID  string
+		senderName string
+		isSelf     bool
+	}
+	pending := make([]pendingMsg, 0, 64)
+	uidSet := make(map[string]struct{}, 16)
+	uidList := make([]string, 0, 16)
+	addUID := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		if _, dup := uidSet[u]; !dup {
+			uidSet[u] = struct{}{}
+			uidList = append(uidList, u)
+		}
+	}
+
+	for rows.Next() {
+		var (
+			id, aid, tid, zMsgID, cliMsgID, senderUID, senderName string
+			msgType, contentText, mediaExtract                    string
+			isSelf, isBot, isRecalled, isDeletedLocal             int
+			sentAt, ttlMs                                         int64
+			urgency                                               int
+			replyToMsgID, replyQuoteJSON, mentionsJSON            string
+			stylesJSON, attsJSON, rawMetaJSON, reactsJSON         string
+			deliveryStatus, seenByJSON                            string
+		)
+		if err := rows.Scan(
+			&id, &aid, &tid, &zMsgID, &cliMsgID, &senderUID, &senderName,
+			&msgType, &contentText, &mediaExtract, &isSelf, &isBot, &sentAt,
+			&replyToMsgID, &replyQuoteJSON, &mentionsJSON, &stylesJSON,
+			&attsJSON, &rawMetaJSON, &reactsJSON,
+			&isRecalled, &isDeletedLocal, &deliveryStatus, &seenByJSON, &ttlMs, &urgency,
+		); err != nil {
+			return nil, err
+		}
+		if zalo.IsControlMessage(msgType, contentText) {
+			continue
+		}
+		dto := s.buildMessageDTO(
+			id, aid, tid, zMsgID, cliMsgID, senderUID, senderName, msgType, contentText, mediaExtract,
+			isSelf == 1, isBot == 1, sentAt, replyToMsgID, replyQuoteJSON, mentionsJSON, stylesJSON,
+			attsJSON, rawMetaJSON, reactsJSON, isRecalled == 1, isDeletedLocal == 1,
+			deliveryStatus, seenByJSON, ttlMs, urgency, ownUID,
+		)
+		if isSelf == 0 {
+			addUID(senderUID)
+		}
+		if rq, ok := dto["reply_quote"].(map[string]any); ok {
+			if qUID, ok := rq["sender_uid"].(string); ok {
+				addUID(qUID)
+			}
+		}
+		pending = append(pending, pendingMsg{
+			dto:        dto,
+			senderUID:  senderUID,
+			senderName: senderName,
+			isSelf:     isSelf == 1,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	contactNames := s.loadContactNamesForUIDs(ctx, accountID, uidList)
+	messages := make([]map[string]any, len(pending))
+	for i, item := range pending {
+		if !item.isSelf {
+			applyContactNamesToMessage(item.dto, item.senderUID, item.senderName, contactNames)
+		} else if _, hasRQ := item.dto["reply_quote"]; hasRQ {
+			applyContactNamesToMessage(item.dto, "", "", contactNames)
+		}
+		messages[i] = item.dto
+	}
+	return messages, nil
+}
+
+func (s *Server) buildMessageDTO(
+	id, accountID, threadID, zaloMsgID, cliMsgID, senderUID, senderName, msgType, contentText, mediaExtract string,
+	isSelf, isBotSent bool,
+	sentAt int64,
+	replyToMsgID, replyQuoteJSON, mentionsJSON, stylesJSON, attsJSON, rawMetaJSON, reactsJSON string,
+	isRecalled, isDeletedLocal bool,
+	deliveryStatus, seenByJSON string,
+	ttlMs int64,
+	urgency int,
+	ownUID string,
+) map[string]any {
+	isEncrypted := zalo.IsEncryptedMsgType(msgType) || zalo.IsEncryptedE2EEPayload(contentText)
+	if isEncrypted {
+		msgType = zalo.MsgTypeE2EE
+		contentText = ""
+	}
+	dto := map[string]any{
+		"id":               id,
+		paramAccountID:     accountID,
+		keyThreadID:        threadID,
+		keyZaloMsgID:       zaloMsgID,
+		"zalo_cli_msg_id":  cliMsgID,
+		"sender_uid":       senderUID,
+		keySenderName:      senderName,
+		"msg_type":         msgType,
+		"content_text":     contentText,
+		"media_extract":    mediaExtract,
+		"is_self":          isSelf,
+		"is_bot_sent":      isBotSent,
+		"sent_at":          sentAt,
+		"is_recalled":      isRecalled,
+		"is_deleted_local": isDeletedLocal,
+		"delivery_status":  deliveryStatus,
+		"ttl_ms":           ttlMs,
+		"urgency":          urgency,
+	}
+	if isEncrypted {
+		dto[keyIsEncrypted] = true
+	}
+	if replyToMsgID != "" {
+		dto["reply_to_msg_id"] = replyToMsgID
+	}
+	if replyQuoteJSON != "" && replyQuoteJSON != "{}" {
+		var rq map[string]any
+		if json.Unmarshal([]byte(replyQuoteJSON), &rq) == nil && len(rq) > 0 {
+			if qText, ok := rq["text"].(string); ok && qText != "" {
+				cleanQText, qEncrypted := zalo.SanitizeQuoteText(qText)
+				if qEncrypted {
+					rq["text"] = ""
+					rq[keyIsEncrypted] = true
+				} else if cleanQText != qText {
+					rq["text"] = cleanQText
+				}
+			}
+			dto["reply_quote"] = rq
+		}
+	}
+	if mentionsJSON != "" && mentionsJSON != "[]" {
+		var mentions []map[string]any
+		if json.Unmarshal([]byte(mentionsJSON), &mentions) == nil && len(mentions) > 0 {
+			dto["mentions"] = mentions
+		}
+	}
+	if stylesJSON != "" && stylesJSON != "[]" {
+		var styles []map[string]any
+		if json.Unmarshal([]byte(stylesJSON), &styles) == nil && len(styles) > 0 {
+			dto["styles"] = styles
+		}
+	}
+
+	if !isEncrypted {
+		rawAttSource := attsJSON
+		if rawAttSource == "" || rawAttSource == "[]" {
+			rawAttSource = rawMetaJSON
+		}
+		var atts []richMessageAttachment
+		if rawAttSource != "" && rawAttSource != "[]" {
+			if json.Unmarshal([]byte(rawAttSource), &atts) != nil {
+				atts = nil
+			}
+		}
+		// Self-heal legacy or Sync v2/Cloud rows whose content_text stored a raw Zalo media/sticker JSON envelope
+		// (including E2EE JSON objects whose fields carry Signal ciphertexts).
+		if trimmedContent := strings.TrimSpace(contentText); strings.HasPrefix(trimmedContent, "{") ||
+			strings.HasPrefix(trimmedContent, "\"{") ||
+			strings.HasPrefix(trimmedContent, "[") ||
+			strings.HasPrefix(trimmedContent, "\"[") {
+			cleanText, parsedAtts, parsedEncrypted := zalo.ParseWireContentFull(msgType, []byte(trimmedContent))
+			if parsedEncrypted {
+				dto["msg_type"] = zalo.MsgTypeE2EE
+				dto["content_text"] = ""
+				dto[keyIsEncrypted] = true
+				atts = nil
+			} else if len(parsedAtts) > 0 || cleanText != trimmedContent {
+				dto["content_text"] = cleanText
+				if len(atts) == 0 && len(parsedAtts) > 0 {
+					atts = make([]richMessageAttachment, 0, len(parsedAtts))
+					for _, pa := range parsedAtts {
+						atts = append(atts, richMessageAttachment{
+							Kind:       pa.Type,
+							URL:        pa.URL,
+							ThumbURL:   pa.ThumbURL,
+							FileName:   pa.FileName,
+							FileSize:   pa.FileSize,
+							MIME:       pa.MIME,
+							Width:      pa.Width,
+							Height:     pa.Height,
+							DurationMs: pa.Duration,
+							Title:      pa.FileName,
+							Href:       pa.URL,
+							StickerID:  pa.StickerID,
+							StickerCat: pa.StickerCat,
+						})
+					}
+				}
+			}
+		}
+		if len(atts) > 0 {
+			for i := range atts {
+				if atts[i].Kind == "" {
+					atts[i].Kind = atts[i].TypeAlt
+				}
+				atts[i].TypeAlt = ""
+				if atts[i].MIME == "" {
+					atts[i].MIME = atts[i].MIMEAlt
+				}
+				atts[i].MIMEAlt = ""
+				if atts[i].DurationMs == 0 {
+					atts[i].DurationMs = atts[i].DurationAlt
+				}
+				atts[i].DurationAlt = 0
+				switch strings.ToLower(strings.TrimSpace(atts[i].Kind)) {
+				case "":
+					atts[i].Kind = keyFile
+				case "voice":
+					atts[i].Kind = kindAudio
+				case "photo":
+					atts[i].Kind = kindImage
+				case kindSticker:
+					atts[i].Kind = kindSticker
+					if atts[i].URL == "" && atts[i].ThumbURL == "" && atts[i].StickerID > 0 {
+						canonicalURL := api.StickerWebpURL(atts[i].StickerID)
+						atts[i].URL = canonicalURL
+						atts[i].ThumbURL = canonicalURL
+					}
+					if atts[i].Width == 0 {
+						atts[i].Width = 130
+					}
+					if atts[i].Height == 0 {
+						atts[i].Height = 130
+					}
+				}
+				if atts[i].URL != "" {
+					if atts[i].Kind == kindSticker {
+						atts[i].URL = s.signStickerMediaURL(accountID, atts[i].URL, atts[i].DurationMs)
+					} else {
+						atts[i].URL = s.signMediaURL(accountID, atts[i].URL, atts[i].Kind == keyFile)
+					}
+				}
+				if atts[i].ThumbURL != "" {
+					if atts[i].Kind == kindSticker {
+						atts[i].ThumbURL = s.signStickerMediaURL(accountID, atts[i].ThumbURL, atts[i].DurationMs)
+					} else {
+						atts[i].ThumbURL = s.signMediaURL(accountID, atts[i].ThumbURL, false)
+					}
+				}
+			}
+			dto["attachments"] = atts
+		}
+	}
+	if reacts := groupStoredReactions(reactsJSON, ownUID); len(reacts) > 0 {
+		dto["reactions"] = reacts
+	}
+	if seenByJSON != "" && seenByJSON != "[]" {
+		var seenRaw []struct {
+			UID string `json:"uid"`
+		}
+		if json.Unmarshal([]byte(seenByJSON), &seenRaw) == nil && len(seenRaw) > 0 {
+			uids := make([]string, 0, len(seenRaw))
+			for _, se := range seenRaw {
+				if se.UID != "" {
+					uids = append(uids, se.UID)
+				}
+			}
+			if len(uids) > 0 {
+				dto["seen_by"] = uids
+			}
+		} else {
+			var uids []string
+			if json.Unmarshal([]byte(seenByJSON), &uids) == nil && len(uids) > 0 {
+				dto["seen_by"] = uids
+			}
+		}
+	}
+	return dto
+}
+
+func groupStoredReactions(reactsJSON, ownUID string) []reactionSummaryDTO {
+	if reactsJSON == "" || reactsJSON == "[]" {
+		return nil
+	}
+	var raw []struct {
+		UID  string `json:"uid"`
+		Icon string `json:"icon"`
+	}
+	if err := json.Unmarshal([]byte(reactsJSON), &raw); err != nil || len(raw) == 0 {
+		return nil
+	}
+	order := make([]string, 0, len(raw))
+	byIcon := make(map[string]*reactionSummaryDTO)
+	for _, r := range raw {
+		if r.Icon == "" {
+			continue
+		}
+		ent, ok := byIcon[r.Icon]
+		if !ok {
+			ent = &reactionSummaryDTO{RIcon: r.Icon}
+			byIcon[r.Icon] = ent
+			order = append(order, r.Icon)
+		}
+		ent.Count++
+		if r.UID != "" {
+			ent.SenderUIDs = append(ent.SenderUIDs, r.UID)
+			if r.UID == keySelf || (ownUID != "" && r.UID == ownUID) {
+				ent.BySelf = true
+			}
+		}
+	}
+	out := make([]reactionSummaryDTO, 0, len(order))
+	for _, icon := range order {
+		out = append(out, *byIcon[icon])
+	}
+	return out
+}
+
+func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue(paramAccountID))
+	threadID := strings.TrimSpace(r.PathValue(keyThreadID))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+
+	var req struct {
+		Text        string                  `json:"text"`
+		QuoteMsgID  string                  `json:"quote_msg_id"`
+		Mentions    []zalo.Mention          `json:"mentions"`
+		Styles      []zalo.TextStyle        `json:"styles"`
+		Urgency     int                     `json:"urgency"`
+		TTLMs       int64                   `json:"ttl_ms"`
+		Attachments []richMessageAttachment `json:"attachments"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	text := strings.TrimSpace(req.Text)
+	if text == "" && len(req.Attachments) == 0 {
+		writeError(w, http.StatusBadRequest, "empty_text", "Message text or attachment is required")
+		return
+	}
+
+	scope, _, err := s.policyEng.GetScope(r.Context(), accountID, threadID, threadTypeUser)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_scope", err.Error())
+		return
+	}
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, scope.ThreadType)
+
+	urgencyStr := ""
+	switch req.Urgency {
+	case 1:
+		urgencyStr = "important"
+	case 2:
+		urgencyStr = "urgent"
+	}
+
+	var uploadedAtts []zalo.AttachmentUpload
+	var mediaAtts []richMessageAttachment
+	for _, att := range req.Attachments {
+		switch att.Kind {
+		case kindVideo, kindAudio, "gif", keyLink:
+			mediaAtts = append(mediaAtts, att)
+		default:
+			rawURL := s.unwrapMediaURL(accountID, att.URL)
+			fileID := strings.TrimSpace(att.FileID)
+			if fileID == "" {
+				fileID = strings.TrimSpace(att.ID)
+			}
+			if rawURL == "" && fileID == "" {
+				writeError(w, http.StatusBadRequest, "invalid_attachment", "Attachment URL or file_id is required")
+				return
+			}
+			fileType := keyFile
+			if att.Kind == "image" {
+				fileType = "image"
+			}
+			uploadedAtts = append(uploadedAtts, zalo.AttachmentUpload{
+				FileName: att.FileName,
+				FileURL:  rawURL,
+				FileID:   fileID,
+				FileType: fileType,
+				FileSize: att.FileSize,
+				Width:    att.Width,
+				Height:   att.Height,
+			})
+		}
+	}
+
+	var zaloMsgID string
+	switch {
+	case text != "" && len(req.Styles) == 0 && req.TTLMs == 0 && len(uploadedAtts) == 0:
+		zaloMsgID, err = s.zaloMgr.SendText(r.Context(), accountID, zalo.SendTextRequest{
+			ThreadID:   threadID,
+			ThreadType: threadType,
+			Text:       text,
+			QuoteMsgID: req.QuoteMsgID,
+			Mentions:   req.Mentions,
+			Urgency:    urgencyStr,
+		})
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "zalo_send_failed", err.Error())
+			return
+		}
+	case text != "" || len(uploadedAtts) > 0:
+		res, sendErr := s.zaloMgr.SendMessage(r.Context(), accountID, zalo.SendMessageRequest{
+			ThreadID:    threadID,
+			ThreadType:  threadType,
+			Text:        text,
+			Styles:      req.Styles,
+			QuoteMsgID:  req.QuoteMsgID,
+			Mentions:    req.Mentions,
+			Urgency:     urgencyStr,
+			TTL:         req.TTLMs,
+			Attachments: uploadedAtts,
+		})
+		if sendErr != nil {
+			writeError(w, http.StatusBadGateway, "zalo_send_failed", sendErr.Error())
+			return
+		}
+		zaloMsgID = res.MsgID
+	}
+
+	for _, att := range mediaAtts {
+		rawURL := s.unwrapMediaURL(accountID, att.URL)
+		rawThumb := s.unwrapMediaURL(accountID, att.ThumbURL)
+		var mid string
+		var sendErr error
+		switch att.Kind {
+		case kindVideo:
+			mid, sendErr = s.zaloMgr.SendVideo(r.Context(), accountID, zalo.SendVideoRequest{
+				ThreadID:   threadID,
+				ThreadType: threadType,
+				VideoURL:   rawURL,
+				ThumbURL:   rawThumb,
+				DurationMs: att.DurationMs,
+				Width:      att.Width,
+				Height:     att.Height,
+				FileSize:   att.FileSize,
+				FileName:   att.FileName,
+				TTL:        req.TTLMs,
+			})
+		case kindAudio:
+			mid, sendErr = s.zaloMgr.SendVoiceWithOptions(r.Context(), accountID, zalo.SendVoiceRequest{
+				ThreadID:   threadID,
+				ThreadType: threadType,
+				VoiceURL:   rawURL,
+				FileSize:   att.FileSize,
+				TTL:        int(req.TTLMs),
+			})
+		case "gif", keyLink:
+			href := rawURL
+			if att.Href != "" {
+				href = att.Href
+			}
+			mid, sendErr = s.zaloMgr.SendLinkWithOptions(r.Context(), accountID, zalo.SendLinkRequest{
+				ThreadID:   threadID,
+				ThreadType: threadType,
+				URL:        href,
+				Title:      att.Title,
+				Desc:       att.Description,
+				ThumbURL:   rawThumb,
+				TTL:        req.TTLMs,
+			})
+		}
+		if sendErr != nil {
+			writeError(w, http.StatusBadGateway, "zalo_send_failed", sendErr.Error())
+			return
+		}
+		if zaloMsgID == "" && mid != "" {
+			zaloMsgID = mid
+		}
+	}
+
+	msgType := keyText
+	if text == "" && len(req.Attachments) > 0 {
+		msgType = req.Attachments[0].Kind
+	}
+
+	dto := s.persistAndBroadcastOutboundMessage(
+		r.Context(),
+		accountID,
+		threadID,
+		threadType,
+		zaloMsgID,
+		msgType,
+		text,
+		req.QuoteMsgID,
+		req.Mentions,
+		req.Styles,
+		req.Attachments,
+		req.TTLMs,
+		req.Urgency,
+		scope.Mode != policy.ModeIgnore,
+	)
+
+	respPayload := map[string]any{keyMessage: dto}
+	if scope.Mode != policy.ModeIgnore {
+		if takeoverUntil, takeoverErr := s.policyEng.TriggerTakeover(r.Context(), accountID, threadID, threadType, policy.DefaultTakeoverDuration); takeoverErr == nil {
+			respPayload["takeover_until"] = takeoverUntil
+		} else {
+			s.logger.Warn("failed to trigger takeover cooldown after manual message", paramAccountID, accountID, keyThreadID, threadID, "error", takeoverErr)
+		}
+	}
+	writeJSON(w, http.StatusCreated, respPayload)
+}
+
+func (s *Server) persistAndBroadcastOutboundMessage(
+	ctx context.Context,
+	accountID, threadID, threadType, zaloMsgID, msgType, contentText, quoteMsgID string,
+	mentions []zalo.Mention,
+	styles []zalo.TextStyle,
+	attachments []richMessageAttachment,
+	ttlMs int64,
+	urgency int,
+	allowFTS bool,
+) map[string]any {
+	if zaloMsgID == "" {
+		zaloMsgID = "manual-" + newUUIDv7()
+	}
+	if msgType == "" {
+		msgType = keyText
+	}
+	msgID := newUUIDv7()
+	now := time.Now().UTC()
+	sentAt := now.UnixMilli()
+
+	// Unwrap any signed proxy URLs before storing in SQLite.
+	cleanAtts := make([]richMessageAttachment, len(attachments))
+	for i, a := range attachments {
+		cleanAtts[i] = a
+		if a.URL != "" {
+			cleanAtts[i].URL = s.unwrapMediaURL(accountID, a.URL)
+		}
+		if a.ThumbURL != "" {
+			cleanAtts[i].ThumbURL = s.unwrapMediaURL(accountID, a.ThumbURL)
+		}
+	}
+	attsJSON := "[]"
+	if len(cleanAtts) > 0 {
+		if b, err := json.Marshal(cleanAtts); err == nil {
+			attsJSON = string(b)
+		}
+	}
+	mentionsJSON := "[]"
+	if len(mentions) > 0 {
+		if b, err := json.Marshal(mentions); err == nil {
+			mentionsJSON = string(b)
+		}
+	}
+	stylesJSON := "[]"
+	if len(styles) > 0 {
+		if b, err := json.Marshal(styles); err == nil {
+			stylesJSON = string(b)
+		}
+	}
+
+	replyQuoteJSON := "{}"
+	if quoteMsgID != "" {
+		var qSender, qText string
+		var qTs int64
+		if err := s.db.SQL().QueryRowContext(ctx, `
+			SELECT sender_uid, content_text, sent_at
+			FROM messages
+			WHERE account_id = ? AND (zalo_msg_id = ? OR id = ?)
+			LIMIT 1
+		`, accountID, quoteMsgID, quoteMsgID).Scan(&qSender, &qText, &qTs); err == nil {
+			if b, mErr := json.Marshal(map[string]any{
+				"msg_id":     quoteMsgID,
+				"sender_uid": qSender,
+				keyText:      qText,
+				"ts":         qTs,
+			}); mErr == nil {
+				replyQuoteJSON = string(b)
+			}
+		}
+	}
+
+	res, err := s.db.SQL().ExecContext(ctx, `
+		INSERT INTO messages (
+			id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name,
+			msg_type, content_text, raw_meta_json, is_self, is_bot_sent, sent_at, created_at,
+			reply_to_msg_id, reply_quote_json, mentions_json, styles_json, attachments_json,
+			delivery_status, ttl_ms, urgency
+		) VALUES (?, ?, ?, ?, ?, 'self', 'Owner', ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, 'sent', ?, ?)
+		ON CONFLICT(account_id, zalo_msg_id) DO NOTHING
+	`, msgID, accountID, threadID, zaloMsgID, zaloMsgID, msgType, contentText, attsJSON, sentAt, now.Unix(),
+		quoteMsgID, replyQuoteJSON, mentionsJSON, stylesJSON, attsJSON, ttlMs, urgency)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			if allowFTS && strings.TrimSpace(contentText) != "" {
+				_, _ = s.db.SQL().ExecContext(ctx, `
+					INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
+					VALUES (?, ?, ?, ?, '')
+				`, msgID, accountID, threadID, contentText)
+			}
+			s.db.MarkDirty()
+		}
+	}
+
+	preview := contentText
+	if preview == "" {
+		preview = "[" + msgType + "]"
+	}
+	if len([]rune(preview)) > 160 {
+		preview = string([]rune(preview)[:160])
+	}
+	_, _ = s.db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_conversations (
+			account_id, thread_id, thread_type, last_msg_id, last_cli_msg_id,
+			last_sender_uid, last_msg_preview, last_msg_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, 'self', ?, ?, ?)
+		ON CONFLICT(account_id, thread_id) DO UPDATE SET
+			last_msg_id = excluded.last_msg_id,
+			last_cli_msg_id = excluded.last_cli_msg_id,
+			last_sender_uid = 'self',
+			last_msg_preview = excluded.last_msg_preview,
+			last_msg_at = MAX(zalo_conversations.last_msg_at, excluded.last_msg_at),
+			updated_at = excluded.updated_at
+	`, accountID, threadID, threadType, zaloMsgID, zaloMsgID, preview, sentAt, now.Unix())
+	s.db.MarkDirty()
+
+	dto := s.buildMessageDTO(
+		msgID, accountID, threadID, zaloMsgID, zaloMsgID, keySelf, "Owner", msgType, contentText, "",
+		true, false, sentAt, quoteMsgID, replyQuoteJSON, mentionsJSON, stylesJSON,
+		attsJSON, attsJSON, "[]", false, false, "sent", "[]", ttlMs, urgency, keySelf,
+	)
+	s.wsHub.Broadcast(ai.RealtimeEvent{
+		Type:      "zalo.message",
+		AccountID: accountID,
+		Timestamp: sentAt,
+		Payload:   dto,
+	})
+	return dto
+}
+
+// --- Approval Queue ---
+
+func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.URL.Query().Get(paramAccountID))
+	status := strings.TrimSpace(r.URL.Query().Get(keyStatus))
+	if status == "" {
+		status = "pending"
+	}
+	items, err := s.approvals.List(r.Context(), accountID, status)
+	if err != nil {
+		s.writeInternalError(w, "approvals_list_failed", "Failed to load approvals", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"approvals": items})
+}
+
+func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req struct {
+		EditedText string `json:"edited_text"`
+	}
+	if body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	} else if int64(len(body)) > maxJSONBodyBytes {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body too large")
+		return
+	} else if len(strings.TrimSpace(string(body))) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+	}
+
+	item, err := s.approvals.Approve(r.Context(), id, "webui:admin", req.EditedText)
+	if err != nil {
+		switch {
+		case errors.Is(err, approval.ErrApprovalNotFound):
+			writeError(w, http.StatusNotFound, "approval_not_found", err.Error())
+		case errors.Is(err, approval.ErrAlreadyResolved):
+			writeError(w, http.StatusConflict, "approval_already_resolved", err.Error())
+		case errors.Is(err, approval.ErrDigestMismatch):
+			writeError(w, http.StatusConflict, "approval_digest_mismatch", err.Error())
+		default:
+			writeError(w, http.StatusBadRequest, "approval_failed", err.Error())
+		}
+		return
+	}
+	s.recordAudit(r.Context(), "approval.approved", item.AccountID, "Approved "+item.ShortCode+" ("+item.ActionType+")")
+	writeJSON(w, http.StatusOK, map[string]any{"approval": item})
+}
+
+func (s *Server) handleReject(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	item, err := s.approvals.Reject(r.Context(), id, "webui:admin")
+	if err != nil {
+		switch {
+		case errors.Is(err, approval.ErrApprovalNotFound):
+			writeError(w, http.StatusNotFound, "approval_not_found", err.Error())
+		case errors.Is(err, approval.ErrAlreadyResolved):
+			writeError(w, http.StatusConflict, "approval_already_resolved", err.Error())
+		default:
+			writeError(w, http.StatusBadRequest, "reject_failed", err.Error())
+		}
+		return
+	}
+	s.recordAudit(r.Context(), "approval.rejected", item.AccountID, "Rejected "+item.ShortCode)
+	writeJSON(w, http.StatusOK, map[string]any{"approval": item})
+}
+
+// --- Task Hub ---
+
+func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.URL.Query().Get(paramAccountID))
+	tasks, err := s.tasks.ListTasks(r.Context(), accountID)
+	if err != nil {
+		s.writeInternalError(w, "tasks_list_failed", "Failed to load tasks", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AccountID      string `json:"account_id"`
+		Title          string `json:"title"`
+		Description    string `json:"description"`
+		Priority       string `json:"priority"`
+		Visibility     string `json:"visibility"`
+		DueAt          int64  `json:"due_at"`
+		SourceThreadID string `json:"source_thread_id"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	created, err := s.tasks.CreateTask(r.Context(), task.CreateInput{
+		AccountID:      req.AccountID,
+		Title:          req.Title,
+		Description:    req.Description,
+		Priority:       req.Priority,
+		Visibility:     req.Visibility,
+		DueAt:          req.DueAt,
+		SourceThreadID: req.SourceThreadID,
+		AuthorRole:     keyOwner,
+	})
+	if err != nil {
+		if errors.Is(err, task.ErrInvalidTask) {
+			writeError(w, http.StatusBadRequest, "invalid_task", err.Error())
+			return
+		}
+		s.writeInternalError(w, "task_create_failed", "Failed to create task", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"task": created})
+}
+
+func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req struct {
+		Title       *string `json:"title"`
+		Description *string `json:"description"`
+		Status      *string `json:"status"`
+		ProgressPct *int    `json:"progress_pct"`
+		Priority    *string `json:"priority"`
+		Visibility  *string `json:"visibility"`
+		DueAt       *int64  `json:"due_at"`
+		Note        *string `json:"note"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	updated, err := s.tasks.UpdateTask(r.Context(), id, task.UpdateInput{
+		Title:       req.Title,
+		Description: req.Description,
+		Status:      req.Status,
+		ProgressPct: req.ProgressPct,
+		Priority:    req.Priority,
+		Visibility:  req.Visibility,
+		DueAt:       req.DueAt,
+		Note:        req.Note,
+		AuthorRole:  keyOwner,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, task.ErrTaskNotFound):
+			writeError(w, http.StatusNotFound, "task_not_found", err.Error())
+		case errors.Is(err, task.ErrInvalidTask):
+			writeError(w, http.StatusBadRequest, "invalid_task", err.Error())
+		default:
+			s.writeInternalError(w, "task_update_failed", "Failed to update task", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"task": updated})
+}
+
+func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := s.tasks.DeleteTask(r.Context(), id); err != nil {
+		if errors.Is(err, task.ErrTaskNotFound) {
+			writeError(w, http.StatusNotFound, "task_not_found", err.Error())
+			return
+		}
+		s.writeInternalError(w, "task_delete_failed", "Failed to delete task", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- Knowledge Base & Assistant Studio ---
+
+func (s *Server) handleListKBDocuments(w http.ResponseWriter, r *http.Request) {
+	docs, err := s.agent.ListKBDocuments(r.Context())
+	if err != nil {
+		s.writeInternalError(w, "kb_list_failed", "Failed to load knowledge base documents", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"documents": docs})
+}
+
+func (s *Server) handleCreateKBDocument(w http.ResponseWriter, r *http.Request) {
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBytes)
+		if err := r.ParseMultipartForm(maxMultipartBytes); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_multipart", err.Error())
+			return
+		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
+		file, hdr, err := r.FormFile(keyFile)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "missing_file", "Multipart form field 'file' is required")
+			return
+		}
+		defer func() { _ = file.Close() }()
+
+		data, err := io.ReadAll(io.LimitReader(file, maxMultipartBytes))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "read_file_failed", err.Error())
+			return
+		}
+		title := strings.TrimSpace(r.FormValue(keyTitle))
+		if title == "" {
+			title = hdr.Filename
+		}
+		var acctPtr *string
+		if aid := strings.TrimSpace(r.FormValue(paramAccountID)); aid != "" {
+			acctPtr = &aid
+		}
+		doc, err := s.agent.IndexKBDocument(r.Context(), acctPtr, title, "upload", string(data))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "kb_index_failed", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"document": doc})
+		return
+	}
+
+	var req struct {
+		Title       string  `json:"title"`
+		AccountID   *string `json:"account_id"`
+		ContentText string  `json:"content_text"`
+		SourceType  string  `json:"source_type"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	doc, err := s.agent.IndexKBDocument(r.Context(), req.AccountID, req.Title, req.SourceType, req.ContentText)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "kb_index_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"document": doc})
+}
+
+func (s *Server) handleDeleteKBDocument(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := s.agent.DeleteKBDocument(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "kb_not_found", "Document not found")
+			return
+		}
+		s.writeInternalError(w, "kb_delete_failed", "Failed to delete knowledge base document", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AccountID string `json:"account_id"`
+		Prompt    string `json:"prompt"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	reply, traces, err := s.agent.StudioChat(r.Context(), req.AccountID, req.Prompt)
+	if err != nil {
+		switch {
+		case errors.Is(err, ai.ErrEmptyPrompt):
+			writeError(w, http.StatusBadRequest, "empty_prompt", "Prompt must not be empty")
+		case errors.Is(err, ai.ErrNoProviderConfigured):
+			writeError(w, http.StatusServiceUnavailable, "ai_not_configured", "Configure and enable an AI provider in Settings first.")
+		default:
+			cleanMsg := ai.SanitizeProviderError(err, "")
+			s.logger.Warn("assistant chat failed", "account_id", req.AccountID, "error", cleanMsg)
+			writeError(w, http.StatusBadGateway, "assistant_provider_failed", cleanMsg)
+		}
+		return
+	}
+	if traces == nil {
+		traces = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reply":       reply,
+		"tool_traces": traces,
+	})
+}

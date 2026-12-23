@@ -1,0 +1,5 @@
+# Exclude Go-only precompressed sidecars and placeholders from Cloudflare Workers Static Assets upload
+# (Cloudflare edge compresses assets natively).
+*.br
+*.gz
+.gitkeep

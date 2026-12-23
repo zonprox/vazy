@@ -1,0 +1,743 @@
+import * as React from "react";
+import { KeyRoundIcon, PlusIcon, QrCodeIcon } from "lucide-react";
+import { PageHeader } from "@/components/page-header";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { toast } from "@/components/ui/toast";
+import { PersonalAccountsSection } from "@/features/connections/personal-accounts-section";
+
+const AddBotDialog = React.lazy(() =>
+  import("@/features/connections/add-bot-dialog").then((m) => ({ default: m.AddBotDialog })),
+);
+const CookieImportDialog = React.lazy(() =>
+  import("@/features/connections/cookie-import-dialog").then((m) => ({
+    default: m.CookieImportDialog,
+  })),
+);
+const EditAccountDialog = React.lazy(() =>
+  import("@/features/connections/edit-account-dialog").then((m) => ({
+    default: m.EditAccountDialog,
+  })),
+);
+const QRLoginDialog = React.lazy(() =>
+  import("@/features/connections/qr-login-dialog").then((m) => ({ default: m.QRLoginDialog })),
+);
+const ZaloAccountSettingsSheet = React.lazy(() =>
+  import("@/features/connections/zalo-account-settings-sheet").then((m) => ({
+    default: m.ZaloAccountSettingsSheet,
+  })),
+);
+import {
+  type WebhookDiagnostic,
+  ZaloBotsSection,
+} from "@/features/connections/zalo-bots-section";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { interpolate, useI18n } from "@/i18n/context";
+import {
+  ApiError,
+  api,
+  type QRStartResponse,
+  type ZaloAccountDTO,
+  type ZaloBotDTO,
+} from "@/lib/api";
+import { useWorkspace } from "@/lib/workspace-context";
+
+export default function ConnectionsView() {
+  const {
+    accounts,
+    activeAccountId,
+    setActiveAccountId,
+    refreshAccounts,
+    subscribeEvents,
+    startAccountSync,
+  } = useWorkspace();
+  const { t } = useI18n();
+  const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const blockImeEnter = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.key === "Enter" && isImeComposing(e)) {
+      e.preventDefault();
+    }
+  };
+
+  const [activeTab, setActiveTab] = React.useState<"personal" | "bots">("personal");
+  const [bots, setBots] = React.useState<ZaloBotDTO[]>([]);
+  const [botsError, setBotsError] = React.useState<string | null>(null);
+  const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [editTarget, setEditTarget] = React.useState<ZaloAccountDTO | null>(null);
+  const [settingsTarget, setSettingsTarget] = React.useState<ZaloAccountDTO | null>(null);
+  const [logoutTarget, setLogoutTarget] = React.useState<ZaloAccountDTO | null>(null);
+  const [deleteTarget, setDeleteTarget] = React.useState<
+    { kind: "account"; account: ZaloAccountDTO } | { kind: "bot"; bot: ZaloBotDTO } | null
+  >(null);
+
+  // QR dialog state
+  const [qrOpen, setQrOpen] = React.useState(false);
+  const [qrIsRelink, setQrIsRelink] = React.useState(false);
+  const [qrLabel, setQrLabel] = React.useState("");
+  const [qrColor, setQrColor] = React.useState("blue");
+  const [qrProxy, setQrProxy] = React.useState("");
+  const [qrSession, setQrSession] = React.useState<QRStartResponse | null>(null);
+  const [qrStatus, setQrStatus] = React.useState<string>("idle");
+  const [qrStarting, setQrStarting] = React.useState(false);
+  const [nowSec, setNowSec] = React.useState(() => Math.floor(Date.now() / 1000));
+  const [qrInitialWindowSec, setQrInitialWindowSec] = React.useState(100);
+  const qrOpenRef = React.useRef(false);
+  const qrStartAbortRef = React.useRef<AbortController | null>(null);
+  const confirmedSessionRef = React.useRef<string | null>(null);
+
+  // Auxiliary dialog state
+  const [cookieOpen, setCookieOpen] = React.useState(false);
+  const [botOpen, setBotOpen] = React.useState(false);
+  const [webhookDiagnostic, setWebhookDiagnostic] = React.useState<WebhookDiagnostic | null>(null);
+
+  React.useEffect(() => {
+    qrOpenRef.current = qrOpen;
+  }, [qrOpen]);
+
+  React.useEffect(() => {
+    return () => {
+      qrStartAbortRef.current?.abort();
+    };
+  }, []);
+
+  const loadBots = React.useCallback(async () => {
+    setBotsError(null);
+    try {
+      const list = await api.bots.list();
+      setBots(list);
+    } catch (err) {
+      setBotsError(err instanceof Error ? err.message : t.common.errorGeneric);
+    }
+  }, [t.common.errorGeneric]);
+
+  React.useEffect(() => {
+    void loadBots();
+  }, [loadBots]);
+
+  const qrSessionId = qrSession?.session_id ?? null;
+
+  const applyQRUpdate = React.useCallback(
+    (update: {
+      status?: string;
+      qr_png_data?: string;
+      expires_at?: number;
+      display_name?: string;
+      avatar_url?: string;
+      error_message?: string;
+    }) => {
+      if (update.status) {
+        setQrStatus((prev) => (prev === update.status ? prev : update.status!));
+      }
+      setQrSession((prev) => {
+        if (!prev) return prev;
+        const nextPng = update.qr_png_data || prev.qr_png_data;
+        const nextExpires =
+          typeof update.expires_at === "number" && update.expires_at > 0
+            ? update.expires_at
+            : prev.expires_at;
+        const nextDisplay = update.display_name || prev.display_name;
+        const nextAvatar = update.avatar_url || prev.avatar_url;
+        const nextError =
+          update.status === "waiting_scan" ||
+          update.status === "second_scan_required" ||
+          update.status === "waiting_confirm"
+            ? undefined
+            : (update.error_message ?? prev.error_message);
+
+        if (
+          nextPng === prev.qr_png_data &&
+          nextExpires === prev.expires_at &&
+          nextDisplay === prev.display_name &&
+          nextAvatar === prev.avatar_url &&
+          nextError === prev.error_message
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          qr_png_data: nextPng,
+          expires_at: nextExpires,
+          ...(nextDisplay ? { display_name: nextDisplay } : {}),
+          ...(nextAvatar ? { avatar_url: nextAvatar } : {}),
+          ...(nextError ? { error_message: nextError } : {}),
+        };
+      });
+    },
+    [],
+  );
+
+  const handleQrConfirmed = React.useCallback(
+    (sessionId: string) => {
+      if (confirmedSessionRef.current === sessionId) return;
+      confirmedSessionRef.current = sessionId;
+      setQrOpen(false);
+      setQrSession(null);
+      setQrIsRelink(false);
+      toast.add({ title: t.connections.statusLabels.connected, type: "success" });
+      void refreshAccounts();
+    },
+    [refreshAccounts, t.connections.statusLabels.connected],
+  );
+
+  React.useEffect(() => {
+    return subscribeEvents((event) => {
+      if (event.type === "bot.status") {
+        void loadBots();
+      } else if (
+        event.type === "zalo.qr_update" &&
+        qrSessionId &&
+        event.payload.session_id === qrSessionId
+      ) {
+        const nextStatus = typeof event.payload.status === "string" ? event.payload.status : "";
+        const nextPng =
+          typeof event.payload.qr_png_data === "string" ? event.payload.qr_png_data : "";
+        const nextExpires =
+          typeof event.payload.expires_at === "number" ? event.payload.expires_at : 0;
+        const nextDisplay =
+          typeof event.payload.display_name === "string" ? event.payload.display_name : "";
+        const nextAvatar =
+          typeof event.payload.avatar_url === "string" ? event.payload.avatar_url : "";
+        const nextError =
+          typeof event.payload.error_message === "string" ? event.payload.error_message : "";
+
+        applyQRUpdate({
+          ...(nextStatus ? { status: nextStatus } : {}),
+          ...(nextPng ? { qr_png_data: nextPng } : {}),
+          ...(nextExpires > 0 ? { expires_at: nextExpires } : {}),
+          ...(nextDisplay ? { display_name: nextDisplay } : {}),
+          ...(nextAvatar ? { avatar_url: nextAvatar } : {}),
+          ...(nextError ? { error_message: nextError } : {}),
+        });
+
+        if (nextStatus === "confirmed") {
+          handleQrConfirmed(qrSessionId);
+        } else if (
+          nextStatus === "expired" ||
+          nextStatus === "declined" ||
+          nextStatus === "error"
+        ) {
+          void refreshAccounts();
+        }
+      }
+    });
+  }, [subscribeEvents, qrSessionId, applyQRUpdate, loadBots, refreshAccounts, handleQrConfirmed]);
+
+  const isQrTerminal =
+    qrStatus === "confirmed" ||
+    qrStatus === "expired" ||
+    qrStatus === "declined" ||
+    qrStatus === "error";
+
+  React.useEffect(() => {
+    if (!qrOpen || !qrSessionId || isQrTerminal) return;
+
+    let cancelled = false;
+    let inFlight = false;
+    let pollAbort: AbortController | null = null;
+
+    const interval = setInterval(async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      pollAbort = new AbortController();
+      try {
+        const res = await api.accounts.pollQR(qrSessionId, { signal: pollAbort.signal });
+        if (cancelled) return;
+        applyQRUpdate({
+          status: res.status,
+          ...(res.qr_png_data ? { qr_png_data: res.qr_png_data } : {}),
+          ...(res.expires_at > 0 ? { expires_at: res.expires_at } : {}),
+          ...(res.display_name ? { display_name: res.display_name } : {}),
+          ...(res.avatar_url ? { avatar_url: res.avatar_url } : {}),
+          ...(res.error_message ? { error_message: res.error_message } : {}),
+        });
+        if (res.status === "confirmed") {
+          handleQrConfirmed(qrSessionId);
+        } else if (
+          res.status === "expired" ||
+          res.status === "declined" ||
+          res.status === "error"
+        ) {
+          await refreshAccounts();
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 404) {
+          applyQRUpdate({
+            status: "expired",
+            error_message: err.message,
+          });
+          await refreshAccounts();
+        }
+      } finally {
+        inFlight = false;
+      }
+    }, 2000);
+
+    return () => {
+      cancelled = true;
+      pollAbort?.abort();
+      clearInterval(interval);
+    };
+  }, [qrOpen, qrSessionId, isQrTerminal, applyQRUpdate, refreshAccounts, handleQrConfirmed]);
+
+  React.useEffect(() => {
+    if (!qrOpen || !qrSessionId || isQrTerminal) return;
+    setNowSec(Math.floor(Date.now() / 1000));
+    const timer = setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [qrOpen, qrSessionId, isQrTerminal]);
+
+  const openNewQRDialog = () => {
+    qrStartAbortRef.current?.abort();
+    confirmedSessionRef.current = null;
+    setQrIsRelink(false);
+    setQrSession(null);
+    setQrStatus("idle");
+    setQrOpen(true);
+  };
+
+  const handleQrDialogOpenChange = (open: boolean) => {
+    if (!open) {
+      qrStartAbortRef.current?.abort();
+      qrStartAbortRef.current = null;
+      if (qrSession && !qrIsRelink && !isQrTerminal) {
+        const pendingAccountId = qrSession.account_id;
+        void api.accounts
+          .remove(pendingAccountId)
+          .catch(() => {})
+          .finally(() => {
+            void refreshAccounts();
+          });
+      }
+      setQrSession(null);
+      setQrStatus("idle");
+      setQrIsRelink(false);
+    }
+    setQrOpen(open);
+  };
+
+  const startNewQRSession = async () => {
+    if (!qrLabel.trim()) return;
+    qrStartAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    qrStartAbortRef.current = ctrl;
+    confirmedSessionRef.current = null;
+    setQrStarting(true);
+    try {
+      const res = await api.accounts.startQR(
+        {
+          label: qrLabel.trim(),
+          color_tag: qrColor,
+          ...(qrProxy.trim() ? { proxy_url: qrProxy.trim() } : {}),
+        },
+        { signal: ctrl.signal },
+      );
+      if (ctrl.signal.aborted || !qrOpenRef.current) {
+        void api.accounts
+          .remove(res.account_id)
+          .catch(() => {})
+          .finally(() => {
+            void refreshAccounts();
+          });
+        return;
+      }
+      const now = Math.floor(Date.now() / 1000);
+      setQrIsRelink(false);
+      setQrSession(res);
+      setQrStatus(res.status || "waiting_scan");
+      setNowSec(now);
+      setQrInitialWindowSec(Math.max(30, res.expires_at - now));
+      await refreshAccounts();
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      if (qrStartAbortRef.current === ctrl) {
+        qrStartAbortRef.current = null;
+        setQrStarting(false);
+      }
+    }
+  };
+
+  const handleStartQR = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    await startNewQRSession();
+  };
+
+  const handleRestartQRForAccount = async (accountId: string) => {
+    const existingAcc = accounts.find((a) => a.id === accountId);
+    if (existingAcc) {
+      setQrLabel(existingAcc.label);
+      setQrColor(existingAcc.color_tag || "blue");
+      setQrProxy("");
+    }
+    qrStartAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    qrStartAbortRef.current = ctrl;
+    confirmedSessionRef.current = null;
+    setQrIsRelink(true);
+    setQrSession(null);
+    setQrStatus("idle");
+    setQrStarting(true);
+    setQrOpen(true);
+    try {
+      const res = await api.accounts.startQR({ account_id: accountId }, { signal: ctrl.signal });
+      if (ctrl.signal.aborted || !qrOpenRef.current) return;
+      const now = Math.floor(Date.now() / 1000);
+      setQrSession(res);
+      setQrStatus(res.status || "waiting_scan");
+      setNowSec(now);
+      setQrInitialWindowSec(Math.max(30, res.expires_at - now));
+      await refreshAccounts();
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      if (err instanceof ApiError && err.status === 404 && qrLabel.trim()) {
+        await startNewQRSession();
+        return;
+      }
+      setQrOpen(false);
+      setQrIsRelink(false);
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      if (qrStartAbortRef.current === ctrl) {
+        qrStartAbortRef.current = null;
+        setQrStarting(false);
+      }
+    }
+  };
+
+  const handleRegenerateQR = async () => {
+    if (qrIsRelink && qrSession) {
+      await handleRestartQRForAccount(qrSession.account_id);
+      return;
+    }
+    await startNewQRSession();
+  };
+
+  const handleAccountAction = async (
+    account: ZaloAccountDTO,
+    action: "reconnect" | "disconnect" | "sync",
+  ) => {
+    setBusyId(account.id);
+    try {
+      if (action === "reconnect") {
+        await api.accounts.reconnect(account.id);
+        toast.add({ title: t.connections.accountReconnectedToast, type: "success" });
+      } else if (action === "disconnect") {
+        await api.accounts.disconnect(account.id);
+        toast.add({ title: t.connections.accountDisconnectedToast, type: "info" });
+      } else {
+        await startAccountSync([account.id], "sync");
+      }
+      await refreshAccounts();
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleTestWebhook = async (bot: ZaloBotDTO) => {
+    setBusyId(bot.id);
+    try {
+      const res = await api.bots.testWebhook(bot.id);
+      setWebhookDiagnostic({
+        botLabel: bot.label,
+        ok: res.ok,
+        statusCode: res.status_code,
+        diagnostic: res.diagnostic,
+      });
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const confirmLogout = async () => {
+    if (!logoutTarget) return;
+    setBusyId(logoutTarget.id);
+    try {
+      await api.accounts.logout(logoutTarget.id);
+      toast.add({ title: t.connections.accountLoggedOutToast, type: "success" });
+      await refreshAccounts();
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setBusyId(null);
+      setLogoutTarget(null);
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    const targetId =
+      deleteTarget.kind === "account" ? deleteTarget.account.id : deleteTarget.bot.id;
+    setBusyId(targetId);
+    try {
+      if (deleteTarget.kind === "account") {
+        await api.accounts.remove(targetId);
+        toast.add({ title: t.connections.accountDeletedToast, type: "success" });
+        await refreshAccounts();
+      } else {
+        await api.bots.remove(targetId);
+        toast.add({ title: t.connections.botDeletedToast, type: "success" });
+        await loadBots();
+      }
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setBusyId(null);
+      setDeleteTarget(null);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-6">
+      <PageHeader
+        eyebrow={t.connections.eyebrow}
+        title={t.connections.title}
+        subtitle={t.connections.subtitle}
+      />
+
+      <Tabs
+        value={activeTab}
+        onValueChange={(val) => {
+          if (val === "personal" || val === "bots") setActiveTab(val);
+        }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <TabsList>
+            <TabsTrigger value="personal">
+              <span>{t.connections.personalTab}</span>
+              {accounts.length > 0 ? (
+                <Badge variant="secondary" className="tabular-nums">
+                  {accounts.length}
+                </Badge>
+              ) : null}
+            </TabsTrigger>
+            <TabsTrigger value="bots">
+              <span>{t.connections.botsTab}</span>
+              {bots.length > 0 ? (
+                <Badge variant="secondary" className="tabular-nums">
+                  {bots.length}
+                </Badge>
+              ) : null}
+            </TabsTrigger>
+          </TabsList>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {activeTab === "personal" ? (
+              <>
+                <Button type="button" variant="brand" size="sm" onClick={openNewQRDialog}>
+                  <QrCodeIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.connections.addQrAction}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setCookieOpen(true)}
+                >
+                  <KeyRoundIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.connections.importCookieAction}</span>
+                </Button>
+              </>
+            ) : (
+              <Button type="button" variant="brand" size="sm" onClick={() => setBotOpen(true)}>
+                <PlusIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.connections.addBotAction}</span>
+              </Button>
+            )}
+          </div>
+        </div>
+
+        <TabsContent value="personal" className="pt-4">
+          <PersonalAccountsSection
+            accounts={accounts}
+            activeAccountId={activeAccountId}
+            busyId={busyId}
+            qrStarting={qrStarting}
+            onSelectWorkspaceAccount={setActiveAccountId}
+            onOpenNewQR={openNewQRDialog}
+            onOpenCookieImport={() => setCookieOpen(true)}
+            onRestartQR={(id) => void handleRestartQRForAccount(id)}
+            onEdit={setEditTarget}
+            onManageSettings={setSettingsTarget}
+            onAccountAction={(acc, action) => void handleAccountAction(acc, action)}
+            onLogout={setLogoutTarget}
+            onDelete={(account) => setDeleteTarget({ kind: "account", account })}
+          />
+        </TabsContent>
+
+        <TabsContent value="bots" className="pt-4">
+          <ZaloBotsSection
+            bots={bots}
+            accounts={accounts}
+            botsError={botsError}
+            busyId={busyId}
+            webhookDiagnostic={webhookDiagnostic}
+            onRetryLoad={() => void loadBots()}
+            onDismissDiagnostic={() => setWebhookDiagnostic(null)}
+            onOpenAddBot={() => setBotOpen(true)}
+            onTestWebhook={(bot) => void handleTestWebhook(bot)}
+            onDelete={(id) => {
+              const bot = bots.find((b) => b.id === id);
+              if (bot) setDeleteTarget({ kind: "bot", bot });
+            }}
+          />
+        </TabsContent>
+      </Tabs>
+
+      <React.Suspense fallback={null}>
+        {qrOpen ? (
+          <QRLoginDialog
+            open={qrOpen}
+            onOpenChange={handleQrDialogOpenChange}
+            qrIsRelink={qrIsRelink}
+            qrLabel={qrLabel}
+            onQrLabelChange={setQrLabel}
+            qrColor={qrColor}
+            onQrColorChange={setQrColor}
+            qrProxy={qrProxy}
+            onQrProxyChange={setQrProxy}
+            qrSession={qrSession}
+            qrStatus={qrStatus}
+            qrStarting={qrStarting}
+            isQrTerminal={isQrTerminal}
+            nowSec={nowSec}
+            qrInitialWindowSec={qrInitialWindowSec}
+            onStartQR={(e) => void handleStartQR(e)}
+            onRegenerateQR={() => void handleRegenerateQR()}
+            onCompositionEnd={onCompositionEnd}
+            blockImeEnter={blockImeEnter}
+          />
+        ) : null}
+
+        {cookieOpen ? (
+          <CookieImportDialog
+            open={cookieOpen}
+            onOpenChange={setCookieOpen}
+            onImported={refreshAccounts}
+            onCompositionEnd={onCompositionEnd}
+            blockImeEnter={blockImeEnter}
+          />
+        ) : null}
+
+        {botOpen ? (
+          <AddBotDialog
+            open={botOpen}
+            onOpenChange={setBotOpen}
+            accounts={accounts}
+            onCreated={loadBots}
+            onCompositionEnd={onCompositionEnd}
+            blockImeEnter={blockImeEnter}
+          />
+        ) : null}
+
+        {editTarget !== null ? (
+          <EditAccountDialog
+            account={editTarget}
+            onOpenChange={(open) => !open && setEditTarget(null)}
+            onUpdated={refreshAccounts}
+            onCompositionEnd={onCompositionEnd}
+            blockImeEnter={blockImeEnter}
+          />
+        ) : null}
+
+        {settingsTarget !== null ? (
+          <ZaloAccountSettingsSheet
+            account={accounts.find((a) => a.id === settingsTarget.id) ?? settingsTarget}
+            onOpenChange={(open) => !open && setSettingsTarget(null)}
+            onAccountUpdated={refreshAccounts}
+            onCompositionEnd={onCompositionEnd}
+            blockImeEnter={blockImeEnter}
+          />
+        ) : null}
+      </React.Suspense>
+
+      <AlertDialog
+        open={logoutTarget !== null}
+        onOpenChange={(open) => !open && setLogoutTarget(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {logoutTarget
+                ? interpolate(t.connections.confirmLogoutTitle, { name: logoutTarget.label })
+                : t.connections.logoutAction}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t.connections.confirmLogoutDescription}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t.common.cancel}</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={() => void confirmLogout()}>
+              {t.connections.logoutAction}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => !open && setDeleteTarget(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {deleteTarget?.kind === "account"
+                ? interpolate(t.connections.confirmDeleteAccountTitle, {
+                    name: deleteTarget.account.label,
+                  })
+                : t.common.confirmDeleteTitle}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {deleteTarget?.kind === "account"
+                ? t.connections.confirmDeleteAccountDescription
+                : t.common.confirmDeleteDescription}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t.common.cancel}</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={() => void confirmDelete()}>
+              {t.common.delete}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}

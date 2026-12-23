@@ -1,0 +1,775 @@
+// Package policy implements Vazy's per-account, per-thread 4-mode scope engine,
+// contact personas, anti-loop suppression, human takeover cooldowns, and quiet hours.
+package policy
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"vazy/internal/storage"
+	"vazy/internal/zalo"
+)
+
+// Mode represents the AI behavior level on a specific (account_id, thread_id) scope.
+type Mode string
+
+const (
+	ModeIgnore     Mode = "ignore"
+	ModeObserve    Mode = "observe"
+	ModeCopilot    Mode = "copilot"
+	ModeAutonomous Mode = "autonomous"
+
+	DefaultTakeoverDuration = 30 * time.Minute
+	DefaultConfidence       = 0.85
+	defaultThreadType       = "user"
+	maxRecentBotSent        = 2048
+)
+
+var (
+	// ErrInvalidScope indicates invalid scope parameters such as mode or confidence threshold.
+	ErrInvalidScope = errors.New("invalid thread scope policy")
+)
+
+var validModes = []Mode{ModeIgnore, ModeObserve, ModeCopilot, ModeAutonomous}
+var validThreadTypes = []string{defaultThreadType, "group"}
+var validRelationRoles = []string{"boss", "client", "colleague", "vendor", "partner", "personal", "contact"}
+var validPronounProfiles = []string{"anh_em", "chi_em", "em_anh", "minh_ban", "neutral"}
+
+// QuietHours configures optional local-time suppression of autonomous/copilot drafts.
+type QuietHours struct {
+	Enabled  bool   `json:"enabled"`
+	Start    string `json:"start,omitempty"`    // HH:MM
+	End      string `json:"end,omitempty"`      // HH:MM
+	Timezone string `json:"timezone,omitempty"` // IANA TZ
+}
+
+// Scope models a persisted thread_policies row and matches SPEC.md §9.1 ScopeDTO.
+type Scope struct {
+	AccountID           string      `json:"account_id"`
+	ThreadID            string      `json:"thread_id"`
+	ThreadType          string      `json:"thread_type"`
+	DisplayName         string      `json:"display_name"`
+	Alias               string      `json:"alias,omitempty"`
+	OriginalName        string      `json:"original_name,omitempty"`
+	AvatarURL           string      `json:"avatar_url"`
+	Labels              []string    `json:"labels"`
+	Mode                Mode        `json:"mode"`
+	RelationRole        string      `json:"relation_role"`
+	PronounsProfile     string      `json:"pronouns_profile"`
+	AllowAutoTask       bool        `json:"allow_auto_task"`
+	AllowStatusQuery    bool        `json:"allow_status_query"`
+	ConfidenceThreshold float64     `json:"confidence_threshold"`
+	TakeoverUntil       int64       `json:"takeover_until"`
+	QuietHours          *QuietHours `json:"quiet_hours,omitempty"`
+}
+
+// ScopeUpdate specifies mutable fields for PUT /api/v1/scopes/{account_id}/{thread_id}.
+type ScopeUpdate struct {
+	ThreadType          *string     `json:"thread_type,omitempty"`
+	DisplayName         *string     `json:"display_name,omitempty"`
+	AvatarURL           *string     `json:"avatar_url,omitempty"`
+	Labels              *[]string   `json:"labels,omitempty"`
+	Mode                *Mode       `json:"mode,omitempty"`
+	RelationRole        *string     `json:"relation_role,omitempty"`
+	PronounsProfile     *string     `json:"pronouns_profile,omitempty"`
+	AllowAutoTask       *bool       `json:"allow_auto_task,omitempty"`
+	AllowStatusQuery    *bool       `json:"allow_status_query,omitempty"`
+	ConfidenceThreshold *float64    `json:"confidence_threshold,omitempty"`
+	QuietHours          *QuietHours `json:"quiet_hours,omitempty"`
+}
+
+// EvaluationAction indicates what the AI pipeline should do with an incoming event.
+type EvaluationAction string
+
+const (
+	ActionDropIgnore   EvaluationAction = "drop_ignore"
+	ActionDropAntiLoop EvaluationAction = "drop_anti_loop"
+	ActionTakeover     EvaluationAction = "takeover"
+	ActionObserve      EvaluationAction = "observe"
+	ActionCopilot      EvaluationAction = "copilot"
+	ActionAutonomous   EvaluationAction = "autonomous"
+)
+
+// EvaluationResult contains the effective decision and resolved Scope for an incoming event.
+type EvaluationResult struct {
+	Action EvaluationAction
+	Reason string
+	Scope  Scope
+}
+
+// Engine manages thread_policies, anti-loop suppression, human takeover cooldowns, and quiet hours.
+type Engine struct {
+	db              *storage.DB
+	defaultTimezone string
+	now             func() time.Time
+
+	mu          sync.Mutex
+	recentSent  map[string]int64
+	recentOrder []string
+}
+
+// NewEngine constructs a policy Engine backed by db.
+func NewEngine(db *storage.DB, defaultTimezone string, nowFn func() time.Time) (*Engine, error) {
+	if db == nil {
+		return nil, errors.New("db must not be nil")
+	}
+	if strings.TrimSpace(defaultTimezone) == "" {
+		defaultTimezone = "Asia/Ho_Chi_Minh"
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &Engine{
+		db:              db,
+		defaultTimezone: defaultTimezone,
+		now:             nowFn,
+		recentSent:      make(map[string]int64),
+		recentOrder:     make([]string, 0, 256),
+	}, nil
+}
+
+// DefaultScope returns the strict opt-in fail-closed scope ("ignore", allow_auto_task=false,
+// allow_status_query=false) when no explicit thread_policies row exists.
+// Unchecked threads are never read, stored, indexed, or passed to AI.
+func DefaultScope(accountID, threadID, threadType string) Scope {
+	if threadType != "group" {
+		threadType = defaultThreadType
+	}
+	return Scope{
+		AccountID:           accountID,
+		ThreadID:            threadID,
+		ThreadType:          threadType,
+		Labels:              []string{},
+		Mode:                ModeIgnore,
+		RelationRole:        "contact",
+		PronounsProfile:     "neutral",
+		AllowAutoTask:       false,
+		AllowStatusQuery:    false,
+		ConfidenceThreshold: DefaultConfidence,
+		TakeoverUntil:       0,
+	}
+}
+
+const scopeResolvedNameExpr = `
+	CASE
+		WHEN zg.group_id IS NOT NULL OR tp.thread_type = 'group' THEN
+			COALESCE(
+				NULLIF(NULLIF(NULLIF(TRIM(zg.name), ''), tp.thread_id), 'Group ' || tp.thread_id),
+				NULLIF(NULLIF(NULLIF(TRIM(zconv.display_name), ''), tp.thread_id), 'Group ' || tp.thread_id),
+				NULLIF(NULLIF(NULLIF(TRIM(tp.display_name), ''), tp.thread_id), 'Group ' || tp.thread_id),
+				NULLIF(NULLIF(TRIM(zg.name), ''), tp.thread_id),
+				NULLIF(NULLIF(TRIM(zconv.display_name), ''), tp.thread_id),
+				NULLIF(NULLIF(TRIM(tp.display_name), ''), tp.thread_id),
+				''
+			)
+		ELSE
+			COALESCE(
+				NULLIF(NULLIF(TRIM(zc.alias), ''), tp.thread_id),
+				NULLIF(NULLIF(TRIM(zc.display_name), ''), tp.thread_id),
+				NULLIF(NULLIF(TRIM(zc.zalo_name), ''), tp.thread_id),
+				NULLIF(NULLIF(TRIM(zconv.display_name), ''), tp.thread_id),
+				NULLIF(NULLIF(TRIM(tp.display_name), ''), tp.thread_id),
+				COALESCE((
+					SELECT NULLIF(NULLIF(TRIM(m.sender_name), ''), tp.thread_id)
+					FROM messages m
+					WHERE m.account_id = tp.account_id
+					  AND m.thread_id = tp.thread_id
+					  AND m.sender_uid = tp.thread_id
+					  AND m.is_self = 0
+					  AND TRIM(m.sender_name) != ''
+					  AND TRIM(m.sender_name) != tp.thread_id
+					ORDER BY m.sent_at DESC
+					LIMIT 1
+				), ''),
+				''
+			)
+	END
+`
+
+const scopeSelectFrom = `
+	SELECT tp.account_id, tp.thread_id,
+	       CASE WHEN zg.group_id IS NOT NULL THEN 'group' ELSE tp.thread_type END,
+	       COALESCE(NULLIF(` + scopeResolvedNameExpr + `, ''), tp.thread_id),
+	       CASE WHEN zg.group_id IS NULL AND tp.thread_type = 'user' THEN COALESCE(NULLIF(NULLIF(TRIM(zc.alias), ''), tp.thread_id), '') ELSE '' END,
+	       CASE WHEN zg.group_id IS NULL AND tp.thread_type = 'user' THEN COALESCE(NULLIF(NULLIF(TRIM(zc.zalo_name), ''), tp.thread_id), '') ELSE '' END,
+	       COALESCE(NULLIF(zg.avatar_url, ''), NULLIF(zc.avatar_url, ''), NULLIF(zconv.avatar_url, ''), tp.avatar_url, ''),
+	       tp.labels_json,
+	       tp.mode, tp.relation_role, tp.pronouns_profile, tp.allow_auto_task, tp.allow_status_query,
+	       tp.confidence_threshold, tp.takeover_until, tp.quiet_hours_json
+	FROM thread_policies tp
+	LEFT JOIN zalo_groups zg ON zg.account_id = tp.account_id AND zg.group_id = tp.thread_id
+	LEFT JOIN zalo_conversations zconv ON zconv.account_id = tp.account_id AND zconv.thread_id = tp.thread_id
+	LEFT JOIN zalo_contacts zc ON zc.account_id = tp.account_id AND zc.user_id = tp.thread_id AND zg.group_id IS NULL AND tp.thread_type = 'user'
+`
+
+func sanitizeThreadDisplayName(threadID, name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed == strings.TrimSpace(threadID) {
+		return ""
+	}
+	return trimmed
+}
+
+// GetScope loads the policy for (accountID, threadID), returning DefaultScope if absent.
+func (e *Engine) GetScope(ctx context.Context, accountID, threadID, fallbackType string) (Scope, bool, error) {
+	accountID = strings.TrimSpace(accountID)
+	threadID = strings.TrimSpace(threadID)
+	if accountID == "" || threadID == "" {
+		return Scope{}, false, fmt.Errorf("%w: account_id and thread_id are required", ErrInvalidScope)
+	}
+
+	var (
+		s              Scope
+		labelsJSON     string
+		quietHoursJSON string
+		modeStr        string
+		autoTask       int
+		statusQuery    int
+	)
+	err := e.db.SQL().QueryRowContext(ctx, scopeSelectFrom+`
+		WHERE tp.account_id = ? AND tp.thread_id = ?
+	`, accountID, threadID).Scan(
+		&s.AccountID, &s.ThreadID, &s.ThreadType, &s.DisplayName, &s.Alias, &s.OriginalName, &s.AvatarURL, &labelsJSON,
+		&modeStr, &s.RelationRole, &s.PronounsProfile, &autoTask, &statusQuery,
+		&s.ConfidenceThreshold, &s.TakeoverUntil, &quietHoursJSON,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DefaultScope(accountID, threadID, fallbackType), false, nil
+	}
+	if err != nil {
+		return Scope{}, false, fmt.Errorf("query thread_policy: %w", err)
+	}
+	s.Mode = Mode(modeStr)
+	s.AllowAutoTask = autoTask == 1
+	s.AllowStatusQuery = statusQuery == 1
+	s.Labels = decodeStringSlice(labelsJSON)
+	s.QuietHours = decodeQuietHours(quietHoursJSON)
+	return s, true, nil
+}
+
+// ListScopes returns all thread policies, optionally filtered by accountID.
+func (e *Engine) ListScopes(ctx context.Context, accountID string) ([]Scope, error) {
+	accountID = strings.TrimSpace(accountID)
+	query := scopeSelectFrom
+	var args []any
+	if accountID != "" {
+		query += ` WHERE tp.account_id = ?`
+		args = append(args, accountID)
+	}
+	query += `
+		ORDER BY CASE WHEN tp.mode != 'ignore' THEN 0 ELSE 1 END,
+		         CASE WHEN (` + scopeResolvedNameExpr + `) != '' THEN 0 ELSE 1 END,
+		         LOWER(COALESCE(NULLIF(` + scopeResolvedNameExpr + `, ''), tp.thread_id)) ASC,
+		         tp.thread_id ASC
+	`
+
+	rows, err := e.db.SQL().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list thread_policies: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]Scope, 0)
+	for rows.Next() {
+		var (
+			s              Scope
+			labelsJSON     string
+			quietHoursJSON string
+			modeStr        string
+			autoTask       int
+			statusQuery    int
+		)
+		if err := rows.Scan(
+			&s.AccountID, &s.ThreadID, &s.ThreadType, &s.DisplayName, &s.Alias, &s.OriginalName, &s.AvatarURL, &labelsJSON,
+			&modeStr, &s.RelationRole, &s.PronounsProfile, &autoTask, &statusQuery,
+			&s.ConfidenceThreshold, &s.TakeoverUntil, &quietHoursJSON,
+		); err != nil {
+			return nil, fmt.Errorf("scan thread_policy: %w", err)
+		}
+		s.Mode = Mode(modeStr)
+		s.AllowAutoTask = autoTask == 1
+		s.AllowStatusQuery = statusQuery == 1
+		s.Labels = decodeStringSlice(labelsJSON)
+		s.QuietHours = decodeQuietHours(quietHoursJSON)
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// UpsertScope creates or updates a thread policy after validating all enums and bounds.
+func (e *Engine) UpsertScope(ctx context.Context, accountID, threadID string, upd ScopeUpdate) (Scope, error) {
+	accountID = strings.TrimSpace(accountID)
+	threadID = strings.TrimSpace(threadID)
+	if accountID == "" || threadID == "" {
+		return Scope{}, fmt.Errorf("%w: account_id and thread_id are required", ErrInvalidScope)
+	}
+
+	fallbackType := defaultThreadType
+	if upd.ThreadType != nil && *upd.ThreadType != "" {
+		fallbackType = *upd.ThreadType
+	}
+	cur, _, err := e.GetScope(ctx, accountID, threadID, fallbackType)
+	if err != nil {
+		return Scope{}, err
+	}
+
+	if upd.ThreadType != nil {
+		tt := strings.TrimSpace(*upd.ThreadType)
+		if !slices.Contains(validThreadTypes, tt) {
+			return Scope{}, fmt.Errorf("%w: invalid thread_type %q", ErrInvalidScope, tt)
+		}
+		cur.ThreadType = tt
+	}
+	if upd.DisplayName != nil {
+		cur.DisplayName = sanitizeThreadDisplayName(threadID, *upd.DisplayName)
+	} else {
+		cur.DisplayName = sanitizeThreadDisplayName(threadID, cur.DisplayName)
+	}
+	if upd.AvatarURL != nil {
+		cur.AvatarURL = strings.TrimSpace(*upd.AvatarURL)
+	}
+	if upd.Labels != nil {
+		cur.Labels = normalizeLabels(*upd.Labels)
+	}
+	if upd.Mode != nil {
+		m := Mode(strings.TrimSpace(string(*upd.Mode)))
+		if !slices.Contains(validModes, m) {
+			return Scope{}, fmt.Errorf("%w: invalid mode %q", ErrInvalidScope, m)
+		}
+		cur.Mode = m
+	}
+	if upd.RelationRole != nil {
+		role := strings.TrimSpace(*upd.RelationRole)
+		if !slices.Contains(validRelationRoles, role) {
+			return Scope{}, fmt.Errorf("%w: invalid relation_role %q", ErrInvalidScope, role)
+		}
+		cur.RelationRole = role
+	}
+	if upd.PronounsProfile != nil {
+		pp := strings.TrimSpace(*upd.PronounsProfile)
+		if !slices.Contains(validPronounProfiles, pp) {
+			return Scope{}, fmt.Errorf("%w: invalid pronouns_profile %q", ErrInvalidScope, pp)
+		}
+		cur.PronounsProfile = pp
+	}
+	if upd.AllowAutoTask != nil {
+		cur.AllowAutoTask = *upd.AllowAutoTask
+	}
+	if upd.AllowStatusQuery != nil {
+		cur.AllowStatusQuery = *upd.AllowStatusQuery
+	}
+	if upd.ConfidenceThreshold != nil {
+		th := *upd.ConfidenceThreshold
+		if th < 0 || th > 1 {
+			return Scope{}, fmt.Errorf("%w: confidence_threshold must be between 0 and 1", ErrInvalidScope)
+		}
+		cur.ConfidenceThreshold = th
+	}
+	if upd.QuietHours != nil {
+		if err := validateQuietHours(upd.QuietHours, e.defaultTimezone); err != nil {
+			return Scope{}, err
+		}
+		cur.QuietHours = upd.QuietHours
+	}
+
+	if err := e.saveScope(ctx, cur); err != nil {
+		return Scope{}, err
+	}
+	saved, found, err := e.GetScope(ctx, accountID, threadID, cur.ThreadType)
+	if err == nil && found {
+		return saved, nil
+	}
+	return cur, nil
+}
+
+// HasEnabledScopes reports whether accountID has at least one opted-in thread (mode != 'ignore').
+func (e *Engine) HasEnabledScopes(ctx context.Context, accountID string) (bool, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return false, nil
+	}
+	var exists int
+	if err := e.db.SQL().QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM thread_policies WHERE account_id = ? AND mode != 'ignore')
+	`, accountID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check enabled thread_policies: %w", err)
+	}
+	return exists == 1, nil
+}
+
+// EnsureThreadKnown inserts a default opt-in-disabled ('ignore') thread_policies row if one
+// does not already exist, keeping display_name/avatar_url fresh without altering operator-configured policy fields.
+func (e *Engine) EnsureThreadKnown(ctx context.Context, accountID, threadID, threadType, displayName, avatarURL string) error {
+	accountID = strings.TrimSpace(accountID)
+	threadID = strings.TrimSpace(threadID)
+	if accountID == "" || threadID == "" {
+		return nil
+	}
+	if !slices.Contains(validThreadTypes, threadType) {
+		threadType = defaultThreadType
+	}
+	now := e.now().UTC().Unix()
+	cleanName := sanitizeThreadDisplayName(threadID, displayName)
+	if _, err := e.db.SQL().ExecContext(ctx, `
+		INSERT INTO thread_policies (
+			account_id, thread_id, thread_type, display_name, avatar_url, labels_json,
+			mode, relation_role, pronouns_profile, allow_auto_task, allow_status_query,
+			confidence_threshold, takeover_until, quiet_hours_json, updated_at
+		) VALUES (?, ?, ?, ?, ?, '[]', 'ignore', 'contact', 'neutral', 0, 0, ?, 0, '{}', ?)
+		ON CONFLICT(account_id, thread_id) DO UPDATE SET
+			thread_type = CASE WHEN excluded.thread_type = 'group' THEN 'group' ELSE thread_policies.thread_type END,
+			display_name = CASE
+				WHEN excluded.display_name != '' AND excluded.display_name != excluded.thread_id THEN excluded.display_name
+				WHEN thread_policies.display_name = thread_policies.thread_id THEN ''
+				ELSE thread_policies.display_name
+			END,
+			avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE thread_policies.avatar_url END,
+			updated_at = excluded.updated_at
+	`, accountID, threadID, threadType, cleanName, strings.TrimSpace(avatarURL), DefaultConfidence, now); err != nil {
+		return fmt.Errorf("ensure thread_policy: %w", err)
+	}
+	e.db.MarkDirty()
+	return nil
+}
+
+// TriggerTakeover activates or extends the human takeover cooldown on (accountID, threadID).
+// If duration <= 0, takeover is cleared immediately (takeover_until = 0).
+func (e *Engine) TriggerTakeover(ctx context.Context, accountID, threadID, fallbackType string, duration time.Duration) (int64, error) {
+	accountID = strings.TrimSpace(accountID)
+	threadID = strings.TrimSpace(threadID)
+	if accountID == "" || threadID == "" {
+		return 0, fmt.Errorf("%w: account_id and thread_id are required", ErrInvalidScope)
+	}
+	if !slices.Contains(validThreadTypes, fallbackType) {
+		fallbackType = defaultThreadType
+	}
+
+	now := e.now().UTC()
+	var until int64
+	if duration > 0 {
+		until = now.Add(duration).Unix()
+	}
+
+	if _, err := e.db.SQL().ExecContext(ctx, `
+		INSERT INTO thread_policies (
+			account_id, thread_id, thread_type, display_name, avatar_url, labels_json,
+			mode, relation_role, pronouns_profile, allow_auto_task, allow_status_query,
+			confidence_threshold, takeover_until, quiet_hours_json, updated_at
+		) VALUES (?, ?, ?, '', '', '[]', 'ignore', 'contact', 'neutral', 0, 0, ?, ?, '{}', ?)
+		ON CONFLICT(account_id, thread_id) DO UPDATE SET
+			takeover_until = excluded.takeover_until,
+			updated_at = excluded.updated_at
+	`, accountID, threadID, fallbackType, DefaultConfidence, until, now.Unix()); err != nil {
+		return 0, fmt.Errorf("update takeover_until: %w", err)
+	}
+	e.db.MarkDirty()
+	return until, nil
+}
+
+// RecordBotSent records an outbound bot-sent Zalo message ID in the bounded in-memory anti-loop cache.
+func (e *Engine) RecordBotSent(accountID, zaloMsgID string) {
+	accountID = strings.TrimSpace(accountID)
+	zaloMsgID = strings.TrimSpace(zaloMsgID)
+	if accountID == "" || zaloMsgID == "" {
+		return
+	}
+	key := accountID + "|" + zaloMsgID
+	nowUnix := e.now().UTC().Unix()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, exists := e.recentSent[key]; !exists {
+		if len(e.recentOrder) >= maxRecentBotSent {
+			evict := e.recentOrder[0]
+			e.recentOrder = e.recentOrder[1:]
+			delete(e.recentSent, evict)
+		}
+		e.recentOrder = append(e.recentOrder, key)
+	}
+	e.recentSent[key] = nowUnix
+}
+
+// IsBotSent checks both the recent in-memory sent cache and persisted messages.is_bot_sent = 1.
+func (e *Engine) IsBotSent(ctx context.Context, accountID, zaloMsgID string) (bool, error) {
+	accountID = strings.TrimSpace(accountID)
+	zaloMsgID = strings.TrimSpace(zaloMsgID)
+	if accountID == "" || zaloMsgID == "" {
+		return false, nil
+	}
+	key := accountID + "|" + zaloMsgID
+
+	e.mu.Lock()
+	_, cached := e.recentSent[key]
+	e.mu.Unlock()
+	if cached {
+		return true, nil
+	}
+
+	var isBot int
+	err := e.db.SQL().QueryRowContext(ctx, `
+		SELECT is_bot_sent FROM messages WHERE account_id = ? AND zalo_msg_id = ?
+	`, accountID, zaloMsgID).Scan(&isBot)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check is_bot_sent: %w", err)
+	}
+	return isBot == 1, nil
+}
+
+// EvaluateIncoming applies policy mode, anti-loop suppression, human takeover cooldown,
+// and quiet hours to decide how the AI pipeline should process an incoming Personal Zalo event.
+func (e *Engine) EvaluateIncoming(ctx context.Context, ev zalo.IncomingEvent) (EvaluationResult, error) {
+	scope, _, err := e.GetScope(ctx, ev.AccountID, ev.ThreadID, ev.ThreadType)
+	if err != nil {
+		return EvaluationResult{}, err
+	}
+
+	// 1. Anti-loop check for bot-sent echo events.
+	botSent, err := e.IsBotSent(ctx, ev.AccountID, ev.ZaloMsgID)
+	if err != nil {
+		return EvaluationResult{}, err
+	}
+	if botSent {
+		return EvaluationResult{
+			Action: ActionDropAntiLoop,
+			Reason: "bot_sent_echo",
+			Scope:  scope,
+		}, nil
+	}
+
+	// 2. Ignore mode drops before storage and AI.
+	if scope.Mode == ModeIgnore {
+		return EvaluationResult{
+			Action: ActionDropIgnore,
+			Reason: "scope_mode_ignore",
+			Scope:  scope,
+		}, nil
+	}
+
+	// 3. Human takeover: when the owner sends a manual reply from phone/desktop Zalo,
+	// pause AI drafts/auto-replies on this thread for DefaultTakeoverDuration (30m).
+	if ev.IsSelf {
+		until, err := e.TriggerTakeover(ctx, ev.AccountID, ev.ThreadID, ev.ThreadType, DefaultTakeoverDuration)
+		if err != nil {
+			return EvaluationResult{}, err
+		}
+		scope.TakeoverUntil = until
+		return EvaluationResult{
+			Action: ActionTakeover,
+			Reason: "owner_manual_reply_takeover",
+			Scope:  scope,
+		}, nil
+	}
+
+	// 4. Active human takeover cooldown suppresses outbound AI drafts/replies (downgrades to observe).
+	now := e.now().UTC()
+	if scope.TakeoverUntil > now.Unix() {
+		return EvaluationResult{
+			Action: ActionObserve,
+			Reason: "human_takeover_cooldown",
+			Scope:  scope,
+		}, nil
+	}
+
+	// 5. Quiet hours downgrade copilot/autonomous outbound actions to observe.
+	if scope.QuietHours != nil && scope.QuietHours.Enabled && inQuietHours(now, scope.QuietHours, e.defaultTimezone) {
+		if scope.Mode == ModeCopilot || scope.Mode == ModeAutonomous {
+			return EvaluationResult{
+				Action: ActionObserve,
+				Reason: "quiet_hours_active",
+				Scope:  scope,
+			}, nil
+		}
+	}
+
+	switch scope.Mode {
+	case ModeObserve:
+		return EvaluationResult{Action: ActionObserve, Reason: "scope_mode_observe", Scope: scope}, nil
+	case ModeCopilot:
+		return EvaluationResult{Action: ActionCopilot, Reason: "scope_mode_copilot", Scope: scope}, nil
+	case ModeAutonomous:
+		return EvaluationResult{Action: ActionAutonomous, Reason: "scope_mode_autonomous", Scope: scope}, nil
+	case ModeIgnore:
+		return EvaluationResult{Action: ActionDropIgnore, Reason: "scope_mode_ignore", Scope: scope}, nil
+	default:
+		return EvaluationResult{Action: ActionDropIgnore, Reason: "fallback_ignore", Scope: scope}, nil
+	}
+}
+
+func (e *Engine) saveScope(ctx context.Context, s Scope) error {
+	labelsJSON, err := json.Marshal(normalizeLabels(s.Labels))
+	if err != nil {
+		return err
+	}
+	quietJSON := []byte("{}")
+	if s.QuietHours != nil {
+		quietJSON, err = json.Marshal(s.QuietHours)
+		if err != nil {
+			return err
+		}
+	}
+	now := e.now().UTC().Unix()
+	cleanName := sanitizeThreadDisplayName(s.ThreadID, s.DisplayName)
+	_, err = e.db.SQL().ExecContext(ctx, `
+		INSERT INTO thread_policies (
+			account_id, thread_id, thread_type, display_name, avatar_url, labels_json,
+			mode, relation_role, pronouns_profile, allow_auto_task, allow_status_query,
+			confidence_threshold, takeover_until, quiet_hours_json, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(account_id, thread_id) DO UPDATE SET
+			thread_type = excluded.thread_type,
+			display_name = CASE
+				WHEN excluded.display_name != '' AND excluded.display_name != excluded.thread_id THEN excluded.display_name
+				WHEN thread_policies.display_name = thread_policies.thread_id THEN ''
+				ELSE thread_policies.display_name
+			END,
+			avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE thread_policies.avatar_url END,
+			labels_json = excluded.labels_json,
+			mode = excluded.mode,
+			relation_role = excluded.relation_role,
+			pronouns_profile = excluded.pronouns_profile,
+			allow_auto_task = excluded.allow_auto_task,
+			allow_status_query = excluded.allow_status_query,
+			confidence_threshold = excluded.confidence_threshold,
+			quiet_hours_json = excluded.quiet_hours_json,
+			updated_at = excluded.updated_at
+	`,
+		s.AccountID, s.ThreadID, s.ThreadType, cleanName, s.AvatarURL, string(labelsJSON),
+		string(s.Mode), s.RelationRole, s.PronounsProfile, boolToInt(s.AllowAutoTask), boolToInt(s.AllowStatusQuery),
+		s.ConfidenceThreshold, s.TakeoverUntil, string(quietJSON), now,
+	)
+	if err != nil {
+		return fmt.Errorf("upsert thread_policy: %w", err)
+	}
+	e.db.MarkDirty()
+	return nil
+}
+
+var tzLocationCache sync.Map // map[string]*time.Location
+
+func loadLocationCached(tz string) (*time.Location, error) {
+	if v, ok := tzLocationCache.Load(tz); ok {
+		if loc, ok := v.(*time.Location); ok {
+			return loc, nil
+		}
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, err
+	}
+	tzLocationCache.Store(tz, loc)
+	return loc, nil
+}
+
+func validateQuietHours(qh *QuietHours, defaultTZ string) error {
+	if qh == nil || !qh.Enabled {
+		return nil
+	}
+	if _, err := time.Parse("15:04", qh.Start); err != nil {
+		return fmt.Errorf("%w: invalid quiet_hours.start %q", ErrInvalidScope, qh.Start)
+	}
+	if _, err := time.Parse("15:04", qh.End); err != nil {
+		return fmt.Errorf("%w: invalid quiet_hours.end %q", ErrInvalidScope, qh.End)
+	}
+	tz := strings.TrimSpace(qh.Timezone)
+	if tz == "" {
+		tz = defaultTZ
+	}
+	if _, err := loadLocationCached(tz); err != nil {
+		return fmt.Errorf("%w: invalid quiet_hours.timezone %q", ErrInvalidScope, tz)
+	}
+	return nil
+}
+
+func inQuietHours(nowUTC time.Time, qh *QuietHours, defaultTZ string) bool {
+	if qh == nil || !qh.Enabled {
+		return false
+	}
+	tz := strings.TrimSpace(qh.Timezone)
+	if tz == "" {
+		tz = defaultTZ
+	}
+	loc, err := loadLocationCached(tz)
+	if err != nil {
+		loc = time.UTC
+	}
+	startT, err1 := time.Parse("15:04", qh.Start)
+	endT, err2 := time.Parse("15:04", qh.End)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	localNow := nowUTC.In(loc)
+	curMin := localNow.Hour()*60 + localNow.Minute()
+	startMin := startT.Hour()*60 + startT.Minute()
+	endMin := endT.Hour()*60 + endT.Minute()
+
+	if startMin == endMin {
+		return true
+	}
+	if startMin < endMin {
+		return curMin >= startMin && curMin < endMin
+	}
+	// Overnight range (e.g. 22:00 -> 07:00)
+	return curMin >= startMin || curMin < endMin
+}
+
+func decodeStringSlice(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{}
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func decodeQuietHours(raw string) *QuietHours {
+	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
+		return nil
+	}
+	var qh QuietHours
+	if err := json.Unmarshal([]byte(raw), &qh); err != nil {
+		return nil
+	}
+	if !qh.Enabled && qh.Start == "" && qh.End == "" {
+		return nil
+	}
+	return &qh
+}
+
+func normalizeLabels(labels []string) []string {
+	if len(labels) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(labels))
+	out := make([]string, 0, len(labels))
+	for _, l := range labels {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

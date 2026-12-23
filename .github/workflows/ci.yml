@@ -1,0 +1,328 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  web:
+    name: Web UI & Cloudflare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.30.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            web/pnpm-lock.yaml
+
+      - name: Install Dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir web install --frozen-lockfile
+
+      - name: Supply-Chain Audit
+        run: |
+          pnpm audit --audit-level=high
+          pnpm --dir web audit --audit-level=high
+
+      - name: Tokens, i18n, Typecheck & Build
+        run: |
+          pnpm --dir web test:tokens
+          pnpm --dir web test:i18n
+          pnpm --dir web check
+          pnpm --dir web build
+
+      - name: Sync Embedded WebDist & Zero-Legacy Gate
+        run: |
+          find internal/server/webdist -mindepth 1 ! -name '.gitkeep' -delete
+          cp -r web/dist/. internal/server/webdist/
+          node --test web/tests/zero-legacy-banlist.test.ts
+
+      - name: Cloudflare Config Typecheck
+        run: pnpm check:cf
+
+      - name: Upload Built WebDist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webdist
+          path: web/dist
+          retention-days: 1
+
+  go:
+    name: Go Backend & Security
+    needs: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore Built WebDist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webdist
+          path: internal/server/webdist
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Format & Module Hygiene
+        run: |
+          unformatted=$(gofmt -l cmd internal tests)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+          go mod tidy -diff
+
+      - name: Vet & Race Tests
+        run: |
+          go vet ./...
+          go test -race -count=1 -coverprofile=coverage.out ./...
+          total_cov=$(go tool cover -func=coverage.out | tail -n 1)
+          echo "### Go Backend Coverage" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$total_cov\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pure-Go Multi-Arch Build Verification
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build ./...
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /dev/null ./cmd/vazy
+          GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /dev/null ./cmd/vazy
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: v2.16.0
+
+      - name: Security & Vulnerability Scan
+        run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          gosec ./...
+          govulncheck ./...
+
+  e2e:
+    name: Playwright E2E & WCAG 2.2 AA
+    needs: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore Built WebDist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webdist
+          path: internal/server/webdist
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.30.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: pnpm
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Web Dependencies & Chromium
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          mkdir -p web/dist
+          cp -r internal/server/webdist/. web/dist/
+          pnpm --dir web exec playwright install --with-deps chromium
+
+      - name: Build Pure-Go Binary for E2E
+        env:
+          CGO_ENABLED: "0"
+        run: go build -o /tmp/vazy-e2e ./cmd/vazy
+
+      - name: Run Playwright E2E & WCAG 2.2 AA
+        env:
+          VAZY_E2E_BIN: /tmp/vazy-e2e
+        run: pnpm --dir web test:e2e
+
+      - name: Upload Playwright Failure Artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-failure-report
+          path: |
+            web/playwright-report
+            web/test-results
+          if-no-files-found: ignore
+          retention-days: 7
+
+  docker:
+    name: Docker Hardening, Lint & Trivy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+
+      - name: Validate Compose Config
+        run: docker compose config --quiet
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build Distroless Runtime Image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          load: true
+          tags: vazy:ci-smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify Non-Root & Read-Only Runtime Healthcheck
+        run: |
+          USER_CFG=$(docker image inspect --format '{{.Config.User}}' vazy:ci-smoke)
+          test "$USER_CFG" = "65532:65532"
+          KEY=$(openssl rand -hex 32)
+          CID=$(docker run -d \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+            --tmpfs /data:size=64m,uid=65532,gid=65532 \
+            -e VAZY_LISTEN_ADDR=0.0.0.0:8080 \
+            -e VAZY_DATA_DIR=/data \
+            -e VAZY_MASTER_KEY="$KEY" \
+            -e VAZY_ALLOWED_ORIGINS=http://127.0.0.1:8080 \
+            vazy:ci-smoke)
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 20); do
+            if docker exec "$CID" /vazy healthcheck; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$CID" || true
+          exit 1
+
+      - name: Scan Image Vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: vazy:ci-smoke
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  security:
+    name: Secrets, Workflow Lint & Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Lint GitHub Actions Workflows (actionlint)
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo:ro" -w /repo \
+            rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+
+      - name: Scan Repository Secrets (Gitleaks)
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git /repo --config /repo/.gitleaks.toml --redact --verbose
+
+      - name: Dependency Review (Pull Requests)
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          license-check: true
+
+  ci-gate:
+    name: CI Gate
+    needs: [web, go, e2e, docker, security]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify All Required CI Jobs Passed
+        env:
+          RES_WEB: ${{ needs.web.result }}
+          RES_GO: ${{ needs.go.result }}
+          RES_E2E: ${{ needs.e2e.result }}
+          RES_DOCKER: ${{ needs.docker.result }}
+          RES_SECURITY: ${{ needs.security.result }}
+        run: |
+          echo "web=${RES_WEB} go=${RES_GO} e2e=${RES_E2E} docker=${RES_DOCKER} security=${RES_SECURITY}"
+          for status in "$RES_WEB" "$RES_GO" "$RES_E2E" "$RES_DOCKER" "$RES_SECURITY"; do
+            if [ "$status" != "success" ]; then
+              echo "::error::One or more required CI jobs failed or were skipped."
+              exit 1
+            fi
+          done

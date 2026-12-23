@@ -1,0 +1,813 @@
+export type Locale = "en" | "vi";
+
+export type AccountStatus =
+  | "disconnected"
+  | "qr_pending"
+  | "connecting"
+  | "connected"
+  | "paused_duplicate_session"
+  | "rate_limited"
+  | "error";
+
+export type ThreadMode = "ignore" | "observe" | "copilot" | "autonomous";
+export type TaskStatus = "new" | "in_progress" | "waiting" | "done" | "overdue" | "archived";
+export type TaskPriority = "low" | "medium" | "high" | "urgent";
+export type AIProviderType = "gemini" | "openai" | "anthropic" | "ollama" | "openai_compatible";
+export type AIProviderID = string;
+
+export interface AdminUser {
+  username: string;
+  display_name: string;
+  preferred_locale: Locale;
+}
+
+export interface AuthStatusResponse {
+  initialized: boolean;
+  authenticated: boolean;
+  requires_setup_code: boolean;
+  turnstile_site_key: string;
+  allow_mic_recording: boolean;
+  admin?: AdminUser;
+}
+
+export interface SetupAdminRequest {
+  username: string;
+  password: string;
+  display_name: string;
+  preferred_locale: Locale;
+  setup_code?: string;
+  turnstile_token?: string;
+}
+
+export interface LoginRequest {
+  username: string;
+  password: string;
+  turnstile_token?: string;
+}
+
+export interface ZaloAccountDTO {
+  id: string;
+  zalo_uid: string;
+  label: string;
+  color_tag: string;
+  display_name: string;
+  avatar_url: string;
+  has_proxy: boolean;
+  has_session?: boolean;
+  status: AccountStatus;
+  last_error: string;
+  enabled: boolean;
+  last_connected_at: number;
+}
+
+export interface QRStartResponse {
+  account_id: string;
+  session_id: string;
+  qr_png_data: string;
+  status?: string;
+  expires_at: number;
+  display_name?: string;
+  avatar_url?: string;
+  error_message?: string;
+}
+
+export interface QRStatusResponse {
+  account_id: string;
+  session_id: string;
+  qr_png_data: string;
+  status: string;
+  expires_at: number;
+  display_name?: string;
+  avatar_url?: string;
+  error_message?: string;
+}
+
+export interface ZaloBotDTO {
+  id: string;
+  bot_zalo_id: string;
+  label: string;
+  username: string;
+  mode: "polling" | "webhook";
+  bound_account_id: string | null;
+  owner_ids: string[];
+  webhook_url: string;
+  monthly_sent_count: number;
+  quota_month: string;
+  status: string;
+  last_error: string;
+  enabled: boolean;
+}
+
+export interface ScopeDTO {
+  account_id: string;
+  thread_id: string;
+  thread_type: "user" | "group";
+  display_name: string;
+  alias?: string;
+  original_name?: string;
+  avatar_url: string;
+  labels: string[];
+  mode: ThreadMode;
+  relation_role: string;
+  pronouns_profile: string;
+  allow_auto_task: boolean;
+  allow_status_query: boolean;
+  confidence_threshold: number;
+  takeover_until: number;
+}
+
+export interface MessageQuoteDTO {
+  msg_id: string;
+  cli_msg_id?: string;
+  sender_uid: string;
+  sender_name?: string;
+  sender_alias?: string;
+  sender_original_name?: string;
+  msg_type?: string;
+  text: string;
+  is_encrypted?: boolean;
+  ts?: number;
+}
+
+export interface MessageMentionDTO {
+  uid: string;
+  pos: number;
+  len: number;
+  type: 0 | 1;
+}
+
+export interface MessageStyleDTO {
+  start: number;
+  len: number;
+  st: string;
+}
+
+export interface MessageAttachmentDTO {
+  id?: string;
+  kind: "image" | "video" | "audio" | "file" | "sticker" | "gif" | "link" | "card" | "bank_card" | "poll" | "note" | "reminder";
+  url?: string;
+  thumb_url?: string;
+  file_name?: string;
+  file_size?: number;
+  mime_type?: string;
+  width?: number;
+  height?: number;
+  duration_ms?: number;
+  title?: string;
+  description?: string;
+  href?: string;
+  sticker_id?: number;
+  sticker_cat_id?: number;
+  payload?: Record<string, unknown>;
+}
+
+export interface MessageReactionSummaryDTO {
+  r_icon: string;
+  count: number;
+  sender_uids: string[];
+  by_self?: boolean;
+}
+
+export interface InboxThreadDTO {
+  account_id: string;
+  account_label: string;
+  thread_id: string;
+  thread_type: "user" | "group";
+  display_name: string;
+  alias?: string;
+  original_name?: string;
+  avatar_url: string;
+  mode: ThreadMode;
+  takeover_until: number;
+  last_message: string;
+  last_message_encrypted?: boolean;
+  last_sent_at: number;
+  pending_approvals: number;
+  is_my_cloud?: boolean;
+  is_pinned?: boolean;
+  pin_order?: number;
+  mute_until?: number;
+  is_archived?: boolean;
+  is_hidden?: boolean;
+  is_friend?: boolean;
+  bucket?: "priority" | "other";
+  unread_marked?: boolean;
+  unread_count?: number;
+  auto_delete_ttl_ms?: number;
+  labels?: string[];
+  last_sender_uid?: string;
+}
+
+export interface MessageDTO {
+  id: string;
+  account_id: string;
+  thread_id: string;
+  zalo_msg_id: string;
+  zalo_cli_msg_id?: string;
+  sender_uid: string;
+  sender_name: string;
+  sender_alias?: string;
+  sender_original_name?: string;
+  msg_type: string;
+  content_text: string;
+  is_encrypted?: boolean;
+  media_extract: string;
+  is_self: boolean;
+  is_bot_sent: boolean;
+  sent_at: number;
+  reply_to_msg_id?: string;
+  reply_quote?: MessageQuoteDTO;
+  mentions?: MessageMentionDTO[];
+  styles?: MessageStyleDTO[];
+  attachments?: MessageAttachmentDTO[];
+  reactions?: MessageReactionSummaryDTO[];
+  is_recalled?: boolean;
+  is_deleted_local?: boolean;
+  delivery_status?: "sending" | "sent" | "delivered" | "seen" | "failed";
+  seen_by?: string[];
+  ttl_ms?: number;
+  urgency?: number;
+}
+
+export interface ApprovalDTO {
+  id: string;
+  short_code: string;
+  account_id: string;
+  account_label: string;
+  thread_id: string;
+  thread_name: string;
+  thread_alias?: string;
+  thread_original_name?: string;
+  action_type:
+    | "send_reply"
+    | "quote_reply"
+    | "add_reaction"
+    | "create_task"
+    | "update_task"
+    | "create_reminder"
+    | "create_poll"
+    | "create_note"
+    | "send_link";
+  payload: Record<string, unknown>;
+  confidence: number;
+  source_quote: string;
+  status: string;
+  expires_at: number;
+  created_at: number;
+}
+
+export interface TaskUpdateDTO {
+  id: string;
+  task_id: string;
+  author_role: "owner" | "ai" | "contact";
+  note: string;
+  progress_pct: number;
+  created_at: number;
+}
+
+export interface TaskDTO {
+  id: string;
+  account_id: string;
+  account_label: string;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  progress_pct: number;
+  priority: TaskPriority;
+  requester_uid: string;
+  assignee_uid: string;
+  source_thread_id: string;
+  source_thread_name?: string;
+  source_thread_alias?: string;
+  source_thread_original_name?: string;
+  visibility: "private" | "shared";
+  zalo_reminder_id: string;
+  due_at: number;
+  updated_at: number;
+  updates?: TaskUpdateDTO[];
+}
+
+export interface KBDocumentDTO {
+  id: string;
+  account_id: string | null;
+  title: string;
+  source_type: "upload" | "note";
+  created_at: number;
+}
+
+export interface AIProviderDTO {
+  id: AIProviderID;
+  provider_type?: AIProviderType;
+  display_name: string;
+  base_url: string;
+  triage_model: string;
+  reasoner_model: string;
+  embedding_model: string;
+  has_api_key: boolean;
+  is_default: boolean;
+  is_builtin?: boolean;
+  enabled: boolean;
+}
+
+export interface AIProviderProbeInput {
+  provider_id?: AIProviderID;
+  provider_type?: AIProviderType;
+  base_url?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  triage_model?: string;
+  reasoner_model?: string;
+}
+
+export interface AIProviderModelDTO {
+  id: string;
+  display_name?: string;
+  owned_by?: string;
+  kind?: "chat" | "embedding";
+}
+
+export interface AIProviderModelsResultDTO {
+  ok: boolean;
+  provider_type: AIProviderType;
+  endpoint: string;
+  models: AIProviderModelDTO[];
+  latency_ms: number;
+  error?: string;
+}
+
+export interface AIProviderTestResultDTO {
+  ok: boolean;
+  provider_type: AIProviderType;
+  endpoint: string;
+  model?: string;
+  models_count: number;
+  latency_ms: number;
+  reply_preview?: string;
+  message: string;
+}
+
+export interface AuditLogDTO {
+  id: string;
+  event_type: string;
+  account_id: string | null;
+  actor: string;
+  summary: string;
+  created_at: number;
+}
+
+export interface WSEventEnvelope {
+  type:
+    | "zalo.qr_update"
+    | "zalo.account_status"
+    | "zalo.scopes_updated"
+    | "zalo.message"
+    | "zalo.message_updated"
+    | "zalo.conversation_updated"
+    | "zalo.friend_event"
+    | "zalo.group_event"
+    | "zalo.board_updated"
+    | "zalo.sync_progress"
+    | "zalo.typing"
+    | "approval.created"
+    | "approval.resolved"
+    | "task.upserted"
+    | "bot.status";
+  account_id?: string;
+  timestamp: number;
+  payload: Record<string, unknown>;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface RequestJSONInit extends RequestInit {
+  priority?: "high" | "low" | "auto";
+}
+
+export async function requestJSON<T>(path: string, init: RequestJSONInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body !== undefined && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const response = await fetch(path, {
+    ...init,
+    headers,
+    credentials: "same-origin",
+  });
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  const text = await response.text();
+  let parsed: unknown = undefined;
+  if (text.length > 0) {
+    try {
+      parsed = JSON.parse(text) as unknown;
+    } catch {
+      throw new ApiError(response.status, "invalid_json", response.statusText || "Invalid response");
+    }
+  }
+  if (!response.ok) {
+    const errObj =
+      parsed && typeof parsed === "object" && "error" in parsed
+        ? (parsed as { error?: { code?: string; message?: string } }).error
+        : undefined;
+    throw new ApiError(
+      response.status,
+      errObj?.code ?? `http_${response.status}`,
+      errObj?.message ?? (response.statusText || "Request failed"),
+    );
+  }
+  return parsed as T;
+}
+
+export function unwrapList<T>(data: unknown, key: string): T[] {
+  if (Array.isArray(data)) {
+    return data as T[];
+  }
+  if (data && typeof data === "object" && key in data) {
+    const val = (data as Record<string, unknown>)[key];
+    if (Array.isArray(val)) {
+      return val as T[];
+    }
+  }
+  return [];
+}
+
+function scopeQuery(accountId: string | null): string {
+  return accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
+}
+
+export const api = {
+  auth: {
+    status: () => requestJSON<AuthStatusResponse>("/api/v1/auth/status"),
+    setupAdmin: (body: SetupAdminRequest) =>
+      requestJSON<{ admin: AdminUser; csrf_ok: boolean }>("/api/v1/setup/admin", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    login: (body: LoginRequest) =>
+      requestJSON<{ admin: AdminUser }>("/api/v1/auth/login", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    logout: () =>
+      requestJSON<void>("/api/v1/auth/logout", {
+        method: "POST",
+        body: "{}",
+      }),
+    changePassword: (currentPassword: string, newPassword: string) =>
+      requestJSON<void>("/api/v1/auth/password", {
+        method: "POST",
+        body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+      }),
+    updateLocale: (locale: Locale) =>
+      requestJSON<void>("/api/v1/auth/locale", {
+        method: "PATCH",
+        body: JSON.stringify({ preferred_locale: locale }),
+      }),
+  },
+
+  accounts: {
+    list: async () =>
+      unwrapList<ZaloAccountDTO>(await requestJSON<unknown>("/api/v1/zalo/accounts"), "accounts"),
+    startQR: (
+      body: {
+        account_id?: string;
+        label?: string;
+        color_tag?: string;
+        proxy_url?: string;
+      },
+      options?: { signal?: AbortSignal },
+    ) =>
+      requestJSON<QRStartResponse>("/api/v1/zalo/accounts/qr", {
+        method: "POST",
+        body: JSON.stringify(body),
+        ...(options?.signal ? { signal: options.signal } : {}),
+      }),
+    pollQR: (sessionId: string, options?: { signal?: AbortSignal }) =>
+      requestJSON<QRStatusResponse>(
+        `/api/v1/zalo/accounts/qr/${encodeURIComponent(sessionId)}`,
+        options?.signal ? { signal: options.signal } : {},
+      ),
+    importCookie: (body: {
+      label: string;
+      color_tag?: string;
+      cookies_json: string;
+      imei: string;
+      user_agent: string;
+      proxy_url?: string;
+    }) =>
+      requestJSON<{ account: ZaloAccountDTO }>("/api/v1/zalo/accounts/cookie", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    update: (
+      id: string,
+      body: { label?: string; color_tag?: string; proxy_url?: string; enabled?: boolean },
+    ) =>
+      requestJSON<{ account: ZaloAccountDTO }>(`/api/v1/zalo/accounts/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      }),
+    reconnect: (id: string) =>
+      requestJSON<void>(`/api/v1/zalo/accounts/${encodeURIComponent(id)}/reconnect`, {
+        method: "POST",
+        body: "{}",
+      }),
+    disconnect: (id: string) =>
+      requestJSON<void>(`/api/v1/zalo/accounts/${encodeURIComponent(id)}/disconnect`, {
+        method: "POST",
+        body: "{}",
+      }),
+    logout: (id: string) =>
+      requestJSON<void>(`/api/v1/zalo/accounts/${encodeURIComponent(id)}/logout`, {
+        method: "POST",
+        body: "{}",
+      }),
+    sync: (id: string, opts?: { async?: boolean }) =>
+      requestJSON<{
+        ok: boolean;
+        threads_synced?: number;
+        async?: boolean;
+        started?: boolean;
+        in_progress?: boolean;
+        mode?: string;
+      }>(
+        `/api/v1/zalo/accounts/${encodeURIComponent(id)}/sync${opts?.async ? "?async=1" : ""}`,
+        {
+          method: "POST",
+          body: "{}",
+        },
+      ),
+    remove: (id: string) =>
+      requestJSON<void>(`/api/v1/zalo/accounts/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+  },
+
+  bots: {
+    list: async () =>
+      unwrapList<ZaloBotDTO>(await requestJSON<unknown>("/api/v1/zalobots"), "bots"),
+    create: (body: {
+      label: string;
+      bot_token: string;
+      mode: "polling" | "webhook";
+      bound_account_id?: string | null;
+      owner_ids: string[];
+      webhook_secret?: string;
+    }) =>
+      requestJSON<{ bot: ZaloBotDTO }>("/api/v1/zalobots", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    update: (
+      id: string,
+      body: {
+        label?: string;
+        mode?: "polling" | "webhook";
+        bound_account_id?: string | null;
+        owner_ids?: string[];
+        webhook_secret?: string;
+        enabled?: boolean;
+      },
+    ) =>
+      requestJSON<{ bot: ZaloBotDTO }>(`/api/v1/zalobots/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      }),
+    remove: (id: string) =>
+      requestJSON<void>(`/api/v1/zalobots/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+    testWebhook: (id: string) =>
+      requestJSON<{ ok: boolean; status_code: number; diagnostic: string }>(
+        `/api/v1/zalobots/${encodeURIComponent(id)}/test-webhook`,
+        { method: "POST", body: "{}" },
+      ),
+  },
+
+  scopes: {
+    list: async (accountId: string | null) =>
+      unwrapList<ScopeDTO>(
+        await requestJSON<unknown>(`/api/v1/scopes${scopeQuery(accountId)}`),
+        "scopes",
+      ),
+    getOne: (accountId: string, threadId: string, init?: RequestInit) =>
+      requestJSON<{ scope: ScopeDTO; found: boolean }>(
+        `/api/v1/scopes/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}`,
+        init,
+      ),
+    update: (accountId: string, threadId: string, body: Partial<ScopeDTO>) =>
+      requestJSON<{ scope: ScopeDTO }>(
+        `/api/v1/scopes/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify(body),
+        },
+      ),
+    takeover: (accountId: string, threadId: string, durationMinutes: number) =>
+      requestJSON<{ takeover_until: number }>(
+        `/api/v1/scopes/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}/takeover`,
+        {
+          method: "POST",
+          body: JSON.stringify({ duration_minutes: durationMinutes }),
+        },
+      ),
+  },
+
+  inbox: {
+    listThreads: async (accountId: string | null) =>
+      unwrapList<InboxThreadDTO>(
+        await requestJSON<unknown>(`/api/v1/inbox/threads${scopeQuery(accountId)}`),
+        "threads",
+      ),
+    listMessages: async (
+      accountId: string,
+      threadId: string,
+      options?: { signal?: AbortSignal },
+    ) =>
+      unwrapList<MessageDTO>(
+        await requestJSON<unknown>(
+          `/api/v1/inbox/threads/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}/messages`,
+          options?.signal ? { signal: options.signal } : {},
+        ),
+        "messages",
+      ),
+    sendMessage: (accountId: string, threadId: string, text: string, quoteMsgId?: string) =>
+      requestJSON<{ message: MessageDTO; takeover_until?: number }>(
+        `/api/v1/inbox/threads/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}/messages`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            text,
+            ...(quoteMsgId ? { quote_msg_id: quoteMsgId } : {}),
+          }),
+        },
+      ),
+  },
+
+  approvals: {
+    list: async (
+      accountId: string | null,
+      status = "pending",
+      options?: { priority?: "high" | "low" | "auto" },
+    ) => {
+      const params = new URLSearchParams({ status });
+      if (accountId) params.set("account_id", accountId);
+      return unwrapList<ApprovalDTO>(
+        await requestJSON<unknown>(
+          `/api/v1/approvals?${params.toString()}`,
+          options?.priority ? { priority: options.priority } : {},
+        ),
+        "approvals",
+      );
+    },
+    approve: (id: string, editedText?: string) =>
+      requestJSON<void>(`/api/v1/approvals/${encodeURIComponent(id)}/approve`, {
+        method: "POST",
+        body: JSON.stringify(editedText !== undefined ? { edited_text: editedText } : {}),
+      }),
+    reject: (id: string) =>
+      requestJSON<void>(`/api/v1/approvals/${encodeURIComponent(id)}/reject`, {
+        method: "POST",
+        body: "{}",
+      }),
+  },
+
+  tasks: {
+    list: async (accountId: string | null) =>
+      unwrapList<TaskDTO>(
+        await requestJSON<unknown>(`/api/v1/tasks${scopeQuery(accountId)}`),
+        "tasks",
+      ),
+    create: (body: {
+      account_id: string;
+      title: string;
+      description?: string;
+      priority?: TaskPriority;
+      visibility?: "private" | "shared";
+      due_at?: number;
+      source_thread_id?: string;
+    }) =>
+      requestJSON<{ task: TaskDTO }>("/api/v1/tasks", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    update: (
+      id: string,
+      body: {
+        title?: string;
+        description?: string;
+        status?: TaskStatus;
+        progress_pct?: number;
+        priority?: TaskPriority;
+        visibility?: "private" | "shared";
+        due_at?: number;
+        note?: string;
+      },
+    ) =>
+      requestJSON<{ task: TaskDTO }>(`/api/v1/tasks/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      }),
+    remove: (id: string) =>
+      requestJSON<void>(`/api/v1/tasks/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+  },
+
+  kb: {
+    list: async () =>
+      unwrapList<KBDocumentDTO>(await requestJSON<unknown>("/api/v1/kb/documents"), "documents"),
+    createNote: (body: { title: string; account_id?: string | null; content_text: string }) =>
+      requestJSON<{ document: KBDocumentDTO }>("/api/v1/kb/documents", {
+        method: "POST",
+        body: JSON.stringify({ ...body, source_type: "note" }),
+      }),
+    uploadFile: (formData: FormData) =>
+      requestJSON<{ document: KBDocumentDTO }>("/api/v1/kb/documents", {
+        method: "POST",
+        body: formData,
+      }),
+    remove: (id: string) =>
+      requestJSON<void>(`/api/v1/kb/documents/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+  },
+
+  assistant: {
+    chat: (body: { account_id?: string; prompt: string }) =>
+      requestJSON<{ reply: string; tool_traces: string[] }>("/api/v1/assistant/chat", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+  },
+
+  settings: {
+    listProviders: async () =>
+      unwrapList<AIProviderDTO>(await requestJSON<unknown>("/api/v1/settings/ai"), "providers"),
+    createProvider: (body: {
+      display_name: string;
+      base_url: string;
+      triage_model: string;
+      reasoner_model: string;
+      embedding_model?: string;
+      api_key?: string;
+      is_default: boolean;
+      enabled: boolean;
+    }) =>
+      requestJSON<{ provider: AIProviderDTO }>("/api/v1/settings/ai", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    updateProvider: (
+      providerId: AIProviderID,
+      body: {
+        display_name?: string;
+        base_url?: string;
+        triage_model: string;
+        reasoner_model: string;
+        embedding_model?: string;
+        api_key?: string;
+        clear_api_key?: boolean;
+        is_default: boolean;
+        enabled: boolean;
+      },
+    ) =>
+      requestJSON<{ provider: AIProviderDTO }>(
+        `/api/v1/settings/ai/${encodeURIComponent(providerId)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify(body),
+        },
+      ),
+    deleteProvider: (providerId: AIProviderID) =>
+      requestJSON<void>(`/api/v1/settings/ai/${encodeURIComponent(providerId)}`, {
+        method: "DELETE",
+      }),
+    fetchProviderModels: (body: AIProviderProbeInput) =>
+      requestJSON<AIProviderModelsResultDTO>("/api/v1/settings/ai/models", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    testProvider: (body: AIProviderProbeInput) =>
+      requestJSON<AIProviderTestResultDTO>("/api/v1/settings/ai/test", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    listAuditLogs: async () =>
+      unwrapList<AuditLogDTO>(
+        await requestJSON<unknown>("/api/v1/audit-logs", { priority: "low" }),
+        "logs",
+      ),
+  },
+};

@@ -1,0 +1,332 @@
+package approval
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"uuid"
+
+	"vazy/internal/policy"
+	"vazy/internal/storage"
+	"vazy/internal/zalo"
+)
+
+type stubZaloManager struct {
+	zalo.AccountManager
+	sendCount atomic.Int64
+	lastText  string
+	lastQuote string
+	reactions []string
+	polls     []string
+	notes     []string
+	links     []string
+	mu        sync.Mutex
+}
+
+func (s *stubZaloManager) SendText(_ context.Context, _ string, req zalo.SendTextRequest) (string, error) {
+	s.sendCount.Add(1)
+	s.mu.Lock()
+	s.lastText = req.Text
+	s.lastQuote = req.QuoteMsgID
+	s.mu.Unlock()
+	return "zmsg-" + uuid.NewV7().String(), nil
+}
+
+func (s *stubZaloManager) AddReaction(_ context.Context, _, _, _, msgID, icon string) error {
+	s.mu.Lock()
+	s.reactions = append(s.reactions, msgID+":"+icon)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *stubZaloManager) CreatePoll(_ context.Context, _, _, question string, _ []string, _ bool) (string, error) {
+	s.mu.Lock()
+	s.polls = append(s.polls, question)
+	s.mu.Unlock()
+	return "poll-1", nil
+}
+
+func (s *stubZaloManager) CreateNote(_ context.Context, _, _, title string, _ bool) (string, error) {
+	s.mu.Lock()
+	s.notes = append(s.notes, title)
+	s.mu.Unlock()
+	return "note-1", nil
+}
+
+func (s *stubZaloManager) SendLink(_ context.Context, _, _, _, linkURL, title string) (string, error) {
+	s.mu.Lock()
+	s.links = append(s.links, title+"|"+linkURL)
+	s.mu.Unlock()
+	return "zlink-" + uuid.NewV7().String(), nil
+}
+
+func setupApprovalTest(t *testing.T) (*storage.DB, *Queue, *stubZaloManager, string) {
+	t.Helper()
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "approvals.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	acctID := uuid.NewV7().String()
+	now := time.Now().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
+		VALUES (?, 'Work', 'imei-1', 'ua-1', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO thread_policies (account_id, thread_id, thread_type, relation_role, pronouns_profile, mode, updated_at)
+		VALUES (?, 't1', 'user', 'client', 'anh_em', 'copilot', ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("insert thread_policy: %v", err)
+	}
+
+	zMgr := &stubZaloManager{}
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	q, err := NewQueue(db, zMgr, pol, nil, nil)
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+	return db, q, zMgr, acctID
+}
+
+func TestConcurrentApproveExecutesAtMostOnce(t *testing.T) {
+	t.Parallel()
+
+	_, q, zMgr, acctID := setupApprovalTest(t)
+
+	item, err := q.Enqueue(t.Context(), EnqueueInput{
+		AccountID:  acctID,
+		ThreadID:   "t1",
+		ActionType: ActionSendReply,
+		Payload: map[string]any{
+			"thread_type": "user",
+			"text":        "Dạ em đã nhận được yêu cầu ạ.",
+		},
+		Confidence:  0.92,
+		SourceQuote: "Gửi giúp anh báo giá nhé",
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	const workers = 10
+	var wins atomic.Int64
+	var conflicts atomic.Int64
+	var wg sync.WaitGroup
+
+	for i := range workers {
+		wg.Go(func() {
+			var err error
+			if i%2 == 0 {
+				_, err = q.Approve(t.Context(), item.ID, "webui:admin", "")
+			} else {
+				_, err = q.ApproveByShortCode(t.Context(), item.ShortCode, acctID, "zalobot:owner1", "")
+			}
+			switch {
+			case err == nil:
+				wins.Add(1)
+			case errors.Is(err, ErrAlreadyResolved):
+				conflicts.Add(1)
+			default:
+				t.Errorf("unexpected approve error: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+
+	if wins.Load() != 1 || conflicts.Load() != workers-1 {
+		t.Fatalf("wins=%d conflicts=%d, want wins=1 conflicts=%d", wins.Load(), conflicts.Load(), workers-1)
+	}
+	if zMgr.sendCount.Load() != 1 {
+		t.Fatalf("SendText called %d times, want 1", zMgr.sendCount.Load())
+	}
+}
+
+func TestEditedApprovalSavesStyleMemoryAndDigestTamperFails(t *testing.T) {
+	t.Parallel()
+
+	db, q, zMgr, acctID := setupApprovalTest(t)
+
+	item1, err := q.Enqueue(t.Context(), EnqueueInput{
+		AccountID:  acctID,
+		ThreadID:   "t1",
+		ActionType: ActionSendReply,
+		Payload: map[string]any{
+			"thread_type": "user",
+			"text":        "Draft reply",
+		},
+		SourceQuote: "Hỏi tiến độ dự án",
+	})
+	if err != nil {
+		t.Fatalf("Enqueue 1: %v", err)
+	}
+
+	resolved, err := q.Approve(t.Context(), item1.ID, "webui:admin", "Dạ anh đợi em kiểm tra ngay nhé.")
+	if err != nil {
+		t.Fatalf("Approve edited: %v", err)
+	}
+	if resolved.Status != "edited_approved" {
+		t.Fatalf("status = %q, want edited_approved", resolved.Status)
+	}
+	if zMgr.sendCount.Load() != 1 {
+		t.Fatalf("expected 1 SendText call, got %d", zMgr.sendCount.Load())
+	}
+
+	var styleCount int
+	if err := db.SQL().QueryRowContext(t.Context(), `
+		SELECT COUNT(*) FROM style_memory WHERE account_id = ? AND created_by_owner = 1 AND approved_text = 'Dạ anh đợi em kiểm tra ngay nhé.'
+	`, acctID).Scan(&styleCount); err != nil || styleCount != 1 {
+		t.Fatalf("expected 1 style_memory row, got count=%d err=%v", styleCount, err)
+	}
+
+	// Tampering with canonical_payload_json in DB must fail action_digest verification.
+	item2, err := q.Enqueue(t.Context(), EnqueueInput{
+		AccountID:  acctID,
+		ThreadID:   "t1",
+		ActionType: ActionSendReply,
+		Payload:    map[string]any{"thread_type": "user", "text": "Safe"},
+	})
+	if err != nil {
+		t.Fatalf("Enqueue 2: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		UPDATE approval_queue SET canonical_payload_json = '{"text":"Malicious","thread_type":"user"}' WHERE id = ?
+	`, item2.ID); err != nil {
+		t.Fatalf("tamper row: %v", err)
+	}
+	if _, err := q.Approve(t.Context(), item2.ID, "webui:admin", ""); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch on tampered payload, got %v", err)
+	}
+	if zMgr.sendCount.Load() != 1 {
+		t.Fatalf("tampered approval must not dispatch SendText")
+	}
+}
+
+func TestNewActionTypesAndEditedApprovedRules(t *testing.T) {
+	t.Parallel()
+
+	db, q, zMgr, acctID := setupApprovalTest(t)
+
+	// 1. quote_reply with edited_text updates payload["text"], records style_memory, and records bot sent.
+	qr, err := q.Enqueue(t.Context(), EnqueueInput{
+		AccountID:   acctID,
+		ThreadID:    "t1",
+		ActionType:  ActionQuoteReply,
+		Payload:     map[string]any{"thread_type": "user", "text": "Draft quote", "quote_msg_id": "qm-9"},
+		SourceQuote: "Quote source",
+	})
+	if err != nil {
+		t.Fatalf("Enqueue quote_reply: %v", err)
+	}
+	resQR, err := q.Approve(t.Context(), qr.ID, "webui:admin", "Edited quote reply")
+	if err != nil || resQR.Status != "edited_approved" {
+		t.Fatalf("Approve quote_reply: (%+v, %v)", resQR, err)
+	}
+	if zMgr.lastQuote != "qm-9" || zMgr.lastText != "Edited quote reply" {
+		t.Fatalf("unexpected quote dispatch: quote=%q text=%q", zMgr.lastQuote, zMgr.lastText)
+	}
+	var styleCount int
+	_ = db.SQL().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM style_memory WHERE account_id = ?`, acctID).Scan(&styleCount)
+	if styleCount != 1 {
+		t.Fatalf("expected 1 style_memory row for quote_reply, got %d", styleCount)
+	}
+
+	// 2. create_poll with edited_text updates question without adding style_memory.
+	pollItem, err := q.Enqueue(t.Context(), EnqueueInput{
+		AccountID:  acctID,
+		ThreadID:   "t1",
+		ActionType: ActionCreatePoll,
+		Payload:    map[string]any{"question": "Old?", "options": []string{"A", "B"}},
+	})
+	if err != nil {
+		t.Fatalf("Enqueue create_poll: %v", err)
+	}
+	if _, err := q.Approve(t.Context(), pollItem.ID, "webui:admin", "Lunch spot?"); err != nil {
+		t.Fatalf("Approve create_poll: %v", err)
+	}
+	if len(zMgr.polls) != 1 || zMgr.polls[0] != "Lunch spot?" {
+		t.Fatalf("unexpected polls: %v", zMgr.polls)
+	}
+
+	// 3. create_note with edited_text updates title without adding style_memory.
+	noteItem, err := q.Enqueue(t.Context(), EnqueueInput{
+		AccountID:  acctID,
+		ThreadID:   "t1",
+		ActionType: ActionCreateNote,
+		Payload:    map[string]any{"title": "Old note", "pin_act": true},
+	})
+	if err != nil {
+		t.Fatalf("Enqueue create_note: %v", err)
+	}
+	if _, err := q.Approve(t.Context(), noteItem.ID, "webui:admin", "Pinned note v2"); err != nil {
+		t.Fatalf("Approve create_note: %v", err)
+	}
+	if len(zMgr.notes) != 1 || zMgr.notes[0] != "Pinned note v2" {
+		t.Fatalf("unexpected notes: %v", zMgr.notes)
+	}
+
+	// 4. send_link with edited_text updates title preserving immutable url, and calls RecordBotSent.
+	linkItem, err := q.Enqueue(t.Context(), EnqueueInput{
+		AccountID:  acctID,
+		ThreadID:   "t1",
+		ActionType: ActionSendLink,
+		Payload:    map[string]any{"thread_type": "user", "url": "https://docs.vazy.dev", "title": "Old Title"},
+	})
+	if err != nil {
+		t.Fatalf("Enqueue send_link: %v", err)
+	}
+	if _, err := q.Approve(t.Context(), linkItem.ID, "webui:admin", "Official Docs"); err != nil {
+		t.Fatalf("Approve send_link: %v", err)
+	}
+	if len(zMgr.links) != 1 || zMgr.links[0] != "Official Docs|https://docs.vazy.dev" {
+		t.Fatalf("unexpected links: %v", zMgr.links)
+	}
+
+	// Verify style_memory still has only 1 row (only quote_reply added one).
+	_ = db.SQL().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM style_memory WHERE account_id = ?`, acctID).Scan(&styleCount)
+	if styleCount != 1 {
+		t.Fatalf("expected style_memory count to remain 1, got %d", styleCount)
+	}
+
+	// 5. add_reaction, create_task, update_task MUST reject editedText != "" with ErrInvalidApproval,
+	// and add_reaction succeeds without editedText.
+	for _, tc := range []struct {
+		action  string
+		payload map[string]any
+	}{
+		{ActionAddReaction, map[string]any{"thread_type": "user", "msg_id": "m-react", "icon": "/-heart"}},
+		{ActionCreateTask, map[string]any{"title": "New Task"}},
+		{ActionUpdateTask, map[string]any{"task_id": "t-1", "status": "done"}},
+	} {
+		it, err := q.Enqueue(t.Context(), EnqueueInput{
+			AccountID:  acctID,
+			ThreadID:   "t1",
+			ActionType: tc.action,
+			Payload:    tc.payload,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue %s: %v", tc.action, err)
+		}
+		if _, err := q.Approve(t.Context(), it.ID, "webui:admin", "should fail"); !errors.Is(err, ErrInvalidApproval) {
+			t.Fatalf("%s with edited_text: expected ErrInvalidApproval, got %v", tc.action, err)
+		}
+		if tc.action == ActionAddReaction {
+			if _, err := q.Approve(t.Context(), it.ID, "webui:admin", ""); err != nil {
+				t.Fatalf("Approve add_reaction without edit: %v", err)
+			}
+			if len(zMgr.reactions) != 1 || zMgr.reactions[0] != "m-react:/-heart" {
+				t.Fatalf("unexpected reactions: %v", zMgr.reactions)
+			}
+		}
+	}
+}

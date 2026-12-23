@@ -1,0 +1,38 @@
+# Normalize text line endings across Linux, macOS, and Windows
+* text=auto eol=lf
+
+# Explicit script line endings
+*.sh text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Lockfiles & auto-generated files (collapse in GitHub PR diffs & exclude from Linguist stats)
+go.sum linguist-generated=true
+pnpm-lock.yaml linguist-generated=true
+web/pnpm-lock.yaml linguist-generated=true
+cloudflare/env.d.ts linguist-generated=true
+
+# Binary assets (never perform text diff or line-ending conversion)
+*.png binary
+*.ico binary
+*.webp binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.wasm binary
+*.br binary
+*.gz binary
+*.tar binary
+*.zip binary
+*.pdf binary
+*.aac binary
+*.mp3 binary
+*.mp4 binary
+*.db binary
+*.sqlite binary
+*.sqlite3 binary

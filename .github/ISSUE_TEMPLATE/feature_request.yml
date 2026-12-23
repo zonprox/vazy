@@ -1,0 +1,30 @@
+name: Feature Request
+description: Suggest a new capability or UX improvement for Vazy
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Vazy is built for legitimate personal and team productivity with human-in-the-loop oversight. Requests for bulk spam, unsolicited mass messaging, or account farming are out of scope under our anti-abuse policy.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the workflow gap or friction you want solved.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the expected behavior, policy controls, or UI interaction.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Optional workarounds or alternative designs.
+    validations:
+      required: false

@@ -1,0 +1,638 @@
+package server
+
+import (
+	"encoding/json/v2"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"vazy/internal/ai"
+	"vazy/internal/zalo"
+)
+
+func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	if tt == threadTypeGroup {
+		if _, err := s.zaloMgr.GetBoardList(r.Context(), accountID, threadID); err != nil {
+			s.logger.Debug("GetBoardList upstream fallback to DB", paramAccountID, accountID, keyThreadID, threadID, "error", err)
+		}
+	} else {
+		if _, err := s.zaloMgr.GetReminders(r.Context(), accountID, threadID, threadTypeUser); err != nil {
+			s.logger.Debug("GetReminders upstream fallback to DB", paramAccountID, accountID, keyThreadID, threadID, "error", err)
+		}
+	}
+
+	rows, err := s.db.SQL().QueryContext(r.Context(), `
+		SELECT account_id, thread_id, board_id, board_type, title, creator_uid,
+		       is_pinned, is_closed, start_at, repeat_mode, payload_json, updated_at
+		FROM zalo_boards
+		WHERE account_id = ? AND thread_id = ?
+		ORDER BY is_pinned DESC, updated_at DESC LIMIT 100
+	`, accountID, threadID)
+	if err != nil {
+		s.writeInternalError(w, "boards_list_failed", "Failed to load boards", err)
+		return
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]map[string]any, 0)
+	for rows.Next() {
+		var (
+			aid, tid, bid, btype, title, creator, payloadJSON string
+			isPinned, isClosed, repeatMode                    int
+			startAt, updatedAt                                int64
+		)
+		if err := rows.Scan(&aid, &tid, &bid, &btype, &title, &creator, &isPinned, &isClosed, &startAt, &repeatMode, &payloadJSON, &updatedAt); err != nil {
+			s.writeInternalError(w, "boards_scan_failed", "Failed to scan boards", err)
+			return
+		}
+		var payload map[string]any
+		if json.Unmarshal([]byte(payloadJSON), &payload) != nil || payload == nil {
+			payload = map[string]any{}
+		}
+		out = append(out, map[string]any{
+			paramAccountID: aid,
+			keyThreadID:    tid,
+			keyBoardID:     bid,
+			keyBoardType:   btype,
+			keyTitle:       title,
+			keyCreatorUID:  creator,
+			keyIsPinned:    isPinned == 1,
+			keyIsClosed:    isClosed == 1,
+			keyStartAt:     startAt,
+			keyRepeatMode:  repeatMode,
+			keyPayload:     payload,
+			keyUpdatedAt:   updatedAt,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		s.writeInternalError(w, "boards_list_failed", "Failed to load boards", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"boards": out})
+}
+
+func (s *Server) handleCreateNote(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	groupID := strings.TrimSpace(r.PathValue("gid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		Title  string `json:"title"`
+		PinAct bool   `json:"pin_act"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Title) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_title", "title is required")
+		return
+	}
+	noteID, err := s.zaloMgr.CreateNote(r.Context(), accountID, groupID, req.Title, req.PinAct)
+	if err != nil {
+		s.writeZaloDomainError(w, "create_note_failed", err)
+		return
+	}
+	s.broadcastBoardUpdated(accountID, groupID, keyNote)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"board": map[string]any{
+			paramAccountID: accountID,
+			keyThreadID:    groupID,
+			keyBoardID:     noteID,
+			keyBoardType:   keyNote,
+			keyTitle:       req.Title,
+			keyCreatorUID:  keySelf,
+			keyIsPinned:    req.PinAct,
+			keyIsClosed:    false,
+			keyStartAt:     0,
+			keyRepeatMode:  0,
+			keyPayload:     map[string]any{},
+			keyUpdatedAt:   time.Now().UTC().Unix(),
+		},
+	})
+}
+
+func (s *Server) handleEditNote(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	groupID := strings.TrimSpace(r.PathValue("gid"))
+	noteID := strings.TrimSpace(r.PathValue("nid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		Title  string `json:"title"`
+		PinAct bool   `json:"pin_act"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if err := s.zaloMgr.EditNote(r.Context(), accountID, groupID, noteID, req.Title, req.PinAct); err != nil {
+		s.writeZaloDomainError(w, "edit_note_failed", err)
+		return
+	}
+	s.broadcastBoardUpdated(accountID, groupID, keyNote)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"board": map[string]any{
+			paramAccountID: accountID,
+			keyThreadID:    groupID,
+			keyBoardID:     noteID,
+			keyBoardType:   keyNote,
+			keyTitle:       req.Title,
+			keyCreatorUID:  keySelf,
+			keyIsPinned:    req.PinAct,
+			keyIsClosed:    false,
+			keyStartAt:     0,
+			keyRepeatMode:  0,
+			keyPayload:     map[string]any{},
+			keyUpdatedAt:   time.Now().UTC().Unix(),
+		},
+	})
+}
+
+func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	groupID := strings.TrimSpace(r.PathValue("gid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		Question          string   `json:"question"`
+		Options           []string `json:"options"`
+		AllowMultiChoices bool     `json:"allow_multi_choices"`
+		AllowAddNewOption bool     `json:"allow_add_new_option"`
+		HideVotePreview   bool     `json:"hide_vote_preview"`
+		IsAnonymous       bool     `json:"is_anonymous"`
+		ExpiredTime       int64    `json:"expired_time"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	pollID, err := s.zaloMgr.CreatePollWithOptions(r.Context(), accountID, zalo.CreatePollRequest{
+		GroupID:           groupID,
+		Question:          req.Question,
+		Options:           req.Options,
+		AllowMultiChoices: req.AllowMultiChoices,
+		AllowAddNewOption: req.AllowAddNewOption,
+		HideVotePreview:   req.HideVotePreview,
+		IsAnonymous:       req.IsAnonymous,
+		ExpiredTime:       req.ExpiredTime,
+	})
+	if err != nil {
+		s.writeZaloDomainError(w, "create_poll_failed", err)
+		return
+	}
+	s.broadcastBoardUpdated(accountID, groupID, keyPoll)
+	detail, gErr := s.zaloMgr.GetPollDetail(r.Context(), accountID, pollID)
+	if gErr != nil {
+		pidNum, _ := strconv.Atoi(pollID)
+		opts := make([]map[string]any, len(req.Options))
+		for i, o := range req.Options {
+			opts[i] = map[string]any{"option_id": i + 1, keyContent: o, "vote_count": 0, "voted": false, "voter_uids": []string{}}
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			keyPoll: map[string]any{
+				"poll_id":          pidNum,
+				keyGroupID:         groupID,
+				"question":         req.Question,
+				"is_multi_choice":  req.AllowMultiChoices,
+				"allow_add_option": req.AllowAddNewOption,
+				"is_anonymous":     req.IsAnonymous,
+				"is_locked":        false,
+				"expired_time":     req.ExpiredTime,
+				keyCreatorUID:      keySelf,
+				"options":          opts,
+			},
+		})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{keyPoll: toPollDetailDTO(detail)})
+}
+
+func (s *Server) handleGetPoll(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	pollID := strings.TrimSpace(r.PathValue("pid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	detail, err := s.zaloMgr.GetPollDetail(r.Context(), accountID, pollID)
+	if err != nil {
+		s.writeZaloDomainError(w, "get_poll_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{keyPoll: toPollDetailDTO(detail)})
+}
+
+func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	pollID := strings.TrimSpace(r.PathValue("pid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		OptionIDs []int `json:"option_ids"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if err := s.zaloMgr.VotePoll(r.Context(), accountID, pollID, req.OptionIDs); err != nil {
+		s.writeZaloDomainError(w, "vote_poll_failed", err)
+		return
+	}
+	detail, err := s.zaloMgr.GetPollDetail(r.Context(), accountID, pollID)
+	if err != nil {
+		s.writeZaloDomainError(w, "get_poll_failed", err)
+		return
+	}
+	s.broadcastBoardUpdated(accountID, detail.GroupID, keyPoll)
+	writeJSON(w, http.StatusOK, map[string]any{keyPoll: toPollDetailDTO(detail)})
+}
+
+func (s *Server) handleAddPollOptions(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	pollID := strings.TrimSpace(r.PathValue("pid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		Options []string `json:"options"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if err := s.zaloMgr.AddPollOptions(r.Context(), accountID, pollID, req.Options); err != nil {
+		s.writeZaloDomainError(w, "add_poll_options_failed", err)
+		return
+	}
+	detail, err := s.zaloMgr.GetPollDetail(r.Context(), accountID, pollID)
+	if err != nil {
+		s.writeZaloDomainError(w, "get_poll_failed", err)
+		return
+	}
+	s.broadcastBoardUpdated(accountID, detail.GroupID, keyPoll)
+	writeJSON(w, http.StatusOK, map[string]any{keyPoll: toPollDetailDTO(detail)})
+}
+
+func (s *Server) handleLockPoll(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	pollID := strings.TrimSpace(r.PathValue("pid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	if err := s.zaloMgr.LockPoll(r.Context(), accountID, pollID); err != nil {
+		s.writeZaloDomainError(w, "lock_poll_failed", err)
+		return
+	}
+	detail, err := s.zaloMgr.GetPollDetail(r.Context(), accountID, pollID)
+	if err != nil {
+		s.writeZaloDomainError(w, "get_poll_failed", err)
+		return
+	}
+	s.broadcastBoardUpdated(accountID, detail.GroupID, keyPoll)
+	writeJSON(w, http.StatusOK, map[string]any{keyPoll: toPollDetailDTO(detail)})
+}
+
+func (s *Server) handleSharePoll(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	pollID := strings.TrimSpace(r.PathValue("pid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	if err := s.zaloMgr.SharePoll(r.Context(), accountID, pollID); err != nil {
+		s.writeZaloDomainError(w, "share_poll_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleListReminders(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	items, err := s.zaloMgr.GetReminders(r.Context(), accountID, threadID, tt)
+	if err != nil {
+		s.writeZaloDomainError(w, "list_reminders_failed", err)
+		return
+	}
+	out := make([]map[string]any, len(items))
+	now := time.Now().UTC().Unix()
+	for i, rem := range items {
+		tid := rem.ThreadID
+		if tid == "" {
+			tid = threadID
+		}
+		out[i] = map[string]any{
+			paramAccountID: accountID,
+			keyThreadID:    tid,
+			keyBoardID:     rem.ReminderID,
+			keyBoardType:   keyReminder,
+			keyTitle:       rem.Title,
+			keyCreatorUID:  "",
+			keyIsPinned:    false,
+			keyIsClosed:    false,
+			keyStartAt:     rem.StartAt,
+			keyRepeatMode:  rem.RepeatMode,
+			keyPayload:     map[string]any{keyEmoji: rem.Emoji},
+			keyUpdatedAt:   now,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reminders": out})
+}
+
+func (s *Server) handleCreateReminder(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		Title      string `json:"title"`
+		StartTime  int64  `json:"start_time"`
+		Repeat     int    `json:"repeat"`
+		Emoji      string `json:"emoji"`
+		ThreadType string `json:"thread_type"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, req.ThreadType)
+	rid, err := s.zaloMgr.CreateReminderWithOptions(r.Context(), accountID, zalo.CreateReminderRequest{
+		ThreadID:   threadID,
+		ThreadType: tt,
+		Title:      req.Title,
+		Emoji:      req.Emoji,
+		StartAt:    req.StartTime,
+		RepeatMode: req.Repeat,
+	})
+	if err != nil {
+		s.writeZaloDomainError(w, "create_reminder_failed", err)
+		return
+	}
+	if s.tasks != nil && rid != "" {
+		_, _ = s.tasks.SyncFromBoardReminder(r.Context(), accountID, threadID, rid, req.Title, req.StartTime, false, false)
+	}
+	s.broadcastBoardUpdated(accountID, threadID, keyReminder)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		keyReminder: map[string]any{
+			paramAccountID: accountID,
+			keyThreadID:    threadID,
+			keyBoardID:     rid,
+			keyBoardType:   keyReminder,
+			keyTitle:       req.Title,
+			keyCreatorUID:  keySelf,
+			keyIsPinned:    false,
+			keyIsClosed:    false,
+			keyStartAt:     req.StartTime,
+			keyRepeatMode:  req.Repeat,
+			keyPayload:     map[string]any{keyEmoji: req.Emoji},
+			keyUpdatedAt:   time.Now().UTC().Unix(),
+		},
+	})
+}
+
+func (s *Server) handleEditReminder(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	reminderID := strings.TrimSpace(r.PathValue("rid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		Title     string `json:"title"`
+		StartTime int64  `json:"start_time"`
+		Repeat    int    `json:"repeat"`
+		Emoji     string `json:"emoji"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	if err := s.zaloMgr.EditReminderWithOptions(r.Context(), accountID, zalo.EditReminderRequest{
+		ThreadID:   threadID,
+		ThreadType: tt,
+		ReminderID: reminderID,
+		Title:      req.Title,
+		Emoji:      req.Emoji,
+		StartAt:    req.StartTime,
+		RepeatMode: req.Repeat,
+	}); err != nil {
+		s.writeZaloDomainError(w, "edit_reminder_failed", err)
+		return
+	}
+	if s.tasks != nil {
+		_, _ = s.tasks.SyncFromBoardReminder(r.Context(), accountID, threadID, reminderID, req.Title, req.StartTime, false, false)
+	}
+	s.broadcastBoardUpdated(accountID, threadID, keyReminder)
+	writeJSON(w, http.StatusOK, map[string]any{
+		keyReminder: map[string]any{
+			paramAccountID: accountID,
+			keyThreadID:    threadID,
+			keyBoardID:     reminderID,
+			keyBoardType:   keyReminder,
+			keyTitle:       req.Title,
+			keyCreatorUID:  keySelf,
+			keyIsPinned:    false,
+			keyIsClosed:    false,
+			keyStartAt:     req.StartTime,
+			keyRepeatMode:  req.Repeat,
+			keyPayload:     map[string]any{keyEmoji: req.Emoji},
+			keyUpdatedAt:   time.Now().UTC().Unix(),
+		},
+	})
+}
+
+func (s *Server) handleRemoveReminder(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	reminderID := strings.TrimSpace(r.PathValue("rid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	if err := s.zaloMgr.RemoveReminder(r.Context(), accountID, threadID, tt, reminderID); err != nil {
+		s.writeZaloDomainError(w, "remove_reminder_failed", err)
+		return
+	}
+	if s.tasks != nil {
+		_, _ = s.tasks.SyncFromBoardReminder(r.Context(), accountID, threadID, reminderID, "", 0, false, true)
+	}
+	s.broadcastBoardUpdated(accountID, threadID, keyReminder)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListReminderResponses(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	reminderID := strings.TrimSpace(r.PathValue("rid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	resps, err := s.zaloMgr.GetReminderResponses(r.Context(), accountID, reminderID)
+	if err != nil {
+		s.writeZaloDomainError(w, "reminder_responses_failed", err)
+		return
+	}
+	uids := make([]string, 0, len(resps))
+	for _, it := range resps {
+		if it.UserID != "" {
+			uids = append(uids, it.UserID)
+		}
+	}
+	var userMap map[string]zalo.UserInfo
+	if len(uids) > 0 {
+		if users, mErr := s.zaloMgr.GetMiniProfiles(r.Context(), accountID, uids); mErr == nil {
+			userMap = make(map[string]zalo.UserInfo, len(users))
+			for _, u := range users {
+				userMap[u.UID] = u
+			}
+		}
+	}
+	out := make([]map[string]any, len(resps))
+	for i, it := range resps {
+		u := userMap[it.UserID]
+		name := u.Name
+		if name == "" {
+			name = it.UserID
+		}
+		st := "pending"
+		switch it.Status {
+		case 1:
+			st = "accepted"
+		case 2:
+			st = "rejected"
+		}
+		out[i] = map[string]any{
+			keyUserID:      it.UserID,
+			keyDisplayName: name,
+			keyAvatarURL:   s.signMediaURL(accountID, u.AvatarURL, false),
+			keyStatus:      st,
+			"responded_at": 0,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"responses": out})
+}
+
+func toPollDetailDTO(d zalo.PollDetail) map[string]any {
+	pidNum, _ := strconv.Atoi(d.PollID)
+	opts := make([]map[string]any, len(d.Options))
+	for i, o := range d.Options {
+		opts[i] = map[string]any{
+			"option_id":  o.OptionID,
+			keyContent:   o.Content,
+			"vote_count": o.Votes,
+			"voted":      o.Voted,
+			"voter_uids": []string{},
+		}
+	}
+	return map[string]any{
+		"poll_id":          pidNum,
+		keyGroupID:         d.GroupID,
+		"question":         d.Question,
+		"is_multi_choice":  d.AllowMultiChoices,
+		"allow_add_option": d.AllowAddNewOption,
+		"is_anonymous":     d.IsAnonymous,
+		"is_locked":        d.IsClosed,
+		"expired_time":     d.ExpiredTime,
+		keyCreatorUID:      d.CreatorUID,
+		"options":          opts,
+	}
+}
+
+func (s *Server) broadcastBoardUpdated(accountID, threadID, subType string) {
+	s.wsHub.Broadcast(ai.RealtimeEvent{
+		Type:      "zalo.board_updated",
+		AccountID: accountID,
+		Timestamp: time.Now().UTC().UnixMilli(),
+		Payload: map[string]any{
+			paramAccountID: accountID,
+			keyThreadID:    threadID,
+			keySubType:     subType,
+		},
+	})
+}

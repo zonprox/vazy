@@ -1,0 +1,162 @@
+// Package storage provides SQLite WAL/FTS5/vec1 persistence, AES-256-GCM AAD secret vaulting,
+// and encrypted Cloudflare R2 snapshot synchronization.
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/driver"
+	"github.com/ncruces/go-sqlite3/ext/fts5"
+	"github.com/ncruces/go-sqlite3/ext/vec1"
+)
+
+const sqliteMemoryPath = ":memory:"
+
+// DB wraps the SQLite connection pool and tracks write epochs for snapshot synchronization.
+type DB struct {
+	sqlDB      *sql.DB
+	path       string
+	writeEpoch atomic.Uint64
+}
+
+// Open opens (or creates) the SQLite database at dbPath, registers fts5 and vec1 extensions,
+// enforces WAL/FK/busy_timeout pragmas, and runs pending schema migrations.
+func Open(ctx context.Context, dbPath string) (*DB, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return nil, errors.New("database path must not be empty")
+	}
+	cleanPath := filepath.Clean(dbPath)
+	if cleanPath != sqliteMemoryPath && !strings.HasPrefix(cleanPath, "file:") {
+		if err := os.MkdirAll(filepath.Dir(cleanPath), 0o750); err != nil {
+			return nil, fmt.Errorf("create database directory: %w", err)
+		}
+	}
+
+	dsn := buildDSN(cleanPath)
+	sqlDB, err := driver.Open(dsn, func(conn *sqlite3.Conn) error {
+		return errors.Join(fts5.Register(conn), vec1.Register(conn))
+	})
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", cleanPath, err)
+	}
+	if cleanPath == sqliteMemoryPath {
+		sqlDB.SetMaxOpenConns(1)
+		sqlDB.SetMaxIdleConns(1)
+	} else {
+		// Bound pure-Go WASM SQLite connection pool to cap linear-memory footprint
+		// while allowing concurrent WAL readers and keeping warm WASM instances alive.
+		sqlDB.SetMaxOpenConns(4)
+		sqlDB.SetMaxIdleConns(4)
+		sqlDB.SetConnMaxLifetime(0)
+	}
+
+	// Verify connection and ensure WAL mode is active on the database file.
+	if err := sqlDB.PingContext(ctx); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+
+	if _, err := sqlDB.ExecContext(ctx, `
+		PRAGMA journal_mode = WAL;
+		PRAGMA synchronous = NORMAL;
+		PRAGMA foreign_keys = ON;
+		PRAGMA busy_timeout = 5000;
+		PRAGMA temp_store = MEMORY;
+		PRAGMA cache_size = -16384;
+		PRAGMA wal_autocheckpoint = 1000;
+	`); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("apply sqlite pragmas: %w", err)
+	}
+
+	db := &DB{
+		sqlDB: sqlDB,
+		path:  cleanPath,
+	}
+
+	if err := db.migrate(ctx); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("run migrations: %w", err)
+	}
+
+	return db, nil
+}
+
+func buildDSN(cleanPath string) string {
+	if strings.HasPrefix(cleanPath, "file:") {
+		return cleanPath
+	}
+	q := url.Values{}
+	q.Add("_txlock", "immediate")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "foreign_keys(ON)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Add("_pragma", "temp_store(MEMORY)")
+	q.Add("_pragma", "cache_size(-16384)")
+	q.Add("_pragma", "wal_autocheckpoint(1000)")
+	if cleanPath == sqliteMemoryPath {
+		return "file::memory:?" + q.Encode()
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(cleanPath),
+		RawQuery: q.Encode(),
+	}
+	return u.String()
+}
+
+// SQL returns the underlying *sql.DB handle.
+func (d *DB) SQL() *sql.DB {
+	return d.sqlDB
+}
+
+// Path returns the cleaned filesystem path of the SQLite database.
+func (d *DB) Path() string {
+	return d.path
+}
+
+// Close runs PRAGMA optimize to refresh query-planner statistics and closes the SQLite pool.
+func (d *DB) Close() error {
+	if d == nil || d.sqlDB == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, _ = d.sqlDB.ExecContext(ctx, `PRAGMA optimize;`)
+	cancel()
+	return d.sqlDB.Close()
+}
+
+// MarkDirty increments the database write epoch for dirty snapshot detection.
+func (d *DB) MarkDirty() {
+	d.writeEpoch.Add(1)
+}
+
+// WriteEpoch returns the current monotonic write epoch counter.
+func (d *DB) WriteEpoch() uint64 {
+	return d.writeEpoch.Load()
+}
+
+// BeginImmediate starts a write-serialized BEGIN IMMEDIATE SQLite transaction.
+func (d *DB) BeginImmediate(ctx context.Context) (*sql.Tx, error) {
+	return d.sqlDB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+}
+
+// SnapshotToFile creates a transactionally consistent standalone SQLite copy at dstPath using VACUUM INTO.
+func (d *DB) SnapshotToFile(ctx context.Context, dstPath string) error {
+	cleanDst := filepath.Clean(dstPath)
+	if _, err := d.sqlDB.ExecContext(ctx, `VACUUM INTO ?`, cleanDst); err != nil {
+		return fmt.Errorf("vacuum into snapshot: %w", err)
+	}
+	return nil
+}

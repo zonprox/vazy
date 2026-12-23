@@ -1,0 +1,1153 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"vazy/internal/zalo/antiban"
+	"vazy/internal/zalo/auth"
+	"vazy/internal/zalo/crypto"
+	"vazy/internal/zalo/wire"
+)
+
+func newFullTestClient(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	lim := antiban.NewLimiter(antiban.Config{
+		Capacity:              500,
+		RefillPerSecond:       500,
+		MinJitter:             0,
+		MaxJitter:             0,
+		WriteMinJitter:        0,
+		WriteMaxJitter:        0,
+		BulkMinJitter:         0,
+		BulkMaxJitter:         0,
+		UploadMinJitter:       0,
+		UploadMaxJitter:       0,
+		DestructiveMinSpacing: 0,
+		MaxWritesPerHour:      500,
+		MaxDestructivePerHour: 500,
+	})
+	serviceMap := map[string][]string{
+		svcChat:              {srv.URL},
+		svcGroup:             {srv.URL},
+		svcGroupBoard:        {srv.URL},
+		svcGroupPoll:         {srv.URL},
+		svcGroupCloudMessage: {srv.URL},
+		svcProfile:           {srv.URL},
+		svcFriend:            {srv.URL},
+		svcAlias:             {srv.URL},
+		svcLabel:             {srv.URL},
+		svcFile:              {srv.URL},
+		svcReaction:          {srv.URL},
+		svcConversation:      {srv.URL},
+		svcSticker:           {srv.URL},
+		svcQuickMessage:      {srv.URL},
+		svcAutoReply:         {srv.URL},
+		svcCatalog:           {srv.URL},
+		svcZimsg:             {srv.URL},
+		svcAext:              {srv.URL},
+		svcFriendBoard:       {srv.URL},
+		svcSyncAction:        {srv.URL},
+		svcGID:               {srv.URL},
+		svcBank:              {srv.URL},
+		svcBiz:               {srv.URL},
+		svcWPA:               {srv.URL},
+	}
+	client, err := NewClient(srv.Client(), lim, auth.PersistedSession{
+		UID:          "self-1",
+		IMEI:         "imei-1",
+		UserAgent:    "UA/1",
+		ZpwEnk:       zpwEnk,
+		Send2MeID:    "cloud-self-1",
+		Language:     "vi",
+		APIVersion:   695,
+		APIType:      30,
+		ServiceMapV3: serviceMap,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return client
+}
+
+func respondEnc(w http.ResponseWriter, zpwEnk string, data any) {
+	raw, _ := json.Marshal(data)
+	enc, _ := crypto.EncryptSessionPayload(zpwEnk, raw)
+	env, _ := json.Marshal(map[string]any{"error_code": 0, "error_message": "", "data": enc})
+	_, _ = w.Write(env)
+}
+
+func TestReactions56IconsAndNone(t *testing.T) {
+	t.Parallel()
+
+	if len(AllReactions) != 54 {
+		t.Fatalf("expected 54 canonical zca-js reactions in AllReactions, got %d", len(AllReactions))
+	}
+	seen := make(map[ReactionIcon]struct{}, len(AllReactions))
+	for _, r := range AllReactions {
+		if _, dup := seen[r]; dup {
+			t.Fatalf("duplicate reaction icon %q", r)
+		}
+		seen[r] = struct{}{}
+		spec := LookupReaction(string(r))
+		if spec.Icon == "" || spec.RType < 0 || spec.Source != 6 {
+			t.Fatalf("invalid LookupReaction(%q) = %+v", r, spec)
+		}
+	}
+	// Verify key zca-js wire rType values (addReaction.ts).
+	for icon, wantRType := range map[string]int{
+		"/-heart":  5,
+		"/-strong": 3,
+		":>":       0,
+		":o":       32,
+		":-((":     2,
+		":-h":      20,
+		":-*":      8,
+		"/-shit":   66,
+		"/-rose":   120,
+		"/-beer":   99,
+	} {
+		if got := LookupReaction(icon); got.RType != wantRType {
+			t.Fatalf("LookupReaction(%q).RType = %d, want %d", icon, got.RType, wantRType)
+		}
+	}
+	noneSpec := LookupReaction(string(ReactionNone))
+	if noneSpec.RType != -1 || noneSpec.Icon != "" {
+		t.Fatalf("expected ReactionNone rType=-1 and empty icon, got %+v", noneSpec)
+	}
+}
+
+func TestChatMediaStickerConversationDomains(t *testing.T) {
+	t.Parallel()
+
+	var stickerCatCalls atomic.Int32
+	var seenBatchCalls atomic.Int32
+	var myCloudOA atomic.Bool
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	client := newFullTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/message/sms", "/api/file/asyncfile/msg", "/api/message/photo_original/send",
+			"/api/message/forward", "/api/group/forward", "/api/message/mforward", "/api/group/mforward",
+			"/api/message/delete", "/api/group/deletemsg", "/api/transfer/card":
+			respondEnc(w, zpwEnk, map[string]any{"msgId": "m-ok", "msgIds": []string{"m-1", "m-2"}})
+		case "/api/message/sticker":
+			if r.Method == http.MethodGet {
+				respondEnc(w, zpwEnk, map[string]any{"list": []map[string]any{{"id": 101, "cateId": 10, "type": 1, "stickerUrl": "https://cdn/s.png"}}})
+				return
+			}
+			respondEnc(w, zpwEnk, map[string]any{"msgId": "m-ok"})
+		case "/api/message/photo_original/upload":
+			respondEnc(w, zpwEnk, map[string]any{"hdUrl": "https://cdn/p.png"})
+		case "/api/message/seenv2":
+			seenBatchCalls.Add(1)
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/message/deliveredv2":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/cm/getrecentv2":
+			enc := r.URL.Query().Get("params")
+			dec, _ := crypto.DecryptSessionPayload(zpwEnk, enc)
+			if strings.Contains(string(dec), `"isOA":1`) {
+				myCloudOA.Store(true)
+			}
+			respondEnc(w, zpwEnk, map[string]any{"hasMore": 0, "msgs": []any{}})
+		case "/api/message/scanurl":
+			respondEnc(w, zpwEnk, map[string]any{"status": 0, "isSafe": true, "riskLevel": "safe"})
+		case "/api/message/sticker/category/list/v2":
+			stickerCatCalls.Add(1)
+			respondEnc(w, zpwEnk, map[string]any{"list": []map[string]any{{"id": 10, "name": "Ami"}}})
+		case "/api/message/sticker/category/detail":
+			respondEnc(w, zpwEnk, map[string]any{"id": 10, "name": "Ami"})
+		case "/api/message/sticker/category/sticker_detail", "/api/message/sticker/sticker_detail", "/api/message/sticker/search":
+			respondEnc(w, zpwEnk, map[string]any{"list": []map[string]any{{"id": 101, "cateId": 10, "type": 1, "stickerUrl": "https://cdn/s.png"}}})
+		case "/api/message/sticker/suggest/keywords":
+			respondEnc(w, zpwEnk, map[string]any{"keywords": []string{"hello", "thanks"}})
+		case "/api/message/sticker/tenor/mapping", "/api/message/giphy/dicts", "/api/message/giphy/trending", "/api/message/giphy/search":
+			respondEnc(w, zpwEnk, map[string]any{"list": []map[string]any{{"id": "g1", "title": "Wave", "url": "https://giphy/1.gif"}}})
+		case "/api/message/giphy/cates":
+			respondEnc(w, zpwEnk, map[string]any{"list": []map[string]any{{"name": "Reactions", "name_encoded": "reactions"}}})
+		case "/api/pinconvers/list":
+			respondEnc(w, zpwEnk, map[string]any{"conversations": []string{"u1"}})
+		case "/api/pinconvers/updatev2":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/social/profile/getmute":
+			respondEnc(w, zpwEnk, map[string]any{"chatEntries": []map[string]any{{"id": "u1", "muteDuration": 3600}}, "groupChatEntries": []any{}})
+		case "/api/social/profile/setmute":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/conv/getUnreadMark":
+			respondEnc(w, zpwEnk, map[string]any{"data": map[string]any{"convsUser": []string{"u2"}, "convsGroup": []string{"g1"}}})
+		case "/api/conv/addUnreadMark", "/api/conv/removeUnreadMark":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/archivedchat/list":
+			respondEnc(w, zpwEnk, map[string]any{"items": []map[string]any{{"id": "u3", "type": 0}}})
+		case "/api/archivedchat/update":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/hiddenconvers/get-all":
+			respondEnc(w, zpwEnk, map[string]any{"threads": []map[string]any{{"thread_id": "u4", "is_group": 0}}})
+		case "/api/hiddenconvers/add-remove", "/api/hiddenconvers/update-pin", "/api/hiddenconvers/reset", "/api/message/deleteconver", "/api/group/deleteconver":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/conv/autodelete/getConvers":
+			respondEnc(w, zpwEnk, map[string]any{"con" + "vers": []map[string]any{{"destId": "u5", "isGroup": false, "ttl": 86400000}}})
+		case "/api/conv/autodelete/updateConvers":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	ctx := t.Context()
+
+	// SendMessage with 13 styles + bundled PNG attachment
+	res, err := client.SendMessage(ctx, SendMessageInput{
+		ThreadID:   "u1",
+		ThreadType: "user",
+		Text:       "Styled",
+		Styles:     []TextStyleSpec{{Start: 0, Len: 6, Style: StyleBold}},
+		TTL:        60000,
+		Attachments: []AttachmentInput{{
+			FileName: "pic.png",
+			Data:     makeTestPNG(32, 32),
+		}},
+	})
+	if err != nil || res.MsgID != "m-ok" || len(res.Attachments) != 1 {
+		t.Fatalf("SendMessage = (%+v, %v)", res, err)
+	}
+	if ids, err := client.ForwardMessage(ctx, ForwardMessageInput{ThreadIDs: []string{"u1", "u2"}, ThreadType: "user", Message: "Fwd"}); err != nil || len(ids) != 2 {
+		t.Fatalf("ForwardMessage = (%+v, %v)", ids, err)
+	}
+	if err := client.DeleteMessage(ctx, DeleteMessageInput{ThreadID: "g1", ThreadType: "group", MsgID: "m1", OnlyMe: true}); err != nil {
+		t.Fatalf("DeleteMessage: %v", err)
+	}
+
+	// SendSeenBatch with 55 items must split into 2 batches (50 + 5).
+	batch := make([]ReceiptMsgInput, 55)
+	for i := range batch {
+		batch[i] = ReceiptMsgInput{CliMsgID: "c1", GlobalMsgID: "g1", SenderUID: "u1", DestUID: "0"}
+	}
+	if err := client.SendSeenBatch(ctx, "u1", "user", batch); err != nil || seenBatchCalls.Load() != 2 {
+		t.Fatalf("SendSeenBatch calls=%d err=%v", seenBatchCalls.Load(), err)
+	}
+	if err := client.SendDeliveredBatch(ctx, "u1", "user", batch[:2], true); err != nil {
+		t.Fatalf("SendDeliveredBatch: %v", err)
+	}
+
+	// My Cloud FetchCloudHistory sets isOA: 1.
+	if _, err := client.FetchCloudHistory(ctx, "cloud-self-1", "user"); err != nil || !myCloudOA.Load() {
+		t.Fatalf("FetchCloudHistory My Cloud isOA=%v err=%v", myCloudOA.Load(), err)
+	}
+
+	// Media extras + 60+ VN BIN codes
+	if scan, err := client.ScanURL(ctx, "https://example.com"); err != nil || !scan.IsSafe {
+		t.Fatalf("ScanURL = (%+v, %v)", scan, err)
+	}
+	if _, err := client.SendSticker(ctx, "u1", "user", 101, 10, 1); err != nil {
+		t.Fatalf("SendSticker: %v", err)
+	}
+	if _, err := client.SendCard(ctx, SendCardInput{ThreadID: "u1", ThreadType: "user", UserID: "u2", PhoneBookName: "An"}); err != nil {
+		t.Fatalf("SendCard: %v", err)
+	}
+	if len(VietnamBankBINs) < 60 {
+		t.Fatalf("expected >= 60 VN bank BINs, got %d", len(VietnamBankBINs))
+	}
+	if _, err := client.SendBankCard(ctx, SendBankCardInput{ThreadID: "u1", ThreadType: "user", BinBank: "VCB", NumAccBank: "0011001234567", NameAcc: "NGUYEN VAN A"}); err != nil {
+		t.Fatalf("SendBankCard: %v", err)
+	}
+
+	// All 12 Sticker & Giphy APIs + TTL cache hit check
+	if _, err := client.GetStickerCategories(ctx); err != nil {
+		t.Fatalf("GetStickerCategories: %v", err)
+	}
+	if _, err := client.GetStickerCategories(ctx); err != nil {
+		t.Fatalf("GetStickerCategories cached: %v", err)
+	}
+	if stickerCatCalls.Load() != 1 {
+		t.Fatalf("expected sticker categories cached (1 HTTP call), got %d", stickerCatCalls.Load())
+	}
+	if _, err := client.GetStickerCategoryInfo(ctx, 10); err != nil {
+		t.Fatalf("GetStickerCategoryInfo: %v", err)
+	}
+	if _, err := client.GetStickerCategoryDetail(ctx, 10); err != nil {
+		t.Fatalf("GetStickerCategoryDetail: %v", err)
+	}
+	if _, err := client.GetStickerSuggestedKeywords(ctx); err != nil {
+		t.Fatalf("GetStickerSuggestedKeywords: %v", err)
+	}
+	if _, err := client.GetStickers(ctx, "hello"); err != nil {
+		t.Fatalf("GetStickers: %v", err)
+	}
+	if _, err := client.GetStickersDetail(ctx, []int{101}); err != nil {
+		t.Fatalf("GetStickersDetail: %v", err)
+	}
+	if _, err := client.SearchSticker(ctx, "hello", 1, 20); err != nil {
+		t.Fatalf("SearchSticker: %v", err)
+	}
+	if _, err := client.GetTenorStickerMapping(ctx, "wave"); err != nil {
+		t.Fatalf("GetTenorStickerMapping: %v", err)
+	}
+	if _, err := client.GetGiphyCategories(ctx); err != nil {
+		t.Fatalf("GetGiphyCategories: %v", err)
+	}
+	if _, err := client.GetGiphyGifDictionaries(ctx, "reactions"); err != nil {
+		t.Fatalf("GetGiphyGifDictionaries: %v", err)
+	}
+	if _, err := client.GetGiphyGifTrending(ctx, 0, 20); err != nil {
+		t.Fatalf("GetGiphyGifTrending: %v", err)
+	}
+	if _, err := client.SearchGiphyGif(ctx, "wave", 0, 20); err != nil {
+		t.Fatalf("SearchGiphyGif: %v", err)
+	}
+
+	// All 16 Conversation APIs
+	if pins, err := client.GetPinConversations(ctx); err != nil || len(pins) != 1 {
+		t.Fatalf("GetPinConversations = (%+v, %v)", pins, err)
+	}
+	if err := client.SetPinnedConversations(ctx, []string{"u1"}, true); err != nil {
+		t.Fatalf("SetPinnedConversations: %v", err)
+	}
+	if mutes, err := client.GetMute(ctx); err != nil || len(mutes) != 1 {
+		t.Fatalf("GetMute = (%+v, %v)", mutes, err)
+	}
+	if err := client.SetMute(ctx, "u1", "user", 3600, 1); err != nil {
+		t.Fatalf("SetMute: %v", err)
+	}
+	if unreads, err := client.GetUnreadMark(ctx); err != nil || len(unreads) != 2 {
+		t.Fatalf("GetUnreadMark = (%+v, %v)", unreads, err)
+	}
+	if err := client.AddUnreadMark(ctx, "u1", "user"); err != nil {
+		t.Fatalf("AddUnreadMark: %v", err)
+	}
+	if err := client.RemoveUnreadMark(ctx, "u1", "user"); err != nil {
+		t.Fatalf("RemoveUnreadMark: %v", err)
+	}
+	if arch, err := client.GetArchivedChatList(ctx); err != nil || len(arch) != 1 {
+		t.Fatalf("GetArchivedChatList = (%+v, %v)", arch, err)
+	}
+	if err := client.UpdateArchivedChatList(ctx, "u3", "user", true); err != nil {
+		t.Fatalf("UpdateArchivedChatList: %v", err)
+	}
+	if hid, err := client.GetHiddenConversations(ctx); err != nil || len(hid) != 1 {
+		t.Fatalf("GetHiddenConversations = (%+v, %v)", hid, err)
+	}
+	if err := client.SetHiddenConversations(ctx, []string{"u4"}, true, "1234"); err != nil {
+		t.Fatalf("SetHiddenConversations: %v", err)
+	}
+	if err := client.UpdateHiddenConversPin(ctx, "1234", "5678"); err != nil {
+		t.Fatalf("UpdateHiddenConversPin: %v", err)
+	}
+	if err := client.ResetHiddenConversPin(ctx); err != nil {
+		t.Fatalf("ResetHiddenConversPin: %v", err)
+	}
+	if ad, err := client.GetAutoDeleteChat(ctx); err != nil || len(ad) != 1 {
+		t.Fatalf("GetAutoDeleteChat = (%+v, %v)", ad, err)
+	}
+	if err := client.UpdateAutoDeleteChat(ctx, "u5", "user", 86400000); err != nil {
+		t.Fatalf("UpdateAutoDeleteChat: %v", err)
+	}
+	if err := client.DeleteChat(ctx, "u5", "user", "m1", "c1"); err != nil {
+		t.Fatalf("DeleteChat: %v", err)
+	}
+}
+
+func TestSocialGroupBoardProfileBusinessSyncDomains(t *testing.T) {
+	t.Parallel()
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	client := newFullTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/social/friend/getprofiles/v2":
+			respondEnc(w, zpwEnk, map[string]any{"changed_profiles": map[string]any{"u1": map[string]any{"userId": "u1", "displayName": "Lan"}}})
+		case "/api/social/friend/getminiprofiles":
+			respondEnc(w, zpwEnk, map[string]any{"profiles": map[string]any{"u1": map[string]any{"userId": "u1", "displayName": "Lan"}}})
+		case "/api/friend/context/multiget":
+			respondEnc(w, zpwEnk, map[string]any{"u1": map[string]any{"bio": "hi"}})
+		case "/api/social/friend/getclosedfriends":
+			respondEnc(w, zpwEnk, map[string]any{"close_friends": []string{"u1"}})
+		case "/api/social/friend/onlines":
+			respondEnc(w, zpwEnk, map[string]any{"onlines": []string{"u1"}})
+		case "/api/social/profile/lastOnline":
+			respondEnc(w, zpwEnk, map[string]any{"lastOnline": 1700000, "isOnline": true, "settings": map[string]any{"show_online_status": 1}})
+		case "/api/friend/mget-qr":
+			respondEnc(w, zpwEnk, map[string]any{"u1": "https://qr.zalo/u1.png"})
+		case "/api/friend/search/by-user-name":
+			respondEnc(w, zpwEnk, map[string]any{"userId": "u8", "displayName": "HandleUser"})
+		case "/api/friend/profile/multiget":
+			respondEnc(w, zpwEnk, map[string]any{"list": []map[string]any{{"userId": "u9", "displayName": "PhoneUser"}}})
+		case "/api/friend/sendreq", "/api/friend/accept", "/api/friend/reject", "/api/friend/undo",
+			"/api/friend/remove", "/api/alias/update", "/api/alias/remove",
+			"/api/friend/block", "/api/friend/unblock", "/api/friend/feed/block", "/api/friend/report":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/friend/requested/list":
+			respondEnc(w, zpwEnk, map[string]any{"u2": map[string]any{"userId": "u2", "displayName": "Minh", "fReqInfo": map[string]any{"message": "Hi", "src": 30, "time": 1700000}}})
+		case "/api/friend/recommendsv2/list":
+			respondEnc(w, zpwEnk, map[string]any{"recommItems": []map[string]any{{"recommType": 2, "dataInfo": map[string]any{"userId": "u2", "displayName": "Minh"}}}})
+		case "/api/friend/reqstatus":
+			respondEnc(w, zpwEnk, map[string]any{"is_friend": 1})
+		case "/api/alias/list":
+			respondEnc(w, zpwEnk, map[string]any{"items": []map[string]any{{"userId": "u1", "alias": "Sis"}}})
+		case "/api/friend/group/related":
+			respondEnc(w, zpwEnk, map[string]any{"groupRelated": []string{"g1"}})
+		case "/api/friendboard/list":
+			respondEnc(w, zpwEnk, map[string]any{"items": []map[string]any{{"id": "fb1", "boardType": 3, "title": "Meet"}}})
+		case "/api/group/userctx/multiget":
+			respondEnc(w, zpwEnk, map[string]any{"desc": "ext"})
+		case "/api/group/create/v2":
+			respondEnc(w, zpwEnk, map[string]any{"groupId": "g-new"})
+		case "/api/group/updateinfo", "/api/group/changeavatar", "/api/group/setting/update", "/api/group/upgrade/community",
+			"/api/group/invite/v2", "/api/group/kickout", "/api/group/leave", "/api/group/disperse",
+			"/api/group/admins/add", "/api/group/admins/remove", "/api/group/change-owner",
+			"/api/group/pending-mems/review", "/api/group/blockedmems/add", "/api/group/blockedmems/remove",
+			"/api/group/link/disable", "/api/group/link/join", "/api/group/inv-box/join", "/api/group/inv-box/mdel-inv":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/group/pending-mems/list":
+			respondEnc(w, zpwEnk, map[string]any{"users": []string{"u10"}})
+		case "/api/group/blockedmems/list":
+			respondEnc(w, zpwEnk, map[string]any{"blocked_members": []string{"u11"}})
+		case "/api/group/link/new", "/api/group/link/detail":
+			respondEnc(w, zpwEnk, map[string]any{"link": "https://zalo.me/g/xyz", "enabled": 1})
+		case "/api/group/inv-box/list":
+			respondEnc(w, zpwEnk, map[string]any{"invitations": []map[string]any{{"groupInfo": map[string]any{"groupId": "g2", "name": "InvGrp"}, "inviterInfo": map[string]any{"id": "u3"}}}})
+		case "/api/group/inv-box/inv-info":
+			respondEnc(w, zpwEnk, map[string]any{"groupInfo": map[string]any{"groupId": "g2", "name": "InvGrp"}, "inviterInfo": map[string]any{"id": "u3"}})
+		case "/api/board/topic/updatev2", "/api/board/oneone/update", "/api/board/oneone/remove", "/api/board/topic/remove",
+			"/api/poll/option/add", "/api/poll/end", "/api/poll/share":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/poll/detail":
+			respondEnc(w, zpwEnk, map[string]any{"poll_id": "p1", "question": "Q?", "options": []map[string]any{{"option_id": 1, "content": "A", "votes": 2}}})
+		case "/api/board/topic/getReminder":
+			respondEnc(w, zpwEnk, map[string]any{"id": "rem-1", "grid": "g1", "title": "Sync"})
+		case "/api/social/profile/me-v2":
+			respondEnc(w, zpwEnk, map[string]any{"userId": "self-1", "displayName": "Me", "gender": 0})
+		case "/api/social/profile/update", "/api/social/profile/status", "/api/social/profile/changeavatar",
+			"/api/social/reuse-avatar", "/api/social/del-avatars",
+			"/api/setting/update", "/api/social/profile/ping", "/api/social/profile/updatelang",
+			"/api/social/profile/changefgtobg":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/social/avatar-list":
+			respondEnc(w, zpwEnk, map[string]any{"photos": []map[string]any{{"photoId": "ph1", "url": "https://cdn/av1.jpg", "isActive": 1}}})
+		case "/api/social/profile/avatar-url", "/api/social/profile/avatar":
+			respondEnc(w, zpwEnk, map[string]any{"fullAvt": "https://cdn/full.jpg"})
+		case "/api/setting/me":
+			respondEnc(w, zpwEnk, map[string]any{"view_birthday": 1, "show_online_status": 1, "display_seen_status": 1, "quick_message_status": 1})
+		case "/api/devices/linked":
+			respondEnc(w, zpwEnk, map[string]any{"devices": map[string]any{"masterId": "m1", "lastUpdateTs": 1700000, "companions": []map[string]any{{"deviceId": "d1", "deviceName": "Chrome", "isCurrent": 1}}}})
+		case "/api/quickmessage/list":
+			respondEnc(w, zpwEnk, map[string]any{"items": []map[string]any{{"id": "qm1", "keyword": "hi", "message": map[string]any{"title": "Xin chào"}}}, "version": 2})
+		case "/api/quickmessage/create":
+			respondEnc(w, zpwEnk, map[string]any{"id": "qm2", "version": 3})
+		case "/api/quickmessage/update", "/api/quickmessage/delete":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/transfer/conf":
+			respondEnc(w, zpwEnk, map[string]any{"banks": []map[string]any{{"bin": "970436", "code": "VCB", "name": "Vietcombank"}}})
+		case "/api/transfer/list":
+			respondEnc(w, zpwEnk, map[string]any{"myBanks": []map[string]any{{"account_id": "ba1", "bin": "970436", "bank_number": "001", "is_default": 1}}})
+		case "/api/transfer/create":
+			respondEnc(w, zpwEnk, map[string]any{"id": "ba2"})
+		case "/api/transfer/update", "/api/transfer/delete":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/social/friend/get-bizacc":
+			respondEnc(w, zpwEnk, map[string]any{"biz": map[string]any{"desc": "Shop"}, "isBiz": 1, "pkgId": "pro", "pkgName": "zBusiness Pro"})
+		case "/api/autoreply/list":
+			respondEnc(w, zpwEnk, map[string]any{"items": []map[string]any{{"id": "ar1", "content": "BRB", "enable": true}}})
+		case "/api/autoreply/create":
+			respondEnc(w, zpwEnk, map[string]any{"id": "ar2"})
+		case "/api/autoreply/update", "/api/autoreply/delete", "/api/prodcatalog/catalog/register",
+			"/api/prodcatalog/catalog/update", "/api/prodcatalog/catalog/delete", "/api/prodcatalog/product/update", "/api/prodcatalog/product/mdelete":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/prodcatalog/catalog/list":
+			respondEnc(w, zpwEnk, map[string]any{"items": []map[string]any{{"id": "cat1", "name": "Main"}}})
+		case "/api/prodcatalog/catalog/create":
+			respondEnc(w, zpwEnk, map[string]any{"id": "cat2"})
+		case "/api/prodcatalog/product/list":
+			respondEnc(w, zpwEnk, map[string]any{"items": []map[string]any{{"product_id": "p1", "product_name": "Widget", "price": "100000"}}})
+		case "/api/prodcatalog/product/create":
+			respondEnc(w, zpwEnk, map[string]any{"product_id": "p2"})
+		case "/api/catalog/product/upload":
+			respondEnc(w, zpwEnk, map[string]any{"hdUrl": "https://cdn/prod.png"})
+		case "/api/gid/encrypt":
+			respondEnc(w, zpwEnk, map[string]any{"data": map[string]string{"u1": "gid-123"}})
+		case "/api/gid/decrypt":
+			respondEnc(w, zpwEnk, map[string]any{"data": map[string]string{"gid-123": "u1"}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	ctx := t.Context()
+
+	// Friend & Social
+	if _, err := client.GetUserInfo(ctx, []string{"u1"}); err != nil {
+		t.Fatalf("GetUserInfo: %v", err)
+	}
+	if _, err := client.GetMiniProfiles(ctx, []string{"u1"}); err != nil {
+		t.Fatalf("GetMiniProfiles: %v", err)
+	}
+	if _, err := client.GetExtraFriendInfo(ctx, []string{"u1"}); err != nil {
+		t.Fatalf("GetExtraFriendInfo: %v", err)
+	}
+	if _, err := client.GetCloseFriends(ctx); err != nil {
+		t.Fatalf("GetCloseFriends: %v", err)
+	}
+	if _, err := client.GetFriendOnlines(ctx); err != nil {
+		t.Fatalf("GetFriendOnlines: %v", err)
+	}
+	if _, err := client.LastOnline(ctx, "u1"); err != nil {
+		t.Fatalf("LastOnline: %v", err)
+	}
+	if _, err := client.GetQR(ctx, []string{"u1"}); err != nil {
+		t.Fatalf("GetQR: %v", err)
+	}
+	if _, err := client.FindUserByUsername(ctx, "@handle"); err != nil {
+		t.Fatalf("FindUserByUsername: %v", err)
+	}
+	if _, err := client.GetMultiUsersByPhones(ctx, []string{"0901234567"}); err != nil {
+		t.Fatalf("GetMultiUsersByPhones: %v", err)
+	}
+	for _, err := range []error{
+		client.SendFriendRequest(ctx, "u2", "Hi"),
+		client.AcceptFriendRequest(ctx, "u2"),
+		client.RejectFriendRequest(ctx, "u2"),
+		client.UndoFriendRequest(ctx, "u2"),
+		client.RemoveFriend(ctx, "u2"),
+		client.ChangeFriendAlias(ctx, "u1", "Sis"),
+		client.RemoveFriendAlias(ctx, "u1"),
+		client.BlockUser(ctx, "u2"),
+		client.UnblockUser(ctx, "u2"),
+		client.BlockViewFeed(ctx, "u2", true),
+		client.SendReport(ctx, "u2", "user", 1, "spam"),
+	} {
+		if err != nil {
+			t.Fatalf("social op failed: %v", err)
+		}
+	}
+	if _, err := client.GetSentFriendRequest(ctx); err != nil {
+		t.Fatalf("GetSentFriendRequest: %v", err)
+	}
+	if _, err := client.GetFriendRecommendations(ctx); err != nil {
+		t.Fatalf("GetFriendRecommendations: %v", err)
+	}
+	if _, err := client.GetFriendRequestStatus(ctx, "u2"); err != nil {
+		t.Fatalf("GetFriendRequestStatus: %v", err)
+	}
+	if _, err := client.GetAliasList(ctx); err != nil {
+		t.Fatalf("GetAliasList: %v", err)
+	}
+	if _, err := client.GetRelatedFriendGroup(ctx, "u1"); err != nil {
+		t.Fatalf("GetRelatedFriendGroup: %v", err)
+	}
+	if _, err := client.GetFriendBoardList(ctx, "u1"); err != nil {
+		t.Fatalf("GetFriendBoardList: %v", err)
+	}
+
+	// Group & Invite
+	if _, err := client.GetExtraGroupInfo(ctx, "g1"); err != nil {
+		t.Fatalf("GetExtraGroupInfo: %v", err)
+	}
+	if _, err := client.CreateGroup(ctx, CreateGroupInput{Name: "NewG", MemberUIDs: []string{"u1", "u2"}}); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	b := true
+	for _, err := range []error{
+		client.ChangeGroupName(ctx, "g1", "Renamed"),
+		client.ChangeGroupAvatar(ctx, "g1", makeTestPNG(32, 32)),
+		client.UpdateGroupSettingsTyped(ctx, "g1", GroupSettingsInput{BlockName: &b, LockSendMsg: &b}),
+		client.UpgradeGroupToCommunity(ctx, "g1"),
+		client.RemoveUserFromGroup(ctx, "g1", []string{"u2"}),
+		client.InviteUserToGroups(ctx, "u3", []string{"g1"}),
+		client.LeaveGroup(ctx, "g1", true),
+		client.DisperseGroup(ctx, "g1"),
+		client.AddGroupDeputy(ctx, "g1", []string{"u2"}),
+		client.RemoveGroupDeputy(ctx, "g1", []string{"u2"}),
+		client.ChangeGroupOwner(ctx, "g1", "u2"),
+		client.ReviewPendingMemberRequest(ctx, "g1", []string{"u10"}, true),
+		client.AddGroupBlockedMember(ctx, "g1", []string{"u11"}),
+		client.RemoveGroupBlockedMember(ctx, "g1", []string{"u11"}),
+		client.DisableGroupLink(ctx, "g1"),
+		client.JoinGroupLink(ctx, "https://zalo.me/g/xyz"),
+		client.JoinGroupInviteBox(ctx, "g2"),
+		client.DeleteGroupInviteBox(ctx, "g2"),
+	} {
+		if err != nil {
+			t.Fatalf("group op failed: %v", err)
+		}
+	}
+	if _, err := client.GetPendingGroupMembers(ctx, "g1"); err != nil {
+		t.Fatalf("GetPendingGroupMembers: %v", err)
+	}
+	if _, err := client.GetGroupBlockedMember(ctx, "g1", 1, 20); err != nil {
+		t.Fatalf("GetGroupBlockedMember: %v", err)
+	}
+	if _, err := client.EnableGroupLink(ctx, "g1"); err != nil {
+		t.Fatalf("EnableGroupLink: %v", err)
+	}
+	if _, err := client.GetGroupLinkDetail(ctx, "g1"); err != nil {
+		t.Fatalf("GetGroupLinkDetail: %v", err)
+	}
+	if _, err := client.GetGroupInviteBoxList(ctx, 1, 20); err != nil {
+		t.Fatalf("GetGroupInviteBoxList: %v", err)
+	}
+	if _, err := client.GetGroupInviteBoxInfo(ctx, "g2"); err != nil {
+		t.Fatalf("GetGroupInviteBoxInfo: %v", err)
+	}
+
+	// Board extras
+	for _, err := range []error{
+		client.EditNote(ctx, "g1", "n1", "Updated", false),
+		client.EditReminder(ctx, "u1", "user", "rem-1", "Updated", 1700002),
+		client.RemoveReminder(ctx, "g1", "group", "rem-1"),
+		client.AddPollOptions(ctx, "p1", []string{"C"}),
+		client.LockPoll(ctx, "p1"),
+		client.SharePoll(ctx, "p1"),
+	} {
+		if err != nil {
+			t.Fatalf("board op failed: %v", err)
+		}
+	}
+	if _, err := client.GetPollDetail(ctx, "p1"); err != nil {
+		t.Fatalf("GetPollDetail: %v", err)
+	}
+	if _, err := client.GetReminder(ctx, "rem-1"); err != nil {
+		t.Fatalf("GetReminder: %v", err)
+	}
+
+	// Profile & Settings
+	if _, err := client.FetchAccountInfo(ctx); err != nil {
+		t.Fatalf("FetchAccountInfo: %v", err)
+	}
+	for _, err := range []error{
+		client.UpdateProfile(ctx, UpdateProfileInput{Name: "Me", DOB: "1995-01-01", Gender: 0}),
+		client.UpdateProfileBio(ctx, "Hello"),
+		client.ChangeAccountAvatar(ctx, makeTestJPEG(32, 32)),
+		client.ReuseAvatar(ctx, "ph1"),
+		client.DeleteAvatar(ctx, "ph1"),
+		client.UpdateSettings(ctx, ZaloSettings{ShowOnlineStatus: 1, EnableQuickMessage: 1}),
+		client.UpdateActiveStatus(ctx, true),
+		client.UpdateLang(ctx, "en"),
+		client.LostFocus(ctx, "u1", "user"),
+	} {
+		if err != nil {
+			t.Fatalf("profile/settings op failed: %v", err)
+		}
+	}
+	if _, err := client.GetAvatarList(ctx, 1, 20); err != nil {
+		t.Fatalf("GetAvatarList: %v", err)
+	}
+	if _, err := client.GetAvatarUrlProfile(ctx, "u1"); err != nil {
+		t.Fatalf("GetAvatarUrlProfile: %v", err)
+	}
+	if _, err := client.GetFullAvatar(ctx, "u1"); err != nil {
+		t.Fatalf("GetFullAvatar: %v", err)
+	}
+	if _, err := client.GetSettings(ctx); err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	if _, err := client.GetListDevice(ctx); err != nil {
+		t.Fatalf("GetListDevice: %v", err)
+	}
+
+	// QuickMsg, Bank, Business
+	if _, err := client.GetQuickMessageList(ctx); err != nil {
+		t.Fatalf("GetQuickMessageList: %v", err)
+	}
+	if _, err := client.AddQuickMessage(ctx, QuickMessageInput{Keyword: "bye", Title: "Tạm biệt"}); err != nil {
+		t.Fatalf("AddQuickMessage: %v", err)
+	}
+	if err := client.UpdateQuickMessage(ctx, "qm1", QuickMessageInput{Keyword: "hi", Title: "Hello"}); err != nil {
+		t.Fatalf("UpdateQuickMessage: %v", err)
+	}
+	if err := client.RemoveQuickMessage(ctx, "qm1"); err != nil {
+		t.Fatalf("RemoveQuickMessage: %v", err)
+	}
+	if _, err := client.GetListBank(ctx); err != nil {
+		t.Fatalf("GetListBank: %v", err)
+	}
+	if _, err := client.GetListBankAccount(ctx); err != nil {
+		t.Fatalf("GetListBankAccount: %v", err)
+	}
+	if _, err := client.CreateBankAccount(ctx, BankAccountInput{BIN: "VCB", BankNumber: "001", HolderName: "A"}); err != nil {
+		t.Fatalf("CreateBankAccount: %v", err)
+	}
+	if err := client.UpdateBankAccount(ctx, "ba1", BankAccountInput{BIN: "970436", BankNumber: "001", HolderName: "A"}); err != nil {
+		t.Fatalf("UpdateBankAccount: %v", err)
+	}
+	if err := client.DeleteBankAccount(ctx, "ba1"); err != nil {
+		t.Fatalf("DeleteBankAccount: %v", err)
+	}
+	if biz, err := client.GetBizAccount(ctx); err != nil || !biz.IsBusiness {
+		t.Fatalf("GetBizAccount = (%+v, %v)", biz, err)
+	}
+	if _, err := client.GetAutoReplyList(ctx); err != nil {
+		t.Fatalf("GetAutoReplyList: %v", err)
+	}
+	if _, err := client.CreateAutoReply(ctx, AutoReplyInput{Content: "Away", Enable: true}); err != nil {
+		t.Fatalf("CreateAutoReply: %v", err)
+	}
+	if err := client.UpdateAutoReply(ctx, "ar1", AutoReplyInput{Content: "Away2"}); err != nil {
+		t.Fatalf("UpdateAutoReply: %v", err)
+	}
+	if err := client.DeleteAutoReply(ctx, "ar1"); err != nil {
+		t.Fatalf("DeleteAutoReply: %v", err)
+	}
+	if err := client.RegisterCatalog(ctx); err != nil {
+		t.Fatalf("RegisterCatalog: %v", err)
+	}
+	if _, err := client.GetCatalogList(ctx, 1, 20); err != nil {
+		t.Fatalf("GetCatalogList: %v", err)
+	}
+	if _, err := client.CreateCatalog(ctx, CatalogInput{Name: "Cat"}); err != nil {
+		t.Fatalf("CreateCatalog: %v", err)
+	}
+	if err := client.UpdateCatalog(ctx, "cat1", CatalogInput{Name: "Cat2"}); err != nil {
+		t.Fatalf("UpdateCatalog: %v", err)
+	}
+	if err := client.DeleteCatalog(ctx, "cat1"); err != nil {
+		t.Fatalf("DeleteCatalog: %v", err)
+	}
+	if _, err := client.GetProductCatalogList(ctx, "cat1", 1, 20); err != nil {
+		t.Fatalf("GetProductCatalogList: %v", err)
+	}
+	if _, err := client.CreateProductCatalog(ctx, ProductInput{CatalogID: "cat1", Name: "P1", Price: "100"}); err != nil {
+		t.Fatalf("CreateProductCatalog: %v", err)
+	}
+	if err := client.UpdateProductCatalog(ctx, "p1", ProductInput{CatalogID: "cat1", Name: "P2", Price: "200"}); err != nil {
+		t.Fatalf("UpdateProductCatalog: %v", err)
+	}
+	if err := client.DeleteProductCatalog(ctx, "p1", "cat1"); err != nil {
+		t.Fatalf("DeleteProductCatalog: %v", err)
+	}
+	if url, err := client.UploadProductPhoto(ctx, makeTestPNG(32, 32), "prod.png"); err != nil || url == "" {
+		t.Fatalf("UploadProductPhoto = (%q, %v)", url, err)
+	}
+
+	// GID & WS RPC
+	if gid, err := client.EncryptGlobalID(ctx, "u1"); err != nil || gid != "gid-123" {
+		t.Fatalf("EncryptGlobalID = (%q, %v)", gid, err)
+	}
+	if m, err := client.DecryptGlobalID(ctx, []string{"gid-123"}); err != nil || m["gid-123"] != "u1" {
+		t.Fatalf("DecryptGlobalID = (%+v, %v)", m, err)
+	}
+	var gotCmds []uint16
+	client.SetWSTransport(&mockWSTransport{
+		reqFn: func(_ context.Context, cmd uint16, _ uint8, _ map[string]any) (jsontext.Value, error) {
+			gotCmds = append(gotCmds, cmd)
+			return jsontext.Value(`{"ok":true}`), nil
+		},
+	})
+	if _, err := client.RequestOldMessages(ctx, "g1", "group", "m-9"); err != nil {
+		t.Fatalf("RequestOldMessages: %v", err)
+	}
+	if _, err := client.SyncMessages(ctx, "cur-1"); err != nil {
+		t.Fatalf("SyncMessages: %v", err)
+	}
+	if len(gotCmds) != 2 || gotCmds[0] != wire.CmdOldGroupMsgs || gotCmds[1] != wire.CmdSyncV2Sync {
+		t.Fatalf("unexpected WS RPC cmds: %v", gotCmds)
+	}
+}
+
+func TestReadImageDimensionsWebP(t *testing.T) {
+	t.Parallel()
+
+	// Minimal valid lossless WebP (VP8L) header for 32x24 image:
+	// RIFF + fileSize(4) + WEBP + VP8L + chunkSize(4) + 0x2f + 28-bit packed (width-1=31, height-1=23) + 0x00
+	var vp8l bytes.Buffer
+	vp8l.WriteString("RIFF")
+	_ = binary.Write(&vp8l, binary.LittleEndian, uint32(25))
+	vp8l.WriteString("WEBP")
+	vp8l.WriteString("VP8L")
+	_ = binary.Write(&vp8l, binary.LittleEndian, uint32(5))
+	vp8l.WriteByte(0x2f)
+	packed := uint32(31) | (uint32(23) << 14)
+	_ = binary.Write(&vp8l, binary.LittleEndian, packed)
+
+	w, h, mime, err := ValidateImageUpload(vp8l.Bytes(), 0, 16, 8192)
+	if err != nil {
+		t.Fatalf("ValidateImageUpload WebP: %v", err)
+	}
+	if w != 32 || h != 24 || mime != "image/webp" {
+		t.Fatalf("WebP dims = (%d, %d, %q), want (32, 24, image/webp)", w, h, mime)
+	}
+}
+
+func TestFlexibleWireParsingAndNo404BreakerTrip(t *testing.T) {
+	t.Parallel()
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/convlabel/get":
+			respondEnc(w, zpwEnk, map[string]any{
+				"labelData": `[{"id":1,"text":"VIP","color":3,"conversations":[1001,"1002"]}]`,
+				"version":   "7",
+			})
+		case "/api/social/friend/onlines":
+			respondEnc(w, zpwEnk, map[string]any{
+				"onlines": []map[string]any{{"userId": 1001, "status": "online"}, {"uid": "1002"}},
+			})
+		case "/api/group/pending-mems/list":
+			respondEnc(w, zpwEnk, map[string]any{
+				"users": []map[string]any{{"uid": 2001}},
+			})
+		case "/api/group/blockedmems/list":
+			respondEnc(w, zpwEnk, map[string]any{
+				"blocked_members": []map[string]any{{"id": "3001"}},
+			})
+		case "/api/cm/getrecentv2":
+			respondEnc(w, zpwEnk, `{"hasMore":false,"groupMsgs":[{"msgId":"m99","cliMsgId":"c99","uidFrom":"u1","content":"Hello cloud","msgType":"webchat","ts":"1700000000000"}]}`)
+		case "/api/missing/endpoint":
+			http.NotFound(w, r)
+		default:
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		}
+	}))
+	defer srv.Close()
+
+	limiter := antiban.NewLimiter(antiban.Config{
+		Capacity:         50,
+		RefillPerSecond:  50,
+		FailureThreshold: 3,
+		OpenCooldown:     time.Minute,
+	})
+	client, err := NewClient(srv.Client(), limiter, auth.PersistedSession{
+		UID:      "u-self",
+		IMEI:     "imei-1",
+		ZpwEnk:   zpwEnk,
+		Language: "vi",
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.SetFallbackBaseURL(srv.URL)
+
+	ctx := t.Context()
+
+	state, err := client.GetLabelState(ctx)
+	if err != nil || len(state.Labels) != 1 || state.Labels[0].ID != "1" || state.Version != 7 {
+		t.Fatalf("GetLabelState numeric IDs failed: state=%+v err=%v", state, err)
+	}
+	onlines, err := client.GetFriendOnlines(ctx)
+	if err != nil || len(onlines) != 2 || onlines[0] != "1001" || onlines[1] != "1002" {
+		t.Fatalf("GetFriendOnlines object array failed: onlines=%v err=%v", onlines, err)
+	}
+	pending, err := client.GetPendingGroupMembers(ctx, "g1")
+	if err != nil || len(pending) != 1 || pending[0] != "2001" {
+		t.Fatalf("GetPendingGroupMembers object array failed: pending=%v err=%v", pending, err)
+	}
+	blocked, err := client.GetGroupBlockedMember(ctx, "g1", 1, 20)
+	if err != nil || len(blocked) != 1 || blocked[0] != "3001" {
+		t.Fatalf("GetGroupBlockedMember object array failed: blocked=%v err=%v", blocked, err)
+	}
+	cloudMsgs, err := client.FetchCloudHistory(ctx, "u1", "user")
+	if err != nil || len(cloudMsgs) != 1 || cloudMsgs[0].Content != "Hello cloud" {
+		t.Fatalf("FetchCloudHistory string-encoded groupMsgs failed: len=%d err=%v", len(cloudMsgs), err)
+	}
+
+	// Repeated HTTP 404 on an endpoint returns IsHTTPNotFound and must NOT trip the account-wide anti-ban circuit breaker.
+	for range 5 {
+		_, err := client.DoEncryptedGET(ctx, svcChat, "/api/missing/endpoint", nil)
+		if err == nil || !IsHTTPNotFound(err) {
+			t.Fatalf("expected IsHTTPNotFound error, got %v", err)
+		}
+	}
+	if limiter.State() != antiban.StateClosed {
+		t.Fatalf("HTTP 404 unexpectedly tripped circuit breaker: state=%s", limiter.State())
+	}
+}
+
+func TestStickerV2AndAliasListV2Pagination(t *testing.T) {
+	t.Parallel()
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	var aliasCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/message/sticker/category/list/v2":
+			respondEnc(w, zpwEnk, map[string]any{
+				"list": []map[string]any{
+					{"id": 10042, "name": "Ami Bụng Bự", "iconUrl": "https://zalo-api.zadn.vn/icon.png", "total": 24},
+				},
+			})
+		case "/api/message/sticker/suggest/stickers":
+			respondEnc(w, zpwEnk, map[string]any{
+				"sugg_sticker": []map[string]any{
+					{"sticker_id": 5001, "cate_id": 10042, "type": 1, "text": "hello"},
+				},
+			})
+		case "/api/message/sticker/sticker_detail":
+			respondEnc(w, zpwEnk, map[string]any{
+				"id":         5001,
+				"cateId":     10042,
+				"type":       1,
+				"stickerUrl": "https://zalo-api.zadn.vn/5001.png",
+			})
+		case "/api/alias/list/v2":
+			aliasCalls++
+			if aliasCalls == 1 {
+				respondEnc(w, zpwEnk, map[string]any{
+					"items":   []map[string]any{{"userId": "u1", "alias": "Anh A"}},
+					"hasMore": 1,
+				})
+				return
+			}
+			respondEnc(w, zpwEnk, map[string]any{
+				"items":   []map[string]any{{"userId": "u2", "alias": "Chị B"}},
+				"hasMore": 0,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	limiter := antiban.NewLimiter(antiban.Config{
+		Capacity:         50,
+		RefillPerSecond:  50,
+		FailureThreshold: 5,
+		OpenCooldown:     time.Minute,
+	})
+	client, err := NewClient(srv.Client(), limiter, auth.PersistedSession{
+		UID:      "u-self",
+		IMEI:     "imei-1",
+		ZpwEnk:   zpwEnk,
+		Language: "vi",
+		ServiceMapV3: map[string][]string{
+			svcSticker: {srv.URL},
+			svcAlias:   {srv.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := t.Context()
+
+	cats, err := client.GetStickerCategories(ctx)
+	if err != nil || len(cats) != 1 || cats[0].ID != 10042 || cats[0].Name != "Ami Bụng Bự" {
+		t.Fatalf("GetStickerCategories v2 = %+v, err=%v", cats, err)
+	}
+	stickers, err := client.GetStickers(ctx, "hello")
+	if err != nil || len(stickers) != 1 || stickers[0].ID != 5001 || stickers[0].CateID != 10042 || stickers[0].WebpURL == "" {
+		t.Fatalf("GetStickers suggest/stickers = %+v, err=%v", stickers, err)
+	}
+	details, err := client.GetStickersDetail(ctx, []int{5001})
+	if err != nil || len(details) != 1 || details[0].ID != 5001 {
+		t.Fatalf("GetStickersDetail singular sid = %+v, err=%v", details, err)
+	}
+	aliases, err := client.GetAliasList(ctx)
+	if err != nil || len(aliases) != 2 || aliases["u1"] != "Anh A" || aliases["u2"] != "Chị B" {
+		t.Fatalf("GetAliasList v2 paginated = %+v, err=%v", aliases, err)
+	}
+}
+
+func TestSendLinkAndScanURLMatchZcaJSWireFormat(t *testing.T) {
+	t.Parallel()
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	var (
+		scanParams      map[string]any
+		userLinkParams  map[string]any
+		groupLinkParams map[string]any
+		parseLinkCalls  int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rawEnc string
+		if r.Method == http.MethodGet {
+			rawEnc = r.URL.Query().Get("params")
+		} else {
+			_ = r.ParseForm()
+			rawEnc = r.FormValue("params")
+		}
+		var payload map[string]any
+		if rawEnc != "" {
+			if plain, err := crypto.DecryptSessionPayload(zpwEnk, rawEnc); err == nil {
+				_ = json.Unmarshal(plain, &payload)
+			}
+		}
+		switch r.URL.Path {
+		case "/api/message/scanurl":
+			scanParams = payload
+			respondEnc(w, zpwEnk, map[string]any{"isSafe": true})
+		case "/api/message/parselink":
+			parseLinkCalls++
+			respondEnc(w, zpwEnk, map[string]any{
+				"data": map[string]any{
+					"href":  "https://example.com",
+					"src":   "example.com",
+					"title": "Example Site",
+					"desc":  "Summary",
+					"thumb": "https://cdn.example.com/og.jpg",
+					"media": map[string]any{"type": 0, "count": 0},
+				},
+			})
+		case "/api/message/link":
+			userLinkParams = payload
+			respondEnc(w, zpwEnk, map[string]any{"msgId": "link-u-1"})
+		case "/api/group/sendlink":
+			groupLinkParams = payload
+			respondEnc(w, zpwEnk, map[string]any{"msgId": "link-g-1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	limiter := antiban.NewLimiter(antiban.Config{
+		Capacity:         50,
+		RefillPerSecond:  50,
+		FailureThreshold: 5,
+		OpenCooldown:     time.Minute,
+	})
+	client, err := NewClient(srv.Client(), limiter, auth.PersistedSession{
+		UID:      "u-self",
+		IMEI:     "imei-link",
+		ZpwEnk:   zpwEnk,
+		Language: "vi",
+		ServiceMapV3: map[string][]string{
+			svcFile:  {srv.URL},
+			svcChat:  {srv.URL},
+			svcGroup: {srv.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := t.Context()
+
+	scanRes, err := client.ScanURL(ctx, "example.com")
+	if err != nil || !scanRes.IsSafe || scanRes.URL != "https://example.com" {
+		t.Fatalf("ScanURL = %+v, err=%v", scanRes, err)
+	}
+	if _, hasIMEI := scanParams["imei"]; hasIMEI {
+		t.Fatalf("ScanURL must not inject imei (causes Zalo wire error 114): %+v", scanParams)
+	}
+	if scanParams["url"] != "https://example.com" {
+		t.Fatalf("ScanURL normalized url = %v, want https://example.com", scanParams["url"])
+	}
+
+	// SendLinkWithOptions auto-populates metadata from parseLink when omitted.
+	uMsgID, err := client.SendLinkWithOptions(ctx, SendLinkInput{
+		ThreadID:   "u-99",
+		ThreadType: "user",
+		URL:        "example.com",
+	})
+	if err != nil || uMsgID != "link-u-1" || parseLinkCalls == 0 {
+		t.Fatalf("SendLinkWithOptions(user) = %q err=%v parseCalls=%d", uMsgID, err, parseLinkCalls)
+	}
+	if _, hasIMEI := userLinkParams["imei"]; hasIMEI {
+		t.Fatalf("user /api/message/link must omit imei: %+v", userLinkParams)
+	}
+	if userLinkParams["msg"] != "https://example.com" || userLinkParams["title"] != "Example Site" || userLinkParams["src"] != "example.com" {
+		t.Fatalf("unexpected user link params: %+v", userLinkParams)
+	}
+	if mediaJSON, ok := userLinkParams["media"].(string); !ok || !strings.HasPrefix(mediaJSON, "{") {
+		t.Fatalf("user link media must be JSON object string, got %#v", userLinkParams["media"])
+	}
+
+	gMsgID, err := client.SendLinkWithOptions(ctx, SendLinkInput{
+		ThreadID:   "g-88",
+		ThreadType: "group",
+		URL:        "https://example.com",
+		Message:    "Xem link",
+	})
+	if err != nil || gMsgID != "link-g-1" {
+		t.Fatalf("SendLinkWithOptions(group) = %q err=%v", gMsgID, err)
+	}
+	if groupLinkParams["grid"] != "g-88" || groupLinkParams["imei"] != "imei-link" || groupLinkParams["msg"] != "Xem link https://example.com" {
+		t.Fatalf("unexpected group link params: %+v", groupLinkParams)
+	}
+}
+
+func TestGetUserInfoChunkingUnchangedAndGetUnreadMarkTyped(t *testing.T) {
+	t.Parallel()
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	var profileBatches atomic.Int32
+	client := newFullTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/social/friend/getprofiles/v2":
+			profileBatches.Add(1)
+			_ = r.ParseForm()
+			dec, _ := crypto.DecryptSessionPayload(zpwEnk, r.FormValue("params"))
+			var payload struct {
+				Map []string `json:"friend_pversion_map"`
+			}
+			_ = json.Unmarshal(dec, &payload)
+			changed := make(map[string]any)
+			unchanged := make(map[string]any)
+			for i, entry := range payload.Map {
+				uid := strings.TrimSuffix(entry, "_0")
+				switch i % 3 {
+				case 0:
+					changed[entry] = map[string]any{"userId": uid, "displayName": "User " + uid, "avt": "https://cdn/" + uid + ".jpg"}
+				case 1:
+					unchanged[entry] = map[string]any{"dName": "Unchanged " + uid}
+				default:
+					changed[entry] = map[string]any{"userId": uid} // empty name must NOT fall back to uid
+				}
+			}
+			respondEnc(w, zpwEnk, map[string]any{
+				"changed_profiles":   changed,
+				"unchanged_profiles": unchanged,
+			})
+		case "/api/conv/getUnreadMark":
+			respondEnc(w, zpwEnk, map[string]any{
+				"data": map[string]any{
+					"convsUser":  []string{"1001"},
+					"convsGroup": []string{"2002"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	uids := make([]string, 60)
+	for i := range uids {
+		uids[i] = "1398368372169502" + string(rune('0'+i/10)) + string(rune('0'+i%10))
+	}
+	recs, err := client.GetUserInfo(t.Context(), uids)
+	if err != nil {
+		t.Fatalf("GetUserInfo(60): %v", err)
+	}
+	if profileBatches.Load() != 2 {
+		t.Fatalf("expected 2 batches (50 + 10), got %d", profileBatches.Load())
+	}
+	if len(recs) != 60 {
+		t.Fatalf("expected 60 profiles, got %d", len(recs))
+	}
+	byUID := make(map[string]FriendRecord, len(recs))
+	for _, r := range recs {
+		if strings.HasSuffix(r.UID, "_0") {
+			t.Fatalf("UID retained _0 suffix: %q", r.UID)
+		}
+		byUID[r.UID] = r
+	}
+	if r0 := byUID[uids[0]]; r0.Name != "User "+uids[0] || r0.AvatarURL != "https://cdn/"+uids[0]+".jpg" {
+		t.Fatalf("unexpected changed profile[0]: %+v", r0)
+	}
+	if r1 := byUID[uids[1]]; r1.Name != "Unchanged "+uids[1] {
+		t.Fatalf("unexpected unchanged profile[1]: %+v", r1)
+	}
+	if r2 := byUID[uids[2]]; r2.Name != "" {
+		t.Fatalf("empty profile must not poison Name with raw UID, got %+v", r2)
+	}
+
+	typed, err := client.GetUnreadMarkTyped(t.Context())
+	if err != nil || len(typed) != 2 {
+		t.Fatalf("GetUnreadMarkTyped = (%+v, %v)", typed, err)
+	}
+	if typed[0].ThreadID != "1001" || typed[0].ThreadType != "user" || typed[1].ThreadID != "2002" || typed[1].ThreadType != "group" {
+		t.Fatalf("unexpected typed unread marks: %+v", typed)
+	}
+}

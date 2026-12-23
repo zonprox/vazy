@@ -1,0 +1,672 @@
+import * as React from "react";
+import { cn } from "cn";
+import {
+  ContactRoundIcon,
+  LayersIcon,
+  PlugIcon,
+  RefreshCwIcon,
+  SearchIcon,
+  TriangleAlertIcon,
+  UsersIcon,
+} from "lucide-react";
+import { PageHeader } from "@/components/page-header";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { getAccountColorDotClass } from "@/features/connections/account-colors";
+import { FriendsTab } from "@/features/contacts/friends-tab";
+
+const FindTab = React.lazy(() =>
+  import("@/features/contacts/find-tab").then((m) => ({ default: m.FindTab })),
+);
+const GroupsTab = React.lazy(() =>
+  import("@/features/contacts/groups-tab").then((m) => ({ default: m.GroupsTab })),
+);
+const RequestsTab = React.lazy(() =>
+  import("@/features/contacts/requests-tab").then((m) => ({ default: m.RequestsTab })),
+);
+const FriendDetailDialog = React.lazy(() =>
+  import("@/features/contacts/friend-detail-dialog").then((m) => ({
+    default: m.FriendDetailDialog,
+  })),
+);
+const InviteToGroupsDialog = React.lazy(() =>
+  import("@/features/contacts/friend-detail-dialog").then((m) => ({
+    default: m.InviteToGroupsDialog,
+  })),
+);
+import { useI18n } from "@/i18n/context";
+import {
+  type ZaloContactDTO,
+  type ZaloFriendRequestDTO,
+  type ZaloGroupDTO,
+  type ZaloGroupInviteDTO,
+  zaloApi,
+} from "@/lib/api-zalo";
+import { fetchCached, getCached, invalidateCache } from "@/lib/swr-cache";
+import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
+
+type ContactsTabId = "friends" | "requests" | "find" | "groups";
+
+export default function ContactsView() {
+  const {
+    accounts,
+    activeAccountId,
+    setActiveAccountId,
+    navigate,
+    openInboxThread,
+    subscribeEvents,
+    startAccountSync,
+  } = useWorkspace();
+  const syncProgressByAccount = useSyncProgress();
+  const { t } = useI18n();
+
+  const selectedAccount = React.useMemo(() => {
+    if (accounts.length === 0) return null;
+    if (activeAccountId) {
+      const matched = accounts.find((acc) => acc.id === activeAccountId);
+      if (matched) return matched;
+    }
+    return accounts.find((acc) => acc.status === "connected") ?? accounts[0] ?? null;
+  }, [accounts, activeAccountId]);
+
+  const selectedAccountId = selectedAccount?.id ?? null;
+
+  const accountSelectItems = React.useMemo(
+    () =>
+      accounts.map((acc) => ({
+        value: acc.id,
+        label: acc.label,
+      })),
+    [accounts],
+  );
+
+  const [activeTab, setActiveTab] = React.useState<ContactsTabId>("friends");
+
+  // Friends state
+  const [friends, setFriends] = React.useState<ZaloContactDTO[]>([]);
+  const [onlineIds, setOnlineIds] = React.useState<Set<string>>(new Set());
+  const [closeIds, setCloseIds] = React.useState<Set<string>>(new Set());
+  const [friendsLoading, setFriendsLoading] = React.useState(false);
+  const [friendsError, setFriendsError] = React.useState<string | null>(null);
+
+  // Requests state
+  const [requests, setRequests] = React.useState<ZaloFriendRequestDTO[]>([]);
+  const [requestsLoading, setRequestsLoading] = React.useState(false);
+  const [requestsError, setRequestsError] = React.useState<string | null>(null);
+
+  // Groups state
+  const [groups, setGroups] = React.useState<ZaloGroupDTO[]>([]);
+  const [invites, setInvites] = React.useState<ZaloGroupInviteDTO[]>([]);
+  const [groupsLoading, setGroupsLoading] = React.useState(false);
+  const [groupsError, setGroupsError] = React.useState<string | null>(null);
+
+  // Sync & Dialogs
+  const [detailTarget, setDetailTarget] = React.useState<ZaloContactDTO | null>(null);
+  const [inviteTarget, setInviteTarget] = React.useState<ZaloContactDTO | null>(null);
+  const loadedTabsRef = React.useRef<Set<string>>(new Set());
+
+  const activeAccountRef = React.useRef<string | null>(selectedAccountId);
+  activeAccountRef.current = selectedAccountId;
+
+  const accountSyncState = selectedAccountId ? syncProgressByAccount[selectedAccountId] : undefined;
+  const syncing = Boolean(accountSyncState && !accountSyncState.done);
+
+  const loadFriendsData = React.useCallback(
+    async (forceRefresh = false) => {
+      const accountId = activeAccountRef.current;
+      if (!accountId) return;
+      const friendsKey = `contacts:${accountId}:friends`;
+      const cachedFriends = getCached<ZaloContactDTO[]>(friendsKey);
+      if (cachedFriends && !forceRefresh) {
+        setFriends(cachedFriends.data);
+        setOnlineIds(new Set(cachedFriends.data.filter((c) => c.is_online).map((c) => c.user_id)));
+        setCloseIds(
+          new Set(cachedFriends.data.filter((c) => c.is_close_friend).map((c) => c.user_id)),
+        );
+        setFriendsLoading(false);
+      } else {
+        setFriendsLoading(true);
+      }
+      setFriendsError(null);
+      try {
+        const [allRes, onlineRes, closeRes] = await Promise.allSettled([
+          fetchCached(
+            friendsKey,
+            () =>
+              zaloApi.contacts.listFriends(accountId, forceRefresh ? { refresh: true } : undefined),
+            { ttlMs: 60_000, force: forceRefresh },
+          ),
+          fetchCached(
+            `contacts:${accountId}:online`,
+            () => zaloApi.contacts.listOnlineFriends(accountId),
+            { ttlMs: 45_000, force: forceRefresh },
+          ),
+          fetchCached(
+            `contacts:${accountId}:close`,
+            () => zaloApi.contacts.listCloseFriends(accountId),
+            { ttlMs: 60_000, force: forceRefresh },
+          ),
+        ]);
+        if (activeAccountRef.current !== accountId) return;
+
+        if (allRes.status === "rejected") {
+          throw allRes.reason;
+        }
+        setFriends(allRes.value);
+        setOnlineIds(
+          new Set(
+            onlineRes.status === "fulfilled"
+              ? onlineRes.value.map((c) => c.user_id)
+              : allRes.value.filter((c) => c.is_online).map((c) => c.user_id),
+          ),
+        );
+        setCloseIds(
+          new Set(
+            closeRes.status === "fulfilled"
+              ? closeRes.value.map((c) => c.user_id)
+              : allRes.value.filter((c) => c.is_close_friend).map((c) => c.user_id),
+          ),
+        );
+      } catch (err) {
+        if (activeAccountRef.current !== accountId) return;
+        setFriendsError(err instanceof Error ? err.message : t.common.errorGeneric);
+      } finally {
+        if (activeAccountRef.current === accountId) {
+          setFriendsLoading(false);
+        }
+      }
+    },
+    [t.common.errorGeneric],
+  );
+
+  const loadRequestsData = React.useCallback(
+    async (forceRefresh = false) => {
+      const accountId = activeAccountRef.current;
+      if (!accountId) return;
+      const reqKey = `contacts:${accountId}:requests`;
+      const cached = getCached<ZaloFriendRequestDTO[]>(reqKey);
+      if (cached && !forceRefresh) {
+        setRequests(cached.data);
+        setRequestsLoading(false);
+      } else {
+        setRequestsLoading(true);
+      }
+      setRequestsError(null);
+      try {
+        const list = await fetchCached(reqKey, () => zaloApi.contacts.listRequests(accountId), {
+          ttlMs: 60_000,
+          force: forceRefresh,
+        });
+        if (activeAccountRef.current !== accountId) return;
+        setRequests(list);
+      } catch (err) {
+        if (activeAccountRef.current !== accountId) return;
+        setRequestsError(err instanceof Error ? err.message : t.common.errorGeneric);
+      } finally {
+        if (activeAccountRef.current === accountId) {
+          setRequestsLoading(false);
+        }
+      }
+    },
+    [t.common.errorGeneric],
+  );
+
+  const loadGroupsData = React.useCallback(
+    async (forceRefresh = false) => {
+      const accountId = activeAccountRef.current;
+      if (!accountId) return;
+      const groupsKey = `groups:${accountId}:list`;
+      const invitesKey = `groups:${accountId}:invites`;
+      const cachedGroups = getCached<ZaloGroupDTO[]>(groupsKey);
+      const cachedInvites = getCached<ZaloGroupInviteDTO[]>(invitesKey);
+      if (cachedGroups && !forceRefresh) {
+        setGroups(cachedGroups.data);
+        if (cachedInvites) setInvites(cachedInvites.data);
+        setGroupsLoading(false);
+      } else {
+        setGroupsLoading(true);
+      }
+      setGroupsError(null);
+      try {
+        const [groupList, inviteList] = await Promise.all([
+          fetchCached(
+            groupsKey,
+            () => zaloApi.groups.list(accountId, forceRefresh ? { refresh: true } : undefined),
+            { ttlMs: 60_000, force: forceRefresh },
+          ),
+          fetchCached(invitesKey, () => zaloApi.groups.listInvites(accountId), {
+            ttlMs: 60_000,
+            force: forceRefresh,
+          }),
+        ]);
+        if (activeAccountRef.current !== accountId) return;
+        setGroups(groupList);
+        setInvites(inviteList);
+      } catch (err) {
+        if (activeAccountRef.current !== accountId) return;
+        setGroupsError(err instanceof Error ? err.message : t.common.errorGeneric);
+      } finally {
+        if (activeAccountRef.current === accountId) {
+          setGroupsLoading(false);
+        }
+      }
+    },
+    [t.common.errorGeneric],
+  );
+
+  const loadAllForAccount = React.useCallback(
+    async (forceRefresh = false) => {
+      if (!activeAccountRef.current) return;
+      await Promise.all([
+        loadFriendsData(forceRefresh),
+        loadRequestsData(forceRefresh),
+        loadGroupsData(forceRefresh),
+      ]);
+    },
+    [loadFriendsData, loadRequestsData, loadGroupsData],
+  );
+
+  // Hydrate immediately from cache on account switch and fetch active tab first (lazy-load other tabs).
+  React.useEffect(() => {
+    setDetailTarget(null);
+    setInviteTarget(null);
+    setFriendsError(null);
+    setRequestsError(null);
+    setGroupsError(null);
+    loadedTabsRef.current.clear();
+
+    if (!selectedAccountId) {
+      setFriends([]);
+      setOnlineIds(new Set());
+      setCloseIds(new Set());
+      setRequests([]);
+      setGroups([]);
+      setInvites([]);
+      return;
+    }
+
+    const cachedFriends = getCached<ZaloContactDTO[]>(`contacts:${selectedAccountId}:friends`)?.data;
+    const cachedRequests = getCached<ZaloFriendRequestDTO[]>(
+      `contacts:${selectedAccountId}:requests`,
+    )?.data;
+    const cachedGroups = getCached<ZaloGroupDTO[]>(`groups:${selectedAccountId}:list`)?.data;
+    const cachedInvites = getCached<ZaloGroupInviteDTO[]>(
+      `groups:${selectedAccountId}:invites`,
+    )?.data;
+
+    setFriends(cachedFriends ?? []);
+    setOnlineIds(
+      new Set((cachedFriends ?? []).filter((c) => c.is_online).map((c) => c.user_id)),
+    );
+    setCloseIds(
+      new Set((cachedFriends ?? []).filter((c) => c.is_close_friend).map((c) => c.user_id)),
+    );
+    setRequests(cachedRequests ?? []);
+    setGroups(cachedGroups ?? []);
+    setInvites(cachedInvites ?? []);
+
+    loadedTabsRef.current.add("friends");
+    void loadFriendsData();
+    // Warm DB-first groups count quietly without blocking Friends paint.
+    loadedTabsRef.current.add("groups");
+    void loadGroupsData();
+  }, [selectedAccountId, loadFriendsData, loadGroupsData]);
+
+  // Lazy-load Requests tab only when user visits it.
+  React.useEffect(() => {
+    if (!selectedAccountId) return;
+    if (activeTab === "requests" && !loadedTabsRef.current.has("requests")) {
+      loadedTabsRef.current.add("requests");
+      void loadRequestsData();
+    } else if (activeTab === "groups" && !loadedTabsRef.current.has("groups")) {
+      loadedTabsRef.current.add("groups");
+      void loadGroupsData();
+    }
+  }, [activeTab, selectedAccountId, loadRequestsData, loadGroupsData]);
+
+  React.useEffect(() => {
+    return subscribeEvents((event) => {
+      const currentId = activeAccountRef.current;
+      if (!currentId) return;
+      if (event.account_id && event.account_id !== currentId) return;
+
+      if (event.type === "zalo.friend_event") {
+        invalidateCache(`contacts:${currentId}:`);
+        void loadFriendsData(true);
+        if (loadedTabsRef.current.has("requests")) {
+          void loadRequestsData(true);
+        }
+      } else if (event.type === "zalo.group_event") {
+        invalidateCache(`groups:${currentId}:`);
+        void loadGroupsData(true);
+      } else if (event.type === "zalo.sync_progress" && event.payload.done === true) {
+        invalidateCache(`contacts:${currentId}:`);
+        invalidateCache(`groups:${currentId}:`);
+        void loadFriendsData(true);
+        void loadGroupsData(true);
+        if (loadedTabsRef.current.has("requests")) {
+          void loadRequestsData(true);
+        }
+      }
+    });
+  }, [subscribeEvents, loadFriendsData, loadRequestsData, loadGroupsData]);
+
+  const handleSync = async () => {
+    if (!selectedAccount || syncing) return;
+    await startAccountSync([selectedAccount.id], "sync");
+  };
+
+  const handleOpenInbox = React.useCallback(
+    (threadId?: string) => {
+      if (!selectedAccount) return;
+      if (threadId) {
+        openInboxThread(selectedAccount.id, threadId);
+        return;
+      }
+      setActiveAccountId(selectedAccount.id);
+      navigate("inbox");
+    },
+    [selectedAccount, openInboxThread, setActiveAccountId, navigate],
+  );
+
+  const receivedCount = React.useMemo(
+    () => requests.filter((r) => r.direction === "received").length,
+    [requests],
+  );
+
+  const isRefreshing = friendsLoading || requestsLoading || groupsLoading;
+
+  return (
+    <div className="flex flex-col gap-6">
+      <PageHeader
+        eyebrow={t.contacts.eyebrow}
+        title={t.contacts.title}
+        subtitle={t.contacts.subtitle}
+        actions={
+          selectedAccount ? (
+            <>
+              <Select
+                items={accountSelectItems}
+                value={selectedAccount.id}
+                onValueChange={(nextId) => {
+                  if (nextId) setActiveAccountId(nextId);
+                }}
+              >
+                <SelectTrigger
+                  aria-label={t.nav.accountSwitcherLabel}
+                  size="sm"
+                  className="min-w-44"
+                >
+                  <LayersIcon aria-hidden="true" className="text-muted-foreground" />
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="end">
+                  <SelectGroup>
+                    {accounts.map((acc) => (
+                      <SelectItem key={acc.id} value={acc.id}>
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "size-2 shrink-0 rounded-full",
+                            getAccountColorDotClass(acc.color_tag),
+                          )}
+                        />
+                        <span className="truncate">{acc.label}</span>
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+
+              <ButtonGroup>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={isRefreshing}
+                  onClick={() => void loadAllForAccount(true)}
+                >
+                  {isRefreshing ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                  )}
+                  <span>{t.common.refresh}</span>
+                </Button>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={selectedAccount.status !== "connected" || syncing}
+                  onClick={() => void handleSync()}
+                >
+                  {syncing ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <UsersIcon data-icon="inline-start" aria-hidden="true" />
+                  )}
+                  <span>
+                    {accountSyncState && !accountSyncState.done
+                      ? (t.scopes.syncPhases[
+                          accountSyncState.phase as keyof typeof t.scopes.syncPhases
+                        ] ?? t.scopes.syncingLabel)
+                      : t.connections.syncNow}
+                  </span>
+                </Button>
+              </ButtonGroup>
+            </>
+          ) : undefined
+        }
+      />
+
+      {!selectedAccount ? (
+        <Empty className="py-14">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <ContactRoundIcon aria-hidden="true" />
+            </EmptyMedia>
+            <EmptyTitle>{t.connections.noAccountsTitle}</EmptyTitle>
+            <EmptyDescription>{t.connections.noAccountsDescription}</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button type="button" onClick={() => navigate("connections")}>
+              <PlugIcon data-icon="inline-start" aria-hidden="true" />
+              <span>{t.nav.manageConnections}</span>
+            </Button>
+          </EmptyContent>
+        </Empty>
+      ) : (
+        <>
+          {selectedAccount.status !== "connected" ? (
+            <Alert>
+              <TriangleAlertIcon aria-hidden="true" />
+              <AlertTitle>{selectedAccount.label}</AlertTitle>
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span>{t.connections.statusLabels[selectedAccount.status]}</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => navigate("connections")}
+                >
+                  {t.nav.manageConnections}
+                </Button>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          <Tabs
+            value={activeTab}
+            onValueChange={(val) => setActiveTab(val as ContactsTabId)}
+          >
+            <TabsList>
+              <TabsTrigger value="friends">
+                <span>{t.contacts.friendsTab}</span>
+                {friends.length > 0 ? (
+                  <Badge variant="secondary" className="tabular-nums">
+                    {friends.length}
+                  </Badge>
+                ) : null}
+              </TabsTrigger>
+              <TabsTrigger value="requests">
+                <span>{t.contacts.requestsTab}</span>
+                {receivedCount > 0 ? (
+                  <Badge variant="secondary" className="tabular-nums">
+                    {receivedCount}
+                  </Badge>
+                ) : null}
+              </TabsTrigger>
+              <TabsTrigger value="find">
+                <SearchIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.contacts.findTab}</span>
+              </TabsTrigger>
+              <TabsTrigger value="groups">
+                <span>{t.contacts.groupsTab}</span>
+                {groups.length > 0 ? (
+                  <Badge variant="secondary" className="tabular-nums">
+                    {groups.length}
+                  </Badge>
+                ) : null}
+              </TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="friends" className="pt-4">
+              <FriendsTab
+                accountId={selectedAccount.id}
+                friends={friends}
+                onlineIds={onlineIds}
+                closeIds={closeIds}
+                loading={friendsLoading}
+                loadError={friendsError}
+                onReload={() => loadFriendsData(true)}
+                onOpenChat={(c) => handleOpenInbox(c.user_id)}
+                onViewProfile={(c) => setDetailTarget(c)}
+                onInviteToGroups={(c) => setInviteTarget(c)}
+              />
+            </TabsContent>
+
+            <TabsContent value="requests" className="pt-4">
+              {activeTab === "requests" ? (
+                <React.Suspense
+                  fallback={
+                    <div
+                      role="status"
+                      className="flex items-center gap-2 py-8 text-sm text-muted-foreground"
+                    >
+                      <Spinner />
+                      <span>{t.common.loading}</span>
+                    </div>
+                  }
+                >
+                  <RequestsTab
+                    accountId={selectedAccount.id}
+                    requests={requests}
+                    loading={requestsLoading}
+                    loadError={requestsError}
+                    onReload={async () => {
+                      await Promise.all([loadRequestsData(), loadFriendsData()]);
+                    }}
+                  />
+                </React.Suspense>
+              ) : null}
+            </TabsContent>
+
+            <TabsContent value="find" className="pt-4">
+              {activeTab === "find" ? (
+                <React.Suspense
+                  fallback={
+                    <div
+                      role="status"
+                      className="flex items-center gap-2 py-8 text-sm text-muted-foreground"
+                    >
+                      <Spinner />
+                      <span>{t.common.loading}</span>
+                    </div>
+                  }
+                >
+                  <FindTab
+                    account={selectedAccount}
+                    onOpenChat={(c) => handleOpenInbox(c.user_id)}
+                    onRequestSent={loadRequestsData}
+                  />
+                </React.Suspense>
+              ) : null}
+            </TabsContent>
+
+            <TabsContent value="groups" className="pt-4">
+              {activeTab === "groups" ? (
+                <React.Suspense
+                  fallback={
+                    <div
+                      role="status"
+                      className="flex items-center gap-2 py-8 text-sm text-muted-foreground"
+                    >
+                      <Spinner />
+                      <span>{t.common.loading}</span>
+                    </div>
+                  }
+                >
+                  <GroupsTab
+                    accountId={selectedAccount.id}
+                    groups={groups}
+                    invites={invites}
+                    friends={friends}
+                    loading={groupsLoading}
+                    loadError={groupsError}
+                    onReload={loadGroupsData}
+                    onOpenGroupChat={(g) => handleOpenInbox(g.group_id)}
+                  />
+                </React.Suspense>
+              ) : null}
+            </TabsContent>
+          </Tabs>
+
+          <React.Suspense fallback={null}>
+            {detailTarget !== null ? (
+              <FriendDetailDialog
+                accountId={selectedAccount.id}
+                contact={detailTarget}
+                onOpenChange={(open) => {
+                  if (!open) setDetailTarget(null);
+                }}
+                onOpenChat={(c) => handleOpenInbox(c.user_id)}
+                onOpenInviteToGroups={(c) => setInviteTarget(c)}
+                onContactChanged={loadFriendsData}
+              />
+            ) : null}
+
+            {inviteTarget !== null ? (
+              <InviteToGroupsDialog
+                accountId={selectedAccount.id}
+                contact={inviteTarget}
+                onOpenChange={(open) => {
+                  if (!open) setInviteTarget(null);
+                }}
+              />
+            ) : null}
+          </React.Suspense>
+        </>
+      )}
+    </div>
+  );
+}

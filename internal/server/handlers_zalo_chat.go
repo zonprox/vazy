@@ -1,0 +1,1266 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"vazy/internal/ai"
+	"vazy/internal/netguard"
+	"vazy/internal/policy"
+	"vazy/internal/zalo"
+	"vazy/internal/zalo/antiban"
+	"vazy/internal/zalo/api"
+)
+
+const (
+	maxAttachmentUploadBytes       = 100 << 20 // 100 MiB
+	maxAttachmentMultipartOverhead = 1 << 20   // 1 MiB header/boundary allowance
+	maxConcurrentUploadsPerAccount = 2
+	keySafe                        = "safe"
+)
+
+func (s *Server) acquireUploadSlot(accountID string) (func(), bool) {
+	s.uploadMu.Lock()
+	if s.uploadSlots == nil {
+		s.uploadSlots = make(map[string]chan struct{})
+	}
+	ch, ok := s.uploadSlots[accountID]
+	if !ok {
+		ch = make(chan struct{}, maxConcurrentUploadsPerAccount)
+		s.uploadSlots[accountID] = ch
+	}
+	s.uploadMu.Unlock()
+
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, true
+	default:
+		return nil, false
+	}
+}
+
+func (s *Server) handleFetchCloudHistory(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		GlobalMsgID string `json:"global_msg_id"`
+		Count       int    `json:"count"`
+	}
+	if body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1)); err == nil && len(strings.TrimSpace(string(body))) > 0 {
+		_ = decodeOptionalJSONBytes(body, &req)
+	}
+
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	fetched, err := s.zaloMgr.FetchCloudHistory(r.Context(), accountID, threadID, threadType)
+	if err != nil {
+		s.writeZaloDomainError(w, "cloud_history_failed", err)
+		return
+	}
+	limit := req.Count
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	msgs, loadErr := s.loadThreadMessagesDTO(r.Context(), accountID, threadID, limit, 0)
+	if loadErr != nil {
+		s.writeInternalError(w, "messages_list_failed", "Failed to load messages", loadErr)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		keyMessages: msgs,
+		"has_more":  fetched > 0,
+	})
+}
+
+func (s *Server) handleFetchOlderHistory(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		LastMsgID string `json:"last_msg_id"`
+		Count     int    `json:"count"`
+	}
+	if body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1)); err == nil && len(strings.TrimSpace(string(body))) > 0 {
+		_ = decodeOptionalJSONBytes(body, &req)
+	}
+
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	if err := s.zaloMgr.RequestOldMessages(r.Context(), accountID, threadID, threadType, req.LastMsgID); err != nil {
+		s.writeZaloDomainError(w, "older_history_failed", err)
+		return
+	}
+	var beforeSentAt int64
+	if req.LastMsgID != "" {
+		_ = s.db.SQL().QueryRowContext(r.Context(), `
+			SELECT sent_at FROM messages WHERE account_id = ? AND thread_id = ? AND (zalo_msg_id = ? OR id = ?) LIMIT 1
+		`, accountID, threadID, req.LastMsgID, req.LastMsgID).Scan(&beforeSentAt)
+	}
+	limit := req.Count
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	msgs, loadErr := s.loadThreadMessagesDTO(r.Context(), accountID, threadID, limit, beforeSentAt)
+	if loadErr != nil {
+		s.writeInternalError(w, "messages_list_failed", "Failed to load older messages", loadErr)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		keyMessages: msgs,
+		"has_more":  len(msgs) >= limit,
+	})
+}
+
+func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+
+	if r.ContentLength > maxAttachmentUploadBytes+maxAttachmentMultipartOverhead {
+		writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "File exceeds 100 MiB upload limit")
+		return
+	}
+
+	releaseSlot, ok := s.acquireUploadSlot(accountID)
+	if !ok {
+		writeError(w, http.StatusTooManyRequests, "upload_busy", "Too many concurrent uploads for this account")
+		return
+	}
+	defer releaseSlot()
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxAttachmentUploadBytes+maxAttachmentMultipartOverhead)
+	reader, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_multipart", "Expected multipart/form-data upload")
+		return
+	}
+
+	var (
+		fileName string
+		fileData []byte
+	)
+	for {
+		part, partErr := reader.NextPart()
+		if errors.Is(partErr, io.EOF) {
+			break
+		}
+		if partErr != nil {
+			if _, isMax := errors.AsType[*http.MaxBytesError](partErr); isMax {
+				writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "File exceeds 100 MiB upload limit")
+				return
+			}
+			writeError(w, http.StatusBadRequest, "invalid_multipart", partErr.Error())
+			return
+		}
+		if part.FormName() != keyFile {
+			_ = part.Close()
+			continue
+		}
+		fileName = strings.TrimSpace(part.FileName())
+		data, readErr := io.ReadAll(io.LimitReader(part, maxAttachmentUploadBytes+1))
+		_ = part.Close()
+		if readErr != nil {
+			if _, isMax := errors.AsType[*http.MaxBytesError](readErr); isMax {
+				writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "File exceeds 100 MiB upload limit")
+				return
+			}
+			writeError(w, http.StatusBadRequest, "upload_read_failed", readErr.Error())
+			return
+		}
+		if int64(len(data)) > maxAttachmentUploadBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "File exceeds 100 MiB upload limit")
+			return
+		}
+		fileData = data
+		break
+	}
+
+	if len(fileData) == 0 {
+		writeError(w, http.StatusBadRequest, "missing_file", "Multipart form field 'file' is required")
+		return
+	}
+	if fileName == "" {
+		fileName = "upload.bin"
+	}
+
+	detectedMIME := netguard.DetectMagicMIME(fileData)
+	if !isAllowedUploadMIME(detectedMIME) {
+		writeError(w, http.StatusUnsupportedMediaType, "disallowed_upload_mime", "Unsupported upload file type: "+detectedMIME)
+		return
+	}
+
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	res, err := s.zaloMgr.UploadAttachment(r.Context(), accountID, threadID, threadType, fileName, fileData)
+	if err != nil {
+		s.writeZaloDomainError(w, "upload_failed", err)
+		return
+	}
+
+	checksum := res.Checksum
+	if checksum == "" {
+		sum := sha256.Sum256(fileData)
+		checksum = hex.EncodeToString(sum[:])
+	}
+	fileSize := res.FileSize
+	if fileSize <= 0 {
+		fileSize = int64(len(fileData))
+	}
+	outFileName := res.FileName
+	if outFileName == "" {
+		outFileName = fileName
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"file_id":   res.FileID,
+		"file_url":  s.signMediaURL(accountID, res.FileURL, strings.HasPrefix(detectedMIME, "application/")),
+		"file_name": outFileName,
+		"file_size": fileSize,
+		"mime_type": detectedMIME,
+		"width":     res.Width,
+		"height":    res.Height,
+		"checksum":  checksum,
+	})
+}
+
+func (s *Server) handleSendVideo(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		VideoURL   string `json:"video_url"`
+		ThumbURL   string `json:"thumb_url"`
+		DurationMs int    `json:"duration_ms"`
+		Width      int    `json:"width"`
+		Height     int    `json:"height"`
+		FileSize   int64  `json:"file_size"`
+		FileName   string `json:"file_name"`
+		Checksum   string `json:"checksum"`
+		TTLMs      int64  `json:"ttl_ms"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	rawVideo := s.unwrapMediaURL(accountID, req.VideoURL)
+	rawThumb := s.unwrapMediaURL(accountID, req.ThumbURL)
+	if rawVideo == "" {
+		writeError(w, http.StatusBadRequest, "invalid_video_url", "video_url is required")
+		return
+	}
+
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	zaloMsgID, err := s.zaloMgr.SendVideo(r.Context(), accountID, zalo.SendVideoRequest{
+		ThreadID:   threadID,
+		ThreadType: threadType,
+		VideoURL:   rawVideo,
+		ThumbURL:   rawThumb,
+		DurationMs: req.DurationMs,
+		Width:      req.Width,
+		Height:     req.Height,
+		FileSize:   req.FileSize,
+		FileName:   req.FileName,
+		Checksum:   req.Checksum,
+		TTL:        req.TTLMs,
+	})
+	if err != nil {
+		s.writeZaloDomainError(w, "send_video_failed", err)
+		return
+	}
+
+	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
+	dto := s.persistAndBroadcastOutboundMessage(
+		r.Context(), accountID, threadID, threadType, zaloMsgID, kindVideo, "", "",
+		nil, nil, []richMessageAttachment{{
+			Kind:       kindVideo,
+			URL:        rawVideo,
+			ThumbURL:   rawThumb,
+			FileName:   req.FileName,
+			FileSize:   req.FileSize,
+			MIME:       mimeVideoMP4,
+			Width:      req.Width,
+			Height:     req.Height,
+			DurationMs: req.DurationMs,
+		}}, req.TTLMs, 0, scope.Mode != policy.ModeIgnore,
+	)
+	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
+}
+
+func (s *Server) handleSendVoice(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		VoiceURL   string `json:"voice_url"`
+		FileSize   int64  `json:"file_size"`
+		DurationMs int    `json:"duration_ms"`
+		TTLMs      int    `json:"ttl_ms"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	rawVoice := s.unwrapMediaURL(accountID, req.VoiceURL)
+	if rawVoice == "" {
+		writeError(w, http.StatusBadRequest, "invalid_voice_url", "voice_url is required")
+		return
+	}
+
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	zaloMsgID, err := s.zaloMgr.SendVoiceWithOptions(r.Context(), accountID, zalo.SendVoiceRequest{
+		ThreadID:   threadID,
+		ThreadType: threadType,
+		VoiceURL:   rawVoice,
+		FileSize:   req.FileSize,
+		TTL:        req.TTLMs,
+	})
+	if err != nil {
+		s.writeZaloDomainError(w, "send_voice_failed", err)
+		return
+	}
+
+	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
+	dto := s.persistAndBroadcastOutboundMessage(
+		r.Context(), accountID, threadID, threadType, zaloMsgID, kindAudio, "", "",
+		nil, nil, []richMessageAttachment{{
+			Kind:       kindAudio,
+			URL:        rawVoice,
+			FileSize:   req.FileSize,
+			DurationMs: req.DurationMs,
+			MIME:       mimeAudioAAC,
+		}}, int64(req.TTLMs), 0, scope.Mode != policy.ModeIgnore,
+	)
+	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
+}
+
+func (s *Server) handleSendLink(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		Href  string         `json:"href"`
+		Msg   string         `json:"msg"`
+		Title string         `json:"title"`
+		Desc  string         `json:"desc"`
+		Thumb string         `json:"thumb"`
+		Src   string         `json:"src"`
+		Media map[string]any `json:"media"`
+		TTLMs int64          `json:"ttl_ms"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Href) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_href", "href is required")
+		return
+	}
+
+	rawThumb := s.unwrapMediaURL(accountID, req.Thumb)
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	zaloMsgID, err := s.zaloMgr.SendLinkWithOptions(r.Context(), accountID, zalo.SendLinkRequest{
+		ThreadID:   threadID,
+		ThreadType: threadType,
+		URL:        req.Href,
+		Message:    req.Msg,
+		Title:      req.Title,
+		Desc:       req.Desc,
+		ThumbURL:   rawThumb,
+		Src:        req.Src,
+		Media:      req.Media,
+		TTL:        req.TTLMs,
+	})
+	if err != nil {
+		s.writeZaloDomainError(w, "send_link_failed", err)
+		return
+	}
+
+	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
+	contentText := strings.TrimSpace(req.Msg)
+	if contentText == "" {
+		contentText = strings.TrimSpace(req.Href)
+	}
+	dto := s.persistAndBroadcastOutboundMessage(
+		r.Context(), accountID, threadID, threadType, zaloMsgID, keyLink, contentText, "",
+		nil, nil, []richMessageAttachment{{
+			Kind:        keyLink,
+			Href:        req.Href,
+			URL:         req.Href,
+			ThumbURL:    rawThumb,
+			Title:       req.Title,
+			Description: req.Desc,
+		}}, req.TTLMs, 0, scope.Mode != policy.ModeIgnore,
+	)
+	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
+}
+
+func (s *Server) handleSendSticker(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		ID               int    `json:"id"`
+		CatID            int    `json:"cat_id"`
+		Type             int    `json:"type"`
+		TTLMs            int64  `json:"ttl_ms"`
+		StickerURL       string `json:"sticker_url"`
+		StickerSpriteURL string `json:"sticker_sprite_url"`
+		ThumbURL         string `json:"thumb_url"`
+		TotalFrames      int    `json:"total_frames"`
+		Duration         int    `json:"duration"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	zaloMsgID, err := s.zaloMgr.SendSticker(r.Context(), accountID, threadID, threadType, req.ID, req.CatID, req.Type)
+	if err != nil {
+		s.writeZaloDomainError(w, "send_sticker_failed", err)
+		return
+	}
+
+	rawSpriteURL := s.unwrapMediaURL(accountID, req.StickerSpriteURL)
+	rawStickerURL := s.unwrapMediaURL(accountID, req.StickerURL)
+	if zalo.IsAllowedZaloStickerURL(rawSpriteURL) && isSafeProxyTargetURL(rawSpriteURL) &&
+		(req.TotalFrames > 1 || rawStickerURL == "" || isZaloStickerWebpcURL(rawStickerURL)) {
+		rawStickerURL = rawSpriteURL
+	}
+	if !zalo.IsAllowedZaloStickerURL(rawStickerURL) || !isSafeProxyTargetURL(rawStickerURL) {
+		rawStickerURL = api.StickerWebpURL(req.ID)
+	}
+	rawThumbURL := s.unwrapMediaURL(accountID, req.ThumbURL)
+	if !zalo.IsAllowedZaloStickerURL(rawThumbURL) || !isSafeProxyTargetURL(rawThumbURL) {
+		rawThumbURL = rawStickerURL
+	}
+
+	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
+	dto := s.persistAndBroadcastOutboundMessage(
+		r.Context(), accountID, threadID, threadType, zaloMsgID, kindSticker, "", "",
+		nil, nil, []richMessageAttachment{{
+			Kind:       kindSticker,
+			URL:        rawStickerURL,
+			ThumbURL:   rawThumbURL,
+			Width:      130,
+			Height:     130,
+			DurationMs: computeStickerFrameDelayMs(req.TotalFrames, req.Duration),
+			StickerID:  req.ID,
+			StickerCat: req.CatID,
+		}}, req.TTLMs, 0, scope.Mode != policy.ModeIgnore,
+	)
+	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
+}
+
+func (s *Server) handleSendCard(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		UserID      string `json:"user_id"`
+		PhoneNumber string `json:"phone_number"`
+		TTLMs       int64  `json:"ttl_ms"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.UserID) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_user_id", "user_id is required")
+		return
+	}
+
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	zaloMsgID, err := s.zaloMgr.SendCard(r.Context(), accountID, zalo.SendCardRequest{
+		ThreadID:      threadID,
+		ThreadType:    threadType,
+		UserID:        req.UserID,
+		PhoneBookName: req.PhoneNumber,
+		TTL:           req.TTLMs,
+	})
+	if err != nil {
+		s.writeZaloDomainError(w, "send_card_failed", err)
+		return
+	}
+
+	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
+	dto := s.persistAndBroadcastOutboundMessage(
+		r.Context(), accountID, threadID, threadType, zaloMsgID, "card", "", "",
+		nil, nil, []richMessageAttachment{{
+			Kind:    "card",
+			Title:   req.UserID,
+			Payload: map[string]any{keyUserID: req.UserID, keyPhoneNumber: req.PhoneNumber},
+		}}, req.TTLMs, 0, scope.Mode != policy.ModeIgnore,
+	)
+	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
+}
+
+func (s *Server) handleSendBankCard(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		BIN        string `json:"bin"`
+		BankNumber string `json:"bank_number"`
+		HolderName string `json:"holder_name"`
+		Amount     int64  `json:"amount"`
+		Note       string `json:"note"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.BIN) == "" || strings.TrimSpace(req.BankNumber) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_bank_card", "bin and bank_number are required")
+		return
+	}
+
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	zaloMsgID, err := s.zaloMgr.SendBankCard(r.Context(), accountID, zalo.SendBankCardRequest{
+		ThreadID:   threadID,
+		ThreadType: threadType,
+		BinBank:    req.BIN,
+		NumAccBank: req.BankNumber,
+		NameAcc:    req.HolderName,
+	})
+	if err != nil {
+		s.writeZaloDomainError(w, "send_bank_card_failed", err)
+		return
+	}
+
+	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
+	dto := s.persistAndBroadcastOutboundMessage(
+		r.Context(), accountID, threadID, threadType, zaloMsgID, "bank_card", req.Note, "",
+		nil, nil, []richMessageAttachment{{
+			Kind:  "bank_card",
+			Title: req.HolderName,
+			Payload: map[string]any{
+				keyBin:        req.BIN,
+				"bank_number": req.BankNumber,
+				"holder_name": req.HolderName,
+				"amount":      req.Amount,
+				keyNote:       req.Note,
+			},
+		}}, 0, 0, scope.Mode != policy.ModeIgnore,
+	)
+	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
+}
+
+func (s *Server) handleForwardMessage(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		TargetThreadIDs []string `json:"target_thread_ids"`
+		MsgID           string   `json:"msg_id"`
+		Message         string   `json:"message"`
+		TTLMs           int64    `json:"ttl_ms"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if len(req.TargetThreadIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "missing_targets", "target_thread_ids must not be empty")
+		return
+	}
+
+	forwardText := strings.TrimSpace(req.Message)
+	if forwardText == "" && strings.TrimSpace(req.MsgID) != "" {
+		_ = s.db.SQL().QueryRowContext(r.Context(), `
+			SELECT content_text FROM messages WHERE account_id = ? AND (zalo_msg_id = ? OR id = ?) LIMIT 1
+		`, accountID, req.MsgID, req.MsgID).Scan(&forwardText)
+	}
+
+	var userTargets, groupTargets []string
+	for _, tid := range req.TargetThreadIDs {
+		if s.resolveThreadType(r.Context(), accountID, tid, "") == threadTypeGroup {
+			groupTargets = append(groupTargets, tid)
+		} else {
+			userTargets = append(userTargets, tid)
+		}
+	}
+
+	dispatchGroup := func(ctx context.Context, targets []string, tt string) error {
+		if len(targets) == 0 {
+			return nil
+		}
+		ids, err := s.zaloMgr.ForwardMessage(ctx, accountID, zalo.ForwardMessageRequest{
+			ThreadIDs:  targets,
+			ThreadType: tt,
+			Message:    forwardText,
+			TTL:        req.TTLMs,
+		})
+		if err != nil {
+			return err
+		}
+		for i, tid := range targets {
+			mid := ""
+			if i < len(ids) {
+				mid = ids[i]
+			}
+			scope, _, _ := s.policyEng.GetScope(ctx, accountID, tid, tt)
+			_ = s.persistAndBroadcastOutboundMessage(
+				ctx, accountID, tid, tt, mid, keyText, forwardText, "",
+				nil, nil, nil, req.TTLMs, 0, scope.Mode != policy.ModeIgnore,
+			)
+		}
+		return nil
+	}
+
+	if err := dispatchGroup(r.Context(), userTargets, threadTypeUser); err != nil {
+		s.writeZaloDomainError(w, "forward_failed", err)
+		return
+	}
+	if err := dispatchGroup(r.Context(), groupTargets, threadTypeGroup); err != nil {
+		s.writeZaloDomainError(w, "forward_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAddReaction(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	msgID := strings.TrimSpace(r.PathValue("mid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		ThreadID   string `json:"thread_id"`
+		ThreadType string `json:"thread_type"`
+		Icon       string `json:"icon"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	tt := s.resolveThreadType(r.Context(), accountID, req.ThreadID, req.ThreadType)
+	cliMsgID := s.lookupCliMsgID(r.Context(), accountID, msgID)
+	if _, err := s.zaloMgr.AddReactionWithOptions(r.Context(), accountID, zalo.AddReactionRequest{
+		ThreadID:   req.ThreadID,
+		ThreadType: tt,
+		MsgID:      msgID,
+		CliMsgID:   cliMsgID,
+		Icon:       req.Icon,
+	}); err != nil {
+		s.writeZaloDomainError(w, "reaction_failed", err)
+		return
+	}
+	s.wsHub.Broadcast(ai.RealtimeEvent{
+		Type:      wsEventMessageUpdated,
+		AccountID: accountID,
+		Timestamp: time.Now().UTC().UnixMilli(),
+		Payload: map[string]any{
+			keyThreadID:  req.ThreadID,
+			keyZaloMsgID: msgID,
+			keyAction:    "reaction",
+			"r_icon":     req.Icon,
+		},
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleUndoMessage(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	msgID := strings.TrimSpace(r.PathValue("mid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		ThreadID   string `json:"thread_id"`
+		ThreadType string `json:"thread_type"`
+		CliMsgID   string `json:"cli_msg_id"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	tt := s.resolveThreadType(r.Context(), accountID, req.ThreadID, req.ThreadType)
+	cliMsgID := strings.TrimSpace(req.CliMsgID)
+	if cliMsgID == "" {
+		cliMsgID = s.lookupCliMsgID(r.Context(), accountID, msgID)
+	}
+	if err := s.zaloMgr.UndoMessage(r.Context(), accountID, req.ThreadID, tt, msgID, cliMsgID); err != nil {
+		s.writeZaloDomainError(w, "undo_failed", err)
+		return
+	}
+	s.wsHub.Broadcast(ai.RealtimeEvent{
+		Type:      wsEventMessageUpdated,
+		AccountID: accountID,
+		Timestamp: time.Now().UTC().UnixMilli(),
+		Payload: map[string]any{
+			keyThreadID:   req.ThreadID,
+			keyZaloMsgID:  msgID,
+			keyAction:     "undo",
+			"is_recalled": true,
+		},
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	msgID := strings.TrimSpace(r.PathValue("mid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		ThreadID string `json:"thread_id"`
+		OnlyMe   bool   `json:"only_me"`
+	}
+	if body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1)); err == nil && len(strings.TrimSpace(string(body))) > 0 {
+		if err := decodeOptionalJSONBytes(body, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+	}
+	var ownerUID, cliMsgID, dbThreadID string
+	_ = s.db.SQL().QueryRowContext(r.Context(), `
+		SELECT thread_id, cli_msg_id, sender_uid FROM messages
+		WHERE account_id = ? AND (zalo_msg_id = ? OR id = ?) LIMIT 1
+	`, accountID, msgID, msgID).Scan(&dbThreadID, &cliMsgID, &ownerUID)
+	if req.ThreadID == "" {
+		req.ThreadID = dbThreadID
+	}
+	if cliMsgID == "" {
+		cliMsgID = msgID
+	}
+	tt := s.resolveThreadType(r.Context(), accountID, req.ThreadID, "")
+	if err := s.zaloMgr.DeleteMessage(r.Context(), accountID, zalo.DeleteMessageRequest{
+		ThreadID:   req.ThreadID,
+		ThreadType: tt,
+		MsgID:      msgID,
+		CliMsgID:   cliMsgID,
+		OwnerUID:   ownerUID,
+		OnlyMe:     req.OnlyMe,
+	}); err != nil {
+		s.writeZaloDomainError(w, "delete_message_failed", err)
+		return
+	}
+	s.wsHub.Broadcast(ai.RealtimeEvent{
+		Type:      wsEventMessageUpdated,
+		AccountID: accountID,
+		Timestamp: time.Now().UTC().UnixMilli(),
+		Payload: map[string]any{
+			keyThreadID:        req.ThreadID,
+			keyZaloMsgID:       msgID,
+			keyAction:          "delete",
+			"is_deleted_local": req.OnlyMe,
+		},
+	})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleSendTyping(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	if err := s.zaloMgr.SendTyping(r.Context(), accountID, threadID, tt); err != nil {
+		s.writeZaloDomainError(w, "typing_failed", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleSendSeen(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		MsgIDs []string `json:"msg_ids"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	if len(req.MsgIDs) > 0 {
+		items := make([]zalo.ReceiptMessage, 0, len(req.MsgIDs))
+		for _, mid := range req.MsgIDs {
+			items = append(items, zalo.ReceiptMessage{
+				GlobalMsgID: mid,
+				CliMsgID:    s.lookupCliMsgID(r.Context(), accountID, mid),
+				Timestamp:   time.Now().UTC().UnixMilli(),
+			})
+		}
+		if err := s.zaloMgr.SendSeenBatch(r.Context(), accountID, threadID, tt, items); err != nil {
+			s.writeZaloDomainError(w, "seen_failed", err)
+			return
+		}
+	}
+	s.wsHub.Broadcast(ai.RealtimeEvent{
+		Type:      wsEventMessageUpdated,
+		AccountID: accountID,
+		Timestamp: time.Now().UTC().UnixMilli(),
+		Payload: map[string]any{
+			keyThreadID:       threadID,
+			keyAction:         "seen",
+			"delivery_status": "seen",
+		},
+	})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleParseLink(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	preview, err := s.zaloMgr.ParseLink(r.Context(), accountID, req.URL)
+	if err != nil {
+		s.writeZaloDomainError(w, "parse_link_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"href":         preview.URL,
+		keyTitle:       preview.Title,
+		keyDescription: preview.Description,
+		keyThumbURL:    s.signMediaURL(accountID, preview.ThumbURL, false),
+		"src":          preview.Src,
+		"media":        preview.Media,
+	})
+}
+
+func (s *Server) handleScanURL(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	res, err := s.zaloMgr.ScanURL(r.Context(), accountID, req.URL)
+	if err != nil {
+		if isGroupAdminOnlyWireError(err) {
+			s.logger.Info("zalo url scan rejected target url", paramAccountID, accountID, "error", err)
+			writeJSON(w, http.StatusOK, map[string]any{
+				keyURL:       strings.TrimSpace(req.URL),
+				keySafe:      true,
+				"risk_level": "unknown",
+				"reason":     "",
+				keySupported: false,
+			})
+			return
+		}
+		s.writeZaloDomainError(w, "scan_url_failed", err)
+		return
+	}
+	risk := res.RiskLevel
+	if risk == "" {
+		if res.IsSafe {
+			risk = keySafe
+		} else {
+			risk = "suspicious"
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		keyURL:       res.URL,
+		keySafe:      res.IsSafe,
+		"risk_level": risk,
+		"reason":     res.WarningMsg,
+	})
+}
+
+func (s *Server) handleListStickerCategories(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	cats, err := s.zaloMgr.GetStickerCategories(r.Context(), accountID)
+	if err != nil {
+		s.writeZaloDomainError(w, "sticker_categories_failed", err)
+		return
+	}
+	out := make([]map[string]any, len(cats))
+	for i, c := range cats {
+		out[i] = map[string]any{
+			"id":             c.ID,
+			keyName:          c.Name,
+			"icon_url":       s.signMediaURL(accountID, c.IconURL, false),
+			"total_stickers": c.TotalCount,
+			"is_animated":    c.Status > 0,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"categories": out})
+}
+
+func (s *Server) handleGetStickerCategoryDetail(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	cid, err := strconv.Atoi(strings.TrimSpace(r.PathValue("cid")))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_category_id", "Invalid sticker category id")
+		return
+	}
+	items, err := s.zaloMgr.GetStickerCategoryDetail(r.Context(), accountID, cid)
+	if err != nil {
+		s.writeZaloDomainError(w, "sticker_detail_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stickers": s.signStickerItems(accountID, items)})
+}
+
+func (s *Server) handleSearchStickers(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	items, err := s.zaloMgr.SearchSticker(r.Context(), accountID, q, 1, 30)
+	if err != nil {
+		s.writeZaloDomainError(w, "sticker_search_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stickers": s.signStickerItems(accountID, items)})
+}
+
+func (s *Server) handleStickerSuggestions(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	suggestions, err := s.zaloMgr.GetStickerSuggestedKeywords(r.Context(), accountID)
+	if err != nil {
+		s.writeZaloDomainError(w, "sticker_suggestions_failed", err)
+		return
+	}
+	if suggestions == nil {
+		suggestions = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"suggestions": suggestions})
+}
+
+func (s *Server) handleListGiphyCategories(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	cats, err := s.zaloMgr.GetGiphyCategories(r.Context(), accountID)
+	if err != nil {
+		s.writeZaloDomainError(w, "giphy_categories_failed", err)
+		return
+	}
+	out := make([]map[string]any, len(cats))
+	for i, c := range cats {
+		out[i] = map[string]any{
+			keyName:        c.Name,
+			"name_encoded": c.NameEncode,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"categories": out})
+}
+
+func (s *Server) handleTrendingGiphy(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	gifs, err := s.zaloMgr.GetGiphyGifTrending(r.Context(), accountID, 0, 25)
+	if err != nil {
+		s.writeZaloDomainError(w, "giphy_trending_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"gifs": s.signGiphyGifs(accountID, gifs)})
+}
+
+func (s *Server) handleSearchGiphy(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	gifs, err := s.zaloMgr.SearchGiphyGif(r.Context(), accountID, q, 0, 25)
+	if err != nil {
+		s.writeZaloDomainError(w, "giphy_search_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"gifs": s.signGiphyGifs(accountID, gifs)})
+}
+
+func computeStickerFrameDelayMs(totalFrames, duration int) int {
+	if duration <= 0 {
+		return 0
+	}
+	if duration <= 10 {
+		// Duration expressed in seconds (e.g. 1..10s total loop).
+		frames := max(totalFrames, 1)
+		return clampStickerDelayMs((duration * 1000) / frames)
+	}
+	if totalFrames > 1 && duration >= totalFrames*stickerAPNGMinDelayMs {
+		// Total animation cycle duration in ms -> per-frame interval.
+		return clampStickerDelayMs(duration / totalFrames)
+	}
+	return clampStickerDelayMs(duration)
+}
+
+func (s *Server) signStickerItems(accountID string, items []zalo.StickerItem) []map[string]any {
+	out := make([]map[string]any, len(items))
+	for i, it := range items {
+		frameMs := computeStickerFrameDelayMs(it.TotalFrames, it.Duration)
+
+		baseURL := it.WebpURL
+		if baseURL == "" {
+			baseURL = it.StickerURL
+		}
+		if baseURL == "" {
+			baseURL = it.ThumbURL
+		}
+		if baseURL == "" {
+			baseURL = it.URI
+		}
+		if baseURL == "" && it.ID > 0 {
+			baseURL = api.StickerWebpURL(it.ID)
+		}
+
+		spriteURL := strings.TrimSpace(it.SpriteURL)
+		if spriteURL == "" && it.TotalFrames > 1 && it.ID > 0 {
+			spriteURL = api.StickerSpriteURL(it.ID)
+		}
+
+		// Prefer the sprite sheet URL when Zalo provides one (webpc is often a single static frame
+		// while /sprite contains all animation frames; media_proxy automatically transcodes /sprite
+		// to animated APNG and falls back to /webpc if /sprite returns 404).
+		animatedURL := baseURL
+		if spriteURL != "" && (it.TotalFrames > 1 || baseURL == "" || isZaloStickerWebpcURL(baseURL)) {
+			animatedURL = spriteURL
+		}
+		if spriteURL == "" {
+			spriteURL = animatedURL
+		}
+
+		out[i] = map[string]any{
+			"id":                 it.ID,
+			"cat_id":             it.CateID,
+			"type":               it.Type,
+			keyText:              it.Text,
+			"uri":                it.URI,
+			"sticker_url":        s.signStickerMediaURL(accountID, animatedURL, frameMs),
+			"sticker_sprite_url": s.signStickerMediaURL(accountID, spriteURL, frameMs),
+			"total_frames":       it.TotalFrames,
+			"duration":           it.Duration,
+		}
+	}
+	return out
+}
+
+func (s *Server) signGiphyGifs(accountID string, gifs []zalo.GiphyGif) []map[string]any {
+	out := make([]map[string]any, len(gifs))
+	for i, g := range gifs {
+		out[i] = map[string]any{
+			"id":          g.ID,
+			keyTitle:      g.Title,
+			keyURL:        s.signMediaURL(accountID, g.URL, false),
+			"preview_url": s.signMediaURL(accountID, g.PreviewURL, false),
+			"width":       g.Width,
+			"height":      g.Height,
+		}
+	}
+	return out
+}
+
+func (s *Server) lookupCliMsgID(ctx context.Context, accountID, msgID string) string {
+	var cliID string
+	_ = s.db.SQL().QueryRowContext(ctx, `
+		SELECT cli_msg_id FROM messages WHERE account_id = ? AND (zalo_msg_id = ? OR id = ?) LIMIT 1
+	`, accountID, msgID, msgID).Scan(&cliID)
+	if cliID == "" {
+		return msgID
+	}
+	return cliID
+}
+
+func (s *Server) writeZaloDomainError(w http.ResponseWriter, code string, err error) {
+	switch {
+	case errors.Is(err, zalo.ErrAccountNotFound):
+		writeError(w, http.StatusNotFound, "account_not_found", err.Error())
+	case errors.Is(err, zalo.ErrAccountNotConnected):
+		writeError(w, http.StatusConflict, "account_not_connected", err.Error())
+	case errors.Is(err, antiban.ErrCircuitOpen),
+		errors.Is(err, antiban.ErrHourlyQuotaExceeded),
+		errors.Is(err, antiban.ErrDestructiveQuotaExceeded):
+		s.logger.Warn("zalo API rate/breaker limited", "code", code, "error", err)
+		writeError(w, http.StatusTooManyRequests, "zalo_rate_limited", err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		s.logger.Warn("zalo API request timed out", "code", code, "error", err)
+		writeError(w, http.StatusGatewayTimeout, "zalo_timeout", "Zalo request timed out")
+	default:
+		s.logger.Warn("zalo API request failed", "code", code, "error", err)
+		writeError(w, http.StatusBadGateway, code, err.Error())
+	}
+}
+
+func isAllowedUploadMIME(detected string) bool {
+	m := strings.ToLower(strings.TrimSpace(detected))
+	switch {
+	case m == mimeImageJPEG, m == mimeImagePNG, m == mimeImageWebP, m == "image/gif",
+		m == mimeVideoMP4,
+		m == mimeAudioAAC, m == "audio/mp4", m == "audio/mpeg", m == "audio/ogg", m == "audio/wave", m == "audio/webm",
+		m == "application/pdf", m == "application/zip", m == "application/octet-stream",
+		strings.HasPrefix(m, "text/plain"):
+		return true
+	default:
+		return false
+	}
+}

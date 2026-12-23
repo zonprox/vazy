@@ -1,0 +1,125 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Deployment target"
+        required: true
+        type: choice
+        options:
+          - arcane
+          - cloudflare
+
+permissions: {}
+
+concurrency:
+  group: deploy-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  deploy-arcane:
+    name: Deploy to VPS via Arcane v3
+    if: inputs.target == 'arcane'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Validate Arcane Configuration & Trigger Redeploy
+        env:
+          ARCANE_URL: ${{ vars.ARCANE_URL }}
+          ARCANE_ENV_ID: ${{ vars.ARCANE_ENV_ID }}
+          ARCANE_PROJECT_ID: ${{ vars.ARCANE_PROJECT_ID }}
+          ARCANE_API_KEY: ${{ secrets.ARCANE_API_KEY }}
+          ARCANE_CF_ACCESS_CLIENT_ID: ${{ secrets.ARCANE_CF_ACCESS_CLIENT_ID }}
+          ARCANE_CF_ACCESS_CLIENT_SECRET: ${{ secrets.ARCANE_CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          for req in ARCANE_URL ARCANE_ENV_ID ARCANE_PROJECT_ID ARCANE_API_KEY; do
+            if [ -z "${!req:-}" ]; then
+              echo "::error::Missing required production variable/secret: ${req}"
+              exit 1
+            fi
+          done
+          case "$ARCANE_URL" in
+            https://*) ;;
+            *)
+              echo "::error::ARCANE_URL must use https://"
+              exit 1
+              ;;
+          esac
+
+          base_url="${ARCANE_URL%/}"
+          deploy_url="${base_url}/api/agents/${ARCANE_ENV_ID}/projects/${ARCANE_PROJECT_ID}/deploy?action=redeploy"
+          status_url="${base_url}/api/agents/${ARCANE_ENV_ID}/projects/${ARCANE_PROJECT_ID}"
+
+          curl_with_headers() {
+            local method="$1"
+            local url="$2"
+            {
+              printf 'request = "%s"\n' "$method"
+              printf 'url = "%s"\n' "$url"
+              printf 'header = "X-Api-Key: %s"\n' "$ARCANE_API_KEY"
+              printf 'header = "Accept: application/json"\n'
+              if [ -n "${ARCANE_CF_ACCESS_CLIENT_ID:-}" ] && [ -n "${ARCANE_CF_ACCESS_CLIENT_SECRET:-}" ]; then
+                printf 'header = "CF-Access-Client-Id: %s"\n' "$ARCANE_CF_ACCESS_CLIENT_ID"
+                printf 'header = "CF-Access-Client-Secret: %s"\n' "$ARCANE_CF_ACCESS_CLIENT_SECRET"
+              fi
+            } | curl --fail-with-body --silent --show-error --max-time 120 --config -
+          }
+
+          curl_with_headers POST "$deploy_url" > /dev/null
+          curl_with_headers GET "$status_url" | jq '{id, name, status}'
+
+  deploy-cloudflare:
+    name: Deploy to Cloudflare Native (cf deploy)
+    if: inputs.target == 'cloudflare'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.30.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            web/pnpm-lock.yaml
+
+      - name: Install Dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir web install --frozen-lockfile
+
+      - name: Verify Cloudflare Config & Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          for req in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            if [ -z "${!req:-}" ]; then
+              echo "::error::Missing required production secret: ${req}"
+              exit 1
+            fi
+          done
+          pnpm --dir web test:tokens
+          pnpm --dir web test:i18n
+          pnpm --dir web check
+          pnpm check:cf
+          pnpm deploy:cf

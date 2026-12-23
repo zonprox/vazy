@@ -1,0 +1,805 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"io"
+	"io/fs"
+	"log/slog"
+	"mime"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"vazy/internal/ai"
+	"vazy/internal/approval"
+	"vazy/internal/auth"
+	"vazy/internal/config"
+	"vazy/internal/netguard"
+	"vazy/internal/policy"
+	"vazy/internal/storage"
+	"vazy/internal/task"
+	"vazy/internal/zalo"
+	"vazy/internal/zalobot"
+)
+
+const (
+	sessionCookieSecureName = "__Host-vazy_session"
+	sessionCookieLocalName  = "vazy_session"
+	maxJSONBodyBytes        = 2 << 20  // 2 MiB
+	maxMultipartBytes       = 10 << 20 // 10 MiB
+)
+
+// Dependencies groups all subsystem dependencies required by Server.
+type Dependencies struct {
+	Config    config.Config
+	DB        *storage.DB
+	Auth      *auth.Service
+	ZaloMgr   zalo.AccountManager
+	BotMgr    *zalobot.BotManager
+	PolicyEng *policy.Engine
+	Approvals *approval.Queue
+	Tasks     *task.Service
+	Agent     *ai.Agent
+	Registry  *ai.Registry
+	WSHub     *WSHub
+	Logger    *slog.Logger
+	StaticFS  fs.FS             // Optional override; defaults to EmbeddedWebDist()
+	Fetcher   *netguard.Fetcher // Optional override; defaults to netguard.NewFetcher()
+}
+
+type qrSessionState struct {
+	AccountID    string `json:"account_id"`
+	SessionID    string `json:"session_id"`
+	QRPNGData    string `json:"qr_png_data"`
+	Status       string `json:"status"`
+	ExpiresAt    int64  `json:"expires_at"`
+	DisplayName  string `json:"display_name,omitempty"`
+	AvatarURL    string `json:"avatar_url,omitempty"`
+	ErrorMessage string `json:"error_message,omitempty"`
+}
+
+// Server exposes Vazy's REST API, WebSocket event hub, Zalo Bot webhooks, and embedded SPA.
+type Server struct {
+	cfg         config.Config
+	db          *storage.DB
+	auth        *auth.Service
+	zaloMgr     zalo.AccountManager
+	botMgr      *zalobot.BotManager
+	policyEng   *policy.Engine
+	approvals   *approval.Queue
+	tasks       *task.Service
+	agent       *ai.Agent
+	registry    *ai.Registry
+	wsHub       *WSHub
+	logger      *slog.Logger
+	headers     *HeaderPolicy
+	spa         *SPAHandler
+	mux         *http.ServeMux
+	preMux      *http.ServeMux
+	fetcher     *netguard.Fetcher
+	mediaSigner *MediaProxySigner
+	mediaCache  *mediaProxyCache
+
+	qrMu       sync.RWMutex
+	qrSessions map[string]qrSessionState
+
+	uploadMu    sync.Mutex
+	uploadSlots map[string]chan struct{}
+
+	hydrateMu       sync.Mutex
+	hydrateInFlight map[string]bool
+	hydrateLastAt   map[string]time.Time
+
+	syncMu       sync.Mutex
+	syncInFlight map[string]string
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+}
+
+// New constructs a hardened HTTP/WS Server with strict CSP, Fetch Metadata, Origin, and session guards.
+func New(deps Dependencies) (*Server, error) {
+	if deps.DB == nil || deps.Auth == nil || deps.PolicyEng == nil || deps.Approvals == nil || deps.Tasks == nil || deps.Agent == nil || deps.Registry == nil {
+		return nil, errors.New("server requires db, auth, policy, approvals, tasks, agent, and registry")
+	}
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	wsHub := deps.WSHub
+	if wsHub == nil {
+		wsHub = NewWSHub(logger)
+	}
+
+	staticFS := deps.StaticFS
+	if staticFS == nil {
+		sub, err := EmbeddedWebDist()
+		if err != nil {
+			return nil, err
+		}
+		staticFS = sub
+	}
+
+	indexHTML, _ := fs.ReadFile(staticFS, "index.html")
+	headers := NewHeaderPolicy(deps.Config.AllowedOrigins, indexHTML, deps.Config.AllowMicRecording)
+	spa, err := NewSPAHandler(staticFS, headers)
+	if err != nil {
+		return nil, err
+	}
+
+	fetcher := deps.Fetcher
+	if fetcher == nil {
+		fetcher = netguard.NewFetcher()
+	}
+
+	var mediaSigner *MediaProxySigner
+	if len(deps.Config.MasterKey) >= 32 {
+		mediaSigner, err = NewMediaProxySigner(deps.Config.MasterKey)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+
+	s := &Server{
+		cfg:             deps.Config,
+		db:              deps.DB,
+		auth:            deps.Auth,
+		zaloMgr:         deps.ZaloMgr,
+		botMgr:          deps.BotMgr,
+		policyEng:       deps.PolicyEng,
+		approvals:       deps.Approvals,
+		tasks:           deps.Tasks,
+		agent:           deps.Agent,
+		registry:        deps.Registry,
+		wsHub:           wsHub,
+		logger:          logger,
+		headers:         headers,
+		spa:             spa,
+		mux:             http.NewServeMux(),
+		preMux:          http.NewServeMux(),
+		fetcher:         fetcher,
+		mediaSigner:     mediaSigner,
+		mediaCache:      newMediaProxyCache(),
+		qrSessions:      make(map[string]qrSessionState),
+		uploadSlots:     make(map[string]chan struct{}),
+		hydrateInFlight: make(map[string]bool),
+		hydrateLastAt:   make(map[string]time.Time),
+		syncInFlight:    make(map[string]string),
+		bgCtx:           bgCtx,
+		bgCancel:        bgCancel,
+	}
+	if deps.Agent != nil && mediaSigner != nil {
+		deps.Agent.SetMediaSigner(s.signMediaURL)
+	}
+	s.registerRoutes()
+	return s, nil
+}
+
+// Close cancels background server goroutines (e.g. QR watchers) and active WebSocket streams,
+// waiting for background tasks to exit.
+func (s *Server) Close() {
+	if s.wsHub != nil {
+		s.wsHub.DisconnectAll()
+	}
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
+	s.bgWG.Wait()
+}
+
+// Handler returns the root http.Handler wrapped with global HTTPS HSTS and security routes.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.isHTTPSRequest(r) {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		p := r.URL.Path
+		if strings.HasPrefix(p, "/api/v1/zalo/accounts/qr/") ||
+			strings.HasSuffix(p, "/groups/invites") ||
+			strings.Contains(p, "/groups/invites/") ||
+			strings.Contains(p, "/groups/link/") {
+			s.preMux.ServeHTTP(w, r)
+			return
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) registerRoutes() {
+	// Health & External Webhooks (exempt from browser session & Sec-Fetch-Site)
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("POST /webhooks/zalobot/{bot_id}", s.handleZaloBotWebhook)
+
+	// Public Auth / Bootstrap routes
+	s.mux.HandleFunc("GET /api/v1/auth/status", s.publicAPI(s.handleAuthStatus))
+	s.mux.HandleFunc("POST /api/v1/setup/admin", s.publicMutationAPI(s.handleSetupAdmin))
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.publicMutationAPI(s.handleLogin))
+
+	// Authenticated Auth & Settings
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.authedMutationAPI(s.handleLogout))
+	s.mux.HandleFunc("POST /api/v1/auth/password", s.authedMutationAPI(s.handleChangePassword))
+	s.mux.HandleFunc("PATCH /api/v1/auth/locale", s.authedMutationAPI(s.handleUpdateLocale))
+	s.mux.HandleFunc("GET /api/v1/settings/ai", s.authedAPI(s.handleListAIProviders))
+	s.mux.HandleFunc("POST /api/v1/settings/ai", s.authedMutationAPI(s.handleCreateAIProvider))
+	s.mux.HandleFunc("POST /api/v1/settings/ai/models", s.authedMutationAPI(s.handleFetchAIProviderModels))
+	s.mux.HandleFunc("POST /api/v1/settings/ai/test", s.authedMutationAPI(s.handleTestAIProvider))
+	s.mux.HandleFunc("PUT /api/v1/settings/ai/{provider_id}", s.authedMutationAPI(s.handleUpdateAIProvider))
+	s.mux.HandleFunc("DELETE /api/v1/settings/ai/{provider_id}", s.authedMutationAPI(s.handleDeleteAIProvider))
+	s.mux.HandleFunc("GET /api/v1/audit-logs", s.authedAPI(s.handleListAuditLogs))
+
+	// Connections Hub: Personal Zalo Accounts
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts", s.authedAPI(s.handleListZaloAccounts))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/qr", s.authedMutationAPI(s.handleStartQRLogin))
+	s.preMux.HandleFunc("GET /api/v1/zalo/accounts/qr/{session_id}", s.authedAPI(s.handleGetQRStatus))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/cookie", s.authedMutationAPI(s.handleImportCookie))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/reconnect", s.authedMutationAPI(s.handleReconnectZaloAccount))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/disconnect", s.authedMutationAPI(s.handleDisconnectZaloAccount))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/logout", s.authedMutationAPI(s.handleLogoutZaloAccount))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}", s.authedMutationAPI(s.handleUpdateZaloAccount))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}", s.authedMutationAPI(s.handleDeleteZaloAccount))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/sync", s.authedMutationAPI(s.handleSyncZaloAccount))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/sync/history", s.authedMutationAPI(s.handleSyncZaloHistory))
+
+	// Personal Zalo Media Proxy & Resign
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/media/proxy", s.authedAPI(s.handleMediaProxy))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/media/resign", s.authedMutationAPI(s.handleMediaResign))
+
+	// Personal Zalo Chat, Rich Messaging, Upload Gateway & Media Pickers
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/history/cloud", s.authedMutationAPI(s.handleFetchCloudHistory))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/history/older", s.authedMutationAPI(s.handleFetchOlderHistory))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/upload", s.authedMultipartOrJSONAPI(s.handleUploadAttachment))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-video", s.authedMutationAPI(s.handleSendVideo))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-voice", s.authedMutationAPI(s.handleSendVoice))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-link", s.authedMutationAPI(s.handleSendLink))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-sticker", s.authedMutationAPI(s.handleSendSticker))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-card", s.authedMutationAPI(s.handleSendCard))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-bank-card", s.authedMutationAPI(s.handleSendBankCard))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/messages/forward", s.authedMutationAPI(s.handleForwardMessage))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/messages/{mid}/reaction", s.authedMutationAPI(s.handleAddReaction))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/messages/{mid}/undo", s.authedMutationAPI(s.handleUndoMessage))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/messages/{mid}", s.authedMutationAPI(s.handleDeleteMessage))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/typing", s.authedMutationAPI(s.handleSendTyping))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/seen", s.authedMutationAPI(s.handleSendSeen))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/parse-link", s.authedMutationAPI(s.handleParseLink))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/scan-url", s.authedMutationAPI(s.handleScanURL))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/stickers/categories", s.authedAPI(s.handleListStickerCategories))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/stickers/categories/{cid}", s.authedAPI(s.handleGetStickerCategoryDetail))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/stickers/search", s.authedAPI(s.handleSearchStickers))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/stickers/suggestions", s.authedAPI(s.handleStickerSuggestions))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/giphy/categories", s.authedAPI(s.handleListGiphyCategories))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/giphy/trending", s.authedAPI(s.handleTrendingGiphy))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/giphy/search", s.authedAPI(s.handleSearchGiphy))
+
+	// Personal Zalo Conversations & Labels
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/conversations/{tid}/pin", s.authedMutationAPI(s.handleSetPinnedConversation))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/conversations/{tid}/mute", s.authedMutationAPI(s.handleSetMutedConversation))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/conversations/{tid}/unread", s.authedMutationAPI(s.handleSetUnreadConversation))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/conversations/{tid}/archive", s.authedMutationAPI(s.handleSetArchivedConversation))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/conversations/{tid}/hide", s.authedMutationAPI(s.handleSetHiddenConversation))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/conversations/{tid}/auto-delete", s.authedMutationAPI(s.handleSetAutoDeleteConversation))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/conversations/{tid}", s.authedMutationAPI(s.handleDeleteConversation))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/hidden/pin", s.authedMutationAPI(s.handleUpdateHiddenPin))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/hidden/pin", s.authedMutationAPI(s.handleResetHiddenPin))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/labels", s.authedAPI(s.handleListLabels))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/labels", s.authedMutationAPI(s.handleUpdateLabels))
+
+	// Personal Zalo Contacts & Social
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends", s.authedAPI(s.handleListFriends))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends/online", s.authedAPI(s.handleListOnlineFriends))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends/close", s.authedAPI(s.handleListCloseFriends))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/search", s.authedMutationAPI(s.handleSearchFriends))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends/requests", s.authedAPI(s.handleListFriendRequests))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/requests", s.authedMutationAPI(s.handleSendFriendRequest))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/requests/{uid}/accept", s.authedMutationAPI(s.handleAcceptFriendRequest))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/requests/{uid}/reject", s.authedMutationAPI(s.handleRejectFriendRequest))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/requests/{uid}/undo", s.authedMutationAPI(s.handleUndoFriendRequest))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends/{uid}", s.authedAPI(s.handleGetFriendDetail))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/friends/{uid}", s.authedMutationAPI(s.handleRemoveFriend))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/friends/{uid}/alias", s.authedMutationAPI(s.handleSetFriendAlias))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/friends/{uid}/alias", s.authedMutationAPI(s.handleRemoveFriendAlias))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/{uid}/block", s.authedMutationAPI(s.handleBlockUser))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/{uid}/unblock", s.authedMutationAPI(s.handleUnblockUser))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/{uid}/feed-block", s.authedMutationAPI(s.handleFeedBlockUser))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/{uid}/report", s.authedMutationAPI(s.handleReportUser))
+
+	// Personal Zalo Groups
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/groups", s.authedAPI(s.handleListGroups))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups", s.authedMutationAPI(s.handleCreateGroup))
+	s.preMux.HandleFunc("GET /api/v1/zalo/accounts/{id}/groups/invites", s.authedAPI(s.handleListGroupInvites))
+	s.preMux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/invites/{gid}/join", s.authedMutationAPI(s.handleJoinGroupInvite))
+	s.preMux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/groups/invites/{gid}", s.authedMutationAPI(s.handleDeleteGroupInvite))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/invite-user", s.authedMutationAPI(s.handleInviteUserToGroups))
+	s.preMux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/link/preview", s.authedMutationAPI(s.handlePreviewGroupLink))
+	s.preMux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/link/join", s.authedMutationAPI(s.handleJoinGroupLink))
+	s.preMux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
+		s.applyAPISecurityHeaders(w)
+		writeError(w, http.StatusNotFound, "not_found", "API route not found")
+	})
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/groups/{gid}", s.authedAPI(s.handleGetGroupDetail))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/groups/{gid}", s.authedMutationAPI(s.handleUpdateGroup))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/groups/{gid}", s.authedMutationAPI(s.handleDisperseGroup))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/avatar", s.authedMultipartOrJSONAPI(s.handleChangeGroupAvatar))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/upgrade-community", s.authedMutationAPI(s.handleUpgradeGroupToCommunity))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/leave", s.authedMutationAPI(s.handleLeaveGroup))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/members", s.authedMutationAPI(s.handleAddGroupMembers))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/groups/{gid}/members/{uid}", s.authedMutationAPI(s.handleRemoveGroupMember))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/admins/deputy", s.authedMutationAPI(s.handleAddGroupDeputy))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/groups/{gid}/admins/deputy/{uid}", s.authedMutationAPI(s.handleRemoveGroupDeputy))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/groups/{gid}/admins/owner", s.authedMutationAPI(s.handleTransferGroupOwner))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/groups/{gid}/pending", s.authedAPI(s.handleListPendingMembers))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/pending", s.authedMutationAPI(s.handleReviewPendingMembers))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/groups/{gid}/blocked", s.authedAPI(s.handleListBlockedMembers))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/blocked", s.authedMutationAPI(s.handleAddBlockedMembers))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/groups/{gid}/blocked/{uid}", s.authedMutationAPI(s.handleRemoveBlockedMember))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/groups/{gid}/link", s.authedAPI(s.handleGetGroupLink))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/link", s.authedMutationAPI(s.handleEnableGroupLink))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/groups/{gid}/link", s.authedMutationAPI(s.handleDisableGroupLink))
+
+	// Personal Zalo Group Boards, Polls, Notes & Reminders
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/threads/{tid}/boards", s.authedAPI(s.handleListBoards))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/notes", s.authedMutationAPI(s.handleCreateNote))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/groups/{gid}/notes/{nid}", s.authedMutationAPI(s.handleEditNote))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/polls", s.authedMutationAPI(s.handleCreatePoll))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/polls/{pid}", s.authedAPI(s.handleGetPoll))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/polls/{pid}/vote", s.authedMutationAPI(s.handleVotePoll))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/polls/{pid}/options", s.authedMutationAPI(s.handleAddPollOptions))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/polls/{pid}/lock", s.authedMutationAPI(s.handleLockPoll))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/polls/{pid}/share", s.authedMutationAPI(s.handleSharePoll))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/threads/{tid}/reminders", s.authedAPI(s.handleListReminders))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/reminders", s.authedMutationAPI(s.handleCreateReminder))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/threads/{tid}/reminders/{rid}", s.authedMutationAPI(s.handleEditReminder))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/threads/{tid}/reminders/{rid}", s.authedMutationAPI(s.handleRemoveReminder))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/reminders/{rid}/responses", s.authedAPI(s.handleListReminderResponses))
+
+	// Personal Zalo Account Profile, Privacy, Devices, Quick Messages, Banking & Business
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/profile", s.authedAPI(s.handleGetProfile))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/profile", s.authedMutationAPI(s.handleUpdateProfile))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/profile/bio", s.authedMutationAPI(s.handleUpdateProfileBio))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/profile/avatars", s.authedAPI(s.handleListAvatars))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/profile/avatar", s.authedMultipartOrJSONAPI(s.handleUploadAvatar))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/profile/avatars/{aid}/reuse", s.authedMutationAPI(s.handleReuseAvatar))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/profile/avatars/{aid}", s.authedMutationAPI(s.handleDeleteAvatar))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/settings", s.authedAPI(s.handleGetAccountSettings))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/settings", s.authedMutationAPI(s.handleUpdateAccountSettings))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/active-status", s.authedMutationAPI(s.handleSetActiveStatus))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/language", s.authedMutationAPI(s.handleSetZaloLanguage))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/devices", s.authedAPI(s.handleListDevices))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/lost-focus", s.authedMutationAPI(s.handleLostFocus))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/quick-messages", s.authedAPI(s.handleListQuickMessages))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/quick-messages", s.authedMutationAPI(s.handleCreateQuickMessage))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/quick-messages/{qmid}", s.authedMutationAPI(s.handleUpdateQuickMessage))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/quick-messages/{qmid}", s.authedMutationAPI(s.handleDeleteQuickMessage))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/banks", s.authedAPI(s.handleListBanks))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/banks/accounts", s.authedMutationAPI(s.handleCreateBankAccount))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/banks/accounts/{baid}", s.authedMutationAPI(s.handleUpdateBankAccount))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/banks/accounts/{baid}", s.authedMutationAPI(s.handleDeleteBankAccount))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/business", s.authedAPI(s.handleGetBusiness))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/business/auto-replies", s.authedMutationAPI(s.handleCreateAutoReply))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/business/auto-replies/{arid}", s.authedMutationAPI(s.handleUpdateAutoReply))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/business/auto-replies/{arid}", s.authedMutationAPI(s.handleDeleteAutoReply))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/business/catalogs", s.authedMutationAPI(s.handleCreateCatalog))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/business/catalogs/{cid}", s.authedMutationAPI(s.handleUpdateCatalog))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/business/catalogs/{cid}", s.authedMutationAPI(s.handleDeleteCatalog))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/business/products", s.authedMutationAPI(s.handleCreateProduct))
+	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/business/products/{pid}", s.authedMutationAPI(s.handleUpdateProduct))
+	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/business/products/{pid}", s.authedMutationAPI(s.handleDeleteProduct))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/business/products/photo", s.authedMultipartOrJSONAPI(s.handleUploadProductPhoto))
+
+	// Connections Hub: Official Zalo Bots
+	s.mux.HandleFunc("GET /api/v1/zalobots", s.authedAPI(s.handleListBots))
+	s.mux.HandleFunc("POST /api/v1/zalobots", s.authedMutationAPI(s.handleCreateBot))
+	s.mux.HandleFunc("PATCH /api/v1/zalobots/{id}", s.authedMutationAPI(s.handleUpdateBot))
+	s.mux.HandleFunc("DELETE /api/v1/zalobots/{id}", s.authedMutationAPI(s.handleDeleteBot))
+	s.mux.HandleFunc("POST /api/v1/zalobots/{id}/test-webhook", s.authedMutationAPI(s.handleTestBotWebhook))
+
+	// Scopes & Personas
+	s.mux.HandleFunc("GET /api/v1/scopes", s.authedAPI(s.handleListScopes))
+	s.mux.HandleFunc("GET /api/v1/scopes/{account_id}/{thread_id}", s.authedAPI(s.handleGetScope))
+	s.mux.HandleFunc("PUT /api/v1/scopes/{account_id}/{thread_id}", s.authedMutationAPI(s.handleUpdateScope))
+	s.mux.HandleFunc("POST /api/v1/scopes/{account_id}/{thread_id}/takeover", s.authedMutationAPI(s.handleTriggerTakeover))
+
+	// Unified Inbox
+	s.mux.HandleFunc("GET /api/v1/inbox/threads", s.authedAPI(s.handleListInboxThreads))
+	s.mux.HandleFunc("GET /api/v1/inbox/threads/{account_id}/{thread_id}/messages", s.authedAPI(s.handleListThreadMessages))
+	s.mux.HandleFunc("POST /api/v1/inbox/threads/{account_id}/{thread_id}/messages", s.authedMutationAPI(s.handleSendThreadMessage))
+
+	// Approval Queue
+	s.mux.HandleFunc("GET /api/v1/approvals", s.authedAPI(s.handleListApprovals))
+	s.mux.HandleFunc("POST /api/v1/approvals/{id}/approve", s.authedMutationAPI(s.handleApprove))
+	s.mux.HandleFunc("POST /api/v1/approvals/{id}/reject", s.authedMutationAPI(s.handleReject))
+
+	// Task Hub
+	s.mux.HandleFunc("GET /api/v1/tasks", s.authedAPI(s.handleListTasks))
+	s.mux.HandleFunc("POST /api/v1/tasks", s.authedMutationAPI(s.handleCreateTask))
+	s.mux.HandleFunc("PATCH /api/v1/tasks/{id}", s.authedMutationAPI(s.handleUpdateTask))
+	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}", s.authedMutationAPI(s.handleDeleteTask))
+
+	// Knowledge Base & Assistant Studio
+	s.mux.HandleFunc("GET /api/v1/kb/documents", s.authedAPI(s.handleListKBDocuments))
+	s.mux.HandleFunc("POST /api/v1/kb/documents", s.authedMultipartOrJSONAPI(s.handleCreateKBDocument))
+	s.mux.HandleFunc("DELETE /api/v1/kb/documents/{id}", s.authedMutationAPI(s.handleDeleteKBDocument))
+	s.mux.HandleFunc("POST /api/v1/assistant/chat", s.authedMutationAPI(s.handleAssistantChat))
+
+	// Realtime WebSocket Event Hub
+	s.mux.HandleFunc("GET /api/v1/events", s.handleEventsWS)
+
+	// Guard unknown /api/ and /webhooks/ routes from falling through to SPA HTML
+	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
+		s.applyAPISecurityHeaders(w)
+		writeError(w, http.StatusNotFound, "not_found", "API route not found")
+	})
+	s.mux.HandleFunc("/webhooks/", func(w http.ResponseWriter, _ *http.Request) {
+		s.applyAPISecurityHeaders(w)
+		writeError(w, http.StatusNotFound, "not_found", "Webhook route not found")
+	})
+
+	// Embedded SPA static assets + index.html fallback
+	s.mux.Handle("/", s.spa)
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	s.headers.ApplySecurityHeaders(w, false)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleZaloBotWebhook(w http.ResponseWriter, r *http.Request) {
+	s.headers.ApplySecurityHeaders(w, false)
+	w.Header().Set("Cache-Control", "no-store")
+	if s.botMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "bot_unavailable", "Zalo Bot manager unavailable")
+		return
+	}
+	s.botMgr.ServeWebhook(w, r, r.PathValue("bot_id"))
+}
+
+func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
+	s.headers.ApplySecurityHeaders(w, false)
+	w.Header().Set("Cache-Control", "no-store")
+
+	if !s.enforceFetchMetadata(w, r) {
+		s.logger.Warn("events websocket rejected by fetch metadata",
+			"sec_fetch_site", r.Header.Get("Sec-Fetch-Site"),
+			"proto", r.Proto,
+		)
+		return
+	}
+
+	// Reject CSWSH BEFORE websocket.Accept: require explicit allowed Origin.
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" || !s.isOriginAllowed(r, origin) {
+		s.logger.Warn("events websocket rejected by origin allowlist",
+			"has_origin", origin != "",
+			"host", r.Host,
+			"proto", r.Proto,
+		)
+		writeError(w, http.StatusForbidden, "origin_rejected", "WebSocket origin not allowed")
+		return
+	}
+
+	token := s.readSessionToken(r)
+	verified, err := s.auth.AuthenticateSession(r.Context(), token, r.UserAgent())
+	if err != nil {
+		s.logger.Warn("events websocket rejected: unauthorized",
+			"has_token", token != "",
+			"https", s.isHTTPSRequest(r),
+			"proto", r.Proto,
+		)
+		writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
+		return
+	}
+
+	s.wsHub.ServeWS(w, r, verified.SessionHash, verified.ExpiresAt)
+}
+
+// --- Middleware wrappers ---
+
+func (s *Server) publicAPI(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.applyAPISecurityHeaders(w)
+		if !s.enforceFetchMetadata(w, r) {
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) publicMutationAPI(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.applyAPISecurityHeaders(w)
+		if !s.enforceMutationGuards(w, r, false) {
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) authedAPI(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.applyAPISecurityHeaders(w)
+		if !s.enforceFetchMetadata(w, r) {
+			return
+		}
+		if !s.authenticateRequest(r) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) authedMutationAPI(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.applyAPISecurityHeaders(w)
+		if !s.enforceMutationGuards(w, r, false) {
+			return
+		}
+		if !s.authenticateRequest(r) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) authedMultipartOrJSONAPI(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.applyAPISecurityHeaders(w)
+		if !s.enforceMutationGuards(w, r, true) {
+			return
+		}
+		if !s.authenticateRequest(r) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) applyAPISecurityHeaders(w http.ResponseWriter) {
+	s.headers.ApplySecurityHeaders(w, false)
+	w.Header().Set("Cache-Control", "no-store")
+}
+
+func (s *Server) enforceFetchMetadata(w http.ResponseWriter, r *http.Request) bool {
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+		if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
+			writeError(w, http.StatusForbidden, "cross_site_rejected", "Cross-site request rejected by Fetch Metadata policy")
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) enforceMutationGuards(w http.ResponseWriter, r *http.Request, allowMultipart bool) bool {
+	if !s.enforceFetchMetadata(w, r) {
+		return false
+	}
+
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !s.isOriginAllowed(r, origin) {
+			writeError(w, http.StatusForbidden, "origin_rejected", "Origin not in allowlist")
+			return false
+		}
+	}
+
+	// DELETE mutations with empty body do not require Content-Type.
+	if r.Method == http.MethodDelete && r.ContentLength == 0 {
+		return true
+	}
+
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		writeError(w, http.StatusUnsupportedMediaType, "invalid_content_type", "Content-Type must be application/json")
+		return false
+	}
+	if mediaType == "application/json" {
+		return true
+	}
+	if allowMultipart && mediaType == "multipart/form-data" {
+		return true
+	}
+	writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+	return false
+}
+
+func (s *Server) isOriginAllowed(r *http.Request, rawOrigin string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawOrigin))
+	if err != nil || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != schemeHTTP && scheme != schemeHTTPS {
+		return false
+	}
+	norm := scheme + "://" + strings.ToLower(u.Host)
+	if len(s.cfg.AllowedOrigins) > 0 {
+		return slices.Contains(s.cfg.AllowedOrigins, norm)
+	}
+	reqScheme := schemeHTTP
+	if s.isHTTPSRequest(r) {
+		reqScheme = schemeHTTPS
+	}
+	return r.Host != "" && norm == reqScheme+"://"+strings.ToLower(r.Host)
+}
+
+func (s *Server) isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !s.cfg.TrustCFHeaders {
+		return false
+	}
+	if xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); strings.EqualFold(xfp, schemeHTTPS) || strings.EqualFold(xfp, "wss") {
+		return true
+	}
+	if cfVisitor := strings.TrimSpace(r.Header.Get("CF-Visitor")); cfVisitor != "" {
+		var visitor struct {
+			Scheme string `json:"scheme"`
+		}
+		if err := json.Unmarshal([]byte(cfVisitor), &visitor); err == nil {
+			scheme := strings.TrimSpace(visitor.Scheme)
+			if strings.EqualFold(scheme, schemeHTTPS) || strings.EqualFold(scheme, "wss") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) readSessionToken(r *http.Request) string {
+	if s.isHTTPSRequest(r) {
+		if c, err := r.Cookie(sessionCookieSecureName); err == nil && c.Value != "" {
+			return c.Value
+		}
+		return ""
+	}
+	if c, err := r.Cookie(sessionCookieSecureName); err == nil && c.Value != "" {
+		return c.Value
+	}
+	if c, err := r.Cookie(sessionCookieLocalName); err == nil && c.Value != "" {
+		return c.Value
+	}
+	return ""
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string, expiresAt time.Time) {
+	if s.isHTTPSRequest(r) {
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieSecureName,
+			Value:    token,
+			Path:     "/",
+			Expires:  expiresAt,
+			MaxAge:   int(time.Until(expiresAt).Seconds()),
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: http.SameSiteStrictMode,
+		})
+		return
+	}
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- loopback plain HTTP dev profile; HTTPS requests always receive Secure=true __Host-vazy_session
+		Name:     sessionCookieLocalName,
+		Value:    token,
+		Path:     "/",
+		Expires:  expiresAt,
+		MaxAge:   int(time.Until(expiresAt).Seconds()),
+		HttpOnly: true,
+		Secure:   false,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func (s *Server) clearSessionCookies(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieSecureName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0),
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- clearing local HTTP session cookie; __Host- cookie above always sets Secure=true
+		Name:     sessionCookieLocalName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0),
+		HttpOnly: true,
+		Secure:   s.isHTTPSRequest(r),
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func (s *Server) authenticateRequest(r *http.Request) bool {
+	token := s.readSessionToken(r)
+	if token == "" {
+		return false
+	}
+	_, err := s.auth.Authenticate(r.Context(), token, r.UserAgent())
+	return err == nil
+}
+
+func decodeJSONBody(r *http.Request, dst any) error {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > maxJSONBodyBytes {
+		return errors.New("request body too large")
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return errors.New("empty request body")
+	}
+	return json.Unmarshal(trimmed, dst)
+}
+
+func decodeOptionalJSONBytes(body []byte, dst any) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	return json.Unmarshal(trimmed, dst)
+}
+
+type apiErrorBody struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type apiErrorEnvelope struct {
+	Error apiErrorBody `json:"error"`
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, `{"error":{"code":"encode_failed","message":"failed to encode response"}}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, apiErrorEnvelope{
+		Error: apiErrorBody{
+			Code:    code,
+			Message: message,
+		},
+	})
+}
+
+func (s *Server) writeInternalError(w http.ResponseWriter, code, clientMsg string, err error) {
+	if err != nil {
+		s.logger.Error(clientMsg, "code", code, "error", err)
+	}
+	writeError(w, http.StatusInternalServerError, code, clientMsg)
+}
+
+const adminActor = "admin"
+
+func (s *Server) recordAudit(ctx context.Context, eventType, accountID, summary string) {
+	var acctVal any
+	if strings.TrimSpace(accountID) != "" {
+		acctVal = strings.TrimSpace(accountID)
+	}
+	_, _ = s.db.SQL().ExecContext(ctx, `
+		INSERT INTO audit_logs (id, admin_id, event_type, account_id, actor, summary, metadata_json, created_at)
+		VALUES (?, 1, ?, ?, ?, ?, '{}', ?)
+	`, newUUIDv7(), eventType, acctVal, adminActor, summary, time.Now().UTC().Unix())
+	s.db.MarkDirty()
+}
