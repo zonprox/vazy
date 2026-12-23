@@ -176,6 +176,10 @@ func (m *Manager) ForwardMessage(ctx context.Context, accountID string, req Forw
 }
 
 func (m *Manager) SendSeen(ctx context.Context, accountID, threadID, threadType, msgID string) error {
+	if m.ChatStealthPolicy().BlockSeen {
+		m.markConversationReadDB(ctx, accountID, threadID)
+		return nil
+	}
 	cli, err := m.getAPIClient(accountID)
 	if err != nil {
 		return err
@@ -191,6 +195,10 @@ func (m *Manager) SendSeen(ctx context.Context, accountID, threadID, threadType,
 }
 
 func (m *Manager) SendSeenBatch(ctx context.Context, accountID, threadID, threadType string, items []ReceiptMessage) error {
+	if m.ChatStealthPolicy().BlockSeen {
+		m.markConversationReadDB(ctx, accountID, threadID)
+		return nil
+	}
 	cli, err := m.getAPIClient(accountID)
 	if err != nil {
 		return err
@@ -208,6 +216,9 @@ func (m *Manager) SendSeenBatch(ctx context.Context, accountID, threadID, thread
 }
 
 func (m *Manager) SendDelivered(ctx context.Context, accountID, threadID, threadType, msgID string) error {
+	if m.ChatStealthPolicy().BlockDelivered {
+		return nil
+	}
 	cli, err := m.getAPIClient(accountID)
 	if err != nil {
 		return err
@@ -222,6 +233,17 @@ func (m *Manager) SendDelivered(ctx context.Context, accountID, threadID, thread
 }
 
 func (m *Manager) SendDeliveredBatch(ctx context.Context, accountID, threadID, threadType string, items []ReceiptMessage, seen bool) error {
+	stealth := m.ChatStealthPolicy()
+	if stealth.BlockDelivered {
+		if seen && stealth.BlockSeen {
+			m.markConversationReadDB(ctx, accountID, threadID)
+		}
+		return nil
+	}
+	if seen && stealth.BlockSeen {
+		seen = false
+		m.markConversationReadDB(ctx, accountID, threadID)
+	}
 	cli, err := m.getAPIClient(accountID)
 	if err != nil {
 		return err
@@ -244,6 +266,9 @@ func (m *Manager) SendDeliveredBatch(ctx context.Context, accountID, threadID, t
 
 // SendTyping emits a typing indicator throttled to at most 1 call per 4s per (account_id, thread_id).
 func (m *Manager) SendTyping(ctx context.Context, accountID, threadID, threadType string) error {
+	if m.ChatStealthPolicy().BlockTyping {
+		return nil
+	}
 	cli, err := m.getAPIClient(accountID)
 	if err != nil {
 		return err
@@ -315,6 +340,17 @@ func (m *Manager) AddReactionWithOptions(ctx context.Context, accountID string, 
 	return id, nil
 }
 
+func (m *Manager) getSelfUID(accountID string) string {
+	rt, err := m.getRuntime(accountID)
+	if err != nil || rt == nil {
+		return ""
+	}
+	rt.mu.RLock()
+	uid := rt.zaloUID
+	rt.mu.RUnlock()
+	return uid
+}
+
 func (m *Manager) UndoMessage(ctx context.Context, accountID, threadID, threadType, msgID, cliMsgID string) error {
 	cli, err := m.getAPIClient(accountID)
 	if err != nil {
@@ -323,7 +359,10 @@ func (m *Manager) UndoMessage(ctx context.Context, accountID, threadID, threadTy
 	if err := cli.UndoMessage(ctx, threadID, threadType, msgID, cliMsgID); err != nil {
 		return err
 	}
-	m.markMessageRecalledDB(ctx, accountID, msgID, cliMsgID)
+	selfUID := m.getSelfUID(accountID)
+	nowMs := m.currentTime().UTC().UnixMilli()
+	affectedIDs, _ := m.markMessageRecalledDB(ctx, accountID, selfUID, msgID, cliMsgID, "", selfUID, nowMs)
+	m.triggerEmergencyRescue(ctx, accountID, affectedIDs)
 	return nil
 }
 
@@ -345,7 +384,10 @@ func (m *Manager) DeleteMessage(ctx context.Context, accountID string, req Delet
 	if req.OnlyMe {
 		m.markMessageDeletedLocalDB(ctx, accountID, req.MsgID, req.CliMsgID)
 	} else {
-		m.markMessageRecalledDB(ctx, accountID, req.MsgID, req.CliMsgID)
+		selfUID := m.getSelfUID(accountID)
+		nowMs := m.currentTime().UTC().UnixMilli()
+		affectedIDs, _ := m.markMessageRecalledDB(ctx, accountID, selfUID, req.MsgID, req.CliMsgID, "", selfUID, nowMs)
+		m.triggerEmergencyRescue(ctx, accountID, affectedIDs)
 	}
 	return nil
 }
@@ -637,6 +679,9 @@ func (m *Manager) FetchCloudHistory(ctx context.Context, accountID, threadID, th
 			preview = ""
 		}
 		isSelf := msg.SenderUID != "" && msg.SenderUID == selfUID
+		if callSelf, _, isCall := ResolveCallDirectionAndSelf(attachments, selfUID, msg.SenderUID); isCall {
+			isSelf = callSelf
+		}
 		ev := IncomingEvent{
 			AccountID:    accountID,
 			Type:         EventMessage,
@@ -659,10 +704,9 @@ func (m *Manager) FetchCloudHistory(ctx context.Context, accountID, threadID, th
 			TTL:          int64(msg.TTL),
 			PropertyExt:  propExt,
 		}
-		m.upsertConversationFromMessage(ctx, accountID, threadID, threadType, msg.MsgID, msg.CliMsgID, msg.SenderUID, "", preview, msg.Timestamp, true, isSelf)
-		m.persistHistoricalMessageDB(ctx, ev)
-		m.emitEvent(ctx, ev)
-		savedCount++
+		if m.persistAndDispatchIncomingEvent(ctx, ev, preview, true) {
+			savedCount++
+		}
 	}
 	return savedCount, nil
 }

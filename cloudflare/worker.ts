@@ -5,12 +5,73 @@ const INACTIVITY_TIMEOUT_MS = 600_000;
 const ACTIVITY_TOUCH_THROTTLE_MS = 60_000;
 const CONTAINER_READY_TIMEOUT_MS = 15_000;
 const MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024;
+const MAX_BLOB_BYTES = 512 * 1024 * 1024;
 const SNAPSHOT_KEY = "snapshots/vazy.db.enc";
+const BLOB_KEY_REGEX = /^blobs\/(?:sticker|[0-9a-f]{32})\/[0-9a-f]{2}\/[0-9a-f]{64}\.vzb$/;
+
+function hasUnsafePathChars(value: string): boolean {
+  return (
+    value.includes("%") ||
+    value.includes("..") ||
+    value.includes("\\") ||
+    value.includes("\0")
+  );
+}
+
+type ParsedByteRange =
+  | { kind: "span"; start: number; end?: number }
+  | { kind: "suffix"; suffix: number };
+
+function parseSingleByteRange(header: string): ParsedByteRange | null {
+  const trimmed = header.trim();
+  if (!trimmed.toLowerCase().startsWith("bytes=")) {
+    return null;
+  }
+  const spec = trimmed.slice(6).trim();
+  if (!spec || spec.includes(",")) {
+    return null;
+  }
+  const dash = spec.indexOf("-");
+  if (dash < 0) {
+    return null;
+  }
+  const left = spec.slice(0, dash).trim();
+  const right = spec.slice(dash + 1).trim();
+  if (left === "" && right === "") {
+    return null;
+  }
+  if (left === "") {
+    if (!/^\d+$/.test(right)) return null;
+    const suffix = Number.parseInt(right, 10);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return null;
+    return { kind: "suffix", suffix };
+  }
+  if (!/^\d+$/.test(left)) return null;
+  const start = Number.parseInt(left, 10);
+  if (!Number.isSafeInteger(start) || start < 0) return null;
+  if (right === "") {
+    return { kind: "span", start };
+  }
+  if (!/^\d+$/.test(right)) return null;
+  const end = Number.parseInt(right, 10);
+  if (!Number.isSafeInteger(end) || end < start) return null;
+  return { kind: "span", start, end };
+}
 
 function parseNonNegativeInt(raw: string | null | undefined): number {
   if (!raw) return 0;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  const trimmed = raw.trim();
+  if (!/^\d{1,16}$/.test(trimmed)) return 0;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function parseStrictContentLength(raw: string | null): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!/^\d{1,16}$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
 function buildCsp(url: URL): string {
@@ -101,11 +162,24 @@ async function waitForContainerReady(
 
 export class R2StateGateway extends WorkerEntrypoint<Cloudflare.Env> {
   override async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname !== `/${SNAPSHOT_KEY}`) {
-      return new Response("Not Found", { status: 404 });
+    const rawPathPart = request.url.split("?")[0] ?? request.url;
+    if (request.url.includes("\0") || hasUnsafePathChars(rawPathPart)) {
+      return new Response("Bad Request", { status: 400 });
     }
+    const url = new URL(request.url);
+    if (url.pathname === `/${SNAPSHOT_KEY}`) {
+      return this.handleSnapshot(request, url);
+    }
+    if (url.pathname === "/blobs") {
+      return this.handleListBlobs(request, url);
+    }
+    if (url.pathname.startsWith("/blobs/")) {
+      return this.handleBlob(request, url);
+    }
+    return new Response("Not Found", { status: 404 });
+  }
 
+  private async handleSnapshot(request: Request, url: URL): Promise<Response> {
     if (request.method === "GET") {
       const object = await this.env.VAZY_STATE.get(SNAPSHOT_KEY);
       if (!object) {
@@ -126,8 +200,8 @@ export class R2StateGateway extends WorkerEntrypoint<Cloudflare.Env> {
       if (!rawContentLength || !/^\d+$/.test(rawContentLength.trim())) {
         return new Response("Content-Length header is required", { status: 411 });
       }
-      const contentLength = parseNonNegativeInt(rawContentLength);
-      if (contentLength > MAX_SNAPSHOT_BYTES) {
+      const contentLength = parseStrictContentLength(rawContentLength);
+      if (contentLength === null || contentLength > MAX_SNAPSHOT_BYTES) {
         return new Response("Snapshot exceeds maximum size", { status: 413 });
       }
       const incomingGen = parseNonNegativeInt(url.searchParams.get("gen"));
@@ -160,6 +234,155 @@ export class R2StateGateway extends WorkerEntrypoint<Cloudflare.Env> {
       if (written === null) {
         return new Response("Concurrent snapshot write conflict", { status: 409 });
       }
+      return new Response(null, { status: 204 });
+    }
+
+    return new Response("Method Not Allowed", { status: 405 });
+  }
+
+  private async handleListBlobs(request: Request, url: URL): Promise<Response> {
+    if (request.method !== "GET") {
+      return new Response("Method Not Allowed", { status: 405 });
+    }
+    if (hasUnsafePathChars(url.pathname)) {
+      return new Response("Bad Request", { status: 400 });
+    }
+    const prefix = url.searchParams.get("prefix") ?? "blobs/";
+    if (hasUnsafePathChars(prefix) || !prefix.startsWith("blobs/")) {
+      return new Response("Invalid prefix", { status: 400 });
+    }
+    const rawLimit = url.searchParams.get("limit");
+    let limit = 500;
+    if (rawLimit !== null) {
+      if (!/^\d+$/.test(rawLimit)) {
+        return new Response("Invalid limit", { status: 400 });
+      }
+      limit = Math.min(500, Math.max(1, Number.parseInt(rawLimit, 10)));
+    }
+    const cursor = url.searchParams.get("cursor");
+    const listed = await this.env.VAZY_STATE.list({
+      prefix,
+      limit,
+      ...(cursor ? { cursor } : {}),
+    });
+    return Response.json({
+      keys: listed.objects.map((o) => ({ key: o.key, size: o.size })),
+      truncated: listed.truncated,
+      cursor: listed.truncated ? listed.cursor : "",
+    });
+  }
+
+  private async handleBlob(request: Request, url: URL): Promise<Response> {
+    if (hasUnsafePathChars(url.pathname)) {
+      return new Response("Bad Request", { status: 400 });
+    }
+    const key = url.pathname.slice(1); // strip leading '/'
+    if (!BLOB_KEY_REGEX.test(key)) {
+      return new Response("Not Found", { status: 404 });
+    }
+
+    if (request.method === "HEAD") {
+      const obj = await this.env.VAZY_STATE.head(key);
+      if (!obj) {
+        return new Response("Not Found", { status: 404 });
+      }
+      const headers = new Headers();
+      headers.set("Content-Type", "application/octet-stream");
+      headers.set("Content-Length", String(obj.size));
+      headers.set("Accept-Ranges", "bytes");
+      headers.set("ETag", obj.httpEtag);
+      return new Response(null, { status: 200, headers });
+    }
+
+    if (request.method === "GET") {
+      const rangeHeader = request.headers.get("Range");
+      if (!rangeHeader) {
+        const obj = await this.env.VAZY_STATE.get(key);
+        if (!obj) {
+          return new Response("Not Found", { status: 404 });
+        }
+        const headers = new Headers();
+        headers.set("Content-Type", "application/octet-stream");
+        headers.set("Content-Length", String(obj.size));
+        headers.set("Accept-Ranges", "bytes");
+        headers.set("ETag", obj.httpEtag);
+        return new Response(obj.body, { status: 200, headers });
+      }
+
+      const parsed = parseSingleByteRange(rangeHeader);
+      if (!parsed) {
+        return new Response("Invalid Range header", { status: 416 });
+      }
+      const r2Range: R2Range =
+        parsed.kind === "suffix"
+          ? { suffix: parsed.suffix }
+          : parsed.end !== undefined
+            ? { offset: parsed.start, length: parsed.end - parsed.start + 1 }
+            : { offset: parsed.start };
+
+      const obj = await this.env.VAZY_STATE.get(key, { range: r2Range });
+      if (!obj) {
+        return new Response("Not Found", { status: 404 });
+      }
+
+      let startOffset = 0;
+      let length = 0;
+      if (parsed.kind === "suffix") {
+        length = Math.min(parsed.suffix, obj.size);
+        startOffset = obj.size - length;
+      } else {
+        if (parsed.start >= obj.size) {
+          await obj.body?.cancel();
+          return new Response("Range Not Satisfiable", {
+            status: 416,
+            headers: { "Content-Range": `bytes */${obj.size}` },
+          });
+        }
+        startOffset = parsed.start;
+        const requestedEnd =
+          parsed.end !== undefined ? Math.min(parsed.end, obj.size - 1) : obj.size - 1;
+        length = requestedEnd - startOffset + 1;
+      }
+      if (length <= 0) {
+        await obj.body?.cancel();
+        return new Response("Range Not Satisfiable", {
+          status: 416,
+          headers: { "Content-Range": `bytes */${obj.size}` },
+        });
+      }
+
+      const headers = new Headers();
+      headers.set("Content-Type", "application/octet-stream");
+      headers.set("Content-Length", String(length));
+      headers.set(
+        "Content-Range",
+        `bytes ${startOffset}-${startOffset + length - 1}/${obj.size}`,
+      );
+      headers.set("Accept-Ranges", "bytes");
+      headers.set("ETag", obj.httpEtag);
+      return new Response(obj.body, { status: 206, headers });
+    }
+
+    if (request.method === "PUT") {
+      if (!request.body) {
+        return new Response("Missing blob body", { status: 400 });
+      }
+      const rawContentLength = request.headers.get("Content-Length");
+      if (!rawContentLength || !/^\d+$/.test(rawContentLength.trim())) {
+        return new Response("Content-Length header is required", { status: 411 });
+      }
+      const contentLength = parseStrictContentLength(rawContentLength);
+      if (contentLength === null || contentLength > MAX_BLOB_BYTES) {
+        return new Response("Blob exceeds maximum size", { status: 413 });
+      }
+      await this.env.VAZY_STATE.put(key, request.body, {
+        httpMetadata: { contentType: "application/octet-stream" },
+      });
+      return new Response(null, { status: 204 });
+    }
+
+    if (request.method === "DELETE") {
+      await this.env.VAZY_STATE.delete(key);
       return new Response(null, { status: 204 });
     }
 
@@ -253,6 +476,7 @@ export class VazyRuntimeDO extends DurableObject<Cloudflare.Env> {
         VAZY_REQUIRE_TURNSTILE: "true",
         VAZY_REQUIRE_SETUP_CODE: "true",
         VAZY_R2_SYNC_URL: `http://r2.vazy.internal/${SNAPSHOT_KEY}?gen=${leaseGen}`,
+        VAZY_R2_BLOBS_URL: "http://r2.vazy.internal/blobs",
         VAZY_MASTER_KEY: this.env.VAZY_MASTER_KEY,
         TURNSTILE_SECRET: this.env.TURNSTILE_SECRET,
         TURNSTILE_SITE_KEY: this.env.TURNSTILE_SITE_KEY,

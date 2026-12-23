@@ -93,9 +93,13 @@ type Manager struct {
 	qrCh              chan qrJob
 	wg                sync.WaitGroup
 
-	typingMu     sync.Mutex
-	lastTypingAt map[string]time.Time
-	now          func() time.Time
+	typingMu       sync.Mutex
+	lastTypingAt   map[string]time.Time
+	stealthMu      sync.RWMutex
+	stealth        ChatStealthPolicy
+	mediaArchiveMu sync.RWMutex
+	mediaArchive   MediaArchiveSink
+	now            func() time.Time
 }
 
 type qrJob struct {
@@ -183,6 +187,21 @@ func (m *Manager) SetKeepAliveInterval(d time.Duration) {
 	m.mu.Unlock()
 }
 
+// SetChatStealthPolicy updates client-side receipt/typing suppression flags applied to all accounts.
+func (m *Manager) SetChatStealthPolicy(p ChatStealthPolicy) {
+	m.stealthMu.Lock()
+	m.stealth = p
+	m.stealthMu.Unlock()
+}
+
+// ChatStealthPolicy returns the active client-side receipt/typing suppression flags.
+func (m *Manager) ChatStealthPolicy() ChatStealthPolicy {
+	m.stealthMu.RLock()
+	p := m.stealth
+	m.stealthMu.RUnlock()
+	return p
+}
+
 // SetSyncWaitTimeout overrides the Sync v2 WS correlation timeout (primarily for tests).
 func (m *Manager) SetSyncWaitTimeout(d time.Duration) {
 	m.mu.Lock()
@@ -209,6 +228,54 @@ func (m *Manager) SetNowFunc(fn func() time.Time) {
 	}
 	m.typingMu.Lock()
 	m.now = fn
+	m.typingMu.Unlock()
+}
+
+// SetMediaArchiveSink wires an optional MediaArchiveSink for incoming media capture,
+// emergency recall rescue, and account-deletion blob cleanup.
+func (m *Manager) SetMediaArchiveSink(sink MediaArchiveSink) {
+	m.mediaArchiveMu.Lock()
+	m.mediaArchive = sink
+	m.mediaArchiveMu.Unlock()
+}
+
+func (m *Manager) getMediaArchiveSink() MediaArchiveSink {
+	m.mediaArchiveMu.RLock()
+	sink := m.mediaArchive
+	m.mediaArchiveMu.RUnlock()
+	return sink
+}
+
+func (m *Manager) triggerEmergencyRescue(ctx context.Context, accountID string, messageIDs []string) {
+	if len(messageIDs) == 0 {
+		return
+	}
+	sink := m.getMediaArchiveSink()
+	if sink == nil {
+		return
+	}
+	sink.EmergencyRescue(ctx, accountID, messageIDs)
+}
+
+// FlushMetadataCaches clears in-memory friends, unresolved-thread, and typing throttle caches across all runtimes.
+func (m *Manager) FlushMetadataCaches() {
+	m.mu.RLock()
+	runtimes := make([]*accountRuntime, 0, len(m.runtimes))
+	for _, rt := range m.runtimes {
+		runtimes = append(runtimes, rt)
+	}
+	m.mu.RUnlock()
+
+	for _, rt := range runtimes {
+		rt.mu.Lock()
+		rt.friendsCache = nil
+		rt.friendsCacheAt = time.Time{}
+		rt.mu.Unlock()
+		rt.clearUnresolved()
+	}
+
+	m.typingMu.Lock()
+	clear(m.lastTypingAt)
 	m.typingMu.Unlock()
 }
 
@@ -882,8 +949,13 @@ func (m *Manager) LogoutAccount(ctx context.Context, accountID string) error {
 	return nil
 }
 
-// DeleteAccount terminates loops, purges Vault secrets, and deletes the account row.
+// DeleteAccount terminates loops, purges Vault secrets, unlinks media blobs, and deletes the account row.
 func (m *Manager) DeleteAccount(ctx context.Context, accountID string) error {
+	var exists int
+	if qErr := m.db.SQL().QueryRowContext(ctx, `SELECT 1 FROM zalo_accounts WHERE id = ?`, accountID).Scan(&exists); errors.Is(qErr, sql.ErrNoRows) {
+		return ErrAccountNotFound
+	}
+
 	rt, err := m.getRuntime(accountID)
 	if err == nil {
 		rt.stopQR()
@@ -897,6 +969,12 @@ func (m *Manager) DeleteAccount(ctx context.Context, accountID string) error {
 		}
 	}
 
+	if sink := m.getMediaArchiveSink(); sink != nil {
+		if bErr := sink.DeleteAccountBlobs(ctx, accountID); bErr != nil {
+			m.logger.Warn("delete account media blobs failed", "account_id", accountID, "error", bErr)
+		}
+	}
+
 	m.mu.Lock()
 	delete(m.runtimes, accountID)
 	m.mu.Unlock()
@@ -904,11 +982,16 @@ func (m *Manager) DeleteAccount(ctx context.Context, accountID string) error {
 	_ = m.vault.Delete(ctx, storage.PurposeZaloSession, accountID)
 	_ = m.vault.Delete(ctx, storage.PurposeZaloProxy, accountID)
 
+	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM message_media WHERE account_id = ?`, accountID)
+	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM media_blobs WHERE account_id = ?`, accountID)
+	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM pending_recalls WHERE account_id = ?`, accountID)
+	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM anti_recall_settings WHERE account_id = ?`, accountID)
+
 	res, err := m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_accounts WHERE id = ?`, accountID)
 	if err != nil {
 		return fmt.Errorf("delete zalo_account: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 && err == nil {
+	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrAccountNotFound
 	}
 	m.db.MarkDirty()
@@ -1344,6 +1427,9 @@ func (m *Manager) emitSyncMessages(ctx context.Context, accountID, selfUID strin
 			preview = ""
 		}
 		isSelf := msg.SenderUID != "" && msg.SenderUID == selfUID
+		if callSelf, _, isCall := ResolveCallDirectionAndSelf(attachments, selfUID, msg.SenderUID); isCall {
+			isSelf = callSelf
+		}
 		ev := IncomingEvent{
 			AccountID:    accountID,
 			Type:         EventMessage,
@@ -1361,9 +1447,7 @@ func (m *Manager) emitSyncMessages(ctx context.Context, accountID, selfUID strin
 			TimestampMs:  msg.Timestamp,
 			Status:       msg.Status,
 		}
-		m.upsertConversationFromMessage(ctx, accountID, threadID, threadType, msg.MsgID, msg.CliMsgID, msg.SenderUID, "", preview, msg.Timestamp, true, isSelf)
-		m.persistHistoricalMessageDB(ctx, ev)
-		m.emitEvent(ctx, ev)
+		m.persistAndDispatchIncomingEvent(ctx, ev, preview, true)
 	}
 }
 
@@ -1694,7 +1778,7 @@ func (m *Manager) handleWSEvent(ctx context.Context, rt *accountRuntime, ev ws.E
 		}
 		m.applyHistoricalControlContent(ctx, rt.accountID, selfUID, ev.Content, ev.IsGroup)
 	case ws.EventKindUndo:
-		m.handleUndoWSEvent(ctx, rt.accountID, ev)
+		m.handleUndoWSEvent(ctx, rt.accountID, selfUID, ev)
 	case ws.EventKindDelete:
 		m.handleDeleteWSEvent(ctx, rt.accountID, selfUID, ev)
 	case ws.EventKindReaction, ws.EventKindOldReactions:
@@ -1722,12 +1806,12 @@ func (m *Manager) handleWSEvent(ctx context.Context, rt *accountRuntime, ev ws.E
 	}
 }
 
-func (m *Manager) handleUndoWSEvent(ctx context.Context, accountID string, ev ws.Event) {
+func (m *Manager) handleUndoWSEvent(ctx context.Context, accountID, selfUID string, ev ws.Event) {
 	actions := ev.Content.UndoActions()
 	if len(actions) == 0 {
 		actions = ev.Content.Actions
 	}
-	m.applyUndoActions(ctx, accountID, actions, ev.IsGroup, false)
+	m.applyUndoActions(ctx, accountID, selfUID, actions, ev.IsGroup, false)
 }
 
 func (m *Manager) handleDeleteWSEvent(ctx context.Context, accountID, selfUID string, ev ws.Event) {
@@ -1736,7 +1820,7 @@ func (m *Manager) handleDeleteWSEvent(ctx context.Context, accountID, selfUID st
 
 func (m *Manager) applyHistoricalControlContent(ctx context.Context, accountID, selfUID string, content wire.WSContentWire, isGroupDefault bool) {
 	if undos := content.UndoActions(); len(undos) > 0 {
-		m.applyUndoActions(ctx, accountID, undos, isGroupDefault, true)
+		m.applyUndoActions(ctx, accountID, selfUID, undos, isGroupDefault, true)
 	}
 	if len(content.Deletes) > 0 {
 		m.applyDeleteActions(ctx, accountID, selfUID, content.Deletes, isGroupDefault, true)
@@ -1749,28 +1833,57 @@ func (m *Manager) applyHistoricalControlContent(ctx context.Context, accountID, 
 	}
 }
 
-func (m *Manager) applyUndoActions(ctx context.Context, accountID string, actions []wire.WSActionWire, isGroupDefault, isHistorical bool) {
-	tt := defaultThreadUser
-	if isGroupDefault {
-		tt = defaultThreadGroup
-	}
+func (m *Manager) applyUndoActions(ctx context.Context, accountID, selfUID string, actions []wire.WSActionWire, isGroupDefault, isHistorical bool) {
 	for _, a := range actions {
 		msgID := normalizeControlID(string(a.MsgID))
 		cliID := normalizeControlID(string(a.CliMsgID))
-		m.markMessageRecalledDB(ctx, accountID, msgID, cliID)
+		realID := normalizeControlID(string(a.RealMsgID))
+		if msgID == "" && cliID == "" && realID == "" {
+			continue
+		}
+		sender := strings.TrimSpace(string(a.UIDFrom))
+		if sender == "0" {
+			sender = selfUID
+		}
+		recalledAtMs := int64(a.TS)
+		if recalledAtMs <= 0 {
+			recalledAtMs = m.currentTime().UTC().UnixMilli()
+		}
+		affectedIDs, resolvedTID := m.markMessageRecalledDB(ctx, accountID, selfUID, msgID, cliID, realID, sender, recalledAtMs)
+		m.triggerEmergencyRescue(ctx, accountID, affectedIDs)
 		if isHistorical {
 			continue
+		}
+		tt := defaultThreadUser
+		if isGroupDefault {
+			tt = defaultThreadGroup
+		}
+		tid := resolvedTID
+		if tid == "" {
+			tid = strings.TrimSpace(string(a.IDTo))
+		}
+		if resolvedTID != "" && m.db != nil {
+			var dbTT string
+			if qErr := m.db.SQL().QueryRowContext(ctx, `
+				SELECT thread_type FROM zalo_conversations WHERE account_id = ? AND thread_id = ? LIMIT 1
+			`, accountID, resolvedTID).Scan(&dbTT); qErr == nil && (dbTT == defaultThreadUser || dbTT == defaultThreadGroup) {
+				tt = dbTT
+			}
+		}
+		if tt == defaultThreadUser && (tid == "" || tid == selfUID) && sender != "" && sender != selfUID {
+			tid = sender
 		}
 		m.emitEvent(ctx, IncomingEvent{
 			AccountID:   accountID,
 			Type:        EventUndo,
-			ThreadID:    string(a.IDTo),
+			ThreadID:    tid,
 			ThreadType:  tt,
 			ZaloMsgID:   msgID,
 			CliMsgID:    cliID,
-			SenderUID:   string(a.UIDFrom),
+			RealMsgID:   realID,
+			SenderUID:   sender,
 			SubType:     "undo",
-			TimestampMs: int64(a.TS),
+			TimestampMs: recalledAtMs,
 		})
 	}
 }
@@ -1844,14 +1957,20 @@ func (m *Manager) applyParsedControlMessage(
 		}
 		m.applyDeleteActions(ctx, accountID, selfUID, deletes, isGroup, isHistorical)
 	case ControlKindUndo:
-		targetMsgID := firstNonEmptyString(ctrl.UndoMsgID, normalizeControlID(fallbackMsgID))
-		targetCliID := firstNonEmptyString(ctrl.UndoCliMsgID, normalizeControlID(fallbackCliID))
-		m.applyUndoActions(ctx, accountID, []wire.WSActionWire{{
+		targetMsgID := ctrl.UndoMsgID
+		targetCliID := ctrl.UndoCliMsgID
+		targetRealID := ctrl.UndoRealMsgID
+		if targetMsgID == "" && targetCliID == "" && targetRealID == "" {
+			targetMsgID = normalizeControlID(fallbackMsgID)
+			targetCliID = normalizeControlID(fallbackCliID)
+		}
+		m.applyUndoActions(ctx, accountID, selfUID, []wire.WSActionWire{{
 			ActionType: "chat.undo",
 			MsgID:      wire.FlexibleString(targetMsgID),
 			CliMsgID:   wire.FlexibleString(targetCliID),
-			UIDFrom:    wire.FlexibleString(senderUID),
-			IDTo:       wire.FlexibleString(threadID),
+			RealMsgID:  wire.FlexibleString(targetRealID),
+			UIDFrom:    wire.FlexibleString(firstNonEmptyString(ctrl.UndoUIDFrom, senderUID)),
+			IDTo:       wire.FlexibleString(firstNonEmptyString(ctrl.UndoIDTo, threadID)),
 			TS:         wire.FlexibleInt64(ts),
 		}}, isGroup, isHistorical)
 	case ControlKindReaction:
@@ -2168,6 +2287,10 @@ func (m *Manager) handleGroupWSEvent(ctx context.Context, accountID string, ev w
 					m.db.MarkDirty()
 				}
 			}
+		case wire.GroupSubTypePinTopic:
+			m.applyPinTopicControlDB(ctx, accountID, gid, c.RawData, true)
+		case wire.GroupSubTypeRemoveTopic:
+			m.applyPinTopicControlDB(ctx, accountID, gid, c.RawData, false)
 		case wire.GroupSubTypeDisperse:
 			_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_group_members WHERE account_id = ? AND group_id = ?`, accountID, gid)
 			_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_groups WHERE account_id = ? AND group_id = ?`, accountID, gid)
@@ -2246,7 +2369,8 @@ func (m *Manager) emitMessageBatchesCount(ctx context.Context, accountID, selfUI
 	total := 0
 	processBatch := func(msgs []wire.WSMessageWire, threadType string) {
 		for _, msg := range msgs {
-			sender := string(msg.UIDFrom)
+			rawUIDFrom := string(msg.UIDFrom)
+			sender := rawUIDFrom
 			if sender == "0" {
 				sender = selfUID
 			}
@@ -2272,6 +2396,9 @@ func (m *Manager) emitMessageBatchesCount(ctx context.Context, accountID, selfUI
 			quoteID, replyQuote := parseWireQuote(msg.Quote)
 			styles := parseWireStyles(msg.ParamsExt, msg.PropertyExt, msg.Content)
 			isSelf := sender != "" && sender == selfUID
+			if callSelf, _, isCall := ResolveCallDirectionAndSelf(attachments, selfUID, rawUIDFrom); isCall {
+				isSelf = callSelf
+			}
 
 			subType := ""
 			if msg.SubType != 0 {
@@ -2306,12 +2433,9 @@ func (m *Manager) emitMessageBatchesCount(ctx context.Context, accountID, selfUI
 				PropertyExt:  msg.PropertyExt,
 			}
 
-			m.upsertConversationFromMessage(ctx, accountID, threadID, threadType, string(msg.MsgID), string(msg.CliMsgID), sender, msg.DName, preview, int64(msg.TS), isHistorical, isSelf)
-			if isHistorical {
-				m.persistHistoricalMessageDB(ctx, ev)
+			if m.persistAndDispatchIncomingEvent(ctx, ev, preview, isHistorical) {
+				total++
 			}
-			m.emitEvent(ctx, ev)
-			total++
 		}
 	}
 	processBatch(content.Msgs, defaultThreadUser)
@@ -2319,11 +2443,50 @@ func (m *Manager) emitMessageBatchesCount(ctx context.Context, accountID, selfUI
 	return total
 }
 
-func (m *Manager) persistHistoricalMessageDB(ctx context.Context, ev IncomingEvent) {
-	if m.db == nil || ev.AccountID == "" || ev.ThreadID == "" || ev.ZaloMsgID == "" {
-		return
+func (m *Manager) persistAndDispatchIncomingEvent(ctx context.Context, ev IncomingEvent, preview string, isHistorical bool) bool {
+	msgID, inserted, isRecalled, recalledAt, recalledBy := m.persistIncomingMessageDB(ctx, &ev)
+	if !inserted {
+		return false
 	}
-	msgID := uuid.NewV7().String()
+	ev.PersistedMsgID = msgID
+	ev.IsRecalled = isRecalled
+	ev.RecalledAt = recalledAt
+	ev.RecalledBy = recalledBy
+
+	m.upsertConversationFromMessage(ctx, ev.AccountID, ev.ThreadID, ev.ThreadType, ev.ZaloMsgID, ev.CliMsgID, ev.SenderUID, ev.SenderName, preview, ev.TimestampMs, isHistorical, ev.IsSelf, isRecalled)
+
+	if len(ev.Attachments) > 0 && !ev.IsEncrypted {
+		if sink := m.getMediaArchiveSink(); sink != nil {
+			sink.EnqueueMessageMedia(MediaArchiveRequest{
+				AccountID:    ev.AccountID,
+				ThreadID:     ev.ThreadID,
+				MessageID:    msgID,
+				Attachments:  ev.Attachments,
+				PinnedRecall: isRecalled,
+			})
+		}
+	}
+
+	m.emitEvent(ctx, ev)
+	return true
+}
+
+func (m *Manager) persistIncomingMessageDB(ctx context.Context, ev *IncomingEvent) (msgID string, inserted bool, isRecalled bool, recalledAt int64, recalledBy string) {
+	if m.db == nil || ev == nil || ev.AccountID == "" || ev.ThreadID == "" {
+		return "", false, false, 0, ""
+	}
+	msgID = uuid.NewV7().String()
+	zaloMsgID := strings.TrimSpace(ev.ZaloMsgID)
+	if zaloMsgID == "" {
+		zaloMsgID = strings.TrimSpace(ev.CliMsgID)
+	}
+	if zaloMsgID == "" {
+		zaloMsgID = "ws-" + msgID
+	}
+	if ev.ZaloMsgID == "" {
+		ev.ZaloMsgID = zaloMsgID
+	}
+
 	now := m.currentTime().UTC().Unix()
 	sentAt := ev.TimestampMs
 	if sentAt == 0 {
@@ -2334,7 +2497,7 @@ func (m *Manager) persistHistoricalMessageDB(ctx context.Context, ev IncomingEve
 		msgType = msgTypeText
 	}
 	if IsControlMessage(msgType, ev.Text) {
-		return
+		return "", false, false, 0, ""
 	}
 	isEncrypted := ev.IsEncrypted || IsEncryptedMsgType(msgType) || IsEncryptedE2EEPayload(ev.Text)
 	contentText := ev.Text
@@ -2379,34 +2542,116 @@ func (m *Manager) persistHistoricalMessageDB(ctx context.Context, ev IncomingEve
 		}
 	}
 
-	res, err := m.db.SQL().ExecContext(ctx, `
+	tx, err := m.db.BeginImmediate(ctx)
+	if err != nil {
+		m.logger.Warn("begin incoming message tx failed", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", err)
+		return "", false, false, 0, ""
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (
 			id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name,
 			msg_type, content_text, media_extract, raw_meta_json, is_self, is_bot_sent, sent_at, created_at,
 			reply_to_msg_id, reply_quote_json, mentions_json, styles_json, attachments_json, ttl_ms, urgency, real_msg_id
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
 		ON CONFLICT(account_id, zalo_msg_id) DO NOTHING
-	`, msgID, ev.AccountID, ev.ThreadID, ev.ZaloMsgID, ev.CliMsgID, ev.SenderUID, ev.SenderName,
+	`, msgID, ev.AccountID, ev.ThreadID, zaloMsgID, ev.CliMsgID, ev.SenderUID, ev.SenderName,
 		msgType, contentText, string(rawMeta), boolToInt(ev.IsSelf), sentAt, now,
 		ev.QuoteMsgID, replyQuoteJSON, mentionsJSON, stylesJSON, attsJSON, ev.TTL, ev.RealMsgID)
 	if err != nil {
-		m.logger.Warn("failed to persist historical message", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", err)
-		return
+		m.logger.Warn("failed to persist incoming message", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", err)
+		return "", false, false, 0, ""
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return
+		var (
+			existID         string
+			existRecalled   int
+			existRecalledAt int64
+			existRecalledBy string
+		)
+		_ = tx.QueryRowContext(ctx, `
+			SELECT id, is_recalled, recalled_at, recalled_by
+			FROM messages
+			WHERE account_id = ? AND zalo_msg_id = ?
+			LIMIT 1
+		`, ev.AccountID, zaloMsgID).Scan(&existID, &existRecalled, &existRecalledAt, &existRecalledBy)
+		return existID, false, existRecalled == 1, existRecalledAt, existRecalledBy
 	}
-	if !isEncrypted && strings.TrimSpace(contentText) != "" {
-		var mode string
-		if qErr := m.db.SQL().QueryRowContext(ctx, `SELECT mode FROM thread_policies WHERE account_id = ? AND thread_id = ?`, ev.AccountID, ev.ThreadID).Scan(&mode); qErr == nil && mode != "" && mode != "ignore" {
-			_, _ = m.db.SQL().ExecContext(ctx, `
-				INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
-				VALUES (?, ?, ?, ?, '')
-			`, msgID, ev.AccountID, ev.ThreadID, contentText)
+
+	var pendingBy string
+	var pendingAt int64
+	pErr := tx.QueryRowContext(ctx, `
+		SELECT recalled_by, recalled_at
+		FROM pending_recalls
+		WHERE account_id = ?
+		  AND (
+			  (? != '' AND zalo_msg_id != '' AND zalo_msg_id = ?)
+		   OR (? != '' AND cli_msg_id != '' AND cli_msg_id = ?)
+		   OR (? != '' AND real_msg_id != '' AND real_msg_id = ?)
+		  )
+		ORDER BY created_at DESC
+		LIMIT 1
+	`, ev.AccountID, zaloMsgID, zaloMsgID, ev.CliMsgID, ev.CliMsgID, ev.RealMsgID, ev.RealMsgID).Scan(&pendingBy, &pendingAt)
+	if pErr != nil && !errors.Is(pErr, sql.ErrNoRows) {
+		m.logger.Warn("query pending_recalls failed", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", pErr)
+		return "", false, false, 0, ""
+	}
+	if pErr == nil {
+		isRecalled = true
+		recalledAt = pendingAt
+		recalledBy = pendingBy
+		recallPreserved := 0
+		if !isEncrypted && (strings.TrimSpace(contentText) != "" || (attsJSON != "" && attsJSON != "[]")) {
+			recallPreserved = 1
+		}
+		if _, uErr := tx.ExecContext(ctx, `
+			UPDATE messages
+			SET is_recalled = 1, recalled_at = ?, recalled_by = ?, recall_preserved = ?
+			WHERE id = ? AND account_id = ?
+		`, recalledAt, recalledBy, recallPreserved, msgID, ev.AccountID); uErr != nil {
+			m.logger.Warn("mark message recalled from tombstone failed", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", uErr)
+			return "", false, false, 0, ""
+		}
+		if _, dErr := tx.ExecContext(ctx, `
+			DELETE FROM pending_recalls
+			WHERE account_id = ?
+			  AND (
+				  (? != '' AND zalo_msg_id != '' AND zalo_msg_id = ?)
+			   OR (? != '' AND cli_msg_id != '' AND cli_msg_id = ?)
+			   OR (? != '' AND real_msg_id != '' AND real_msg_id = ?)
+			  )
+		`, ev.AccountID, zaloMsgID, zaloMsgID, ev.CliMsgID, ev.CliMsgID, ev.RealMsgID, ev.RealMsgID); dErr != nil {
+			m.logger.Warn("delete consumed pending_recall failed", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", dErr)
+			return "", false, false, 0, ""
 		}
 	}
+
+	if !isRecalled && !isEncrypted && strings.TrimSpace(contentText) != "" {
+		var mode string
+		qErr := tx.QueryRowContext(ctx, `SELECT mode FROM thread_policies WHERE account_id = ? AND thread_id = ?`, ev.AccountID, ev.ThreadID).Scan(&mode)
+		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			m.logger.Warn("query thread_policy for FTS failed", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", qErr)
+			return "", false, false, 0, ""
+		}
+		if qErr == nil && mode != "" && mode != "ignore" {
+			if _, fErr := tx.ExecContext(ctx, `
+				INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
+				VALUES (?, ?, ?, ?, '')
+			`, msgID, ev.AccountID, ev.ThreadID, contentText); fErr != nil {
+				m.logger.Warn("insert message_fts failed", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", fErr)
+				return "", false, false, 0, ""
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		m.logger.Warn("commit incoming message tx failed", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", err)
+		return "", false, false, 0, ""
+	}
 	m.db.MarkDirty()
+	return msgID, true, isRecalled, recalledAt, recalledBy
 }
 
 func marshalHistoricalAttachmentsJSON(atts []AttachmentMeta) string {
@@ -2423,7 +2668,7 @@ func marshalHistoricalAttachmentsJSON(atts []AttachmentMeta) string {
 			kind = attKindVideo
 		case attKindVoice, attKindAudio:
 			kind = attKindAudio
-		case attKindSticker, attKindGIF, attKindLink, "card", "bank_card", boardTypePoll, boardTypeNote, boardTypeReminder, attKindFile:
+		case attKindSticker, attKindGIF, attKindLink, attKindCall, "card", "bank_card", boardTypePoll, boardTypeNote, boardTypeReminder, attKindFile:
 			// valid canonical kind
 		default:
 			mime := strings.ToLower(strings.TrimSpace(a.MIME))
@@ -2469,6 +2714,9 @@ func marshalHistoricalAttachmentsJSON(atts []AttachmentMeta) string {
 		if a.StickerCat > 0 {
 			item["sticker_cat_id"] = a.StickerCat
 		}
+		if len(a.Payload) > 0 {
+			item["payload"] = a.Payload
+		}
 		out = append(out, item)
 	}
 	b, err := json.Marshal(out)
@@ -2482,7 +2730,7 @@ func (m *Manager) upsertConversationFromMessage(
 	ctx context.Context,
 	accountID, threadID, threadType, zaloMsgID, cliMsgID, senderUID, senderName, preview string,
 	msgAt int64,
-	isHistorical, isSelf bool,
+	isHistorical, isSelf, isRecalled bool,
 ) {
 	if accountID == "" || threadID == "" {
 		return
@@ -2506,8 +2754,8 @@ func (m *Manager) upsertConversationFromMessage(
 	if _, err := m.db.SQL().ExecContext(ctx, `
 		INSERT INTO zalo_conversations (
 			account_id, thread_id, thread_type, display_name, unread_count, last_msg_id, last_cli_msg_id,
-			last_sender_uid, last_msg_preview, last_msg_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			last_sender_uid, last_msg_preview, last_msg_at, last_message_recalled, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, thread_id) DO UPDATE SET
 			thread_type = CASE WHEN excluded.thread_type = 'group' THEN 'group' ELSE zalo_conversations.thread_type END,
 			display_name = CASE
@@ -2519,28 +2767,187 @@ func (m *Manager) upsertConversationFromMessage(
 			last_cli_msg_id = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_cli_msg_id ELSE zalo_conversations.last_cli_msg_id END,
 			last_sender_uid = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_sender_uid ELSE zalo_conversations.last_sender_uid END,
 			last_msg_preview = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_preview ELSE zalo_conversations.last_msg_preview END,
+			last_message_recalled = CASE
+				WHEN excluded.last_msg_at > zalo_conversations.last_msg_at THEN excluded.last_message_recalled
+				WHEN excluded.last_msg_at = zalo_conversations.last_msg_at THEN MAX(zalo_conversations.last_message_recalled * (zalo_conversations.last_msg_id = excluded.last_msg_id), excluded.last_message_recalled)
+				ELSE zalo_conversations.last_message_recalled
+			END,
 			last_msg_at = MAX(zalo_conversations.last_msg_at, excluded.last_msg_at),
 			updated_at = excluded.updated_at
-	`, accountID, threadID, threadType, displayName, unreadInc, zaloMsgID, cliMsgID, senderUID, trimmedPreview, msgAt, now, unreadInc); err != nil {
+	`, accountID, threadID, threadType, displayName, unreadInc, zaloMsgID, cliMsgID, senderUID, trimmedPreview, msgAt, boolToInt(isRecalled), now, unreadInc); err != nil {
 		m.logger.Warn("failed to upsert zalo_conversation from message", "account_id", accountID, "thread_id", threadID, "error", err)
 		return
 	}
 	m.db.MarkDirty()
 }
 
-func (m *Manager) markMessageRecalledDB(ctx context.Context, accountID, zaloMsgID, cliMsgID string) {
-	if m.db == nil || accountID == "" || (zaloMsgID == "" && cliMsgID == "") {
-		return
+// MarkMessageRecalled marks matching persisted messages recalled (or records a pending_recalls
+// tombstone on 0 matches), preserves text/media, pins media_blobs, and refreshes conversation preview.
+func (m *Manager) MarkMessageRecalled(
+	ctx context.Context,
+	accountID, selfUID, zaloMsgID, cliMsgID, realMsgID, recalledBy string,
+	recalledAtMs int64,
+) (affectedMsgIDs []string, resolvedThreadID string) {
+	affectedIDs, tid := m.markMessageRecalledDB(ctx, accountID, selfUID, zaloMsgID, cliMsgID, realMsgID, recalledBy, recalledAtMs)
+	m.triggerEmergencyRescue(ctx, accountID, affectedIDs)
+	return affectedIDs, tid
+}
+
+func (m *Manager) markMessageRecalledDB(
+	ctx context.Context,
+	accountID, selfUID, zaloMsgID, cliMsgID, realMsgID, recalledBy string,
+	recalledAtMs int64,
+) (affectedMsgIDs []string, resolvedThreadID string) {
+	if m.db == nil || accountID == "" || (zaloMsgID == "" && cliMsgID == "" && realMsgID == "") {
+		return nil, ""
 	}
-	res, err := m.db.SQL().ExecContext(ctx, `
-		UPDATE messages SET is_recalled = 1
-		WHERE account_id = ? AND ((? != '' AND zalo_msg_id = ?) OR (? != '' AND cli_msg_id = ?))
-	`, accountID, zaloMsgID, zaloMsgID, cliMsgID, cliMsgID)
-	if err == nil {
-		if n, _ := res.RowsAffected(); n > 0 {
-			m.db.MarkDirty()
+	recalledAt := recalledAtMs
+	if recalledAt <= 0 {
+		recalledAt = m.currentTime().UTC().UnixMilli()
+	}
+	rb := strings.TrimSpace(recalledBy)
+	if rb == "0" {
+		rb = selfUID
+	}
+
+	tx, err := m.db.BeginImmediate(ctx)
+	if err != nil {
+		m.logger.Warn("begin markMessageRecalledDB tx failed", "account_id", accountID, "error", err)
+		return nil, ""
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	activeIDs, deletedLocalIDs, threadIDs, err := findMessagesForRecallTx(ctx, tx, accountID, zaloMsgID, cliMsgID, realMsgID)
+	if err != nil {
+		m.logger.Warn("query messages for recall failed", "account_id", accountID, "error", err)
+		return nil, ""
+	}
+
+	if len(activeIDs) == 0 && len(deletedLocalIDs) == 0 {
+		nowSec := m.currentTime().UTC().Unix()
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO pending_recalls (account_id, zalo_msg_id, cli_msg_id, real_msg_id, recalled_by, recalled_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(account_id, zalo_msg_id, cli_msg_id, real_msg_id) DO UPDATE SET
+				recalled_by = CASE WHEN excluded.recalled_by != '' THEN excluded.recalled_by ELSE pending_recalls.recalled_by END,
+				recalled_at = MAX(pending_recalls.recalled_at, excluded.recalled_at),
+				created_at = excluded.created_at
+		`, accountID, zaloMsgID, cliMsgID, realMsgID, rb, recalledAt, nowSec); err != nil {
+			m.logger.Warn("insert pending_recall tombstone failed", "account_id", accountID, "error", err)
+			return nil, ""
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_recalls WHERE created_at < ?`, nowSec-86400); err != nil {
+			m.logger.Warn("purge expired pending_recalls failed", "account_id", accountID, "error", err)
+			return nil, ""
+		}
+		if err := tx.Commit(); err != nil {
+			m.logger.Warn("commit pending_recall tx failed", "account_id", accountID, "error", err)
+			return nil, ""
+		}
+		m.db.MarkDirty()
+		return nil, ""
+	}
+
+	for _, id := range deletedLocalIDs {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE messages
+			SET is_recalled = 1,
+			    recalled_at = ?,
+			    recalled_by = ?
+			WHERE account_id = ? AND id = ?
+		`, recalledAt, rb, accountID, id); err != nil {
+			m.logger.Warn("mark locally-deleted message recalled failed", "account_id", accountID, "error", err)
+			return nil, ""
 		}
 	}
+
+	for _, id := range activeIDs {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE messages
+			SET is_recalled = 1,
+			    recalled_at = ?,
+			    recalled_by = ?,
+			    recall_preserved = CASE
+			        WHEN msg_type != 'e2ee'
+			         AND (TRIM(content_text) != '' OR (attachments_json != '' AND attachments_json != '[]'))
+			        THEN 1 ELSE 0 END
+			WHERE account_id = ? AND id = ?
+		`, recalledAt, rb, accountID, id); err != nil {
+			m.logger.Warn("mark message recalled failed", "account_id", accountID, "error", err)
+			return nil, ""
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM message_fts WHERE account_id = ? AND msg_id = ?`, accountID, id); err != nil {
+			m.logger.Warn("delete recalled message_fts failed", "account_id", accountID, "error", err)
+			return nil, ""
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE media_blobs
+			SET pinned_recall = 1, expires_at = 0
+			WHERE id IN (
+				SELECT blob_id FROM message_media
+				WHERE account_id = ? AND message_id = ?
+			)
+		`, accountID, id); err != nil {
+			m.logger.Warn("pin recalled media_blobs failed", "account_id", accountID, "error", err)
+			return nil, ""
+		}
+	}
+
+	for _, tid := range threadIDs {
+		if err := m.refreshConversationLastMessageWithExec(ctx, tx, accountID, tid); err != nil {
+			m.logger.Warn("refresh conversation after recall failed", "account_id", accountID, "thread_id", tid, "error", err)
+			return nil, ""
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		m.logger.Warn("commit markMessageRecalledDB tx failed", "account_id", accountID, "error", err)
+		return nil, ""
+	}
+	m.db.MarkDirty()
+	if len(threadIDs) > 0 {
+		return activeIDs, threadIDs[0]
+	}
+	return activeIDs, ""
+}
+
+func findMessagesForRecallTx(ctx context.Context, tx *sql.Tx, accountID, zaloMsgID, cliMsgID, realMsgID string) (activeIDs, deletedLocalIDs, threadIDs []string, err error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, thread_id, is_deleted_local
+		FROM messages
+		WHERE account_id = ?
+		  AND (
+			  (? != '' AND zalo_msg_id = ?)
+		   OR (? != '' AND cli_msg_id = ?)
+		   OR (? != '' AND real_msg_id = ?)
+		  )
+	`, accountID, zaloMsgID, zaloMsgID, cliMsgID, cliMsgID, realMsgID, realMsgID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	seenTid := make(map[string]struct{})
+	for rows.Next() {
+		var (
+			id, tid        string
+			isDeletedLocal int
+		)
+		if rows.Scan(&id, &tid, &isDeletedLocal) == nil {
+			if isDeletedLocal == 1 {
+				deletedLocalIDs = append(deletedLocalIDs, id)
+				continue
+			}
+			activeIDs = append(activeIDs, id)
+			if tid != "" {
+				if _, ok := seenTid[tid]; !ok {
+					seenTid[tid] = struct{}{}
+					threadIDs = append(threadIDs, tid)
+				}
+			}
+		}
+	}
+	return activeIDs, deletedLocalIDs, threadIDs, rows.Err()
 }
 
 func (m *Manager) markMessageDeletedLocalDB(ctx context.Context, accountID, zaloMsgID, cliMsgID string) string {
@@ -2596,32 +3003,48 @@ func (m *Manager) findActiveMessagesForDeleteDB(ctx context.Context, accountID, 
 	return msgIDs, threadIDs
 }
 
+type sqlQueryExecer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
 func (m *Manager) refreshConversationLastMessageDB(ctx context.Context, accountID, threadID string) {
-	if m.db == nil || accountID == "" || threadID == "" {
+	if m.db == nil {
 		return
 	}
+	_ = m.refreshConversationLastMessageWithExec(ctx, m.db.SQL(), accountID, threadID)
+}
+
+func (m *Manager) refreshConversationLastMessageWithExec(ctx context.Context, qe sqlQueryExecer, accountID, threadID string) error {
+	if qe == nil || accountID == "" || threadID == "" {
+		return nil
+	}
 	now := m.currentTime().Unix()
-	zMsgID, cliID, senderUID, preview, sentAt, found := m.queryLatestVisibleMessageDB(ctx, accountID, threadID)
+	zMsgID, cliID, senderUID, preview, sentAt, lastRecalled, found, err := m.queryLatestVisibleMessageWithQuery(ctx, qe, accountID, threadID)
+	if err != nil {
+		return err
+	}
 	if len([]rune(preview)) > 160 {
 		preview = string([]rune(preview)[:160])
 	}
 	if found {
-		_, _ = m.db.SQL().ExecContext(ctx, `
+		_, err = qe.ExecContext(ctx, `
 			UPDATE zalo_conversations
-			SET last_msg_id = ?, last_cli_msg_id = ?, last_sender_uid = ?, last_msg_preview = ?, last_msg_at = ?, updated_at = ?
+			SET last_msg_id = ?, last_cli_msg_id = ?, last_sender_uid = ?, last_msg_preview = ?, last_msg_at = ?, last_message_recalled = ?, updated_at = ?
 			WHERE account_id = ? AND thread_id = ?
-		`, zMsgID, cliID, senderUID, preview, sentAt, now, accountID, threadID)
-		return
+		`, zMsgID, cliID, senderUID, preview, sentAt, boolToInt(lastRecalled), now, accountID, threadID)
+		return err
 	}
-	_, _ = m.db.SQL().ExecContext(ctx, `
+	_, err = qe.ExecContext(ctx, `
 		UPDATE zalo_conversations
-		SET last_msg_id = '', last_cli_msg_id = '', last_msg_preview = '', updated_at = ?
+		SET last_msg_id = '', last_cli_msg_id = '', last_msg_preview = '', last_message_recalled = 0, updated_at = ?
 		WHERE account_id = ? AND thread_id = ?
 	`, now, accountID, threadID)
+	return err
 }
 
-func (m *Manager) queryLatestVisibleMessageDB(ctx context.Context, accountID, threadID string) (string, string, string, string, int64, bool) {
-	rows, err := m.db.SQL().QueryContext(ctx, `
+func (m *Manager) queryLatestVisibleMessageWithQuery(ctx context.Context, qe sqlQueryExecer, accountID, threadID string) (string, string, string, string, int64, bool, bool, error) {
+	rows, err := qe.QueryContext(ctx, `
 		SELECT zalo_msg_id, cli_msg_id, sender_uid, msg_type, content_text, attachments_json, is_recalled, sent_at
 		FROM messages
 		WHERE account_id = ? AND thread_id = ? AND is_deleted_local = 0
@@ -2629,7 +3052,7 @@ func (m *Manager) queryLatestVisibleMessageDB(ctx context.Context, accountID, th
 		LIMIT 10
 	`, accountID, threadID)
 	if err != nil {
-		return "", "", "", "", 0, false
+		return "", "", "", "", 0, false, false, err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
@@ -2645,7 +3068,7 @@ func (m *Manager) queryLatestVisibleMessageDB(ctx context.Context, accountID, th
 			continue
 		}
 		var preview string
-		if isRecalled == 0 && !IsEncryptedMsgType(mt) && !IsEncryptedE2EEPayload(ct) {
+		if !IsEncryptedMsgType(mt) && !IsEncryptedE2EEPayload(ct) {
 			cleanText, parsedAtts, enc := ParseWireContentFull(mt, []byte(ct))
 			if !enc {
 				preview = FormatContentPreview(cleanText, parsedAtts)
@@ -2666,9 +3089,12 @@ func (m *Manager) queryLatestVisibleMessageDB(ctx context.Context, accountID, th
 				}
 			}
 		}
-		return zm, cm, su, preview, sa, true
+		return zm, cm, su, preview, sa, isRecalled == 1, true, nil
 	}
-	return "", "", "", "", 0, false
+	if err := rows.Err(); err != nil {
+		return "", "", "", "", 0, false, false, err
+	}
+	return "", "", "", "", 0, false, false, nil
 }
 
 func (m *Manager) applyMessageReactionDB(ctx context.Context, accountID, zaloMsgID, cliMsgID, senderUID, icon string, rType int, ts int64) {

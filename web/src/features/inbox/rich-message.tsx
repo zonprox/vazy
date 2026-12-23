@@ -14,13 +14,19 @@ import {
   ExternalLinkIcon,
   FileIcon,
   ForwardIcon,
+  ImageIcon,
   LandmarkIcon,
   Link2Icon,
   ListChecksIcon,
   LockIcon,
   MicIcon,
   MoreHorizontalIcon,
+  PhoneCallIcon,
+  PhoneIncomingIcon,
+  PhoneMissedIcon,
+  PhoneOutgoingIcon,
   PinIcon,
+  PinOffIcon,
   PlusIcon,
   RefreshCwIcon,
   ReplyIcon,
@@ -34,6 +40,7 @@ import {
   Trash2Icon,
   Undo2Icon,
   UserSquare2Icon,
+  VideoIcon,
   VoteIcon,
 } from "lucide-react";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
@@ -125,6 +132,9 @@ interface RichMessageRowProps {
   isLastInGroup: boolean;
   threadType: "user" | "group";
   highlighted: boolean;
+  isPinned?: boolean;
+  preserveRecalled?: boolean;
+  showLinkPreviews?: boolean;
   resignedUrls: Record<string, string>;
   onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
   onOpenLightbox: (item: MediaLightboxItem) => void;
@@ -132,7 +142,7 @@ interface RichMessageRowProps {
   onReply: (msg: MessageDTO) => void;
   onReact: (msg: MessageDTO, reactionCode: string) => void;
   onForward: (msg: MessageDTO) => void;
-  onPinToBoard: (msg: MessageDTO) => void;
+  onTogglePinMessage: (msg: MessageDTO, nextPinned: boolean) => void;
   onCreateReminder: (msg: MessageDTO) => void;
   onCreateTask: (msg: MessageDTO) => void;
   onAiDraftReply: (msg: MessageDTO) => void;
@@ -267,6 +277,18 @@ function useResignableUrl(
   return { effectiveUrl, failed, resigning, handleMediaError, manualResign };
 }
 
+function isRecalledMediaUnavailable(
+  isRecalled: boolean | undefined,
+  archiveStatus: MessageAttachmentDTO["archive_status"],
+): boolean {
+  return Boolean(
+    isRecalled &&
+      (archiveStatus === "too_large" ||
+        archiveStatus === "failed" ||
+        archiveStatus === "evicted"),
+  );
+}
+
 function ResignableImage({
   accountId,
   msgId,
@@ -274,6 +296,9 @@ function ResignableImage({
   alt,
   className,
   preferStatic = false,
+  recalledUnavailable = false,
+  fileName,
+  fileSize,
   resignedUrls,
   onResignMediaUrl,
   onClick,
@@ -284,11 +309,14 @@ function ResignableImage({
   alt: string;
   className?: string | undefined;
   preferStatic?: boolean | undefined;
+  recalledUnavailable?: boolean | undefined;
+  fileName?: string | undefined;
+  fileSize?: number | undefined;
   resignedUrls: Record<string, string>;
   onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
   onClick?: (() => void) | undefined;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const { effectiveUrl, failed, resigning, handleMediaError, manualResign } = useResignableUrl(
     accountId,
     msgId,
@@ -299,6 +327,23 @@ function ResignableImage({
   const displayUrl = resolveStickerDisplayUrl(effectiveUrl, preferStatic);
 
   if (failed || !effectiveUrl) {
+    if (recalledUnavailable) {
+      return (
+        <Attachment state="idle" size="sm">
+          <AttachmentMedia variant="icon">
+            <ImageIcon aria-hidden="true" />
+          </AttachmentMedia>
+          <AttachmentContent>
+            <AttachmentTitle>{fileName || alt}</AttachmentTitle>
+            <AttachmentDescription>
+              {fileSize
+                ? `${formatFileSize(fileSize, locale)} · ${t.inbox.recalledMediaUnavailable}`
+                : t.inbox.recalledMediaUnavailable}
+            </AttachmentDescription>
+          </AttachmentContent>
+        </Attachment>
+      );
+    }
     return (
       <div className="flex items-center gap-2 rounded-2xl border border-border bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
         <span className="truncate">{alt}</span>
@@ -348,16 +393,18 @@ function ResignableVideoPlayer({
   accountId,
   msgId,
   att,
+  recalledUnavailable = false,
   resignedUrls,
   onResignMediaUrl,
 }: {
   accountId: string;
   msgId: string;
   att: MessageAttachmentDTO;
+  recalledUnavailable?: boolean | undefined;
   resignedUrls: Record<string, string>;
   onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const { effectiveUrl, failed, resigning, handleMediaError, manualResign } = useResignableUrl(
     accountId,
     msgId,
@@ -368,6 +415,23 @@ function ResignableVideoPlayer({
   const posterUrl = att.thumb_url ? (resignedUrls[att.thumb_url] ?? att.thumb_url) : undefined;
 
   if (failed || !effectiveUrl) {
+    if (recalledUnavailable) {
+      return (
+        <Attachment state="idle" size="sm">
+          <AttachmentMedia variant="icon">
+            <VideoIcon aria-hidden="true" />
+          </AttachmentMedia>
+          <AttachmentContent>
+            <AttachmentTitle>{att.file_name || t.inbox.videoLabel}</AttachmentTitle>
+            <AttachmentDescription>
+              {att.file_size
+                ? `${formatFileSize(att.file_size, locale)} · ${t.inbox.recalledMediaUnavailable}`
+                : t.inbox.recalledMediaUnavailable}
+            </AttachmentDescription>
+          </AttachmentContent>
+        </Attachment>
+      );
+    }
     return (
       <Attachment state="error" size="sm">
         <AttachmentMedia variant="icon">
@@ -412,12 +476,14 @@ function ResignableAudioPlayer({
   accountId,
   msgId,
   att,
+  recalledUnavailable = false,
   resignedUrls,
   onResignMediaUrl,
 }: {
   accountId: string;
   msgId: string;
   att: MessageAttachmentDTO;
+  recalledUnavailable?: boolean | undefined;
   resignedUrls: Record<string, string>;
   onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
 }) {
@@ -442,20 +508,24 @@ function ResignableAudioPlayer({
         ) : null}
       </div>
       {failed || !effectiveUrl ? (
-        <Button
-          type="button"
-          variant="outline"
-          size="xs"
-          disabled={resigning}
-          onClick={() => void manualResign()}
-        >
-          {resigning ? (
-            <Spinner data-icon="inline-start" />
-          ) : (
-            <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
-          )}
-          <span>{t.inbox.resignMediaAction}</span>
-        </Button>
+        recalledUnavailable ? (
+          <p className="text-xs text-muted-foreground">{t.inbox.recalledMediaUnavailable}</p>
+        ) : (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={resigning}
+            onClick={() => void manualResign()}
+          >
+            {resigning ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+            )}
+            <span>{t.inbox.resignMediaAction}</span>
+          </Button>
+        )
       ) : (
         <audio
           controls
@@ -799,6 +869,9 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   isLastInGroup,
   threadType,
   highlighted,
+  isPinned = false,
+  preserveRecalled = true,
+  showLinkPreviews = true,
   resignedUrls,
   onResignMediaUrl,
   onOpenLightbox,
@@ -806,7 +879,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   onReply,
   onReact,
   onForward,
-  onPinToBoard,
+  onTogglePinMessage,
   onCreateReminder,
   onCreateTask,
   onAiDraftReply,
@@ -822,16 +895,42 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   const [reactionPickerOpen, setReactionPickerOpen] = React.useState(false);
   const [reactionCat, setReactionCat] = React.useState<"all" | ZaloReactionCategory>("all");
 
-  const align = message.is_self ? "end" : "start";
   const isEncrypted = Boolean(message.is_encrypted || message.msg_type === "e2ee");
   const attachments = isEncrypted ? [] : (message.attachments ?? []);
+  const callAttachment = attachments.find((a) => a.kind === "call");
+  const isLegacyCallPlaceholder =
+    !isEncrypted && message.content_text.trim().toLowerCase() === "sendbubblemessage";
+  const isCallMessage = Boolean(callAttachment) || isLegacyCallPlaceholder;
+  const callPayload = callAttachment?.payload ?? {};
+  const callDirection =
+    typeof callPayload.direction === "string" ? callPayload.direction : "unknown";
+  const callType = typeof callPayload.call_type === "string" ? callPayload.call_type : "voice";
+  const callStatus = typeof callPayload.call_status === "string" ? callPayload.call_status : "ended";
+  const callDurationSec =
+    typeof callPayload.duration_sec === "number"
+      ? callPayload.duration_sec
+      : callAttachment?.duration_ms
+        ? Math.floor(callAttachment.duration_ms / 1000)
+        : 0;
+  const isCenteredCall = isCallMessage && callDirection === "unknown";
+  const effectiveIsSelf = isCallMessage ? callDirection === "outgoing" : message.is_self;
+  const align = effectiveIsSelf ? "end" : "start";
+
+  const effectivePinned = Boolean(isPinned || message.is_pinned) && !message.is_deleted_local;
   const reactions = message.reactions ?? [];
   const seenBy = message.seen_by ?? [];
   const hasReactions =
     reactions.length > 0 && !message.is_recalled && !message.is_deleted_local && !isEncrypted;
 
   const images = attachments.filter((a) => a.kind === "image");
-  const otherAttachments = attachments.filter((a) => a.kind !== "image");
+  const otherAttachments = attachments.filter((a) => a.kind !== "image" && a.kind !== "call");
+  const hasPreservedContent =
+    !isEncrypted && (message.content_text.trim().length > 0 || attachments.length > 0);
+  const showPreservedRecall =
+    Boolean(message.is_recalled) &&
+    !message.is_deleted_local &&
+    preserveRecalled &&
+    hasPreservedContent;
 
   const filteredReactionSpecs = React.useMemo(
     () =>
@@ -887,6 +986,10 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
   const renderAttachmentItem = (att: MessageAttachmentDTO, idx: number) => {
     const key = att.id ?? `${att.kind}-${idx}`;
+    const recalledUnavailable = isRecalledMediaUnavailable(
+      message.is_recalled,
+      att.archive_status,
+    );
     switch (att.kind) {
       case "video":
         return (
@@ -895,6 +998,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             accountId={message.account_id}
             msgId={message.zalo_msg_id || message.id}
             att={att}
+            recalledUnavailable={recalledUnavailable}
             resignedUrls={resignedUrls}
             onResignMediaUrl={onResignMediaUrl}
           />
@@ -906,6 +1010,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             accountId={message.account_id}
             msgId={message.zalo_msg_id || message.id}
             att={att}
+            recalledUnavailable={recalledUnavailable}
             resignedUrls={resignedUrls}
             onResignMediaUrl={onResignMediaUrl}
           />
@@ -921,7 +1026,9 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               className="flex items-center gap-2 rounded-2xl border border-border bg-muted/60 px-3 py-2 text-xs text-muted-foreground"
             >
               <SmilePlusIcon aria-hidden="true" className="size-4 shrink-0" />
-              <span>{t.inbox.stickerLoadError}</span>
+              <span>
+                {recalledUnavailable ? t.inbox.recalledMediaUnavailable : t.inbox.stickerLoadError}
+              </span>
             </div>
           );
         }
@@ -933,6 +1040,9 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               url={mediaUrl}
               alt={isSticker ? t.inbox.stickerLabel : t.inbox.gifLabel}
               preferStatic={isSticker && prefersReducedMotion}
+              recalledUnavailable={recalledUnavailable}
+              fileName={att.file_name}
+              fileSize={att.file_size}
               className={cn(
                 "size-32 object-contain",
                 isSticker && "motion-safe:transition-transform motion-safe:duration-150 motion-safe:hover:scale-105",
@@ -956,7 +1066,25 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           </div>
         );
       }
-      case "link":
+      case "link": {
+        if (!showLinkPreviews) {
+          const href = att.href || att.url || "";
+          return href ? (
+            <Bubble key={key} variant={effectiveIsSelf ? "default" : "secondary"} align={align}>
+              <BubbleContent className="flex items-center gap-1.5 text-sm">
+                <Link2Icon className="size-4 shrink-0" aria-hidden="true" />
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="truncate underline underline-offset-2"
+                >
+                  {att.title || href}
+                </a>
+              </BubbleContent>
+            </Bubble>
+          ) : null;
+        }
         return (
           <LinkPreviewCard
             key={key}
@@ -967,6 +1095,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             onResignMediaUrl={onResignMediaUrl}
           />
         );
+      }
       case "card": {
         const payload = att.payload ?? {};
         const cardName = String(att.title ?? payload.display_name ?? payload.user_id ?? t.inbox.zaloCardLabel);
@@ -1076,15 +1205,22 @@ export const RichMessageRow = React.memo(function RichMessageRow({
       case "file":
       default: {
         const downloadUrl = att.url ? (resignedUrls[att.url] ?? att.url) : "";
+        const sizeOrMime = att.file_size
+          ? formatFileSize(att.file_size, locale)
+          : att.mime_type || t.inbox.fileLabel;
         return (
-          <Attachment key={key} state="done" size="sm">
+          <Attachment key={key} state={recalledUnavailable ? "error" : "done"} size="sm">
             <AttachmentMedia variant="icon">
               <FileIcon aria-hidden="true" />
             </AttachmentMedia>
             <AttachmentContent>
               <AttachmentTitle>{att.file_name || att.title || t.inbox.fileLabel}</AttachmentTitle>
               <AttachmentDescription>
-                {att.file_size ? formatFileSize(att.file_size, locale) : att.mime_type || t.inbox.fileLabel}
+                {recalledUnavailable
+                  ? att.file_size
+                    ? `${sizeOrMime} · ${t.inbox.recalledMediaUnavailable}`
+                    : t.inbox.recalledMediaUnavailable
+                  : sizeOrMime}
               </AttachmentDescription>
             </AttachmentContent>
             {downloadUrl ? (
@@ -1111,24 +1247,33 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   };
 
   const renderMenuItems = (mode: "context" | "dropdown") => {
+    const allowPin = !message.is_deleted_local && !message.is_recalled;
+    const allowUndo = message.is_self && !message.is_recalled;
+    const allowDeleteForAll = message.is_self && !message.is_recalled;
+    const allowReactions = !message.is_recalled && !isEncrypted && !message.is_deleted_local;
+
     if (mode === "context") {
       return (
         <>
-          <div className="flex items-center justify-between gap-1 px-2 py-1.5">
-            {ZALO_QUICK_REACTIONS.map((rx) => (
-              <Button
-                key={rx.code}
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label={getReactionLabel(rx, t)}
-                onClick={() => onReact(message, rx.code)}
-              >
-                <span className="text-base">{rx.glyph}</span>
-              </Button>
-            ))}
-          </div>
-          <ContextMenuSeparator />
+          {allowReactions ? (
+            <>
+              <div className="flex items-center justify-between gap-1 px-2 py-1.5">
+                {ZALO_QUICK_REACTIONS.map((rx) => (
+                  <Button
+                    key={rx.code}
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={getReactionLabel(rx, t)}
+                    onClick={() => onReact(message, rx.code)}
+                  >
+                    <span className="text-base">{rx.glyph}</span>
+                  </Button>
+                ))}
+              </div>
+              <ContextMenuSeparator />
+            </>
+          ) : null}
           <ContextMenuGroup>
             <ContextMenuItem onClick={() => onReply(message)}>
               <ReplyIcon aria-hidden="true" />
@@ -1151,10 +1296,18 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             <>
               <ContextMenuSeparator />
               <ContextMenuGroup>
-                {threadType === "group" ? (
-                  <ContextMenuItem onClick={() => onPinToBoard(message)}>
-                    <PinIcon aria-hidden="true" />
-                    <span>{t.inbox.pinAction}</span>
+                {allowPin ? (
+                  <ContextMenuItem
+                    onClick={() => onTogglePinMessage(message, !effectivePinned)}
+                  >
+                    {effectivePinned ? (
+                      <PinOffIcon aria-hidden="true" />
+                    ) : (
+                      <PinIcon aria-hidden="true" />
+                    )}
+                    <span>
+                      {effectivePinned ? t.inbox.unpinMessageAction : t.inbox.pinMessageAction}
+                    </span>
                   </ContextMenuItem>
                 ) : null}
                 <ContextMenuItem onClick={() => onCreateReminder(message)}>
@@ -1174,7 +1327,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           ) : null}
           <ContextMenuSeparator />
           <ContextMenuGroup>
-            {message.is_self && !message.is_recalled ? (
+            {allowUndo ? (
               <ContextMenuItem onClick={() => onUndo(message)}>
                 <Undo2Icon aria-hidden="true" />
                 <span>{t.inbox.undoAction}</span>
@@ -1184,7 +1337,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               <Trash2Icon aria-hidden="true" />
               <span>{t.inbox.deleteForMeAction}</span>
             </ContextMenuItem>
-            {message.is_self ? (
+            {allowDeleteForAll ? (
               <ContextMenuItem variant="destructive" onClick={() => onDelete(message, false)}>
                 <Trash2Icon aria-hidden="true" />
                 <span>{t.inbox.deleteForAllAction}</span>
@@ -1219,10 +1372,16 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           <>
             <DropdownMenuSeparator />
             <DropdownMenuGroup>
-              {threadType === "group" ? (
-                <DropdownMenuItem onClick={() => onPinToBoard(message)}>
-                  <PinIcon aria-hidden="true" />
-                  <span>{t.inbox.pinAction}</span>
+              {allowPin ? (
+                <DropdownMenuItem onClick={() => onTogglePinMessage(message, !effectivePinned)}>
+                  {effectivePinned ? (
+                    <PinOffIcon aria-hidden="true" />
+                  ) : (
+                    <PinIcon aria-hidden="true" />
+                  )}
+                  <span>
+                    {effectivePinned ? t.inbox.unpinMessageAction : t.inbox.pinMessageAction}
+                  </span>
                 </DropdownMenuItem>
               ) : null}
               <DropdownMenuItem onClick={() => onCreateReminder(message)}>
@@ -1242,7 +1401,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         ) : null}
         <DropdownMenuSeparator />
         <DropdownMenuGroup>
-          {message.is_self && !message.is_recalled ? (
+          {allowUndo ? (
             <DropdownMenuItem onClick={() => onUndo(message)}>
               <Undo2Icon aria-hidden="true" />
               <span>{t.inbox.undoAction}</span>
@@ -1252,7 +1411,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             <Trash2Icon aria-hidden="true" />
             <span>{t.inbox.deleteForMeAction}</span>
           </DropdownMenuItem>
-          {message.is_self ? (
+          {allowDeleteForAll ? (
             <DropdownMenuItem variant="destructive" onClick={() => onDelete(message, false)}>
               <Trash2Icon aria-hidden="true" />
               <span>{t.inbox.deleteForAllAction}</span>
@@ -1262,6 +1421,136 @@ export const RichMessageRow = React.memo(function RichMessageRow({
       </>
     );
   };
+
+  const renderCallCard = (centered: boolean) => {
+    const isVideoCall = callType === "video" || callType === "group_video";
+    const isGroupCall = callType === "group_voice" || callType === "group_video";
+    const isMissedOrRejected = callStatus === "missed" || callStatus === "rejected";
+
+    const callTitle = isGroupCall
+      ? isVideoCall
+        ? t.inbox.callGroupVideoTitle
+        : t.inbox.callGroupVoiceTitle
+      : isVideoCall
+        ? t.inbox.callVideoTitle
+        : t.inbox.callVoiceTitle;
+
+    let statusText = t.inbox.callEndedLabel;
+    if (callStatus === "missed") {
+      statusText = t.inbox.callMissedLabel;
+    } else if (callStatus === "rejected") {
+      statusText = t.inbox.callRejectedLabel;
+    } else if (callStatus === "cancelled") {
+      statusText = t.inbox.callCancelledLabel;
+    } else if (callDirection === "outgoing") {
+      statusText = t.inbox.callOutgoingLabel;
+    } else if (callDirection === "incoming") {
+      statusText = t.inbox.callIncomingLabel;
+    }
+
+    const durationLabel =
+      callDurationSec > 0 ? formatMediaDuration(callDurationSec * 1000, locale) : null;
+    const CallGlyph = isVideoCall
+      ? VideoIcon
+      : callStatus === "missed"
+        ? PhoneMissedIcon
+        : callDirection === "outgoing"
+          ? PhoneOutgoingIcon
+          : callDirection === "incoming"
+            ? PhoneIncomingIcon
+            : PhoneCallIcon;
+
+    if (centered) {
+      return (
+        <div
+          id={`msg-${message.zalo_msg_id || message.id}`}
+          className={cn(
+            "flex justify-center py-1",
+            highlighted && "rounded-2xl bg-brand/10 px-2",
+          )}
+        >
+          <div
+            className={cn(
+              "inline-flex max-w-sm items-center gap-2.5 rounded-2xl border border-border bg-surface px-3.5 py-2 text-xs shadow-none",
+              effectivePinned && "ring-1 ring-brand/40",
+            )}
+          >
+            <span
+              className={cn(
+                "flex size-8 shrink-0 items-center justify-center rounded-full",
+                isMissedOrRejected
+                  ? "bg-destructive/15 text-destructive-text"
+                  : "bg-muted text-foreground",
+              )}
+            >
+              <CallGlyph className="size-4" aria-hidden="true" />
+            </span>
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <div className="flex items-center gap-1.5">
+                <span className="font-medium text-foreground">{callTitle}</span>
+                {effectivePinned ? (
+                  <PinIcon
+                    className="size-3 shrink-0 text-brand"
+                    aria-label={t.inbox.pinnedBadge}
+                  />
+                ) : null}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground tabular-nums">
+                <span>{statusText}</span>
+                {durationLabel ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{durationLabel}</span>
+                  </>
+                ) : null}
+                <span aria-hidden="true">·</span>
+                <time>{formatShortTime(message.sent_at, locale)}</time>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <Card
+        size="sm"
+        className={cn(
+          "w-full min-w-56 max-w-xs gap-2 py-2.5 shadow-none",
+          effectivePinned && "ring-1 ring-brand/40",
+        )}
+      >
+        <CardHeader className="flex min-w-0 flex-row items-center gap-2.5 px-3 py-0">
+          <span
+            className={cn(
+              "flex size-9 shrink-0 items-center justify-center rounded-full",
+              isMissedOrRejected
+                ? "bg-destructive/15 text-destructive-text"
+                : "bg-muted text-foreground",
+            )}
+          >
+            <CallGlyph className="size-4" aria-hidden="true" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <CardTitle className="truncate text-sm">{callTitle}</CardTitle>
+            <p className="truncate text-xs text-muted-foreground tabular-nums">
+              {statusText}
+              {durationLabel ? ` · ${durationLabel}` : ""}
+            </p>
+          </div>
+        </CardHeader>
+      </Card>
+    );
+  };
+
+  if (isCenteredCall && !message.is_deleted_local && (!message.is_recalled || preserveRecalled)) {
+    return (
+      <ContextMenu>
+        <ContextMenuTrigger>{renderCallCard(true)}</ContextMenuTrigger>
+        <ContextMenuContent className="w-56">{renderMenuItems("context")}</ContextMenuContent>
+      </ContextMenu>
+    );
+  }
 
   return (
     <ContextMenu>
@@ -1273,7 +1562,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         )}
       >
         <Message align={align}>
-          {!message.is_self && isFirstInGroup ? (
+          {!effectiveIsSelf && isFirstInGroup ? (
             <MessageAvatar>
               <Avatar>
                 <AvatarFallback>
@@ -1281,38 +1570,74 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                 </AvatarFallback>
               </Avatar>
             </MessageAvatar>
-          ) : !message.is_self ? (
+          ) : !effectiveIsSelf ? (
             <div className="w-8 shrink-0" aria-hidden="true" />
           ) : null}
 
           <MessageContent>
-            {isFirstInGroup ? (
+            {isFirstInGroup || effectivePinned || showPreservedRecall ? (
               <MessageHeader className="gap-1.5">
-                {message.is_self ? (
-                  <span>{t.inbox.youLabel}</span>
-                ) : (
-                  <ContactName
-                    displayName={message.sender_name}
-                    alias={message.sender_alias}
-                    originalName={message.sender_original_name}
-                    fallback={message.sender_uid}
-                  />
-                )}
-                {message.is_bot_sent ? (
+                {isFirstInGroup ? (
+                  effectiveIsSelf ? (
+                    <span>{t.inbox.youLabel}</span>
+                  ) : (
+                    <ContactName
+                      displayName={message.sender_name}
+                      alias={message.sender_alias}
+                      originalName={message.sender_original_name}
+                      fallback={message.sender_uid}
+                    />
+                  )
+                ) : null}
+                {effectivePinned ? (
+                  <Badge variant="outline" className="gap-1 border-brand/40 text-brand">
+                    <PinIcon data-icon="inline-start" aria-hidden="true" />
+                    <span>{t.inbox.pinnedBadge}</span>
+                  </Badge>
+                ) : null}
+                {showPreservedRecall ? (
+                  message.recalled_at && message.recalled_at > 0 ? (
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Badge
+                            variant="outline"
+                            tabIndex={0}
+                            className="gap-1 text-muted-foreground focus-visible:ring-3 focus-visible:ring-ring/30 focus-visible:outline-none"
+                          />
+                        }
+                      >
+                        <Undo2Icon data-icon="inline-start" aria-hidden="true" />
+                        <span>{t.inbox.recalledBadge}</span>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        {interpolate(t.inbox.recalledAtLabel, {
+                          time: formatDateTime(message.recalled_at, locale),
+                        })}
+                      </TooltipContent>
+                    </Tooltip>
+                  ) : (
+                    <Badge variant="outline" className="gap-1 text-muted-foreground">
+                      <Undo2Icon data-icon="inline-start" aria-hidden="true" />
+                      <span>{t.inbox.recalledBadge}</span>
+                    </Badge>
+                  )
+                ) : null}
+                {isFirstInGroup && message.is_bot_sent ? (
                   <Badge variant="secondary">
                     <BotIcon data-icon="inline-start" aria-hidden="true" />
                     <span>{t.inbox.botTag}</span>
                   </Badge>
                 ) : null}
-                {message.urgency === 1 ? (
+                {isFirstInGroup && message.urgency === 1 ? (
                   <Badge variant="outline" className="border-chart-3/40 text-chart-3">
                     {t.inbox.urgencyImportant}
                   </Badge>
                 ) : null}
-                {message.urgency === 2 ? (
+                {isFirstInGroup && message.urgency === 2 ? (
                   <Badge variant="destructive">{t.inbox.urgencyUrgent}</Badge>
                 ) : null}
-                {(message.ttl_ms ?? 0) > 0 ? (
+                {isFirstInGroup && (message.ttl_ms ?? 0) > 0 ? (
                   <Badge variant="outline" className="gap-1">
                     <TimerIcon data-icon="inline-start" aria-hidden="true" />
                     <span>{t.inbox.ttlLabel}</span>
@@ -1321,8 +1646,8 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               </MessageHeader>
             ) : null}
 
-            {/* Recalled, Locally Deleted, or End-to-End Encrypted state */}
-            {message.is_recalled || message.is_deleted_local ? (
+            {/* Recalled (without preserved content), Locally Deleted, or End-to-End Encrypted state */}
+            {message.is_deleted_local || (message.is_recalled && !showPreservedRecall) ? (
               <Bubble variant="muted" align={align}>
                 <BubbleContent className="text-muted-foreground italic">
                   {message.is_recalled ? t.inbox.recalledNotice : t.inbox.deletedNotice}
@@ -1344,10 +1669,19 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               <div
                 className={cn(
                   "flex items-end gap-1.5",
-                  message.is_self ? "flex-row-reverse" : "flex-row",
+                  effectiveIsSelf ? "flex-row-reverse" : "flex-row",
                 )}
               >
-                <div className={cn("flex min-w-0 max-w-full flex-col gap-1.5", hasReactions && "mb-4")}>
+                <div
+                  className={cn(
+                    "flex min-w-0 max-w-full flex-col gap-1.5",
+                    hasReactions && "mb-4",
+                    showPreservedRecall &&
+                      "rounded-2xl border border-dashed border-border bg-muted/35 p-1.5",
+                  )}
+                >
+                  {/* Call Bubble (Known Direction) */}
+                  {isCallMessage ? renderCallCard(false) : null}
                   {/* Reply Quote Preview (clickable jump) */}
                   {message.reply_quote ? (
                     <Item
@@ -1393,14 +1727,18 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   ) : null}
 
                   {/* Text Bubble */}
-                  {message.content_text ? (
-                    <Bubble variant={message.is_self ? "default" : "secondary"} align={align}>
+                  {!isCallMessage && message.content_text ? (
+                    <Bubble
+                      variant={effectiveIsSelf ? "default" : "secondary"}
+                      align={align}
+                      className={cn(effectivePinned && "*:data-[slot=bubble-content]:ring-1 *:data-[slot=bubble-content]:ring-brand/40")}
+                    >
                       <BubbleContent className="whitespace-pre-wrap">
                         {renderStyledSegments(
                           message.content_text,
                           message.styles,
                           message.mentions,
-                          message.is_self,
+                          effectiveIsSelf,
                         )}
                       </BubbleContent>
                       {hasReactions ? (
@@ -1454,6 +1792,12 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                             msgId={message.zalo_msg_id || message.id}
                             url={raw}
                             alt={img.file_name || t.inbox.imageAlt}
+                            recalledUnavailable={isRecalledMediaUnavailable(
+                              message.is_recalled,
+                              img.archive_status,
+                            )}
+                            fileName={img.file_name}
+                            fileSize={img.file_size}
                             className={images.length === 1 ? "max-h-72 w-full" : "h-32 w-full"}
                             resignedUrls={resignedUrls}
                             onResignMediaUrl={onResignMediaUrl}
@@ -1524,85 +1868,23 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
                 {/* Inline Hover/Focus Toolbar: Quick Reply, 56-Reaction Popover, More Menu */}
                 <div className="flex shrink-0 items-center gap-0.5 opacity-90 transition-opacity sm:opacity-0 sm:group-hover/message:opacity-100 sm:group-focus-within/message:opacity-100">
-                  <Popover open={reactionPickerOpen} onOpenChange={setReactionPickerOpen}>
-                    <PopoverTrigger
-                      render={
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={t.inbox.reactAction}
-                        />
-                      }
-                    >
-                      <SmilePlusIcon aria-hidden="true" />
-                    </PopoverTrigger>
-                    <PopoverContent align={align} className="w-80 gap-2.5 p-3">
-                      <div className="flex items-center justify-between gap-1">
-                        {ZALO_QUICK_REACTIONS.map((rx) => (
+                  {!message.is_recalled && !isEncrypted ? (
+                    <Popover open={reactionPickerOpen} onOpenChange={setReactionPickerOpen}>
+                      <PopoverTrigger
+                        render={
                           <Button
-                            key={rx.code}
                             type="button"
                             variant="ghost"
-                            size="icon-sm"
-                            aria-label={getReactionLabel(rx, t)}
-                            onClick={() => {
-                              onReact(message, rx.code);
-                              setReactionPickerOpen(false);
-                            }}
-                          >
-                            <span className="text-base">{rx.glyph}</span>
-                          </Button>
-                        ))}
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          onClick={() => {
-                            onReact(message, "NONE");
-                            setReactionPickerOpen(false);
-                          }}
-                        >
-                          {t.inbox.reactionCategories.removeReaction}
-                        </Button>
-                      </div>
-
-                      <Separator />
-
-                      <ToggleGroup
-                        size="sm"
-                        variant="outline"
-                        spacing={0}
-                        aria-label={t.inbox.reactAction}
-                        className="flex-wrap"
-                        value={[reactionCat]}
-                        onValueChange={(vals) => {
-                          const next = vals[0];
-                          if (
-                            next === "all" ||
-                            next === "love" ||
-                            next === "happy" ||
-                            next === "funny" ||
-                            next === "sad" ||
-                            next === "surprise" ||
-                            next === "other"
-                          ) {
-                            setReactionCat(next);
-                          }
-                        }}
+                            size="icon-xs"
+                            aria-label={t.inbox.reactAction}
+                          />
+                        }
                       >
-                        {(
-                          ["all", "love", "happy", "funny", "sad", "surprise", "other"] as const
-                        ).map((cat) => (
-                          <ToggleGroupItem key={cat} value={cat}>
-                            {t.inbox.reactionCategories[cat]}
-                          </ToggleGroupItem>
-                        ))}
-                      </ToggleGroup>
-
-                      <ScrollArea className="max-h-48">
-                        <div className="grid grid-cols-7 gap-1 pe-1">
-                          {filteredReactionSpecs.map((rx) => (
+                        <SmilePlusIcon aria-hidden="true" />
+                      </PopoverTrigger>
+                      <PopoverContent align={align} className="w-80 gap-2.5 p-3">
+                        <div className="flex items-center justify-between gap-1">
+                          {ZALO_QUICK_REACTIONS.map((rx) => (
                             <Button
                               key={rx.code}
                               type="button"
@@ -1617,10 +1899,74 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                               <span className="text-base">{rx.glyph}</span>
                             </Button>
                           ))}
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => {
+                              onReact(message, "NONE");
+                              setReactionPickerOpen(false);
+                            }}
+                          >
+                            {t.inbox.reactionCategories.removeReaction}
+                          </Button>
                         </div>
-                      </ScrollArea>
-                    </PopoverContent>
-                  </Popover>
+
+                        <Separator />
+
+                        <ToggleGroup
+                          size="sm"
+                          variant="outline"
+                          spacing={0}
+                          aria-label={t.inbox.reactAction}
+                          className="flex-wrap"
+                          value={[reactionCat]}
+                          onValueChange={(vals) => {
+                            const next = vals[0];
+                            if (
+                              next === "all" ||
+                              next === "love" ||
+                              next === "happy" ||
+                              next === "funny" ||
+                              next === "sad" ||
+                              next === "surprise" ||
+                              next === "other"
+                            ) {
+                              setReactionCat(next);
+                            }
+                          }}
+                        >
+                          {(
+                            ["all", "love", "happy", "funny", "sad", "surprise", "other"] as const
+                          ).map((cat) => (
+                            <ToggleGroupItem key={cat} value={cat}>
+                              {t.inbox.reactionCategories[cat]}
+                            </ToggleGroupItem>
+                          ))}
+                        </ToggleGroup>
+
+                        <ScrollArea className="max-h-48">
+                          <div className="grid grid-cols-7 gap-1 pe-1">
+                            {filteredReactionSpecs.map((rx) => (
+                              <Button
+                                key={rx.code}
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                aria-label={getReactionLabel(rx, t)}
+                                onClick={() => {
+                                  onReact(message, rx.code);
+                                  setReactionPickerOpen(false);
+                                }}
+                              >
+                                <span className="text-base">{rx.glyph}</span>
+                              </Button>
+                            ))}
+                          </div>
+                        </ScrollArea>
+                      </PopoverContent>
+                    </Popover>
+                  ) : null}
 
                   <Button
                     type="button"

@@ -343,6 +343,10 @@ func (e *Engine) UpsertScope(ctx context.Context, accountID, threadID string, up
 		if !slices.Contains(validModes, m) {
 			return Scope{}, fmt.Errorf("%w: invalid mode %q", ErrInvalidScope, m)
 		}
+		if cur.Mode != m && (m == ModeCopilot || m == ModeAutonomous) {
+			// Switching into an active AI mode clears stale human-takeover cooldown immediately.
+			cur.TakeoverUntil = 0
+		}
 		cur.Mode = m
 	}
 	if upd.RelationRole != nil {
@@ -473,6 +477,12 @@ func (e *Engine) TriggerTakeover(ctx context.Context, accountID, threadID, fallb
 	return until, nil
 }
 
+// ClearTakeover clears any active human takeover cooldown on (accountID, threadID) immediately.
+func (e *Engine) ClearTakeover(ctx context.Context, accountID, threadID string) error {
+	_, err := e.TriggerTakeover(ctx, accountID, threadID, defaultThreadType, 0)
+	return err
+}
+
 // RecordBotSent records an outbound bot-sent Zalo message ID in the bounded in-memory anti-loop cache.
 func (e *Engine) RecordBotSent(accountID, zaloMsgID string) {
 	accountID = strings.TrimSpace(accountID)
@@ -556,16 +566,25 @@ func (e *Engine) EvaluateIncoming(ctx context.Context, ev zalo.IncomingEvent) (E
 	}
 
 	// 3. Human takeover: when the owner sends a manual reply from phone/desktop Zalo,
-	// pause AI drafts/auto-replies on this thread for DefaultTakeoverDuration (30m).
+	// pause autonomous auto-replies on this thread for DefaultTakeoverDuration (30m).
+	// Copilot mode only prepares pending drafts for owner approval (never auto-sends),
+	// so owner replies do NOT auto-pause Copilot drafting.
 	if ev.IsSelf {
-		until, err := e.TriggerTakeover(ctx, ev.AccountID, ev.ThreadID, ev.ThreadType, DefaultTakeoverDuration)
-		if err != nil {
-			return EvaluationResult{}, err
+		if scope.Mode == ModeAutonomous {
+			until, err := e.TriggerTakeover(ctx, ev.AccountID, ev.ThreadID, ev.ThreadType, DefaultTakeoverDuration)
+			if err != nil {
+				return EvaluationResult{}, err
+			}
+			scope.TakeoverUntil = until
+			return EvaluationResult{
+				Action: ActionTakeover,
+				Reason: "owner_manual_reply_takeover",
+				Scope:  scope,
+			}, nil
 		}
-		scope.TakeoverUntil = until
 		return EvaluationResult{
 			Action: ActionTakeover,
-			Reason: "owner_manual_reply_takeover",
+			Reason: "owner_manual_reply",
 			Scope:  scope,
 		}, nil
 	}
@@ -640,6 +659,7 @@ func (e *Engine) saveScope(ctx context.Context, s Scope) error {
 			allow_auto_task = excluded.allow_auto_task,
 			allow_status_query = excluded.allow_status_query,
 			confidence_threshold = excluded.confidence_threshold,
+			takeover_until = excluded.takeover_until,
 			quiet_hours_json = excluded.quiet_hours_json,
 			updated_at = excluded.updated_at
 	`,

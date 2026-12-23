@@ -22,6 +22,7 @@ import {
   TagIcon,
   TimerIcon,
   Trash2Icon,
+  Undo2Icon,
   UsersIcon,
 } from "lucide-react";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
@@ -103,6 +104,7 @@ interface ThreadRailProps {
   hiddenUnlocked: boolean;
   syncingHistory: boolean;
   canSyncHistory: boolean;
+  preserveRecalled?: boolean | undefined;
   nowMs: number;
   onQueryChange: (next: string) => void;
   onBucketChange: (next: ThreadBucket) => void;
@@ -425,6 +427,7 @@ const ThreadRow = React.memo(function ThreadRow({
   online,
   muted,
   typing,
+  preserveRecalled,
   labels,
   accountLabels,
   onSelect,
@@ -442,6 +445,7 @@ const ThreadRow = React.memo(function ThreadRow({
   online: boolean;
   muted: boolean;
   typing: TypingState | undefined;
+  preserveRecalled: boolean;
   labels: ZaloLabelDTO[];
   accountLabels: ZaloLabelDTO[];
   onSelect: () => void;
@@ -548,6 +552,26 @@ const ThreadRow = React.memo(function ThreadRow({
                     <LockIcon className="size-3 shrink-0" aria-hidden="true" />
                     <span className="truncate">{t.inbox.encryptedMessagePreview}</span>
                   </span>
+                ) : thread.last_message_recalled ? (
+                  preserveRecalled ? (
+                    <span className="inline-flex min-w-0 items-center gap-1">
+                      <Undo2Icon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span className="shrink-0 font-medium text-muted-foreground">
+                        {t.inbox.recalledPrefix}
+                      </span>
+                      <span className="truncate">
+                        {thread.last_message === "[Call]" ||
+                        thread.last_message.trim().toLowerCase() === "sendbubblemessage"
+                          ? t.inbox.callPreviewLabel
+                          : thread.last_message || t.inbox.recalledNotice}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="italic text-muted-foreground">{t.inbox.recalledNotice}</span>
+                  )
+                ) : thread.last_message === "[Call]" ||
+                  thread.last_message.trim().toLowerCase() === "sendbubblemessage" ? (
+                  t.inbox.callPreviewLabel
                 ) : (
                   thread.last_message || "—"
                 )}
@@ -689,6 +713,7 @@ export function ThreadRail({
   hiddenUnlocked,
   syncingHistory,
   canSyncHistory,
+  preserveRecalled = true,
   nowMs,
   onQueryChange,
   onBucketChange,
@@ -815,6 +840,7 @@ export function ThreadRail({
                   online={online}
                   muted={muted}
                   typing={typing}
+                  preserveRecalled={preserveRecalled}
                   labels={rowLabels}
                   accountLabels={accountLabels}
                   onSelect={() => onSelectThread(key)}
@@ -1053,6 +1079,20 @@ export function ThreadRail({
                   <LockIcon className="size-3 shrink-0" aria-hidden="true" />
                   <span className="truncate">{t.inbox.encryptedMessagePreview}</span>
                 </span>
+              ) : myCloudThread.last_message_recalled ? (
+                preserveRecalled ? (
+                  <span className="inline-flex min-w-0 items-center gap-1">
+                    <Undo2Icon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span className="shrink-0 font-medium text-muted-foreground">
+                      {t.inbox.recalledPrefix}
+                    </span>
+                    <span className="truncate">
+                      {myCloudThread.last_message || t.inbox.recalledNotice}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="italic text-muted-foreground">{t.inbox.recalledNotice}</span>
+                )
               ) : (
                 myCloudThread.last_message || t.inbox.myCloudTitle
               )}

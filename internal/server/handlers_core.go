@@ -75,6 +75,8 @@ const (
 	mimeVideoMP4          = "video/mp4"
 	wsEventMessageUpdated = "zalo.message_updated"
 	keyZaloMsgID          = "zalo_msg_id"
+	keyCliMsgID           = "cli_msg_id"
+	keyIsRecalled         = "is_recalled"
 	kindVideo             = "video"
 	kindAudio             = "audio"
 	kindImage             = "image"
@@ -289,26 +291,27 @@ func (s *Server) handleTriggerTakeover(w http.ResponseWriter, r *http.Request) {
 // --- Unified Inbox (Owner Messenger UI, decoupled from AI ignore gating) ---
 
 type richMessageAttachment struct {
-	ID          string         `json:"id,omitempty"`
-	FileID      string         `json:"file_id,omitempty"`
-	Kind        string         `json:"kind"`
-	TypeAlt     string         `json:"type,omitempty"`
-	URL         string         `json:"url,omitempty"`
-	ThumbURL    string         `json:"thumb_url,omitempty"`
-	FileName    string         `json:"file_name,omitempty"`
-	FileSize    int64          `json:"file_size,omitempty"`
-	MIME        string         `json:"mime_type,omitempty"`
-	MIMEAlt     string         `json:"mime,omitempty"`
-	Width       int            `json:"width,omitempty"`
-	Height      int            `json:"height,omitempty"`
-	DurationMs  int            `json:"duration_ms,omitempty"`
-	DurationAlt int            `json:"duration,omitempty"`
-	Title       string         `json:"title,omitempty"`
-	Description string         `json:"description,omitempty"`
-	Href        string         `json:"href,omitempty"`
-	StickerID   int            `json:"sticker_id,omitempty"`
-	StickerCat  int            `json:"sticker_cat_id,omitempty"`
-	Payload     map[string]any `json:"payload,omitempty"`
+	ID            string         `json:"id,omitempty"`
+	FileID        string         `json:"file_id,omitempty"`
+	Kind          string         `json:"kind"`
+	TypeAlt       string         `json:"type,omitempty"`
+	URL           string         `json:"url,omitempty"`
+	ThumbURL      string         `json:"thumb_url,omitempty"`
+	FileName      string         `json:"file_name,omitempty"`
+	FileSize      int64          `json:"file_size,omitempty"`
+	MIME          string         `json:"mime_type,omitempty"`
+	MIMEAlt       string         `json:"mime,omitempty"`
+	Width         int            `json:"width,omitempty"`
+	Height        int            `json:"height,omitempty"`
+	DurationMs    int            `json:"duration_ms,omitempty"`
+	DurationAlt   int            `json:"duration,omitempty"`
+	Title         string         `json:"title,omitempty"`
+	Description   string         `json:"description,omitempty"`
+	Href          string         `json:"href,omitempty"`
+	StickerID     int            `json:"sticker_id,omitempty"`
+	StickerCat    int            `json:"sticker_cat_id,omitempty"`
+	ArchiveStatus string         `json:"archive_status,omitempty"`
+	Payload       map[string]any `json:"payload,omitempty"`
 }
 
 type reactionSummaryDTO struct {
@@ -422,7 +425,8 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 			zc.last_sender_uid,
 			COALESCE(tp.labels_json, '[]'),
 			COALESCE(zct.is_friend, 0),
-			COALESCE(zc.priority_bucket, '')
+			COALESCE(zc.priority_bucket, ''),
+			zc.last_message_recalled
 		FROM zalo_conversations zc
 		LEFT JOIN zalo_accounts a ON a.id = zc.account_id
 		LEFT JOIN zalo_groups zg ON zg.account_id = zc.account_id AND zg.group_id = zc.thread_id
@@ -462,6 +466,8 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 	}
 	defer func() { _ = rows.Close() }()
 
+	preserveRecalled := s.getChatSettings(r.Context()).PreserveRecalled
+
 	// Build account+thread -> label IDs lookup from zalo_labels.
 	threadLabelMap := s.loadThreadLabelsIndex(r.Context(), accountID)
 
@@ -478,6 +484,7 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 		TakeoverUntil        int64    `json:"takeover_until"`
 		LastMessage          string   `json:"last_message"`
 		LastMessageEncrypted bool     `json:"last_message_encrypted,omitempty"`
+		LastMessageRecalled  bool     `json:"last_message_recalled,omitempty"`
 		LastSentAt           int64    `json:"last_sent_at"`
 		PendingApprovals     int      `json:"pending_approvals"`
 		IsMyCloud            bool     `json:"is_my_cloud"`
@@ -497,7 +504,7 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 	threads := make([]threadDTO, 0)
 	for rows.Next() {
 		var t threadDTO
-		var isMyCloud, isPinned, isArchived, isHidden, unreadMarked, isFriend int
+		var isMyCloud, isPinned, isArchived, isHidden, unreadMarked, isFriend, lastMsgRecalled int
 		var lastMsgType, tpLabelsJSON, priorityBucket string
 		if err := rows.Scan(
 			&t.AccountID, &t.AccountLabel, &t.ThreadID, &t.ThreadType,
@@ -505,7 +512,7 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 			&t.LastMessage, &lastMsgType, &t.LastSentAt, &t.PendingApprovals,
 			&isMyCloud, &isPinned, &t.PinOrder, &t.MuteUntil,
 			&isArchived, &isHidden, &unreadMarked, &t.UnreadCount,
-			&t.AutoDeleteTTLMs, &t.LastSenderUID, &tpLabelsJSON, &isFriend, &priorityBucket,
+			&t.AutoDeleteTTLMs, &t.LastSenderUID, &tpLabelsJSON, &isFriend, &priorityBucket, &lastMsgRecalled,
 		); err != nil {
 			s.writeInternalError(w, "inbox_scan_failed", "Failed to load inbox threads", err)
 			return
@@ -516,6 +523,7 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 		t.IsHidden = isHidden == 1
 		t.IsFriend = isFriend == 1
 		t.UnreadMarked = unreadMarked == 1
+		t.LastMessageRecalled = lastMsgRecalled == 1
 		switch priorityBucket {
 		case bucketPriority, bucketOther:
 			t.Bucket = priorityBucket
@@ -536,10 +544,16 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 		trimmedMsg := strings.TrimSpace(t.LastMessage)
 		switch {
 		case zalo.IsControlMessage("", trimmedMsg) || (trimmedMsg == "" && zalo.IsControlMessage(lastMsgType, "")):
-			t.LastMessage, t.LastMessageEncrypted = s.resolveLatestVisiblePreview(r.Context(), t.AccountID, t.ThreadID)
+			var resolvedRecalled bool
+			t.LastMessage, t.LastMessageEncrypted, resolvedRecalled = s.resolveLatestVisiblePreview(r.Context(), t.AccountID, t.ThreadID, preserveRecalled)
+			if resolvedRecalled {
+				t.LastMessageRecalled = true
+			}
 		case zalo.IsEncryptedE2EEPayload(trimmedMsg) || (trimmedMsg == "" && zalo.IsEncryptedMsgType(lastMsgType)):
 			t.LastMessage = ""
 			t.LastMessageEncrypted = true
+		case zalo.IsCallPlaceholderText(trimmedMsg) || (trimmedMsg == "" && zalo.IsCallMsgType(lastMsgType)):
+			t.LastMessage = "[Call]"
 		case strings.HasPrefix(trimmedMsg, "{") || strings.HasPrefix(trimmedMsg, "\"{") ||
 			strings.HasPrefix(trimmedMsg, "[") || strings.HasPrefix(trimmedMsg, "\"["):
 			cleanText, parsedAtts, enc := zalo.ParseWireContentFull(lastMsgType, []byte(trimmedMsg))
@@ -549,6 +563,9 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 			} else if len(parsedAtts) > 0 || cleanText != trimmedMsg {
 				t.LastMessage = zalo.FormatContentPreview(cleanText, parsedAtts)
 			}
+		}
+		if t.LastMessageRecalled && !preserveRecalled {
+			t.LastMessage = ""
 		}
 
 		extraLabels := threadLabelMap[t.AccountID+"|"+t.ThreadID]
@@ -596,7 +613,7 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"threads": threads})
 }
 
-func (s *Server) resolveLatestVisiblePreview(ctx context.Context, accountID, threadID string) (string, bool) {
+func (s *Server) resolveLatestVisiblePreview(ctx context.Context, accountID, threadID string, preserveRecalled bool) (string, bool, bool) {
 	rows, err := s.db.SQL().QueryContext(ctx, `
 		SELECT msg_type, content_text, attachments_json, is_recalled
 		FROM messages
@@ -605,7 +622,7 @@ func (s *Server) resolveLatestVisiblePreview(ctx context.Context, accountID, thr
 		LIMIT 15
 	`, accountID, threadID)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
@@ -617,15 +634,19 @@ func (s *Server) resolveLatestVisiblePreview(ctx context.Context, accountID, thr
 		if zalo.IsControlMessage(mt, ct) {
 			continue
 		}
-		if isRecalled == 1 {
-			return "", false
+		recalled := isRecalled == 1
+		if recalled && !preserveRecalled {
+			return "", false, true
 		}
 		if zalo.IsEncryptedMsgType(mt) || zalo.IsEncryptedE2EEPayload(ct) {
-			return "", true
+			return "", true, recalled
+		}
+		if zalo.IsCallMsgType(mt) || zalo.IsCallPlaceholderText(ct) {
+			return "[Call]", false, recalled
 		}
 		cleanText, parsedAtts, enc := zalo.ParseWireContentFull(mt, []byte(ct))
 		if enc {
-			return "", true
+			return "", true, recalled
 		}
 		preview := zalo.FormatContentPreview(cleanText, parsedAtts)
 		if preview == "" && attsJSON != "" && attsJSON != "[]" {
@@ -642,9 +663,9 @@ func (s *Server) resolveLatestVisiblePreview(ctx context.Context, accountID, thr
 				}})
 			}
 		}
-		return preview, false
+		return preview, false, recalled
 	}
-	return "", false
+	return "", false, false
 }
 
 func (s *Server) loadThreadLabelsIndex(ctx context.Context, accountID string) map[string][]string {
@@ -801,19 +822,28 @@ func (s *Server) loadContactNamesForUIDs(ctx context.Context, accountID string, 
 	return out
 }
 
-func (s *Server) loadThreadMessagesDTO(ctx context.Context, accountID, threadID string, limit int, beforeSentAt int64) ([]map[string]any, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 200
-	}
-	var ownUID string
-	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COALESCE(zalo_uid, '') FROM zalo_accounts WHERE id = ?`, accountID).Scan(&ownUID)
+type rawThreadMsgRow struct {
+	id, aid, tid, zMsgID, cliMsgID, senderUID, senderName string
+	msgType, contentText, mediaExtract                    string
+	isSelf, isBot, isRecalled, recallPreserved            int
+	isDeletedLocal, isPinned                              int
+	sentAt, recalledAt, ttlMs                             int64
+	recalledBy                                            string
+	urgency                                               int
+	replyToMsgID, replyQuoteJSON, mentionsJSON            string
+	stylesJSON, attsJSON, rawMetaJSON, reactsJSON         string
+	deliveryStatus, seenByJSON                            string
+	effectivePinned                                       bool
+}
 
+func (s *Server) queryThreadMessagesRaw(ctx context.Context, accountID, threadID string, limit int, beforeSentAt int64, pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles map[string]struct{}) ([]rawThreadMsgRow, []string, []string, error) {
 	innerQuery := `
 		SELECT id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name,
 		       msg_type, content_text, media_extract, is_self, is_bot_sent, sent_at,
 		       reply_to_msg_id, reply_quote_json, mentions_json, styles_json,
 		       attachments_json, raw_meta_json, reactions_json,
-		       is_recalled, is_deleted_local, delivery_status, seen_by_json, ttl_ms, urgency
+		       is_recalled, recalled_at, recalled_by, recall_preserved,
+		       is_deleted_local, is_pinned, delivery_status, seen_by_json, ttl_ms, urgency
 		FROM messages
 		WHERE account_id = ? AND thread_id = ? AND is_deleted_local = 0
 	`
@@ -827,17 +857,12 @@ func (s *Server) loadThreadMessagesDTO(ctx context.Context, accountID, threadID 
 
 	rows, err := s.db.SQL().QueryContext(ctx, `SELECT * FROM (`+innerQuery+`) ORDER BY sent_at ASC`, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	type pendingMsg struct {
-		dto        map[string]any
-		senderUID  string
-		senderName string
-		isSelf     bool
-	}
-	pending := make([]pendingMsg, 0, 64)
+	rawMsgs := make([]rawThreadMsgRow, 0, 64)
+	msgIDs := make([]string, 0, 64)
 	uidSet := make(map[string]struct{}, 16)
 	uidList := make([]string, 0, 16)
 	addUID := func(u string) {
@@ -852,64 +877,139 @@ func (s *Server) loadThreadMessagesDTO(ctx context.Context, accountID, threadID 
 	}
 
 	for rows.Next() {
-		var (
-			id, aid, tid, zMsgID, cliMsgID, senderUID, senderName string
-			msgType, contentText, mediaExtract                    string
-			isSelf, isBot, isRecalled, isDeletedLocal             int
-			sentAt, ttlMs                                         int64
-			urgency                                               int
-			replyToMsgID, replyQuoteJSON, mentionsJSON            string
-			stylesJSON, attsJSON, rawMetaJSON, reactsJSON         string
-			deliveryStatus, seenByJSON                            string
-		)
+		var r rawThreadMsgRow
 		if err := rows.Scan(
-			&id, &aid, &tid, &zMsgID, &cliMsgID, &senderUID, &senderName,
-			&msgType, &contentText, &mediaExtract, &isSelf, &isBot, &sentAt,
-			&replyToMsgID, &replyQuoteJSON, &mentionsJSON, &stylesJSON,
-			&attsJSON, &rawMetaJSON, &reactsJSON,
-			&isRecalled, &isDeletedLocal, &deliveryStatus, &seenByJSON, &ttlMs, &urgency,
+			&r.id, &r.aid, &r.tid, &r.zMsgID, &r.cliMsgID, &r.senderUID, &r.senderName,
+			&r.msgType, &r.contentText, &r.mediaExtract, &r.isSelf, &r.isBot, &r.sentAt,
+			&r.replyToMsgID, &r.replyQuoteJSON, &r.mentionsJSON, &r.stylesJSON,
+			&r.attsJSON, &r.rawMetaJSON, &r.reactsJSON,
+			&r.isRecalled, &r.recalledAt, &r.recalledBy, &r.recallPreserved,
+			&r.isDeletedLocal, &r.isPinned, &r.deliveryStatus, &r.seenByJSON, &r.ttlMs, &r.urgency,
 		); err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
-		if zalo.IsControlMessage(msgType, contentText) {
+		if zalo.IsControlMessage(r.msgType, r.contentText) {
 			continue
 		}
-		dto := s.buildMessageDTO(
-			id, aid, tid, zMsgID, cliMsgID, senderUID, senderName, msgType, contentText, mediaExtract,
-			isSelf == 1, isBot == 1, sentAt, replyToMsgID, replyQuoteJSON, mentionsJSON, stylesJSON,
-			attsJSON, rawMetaJSON, reactsJSON, isRecalled == 1, isDeletedLocal == 1,
-			deliveryStatus, seenByJSON, ttlMs, urgency, ownUID,
-		)
-		if isSelf == 0 {
-			addUID(senderUID)
-		}
-		if rq, ok := dto["reply_quote"].(map[string]any); ok {
-			if qUID, ok := rq["sender_uid"].(string); ok {
-				addUID(qUID)
+		effectivePinned := r.isPinned == 1
+		if !effectivePinned {
+			if r.zMsgID != "" {
+				_, effectivePinned = pinnedBoardMsgIDs[r.zMsgID]
+			}
+			if !effectivePinned && r.cliMsgID != "" {
+				_, effectivePinned = pinnedBoardCliIDs[r.cliMsgID]
+			}
+			if !effectivePinned && r.id != "" {
+				_, effectivePinned = pinnedBoardMsgIDs[r.id]
+			}
+			if !effectivePinned {
+				if trimmed := strings.TrimSpace(r.contentText); trimmed != "" {
+					_, effectivePinned = pinnedBoardTitles[trimmed]
+				}
 			}
 		}
-		pending = append(pending, pendingMsg{
-			dto:        dto,
-			senderUID:  senderUID,
-			senderName: senderName,
-			isSelf:     isSelf == 1,
-		})
+		r.effectivePinned = effectivePinned
+		rawMsgs = append(rawMsgs, r)
+		msgIDs = append(msgIDs, r.id)
+		if r.isSelf == 0 {
+			addUID(r.senderUID)
+		}
 	}
 	if err := rows.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	for _, r := range rawMsgs {
+		if r.replyQuoteJSON != "" && r.replyQuoteJSON != "{}" {
+			var rq struct {
+				SenderUID string `json:"sender_uid"`
+			}
+			if json.Unmarshal([]byte(r.replyQuoteJSON), &rq) == nil && rq.SenderUID != "" {
+				addUID(rq.SenderUID)
+			}
+		}
+	}
+	return rawMsgs, msgIDs, uidList, nil
+}
+
+func (s *Server) loadThreadMessagesDTO(ctx context.Context, accountID, threadID string, limit int, beforeSentAt int64) ([]map[string]any, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var ownUID string
+	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COALESCE(zalo_uid, '') FROM zalo_accounts WHERE id = ?`, accountID).Scan(&ownUID)
+
+	pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles := s.loadPinnedBoardMatchers(ctx, accountID, threadID)
+	rawMsgs, msgIDs, uidList, err := s.queryThreadMessagesRaw(ctx, accountID, threadID, limit, beforeSentAt, pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles)
+	if err != nil {
 		return nil, err
 	}
 
+	blobLookup := s.batchLoadMessageBlobs(ctx, accountID, msgIDs)
 	contactNames := s.loadContactNamesForUIDs(ctx, accountID, uidList)
-	messages := make([]map[string]any, len(pending))
-	for i, item := range pending {
-		if !item.isSelf {
-			applyContactNamesToMessage(item.dto, item.senderUID, item.senderName, contactNames)
-		} else if _, hasRQ := item.dto["reply_quote"]; hasRQ {
-			applyContactNamesToMessage(item.dto, "", "", contactNames)
+	messages := make([]map[string]any, len(rawMsgs))
+	for i, r := range rawMsgs {
+		dto := s.buildMessageDTO(
+			r.id, r.aid, r.tid, r.zMsgID, r.cliMsgID, r.senderUID, r.senderName, r.msgType, r.contentText, r.mediaExtract,
+			r.isSelf == 1, r.isBot == 1, r.sentAt, r.replyToMsgID, r.replyQuoteJSON, r.mentionsJSON, r.stylesJSON,
+			r.attsJSON, r.rawMetaJSON, r.reactsJSON,
+			r.isRecalled == 1, r.recalledAt, r.recalledBy, r.recallPreserved == 1,
+			r.isDeletedLocal == 1, r.effectivePinned,
+			r.deliveryStatus, r.seenByJSON, r.ttlMs, r.urgency, ownUID, blobLookup[r.id],
+		)
+		if r.isSelf == 0 {
+			applyContactNamesToMessage(dto, r.senderUID, r.senderName, contactNames)
+		} else if _, hasRQ := dto["reply_quote"]; hasRQ {
+			applyContactNamesToMessage(dto, "", "", contactNames)
 		}
-		messages[i] = item.dto
+		messages[i] = dto
 	}
 	return messages, nil
+}
+
+func (s *Server) loadPinnedBoardMatchers(ctx context.Context, accountID, threadID string) (msgIDs, cliIDs, titles map[string]struct{}) {
+	msgIDs = make(map[string]struct{})
+	cliIDs = make(map[string]struct{})
+	titles = make(map[string]struct{})
+	rows, err := s.db.SQL().QueryContext(ctx, `
+		SELECT board_id, board_type, title, payload_json
+		FROM zalo_boards
+		WHERE account_id = ? AND thread_id = ? AND (is_pinned = 1 OR board_type = 'pinned_msg')
+	`, accountID, threadID)
+	if err != nil {
+		return msgIDs, cliIDs, titles
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var bid, btype, btitle, pjson string
+		if rows.Scan(&bid, &btype, &btitle, &pjson) != nil {
+			continue
+		}
+		var p struct {
+			MsgID       string `json:"msg_id"`
+			GlobalMsgID string `json:"global_msg_id"`
+			CliMsgID    string `json:"cli_msg_id"`
+			RowID       string `json:"row_id"`
+		}
+		hasLinkedID := false
+		if pjson != "" && pjson != "{}" && json.Unmarshal([]byte(pjson), &p) == nil {
+			for _, id := range []string{p.MsgID, p.GlobalMsgID, p.RowID} {
+				if id = strings.TrimSpace(id); id != "" && id != "0" {
+					msgIDs[id] = struct{}{}
+					hasLinkedID = true
+				}
+			}
+			if cid := strings.TrimSpace(p.CliMsgID); cid != "" && cid != "0" {
+				cliIDs[cid] = struct{}{}
+				hasLinkedID = true
+			}
+		}
+		if !hasLinkedID && (btype == "pinned_msg" || btype == keyNote) {
+			if t := strings.TrimSpace(btitle); t != "" {
+				titles[t] = struct{}{}
+			}
+		}
+	}
+	return msgIDs, cliIDs, titles
 }
 
 func (s *Server) buildMessageDTO(
@@ -917,11 +1017,15 @@ func (s *Server) buildMessageDTO(
 	isSelf, isBotSent bool,
 	sentAt int64,
 	replyToMsgID, replyQuoteJSON, mentionsJSON, stylesJSON, attsJSON, rawMetaJSON, reactsJSON string,
-	isRecalled, isDeletedLocal bool,
+	isRecalled bool,
+	recalledAt int64,
+	recalledBy string,
+	recallPreserved, isDeletedLocal, isPinned bool,
 	deliveryStatus, seenByJSON string,
 	ttlMs int64,
 	urgency int,
 	ownUID string,
+	blobRefs messageBlobLookup,
 ) map[string]any {
 	isEncrypted := zalo.IsEncryptedMsgType(msgType) || zalo.IsEncryptedE2EEPayload(contentText)
 	if isEncrypted {
@@ -942,11 +1046,23 @@ func (s *Server) buildMessageDTO(
 		"is_self":          isSelf,
 		"is_bot_sent":      isBotSent,
 		"sent_at":          sentAt,
-		"is_recalled":      isRecalled,
+		keyIsRecalled:      isRecalled,
 		"is_deleted_local": isDeletedLocal,
+		keyIsPinned:        isPinned,
 		"delivery_status":  deliveryStatus,
 		"ttl_ms":           ttlMs,
 		"urgency":          urgency,
+	}
+	if isRecalled {
+		if recalledAt > 0 {
+			dto["recalled_at"] = recalledAt
+		}
+		if recalledBy != "" {
+			dto["recalled_by"] = recalledBy
+		}
+		if recallPreserved {
+			dto["recall_preserved"] = true
+		}
 	}
 	if isEncrypted {
 		dto[keyIsEncrypted] = true
@@ -1024,10 +1140,21 @@ func (s *Server) buildMessageDTO(
 							Href:       pa.URL,
 							StickerID:  pa.StickerID,
 							StickerCat: pa.StickerCat,
+							Payload:    pa.Payload,
 						})
 					}
 				}
 			}
+		} else if zalo.IsCallPlaceholderText(trimmedContent) || (zalo.IsCallMsgType(msgType) && len(atts) == 0) {
+			// Self-heal legacy call log rows persisted with literal "sendBubbleMessage" content_text.
+			callAtt := zalo.SynthesizeCallAttachment(msgType, "")
+			dto["content_text"] = ""
+			dto["is_self"] = false
+			atts = []richMessageAttachment{{
+				Kind:       callAtt.Type,
+				DurationMs: callAtt.Duration,
+				Payload:    callAtt.Payload,
+			}}
 		}
 		if len(atts) > 0 {
 			for i := range atts {
@@ -1050,6 +1177,12 @@ func (s *Server) buildMessageDTO(
 					atts[i].Kind = kindAudio
 				case "photo":
 					atts[i].Kind = kindImage
+				case "call":
+					atts[i].Kind = "call"
+					dir, _ := atts[i].Payload["direction"].(string)
+					if dir != "outgoing" {
+						dto["is_self"] = false
+					}
 				case kindSticker:
 					atts[i].Kind = kindSticker
 					if atts[i].URL == "" && atts[i].ThumbURL == "" && atts[i].StickerID > 0 {
@@ -1064,18 +1197,43 @@ func (s *Server) buildMessageDTO(
 						atts[i].Height = 130
 					}
 				}
+				var ref attachmentBlobRef
+				if blobRefs != nil {
+					ref = blobRefs[i]
+				}
+				if atts[i].Kind == keyLink && atts[i].ThumbURL != "" {
+					if ref.ThumbStatus != "" {
+						atts[i].ArchiveStatus = ref.ThumbStatus
+					}
+				} else if ref.PrimaryStatus != "" {
+					atts[i].ArchiveStatus = ref.PrimaryStatus
+				}
+				primaryBid := ""
+				staticBid := ""
+				if ref.PrimaryStatus == blobStatusStored {
+					primaryBid = ref.PrimaryBlobID
+					staticBid = ref.StaticStickerBlob
+				}
+				thumbBid := ""
+				thumbStaticBid := ""
+				if atts[i].Kind == kindSticker && ref.PrimaryStatus == blobStatusStored {
+					thumbBid = ref.PrimaryBlobID
+					thumbStaticBid = ref.StaticStickerBlob
+				} else if ref.ThumbStatus == blobStatusStored {
+					thumbBid = ref.ThumbBlobID
+				}
 				if atts[i].URL != "" {
 					if atts[i].Kind == kindSticker {
-						atts[i].URL = s.signStickerMediaURL(accountID, atts[i].URL, atts[i].DurationMs)
+						atts[i].URL = s.signMediaURLWithBlobs(accountID, atts[i].URL, primaryBid, staticBid, false, atts[i].DurationMs)
 					} else {
-						atts[i].URL = s.signMediaURL(accountID, atts[i].URL, atts[i].Kind == keyFile)
+						atts[i].URL = s.signMediaURLWithBlobs(accountID, atts[i].URL, primaryBid, "", atts[i].Kind == keyFile, 0)
 					}
 				}
 				if atts[i].ThumbURL != "" {
 					if atts[i].Kind == kindSticker {
-						atts[i].ThumbURL = s.signStickerMediaURL(accountID, atts[i].ThumbURL, atts[i].DurationMs)
+						atts[i].ThumbURL = s.signMediaURLWithBlobs(accountID, atts[i].ThumbURL, thumbBid, thumbStaticBid, false, atts[i].DurationMs)
 					} else {
-						atts[i].ThumbURL = s.signMediaURL(accountID, atts[i].ThumbURL, false)
+						atts[i].ThumbURL = s.signMediaURLWithBlobs(accountID, atts[i].ThumbURL, thumbBid, "", false, 0)
 					}
 				}
 			}
@@ -1333,7 +1491,7 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 	)
 
 	respPayload := map[string]any{keyMessage: dto}
-	if scope.Mode != policy.ModeIgnore {
+	if scope.Mode == policy.ModeAutonomous {
 		if takeoverUntil, takeoverErr := s.policyEng.TriggerTakeover(r.Context(), accountID, threadID, threadType, policy.DefaultTakeoverDuration); takeoverErr == nil {
 			respPayload["takeover_until"] = takeoverUntil
 		} else {
@@ -1432,6 +1590,43 @@ func (s *Server) persistAndBroadcastOutboundMessage(
 					VALUES (?, ?, ?, ?, '')
 				`, msgID, accountID, threadID, contentText)
 			}
+			if s.mediaArchiver != nil && len(cleanAtts) > 0 {
+				archiveAtts := make([]zalo.AttachmentMeta, 0, len(cleanAtts))
+				for _, ca := range cleanAtts {
+					kind := ca.Kind
+					if kind == "" {
+						kind = ca.TypeAlt
+					}
+					mimeType := ca.MIME
+					if mimeType == "" {
+						mimeType = ca.MIMEAlt
+					}
+					dur := ca.DurationMs
+					if dur == 0 {
+						dur = ca.DurationAlt
+					}
+					archiveAtts = append(archiveAtts, zalo.AttachmentMeta{
+						Type:       kind,
+						URL:        ca.URL,
+						ThumbURL:   ca.ThumbURL,
+						FileName:   ca.FileName,
+						FileSize:   ca.FileSize,
+						MIME:       mimeType,
+						Width:      ca.Width,
+						Height:     ca.Height,
+						Duration:   dur,
+						StickerID:  ca.StickerID,
+						StickerCat: ca.StickerCat,
+						Payload:    ca.Payload,
+					})
+				}
+				s.mediaArchiver.EnqueueMessageMediaWithContext(ctx, zalo.MediaArchiveRequest{
+					AccountID:   accountID,
+					ThreadID:    threadID,
+					MessageID:   msgID,
+					Attachments: archiveAtts,
+				})
+			}
 			s.db.MarkDirty()
 		}
 	}
@@ -1446,22 +1641,27 @@ func (s *Server) persistAndBroadcastOutboundMessage(
 	_, _ = s.db.SQL().ExecContext(ctx, `
 		INSERT INTO zalo_conversations (
 			account_id, thread_id, thread_type, last_msg_id, last_cli_msg_id,
-			last_sender_uid, last_msg_preview, last_msg_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, 'self', ?, ?, ?)
+			last_sender_uid, last_msg_preview, last_msg_at, last_message_recalled, updated_at
+		) VALUES (?, ?, ?, ?, ?, 'self', ?, ?, 0, ?)
 		ON CONFLICT(account_id, thread_id) DO UPDATE SET
 			last_msg_id = excluded.last_msg_id,
 			last_cli_msg_id = excluded.last_cli_msg_id,
 			last_sender_uid = 'self',
 			last_msg_preview = excluded.last_msg_preview,
+			last_message_recalled = CASE
+				WHEN excluded.last_msg_at > zalo_conversations.last_msg_at THEN 0
+				ELSE zalo_conversations.last_message_recalled
+			END,
 			last_msg_at = MAX(zalo_conversations.last_msg_at, excluded.last_msg_at),
 			updated_at = excluded.updated_at
 	`, accountID, threadID, threadType, zaloMsgID, zaloMsgID, preview, sentAt, now.Unix())
 	s.db.MarkDirty()
 
+	blobLookup := s.batchLoadMessageBlobs(ctx, accountID, []string{msgID})
 	dto := s.buildMessageDTO(
 		msgID, accountID, threadID, zaloMsgID, zaloMsgID, keySelf, "Owner", msgType, contentText, "",
 		true, false, sentAt, quoteMsgID, replyQuoteJSON, mentionsJSON, stylesJSON,
-		attsJSON, attsJSON, "[]", false, false, "sent", "[]", ttlMs, urgency, keySelf,
+		attsJSON, attsJSON, "[]", false, 0, "", false, false, false, "sent", "[]", ttlMs, urgency, keySelf, blobLookup[msgID],
 	)
 	s.wsHub.Broadcast(ai.RealtimeEvent{
 		Type:      "zalo.message",
@@ -1476,6 +1676,7 @@ func (s *Server) persistAndBroadcastOutboundMessage(
 
 func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 	accountID := strings.TrimSpace(r.URL.Query().Get(paramAccountID))
+	threadID := strings.TrimSpace(r.URL.Query().Get(keyThreadID))
 	status := strings.TrimSpace(r.URL.Query().Get(keyStatus))
 	if status == "" {
 		status = "pending"
@@ -1484,6 +1685,15 @@ func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeInternalError(w, "approvals_list_failed", "Failed to load approvals", err)
 		return
+	}
+	if threadID != "" {
+		filtered := make([]approval.Item, 0, len(items))
+		for _, it := range items {
+			if it.ThreadID == threadID {
+				filtered = append(filtered, it)
+			}
+		}
+		items = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"approvals": items})
 }

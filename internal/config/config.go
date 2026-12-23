@@ -47,6 +47,7 @@ type Config struct {
 	AllowedOrigins       []string
 	R2SyncEndpoint       string
 	R2SyncInterval       time.Duration
+	R2BlobsEndpoint      string
 	AIGatewayURL         string
 	Timezone             string
 	MorningBriefCron     string
@@ -75,6 +76,7 @@ func Load(getenv func(string) string, readFile func(string) ([]byte, error)) (Co
 		TurnstileSecret:      strings.TrimSpace(getenv("TURNSTILE_SECRET")),
 		R2SyncEndpoint:       strings.TrimSpace(getenv("VAZY_R2_SYNC_URL")),
 		R2SyncInterval:       defaultR2SyncInterval,
+		R2BlobsEndpoint:      strings.TrimSpace(getenv("VAZY_R2_BLOBS_URL")),
 		AIGatewayURL:         strings.TrimSpace(getenv("VAZY_AI_GATEWAY_URL")),
 		Timezone:             firstNonEmpty(strings.TrimSpace(getenv("VAZY_TZ")), defaultTimezone),
 		MorningBriefCron:     firstNonEmpty(strings.TrimSpace(getenv("VAZY_MORNING_BRIEF_CRON")), defaultMorningBriefTime),
@@ -166,6 +168,12 @@ func (c *Config) validateAndNormalize() error {
 		}
 		if c.R2SyncInterval < time.Second {
 			return errors.New("VAZY_R2_SYNC_INTERVAL must be >= 1s")
+		}
+	}
+
+	if c.R2BlobsEndpoint != "" {
+		if err := validateHTTPURL(c.R2BlobsEndpoint, true); err != nil {
+			return fmt.Errorf("invalid VAZY_R2_BLOBS_URL: %w", err)
 		}
 	}
 

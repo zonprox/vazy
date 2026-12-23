@@ -3,7 +3,10 @@
 // Anti-Ban limiters, and full Zalo Personal API operations.
 package zalo
 
-import "encoding/json/jsontext"
+import (
+	"context"
+	"encoding/json/jsontext"
+)
 
 // AccountStatus represents the lifecycle state of a Personal Zalo account runtime.
 type AccountStatus string
@@ -47,56 +50,61 @@ type Mention struct {
 
 // AttachmentMeta describes normalized media metadata on an incoming message.
 type AttachmentMeta struct {
-	Type       string `json:"type"`
-	URL        string `json:"url"`
-	ThumbURL   string `json:"thumb_url,omitempty"`
-	FileName   string `json:"file_name,omitempty"`
-	FileSize   int64  `json:"file_size,omitempty"`
-	MIME       string `json:"mime,omitempty"`
-	Width      int    `json:"width,omitempty"`
-	Height     int    `json:"height,omitempty"`
-	Duration   int    `json:"duration,omitempty"`
-	StickerID  int    `json:"sticker_id,omitempty"`
-	StickerCat int    `json:"sticker_cat_id,omitempty"`
+	Type       string         `json:"type"`
+	URL        string         `json:"url"`
+	ThumbURL   string         `json:"thumb_url,omitempty"`
+	FileName   string         `json:"file_name,omitempty"`
+	FileSize   int64          `json:"file_size,omitempty"`
+	MIME       string         `json:"mime,omitempty"`
+	Width      int            `json:"width,omitempty"`
+	Height     int            `json:"height,omitempty"`
+	Duration   int            `json:"duration,omitempty"`
+	StickerID  int            `json:"sticker_id,omitempty"`
+	StickerCat int            `json:"sticker_cat_id,omitempty"`
+	Payload    map[string]any `json:"payload,omitempty"`
 }
 
 // IncomingEvent conveys normalized Personal Zalo messages, receipts, typing,
 // reactions, undo notices, upload progress, friend/group/sync events, and status transitions.
 type IncomingEvent struct {
-	AccountID    string            `json:"account_id"`
-	Type         IncomingEventType `json:"type"`
-	ThreadID     string            `json:"thread_id"`
-	ThreadType   string            `json:"thread_type"` // "user" | "group"
-	ZaloMsgID    string            `json:"zalo_msg_id"`
-	CliMsgID     string            `json:"cli_msg_id"`
-	RealMsgID    string            `json:"real_msg_id,omitempty"`
-	SenderUID    string            `json:"sender_uid"`
-	SenderName   string            `json:"sender_name"`
-	MsgType      string            `json:"msg_type"`
-	Text         string            `json:"text"`
-	Mentions     []Mention         `json:"mentions,omitempty"`
-	Styles       []TextStyle       `json:"styles,omitempty"`
-	Attachments  []AttachmentMeta  `json:"attachments,omitempty"`
-	QuoteMsgID   string            `json:"quote_msg_id,omitempty"`
-	ReplyQuote   *QuoteSpec        `json:"reply_quote,omitempty"`
-	IsSelf       bool              `json:"is_self"`
-	IsEncrypted  bool              `json:"is_encrypted,omitempty"`
-	IsHistorical bool              `json:"is_historical,omitempty"`
-	TimestampMs  int64             `json:"timestamp_ms"`
-	At           int64             `json:"at,omitempty"`
-	Status       int               `json:"status,omitempty"`
-	SubType      string            `json:"sub_type,omitempty"`
-	TTL          int64             `json:"ttl,omitempty"`
-	PropertyExt  jsontext.Value    `json:"property_ext,omitempty"`
-	ActorUID     string            `json:"actor_uid,omitempty"`
-	TargetUID    string            `json:"target_uid,omitempty"`
-	TargetUIDs   []string          `json:"target_uids,omitempty"`
-	FileID       string            `json:"file_id,omitempty"`
-	ClientFileID string            `json:"client_file_id,omitempty"`
-	FileURL      string            `json:"file_url,omitempty"`
-	RawPayload   jsontext.Value    `json:"raw_payload,omitempty"`
-	NewStatus    AccountStatus     `json:"new_status,omitempty"`
-	Reason       string            `json:"reason,omitempty"`
+	AccountID      string            `json:"account_id"`
+	Type           IncomingEventType `json:"type"`
+	ThreadID       string            `json:"thread_id"`
+	ThreadType     string            `json:"thread_type"` // "user" | "group"
+	ZaloMsgID      string            `json:"zalo_msg_id"`
+	CliMsgID       string            `json:"cli_msg_id"`
+	RealMsgID      string            `json:"real_msg_id,omitempty"`
+	SenderUID      string            `json:"sender_uid"`
+	SenderName     string            `json:"sender_name"`
+	MsgType        string            `json:"msg_type"`
+	Text           string            `json:"text"`
+	Mentions       []Mention         `json:"mentions,omitempty"`
+	Styles         []TextStyle       `json:"styles,omitempty"`
+	Attachments    []AttachmentMeta  `json:"attachments,omitempty"`
+	QuoteMsgID     string            `json:"quote_msg_id,omitempty"`
+	ReplyQuote     *QuoteSpec        `json:"reply_quote,omitempty"`
+	IsSelf         bool              `json:"is_self"`
+	IsEncrypted    bool              `json:"is_encrypted,omitempty"`
+	IsHistorical   bool              `json:"is_historical,omitempty"`
+	PersistedMsgID string            `json:"persisted_msg_id,omitempty"`
+	IsRecalled     bool              `json:"is_recalled,omitempty"`
+	RecalledAt     int64             `json:"recalled_at,omitempty"`
+	RecalledBy     string            `json:"recalled_by,omitempty"`
+	TimestampMs    int64             `json:"timestamp_ms"`
+	At             int64             `json:"at,omitempty"`
+	Status         int               `json:"status,omitempty"`
+	SubType        string            `json:"sub_type,omitempty"`
+	TTL            int64             `json:"ttl,omitempty"`
+	PropertyExt    jsontext.Value    `json:"property_ext,omitempty"`
+	ActorUID       string            `json:"actor_uid,omitempty"`
+	TargetUID      string            `json:"target_uid,omitempty"`
+	TargetUIDs     []string          `json:"target_uids,omitempty"`
+	FileID         string            `json:"file_id,omitempty"`
+	ClientFileID   string            `json:"client_file_id,omitempty"`
+	FileURL        string            `json:"file_url,omitempty"`
+	RawPayload     jsontext.Value    `json:"raw_payload,omitempty"`
+	NewStatus      AccountStatus     `json:"new_status,omitempty"`
+	Reason         string            `json:"reason,omitempty"`
 }
 
 // QRSession conveys live QR login states during StartQRLogin.
@@ -179,15 +187,18 @@ type ReminderResponseInfo struct {
 	Status int    `json:"status"`
 }
 
-// BoardItem describes a group board note or poll.
+// BoardItem describes a group or 1-1 board note, poll, reminder, or pinned message.
 type BoardItem struct {
-	ID         string   `json:"id"`
-	Type       string   `json:"type"` // "note" | "poll" | "pinned_msg" | "reminder"
-	Title      string   `json:"title"`
-	CreatorUID string   `json:"creator_uid,omitempty"`
-	IsPinned   bool     `json:"is_pinned,omitempty"`
-	Options    []string `json:"options,omitempty"`
-	CreatedAt  int64    `json:"created_at"`
+	ID          string   `json:"id"`
+	Type        string   `json:"type"` // "note" | "poll" | "pinned_msg" | "reminder"
+	Title       string   `json:"title"`
+	CreatorUID  string   `json:"creator_uid,omitempty"`
+	IsPinned    bool     `json:"is_pinned,omitempty"`
+	Options     []string `json:"options,omitempty"`
+	CreatedAt   int64    `json:"created_at"`
+	MsgID       string   `json:"msg_id,omitempty"`
+	CliMsgID    string   `json:"cli_msg_id,omitempty"`
+	GlobalMsgID string   `json:"global_msg_id,omitempty"`
 }
 
 // LabelInfo describes a conversation label.
@@ -252,4 +263,28 @@ type AccountManager interface {
 	BoardOps
 	ProfileOps
 	BusinessOps
+}
+
+// ChatStealthPolicy controls client-side suppression of outbound Zalo presence/receipt calls.
+type ChatStealthPolicy struct {
+	BlockSeen      bool
+	BlockTyping    bool
+	BlockDelivered bool
+}
+
+// MediaArchiveRequest describes attachments of a newly persisted message to archive.
+type MediaArchiveRequest struct {
+	AccountID    string
+	ThreadID     string
+	MessageID    string
+	Attachments  []AttachmentMeta
+	PinnedRecall bool
+}
+
+// MediaArchiveSink receives asynchronous media-archiving, emergency-rescue, and
+// account-deletion cleanup notifications from Manager without import cycles.
+type MediaArchiveSink interface {
+	EnqueueMessageMedia(req MediaArchiveRequest)
+	EmergencyRescue(ctx context.Context, accountID string, messageIDs []string)
+	DeleteAccountBlobs(ctx context.Context, accountID string) error
 }

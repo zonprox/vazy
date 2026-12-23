@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json/v2"
 	"net/http"
 	"strconv"
@@ -29,6 +30,9 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 			s.logger.Debug("GetBoardList upstream fallback to DB", paramAccountID, accountID, keyThreadID, threadID, "error", err)
 		}
 	} else {
+		if _, err := s.zaloMgr.GetFriendBoardList(r.Context(), accountID, threadID); err != nil {
+			s.logger.Debug("GetFriendBoardList upstream fallback to DB", paramAccountID, accountID, keyThreadID, threadID, "error", err)
+		}
 		if _, err := s.zaloMgr.GetReminders(r.Context(), accountID, threadID, threadTypeUser); err != nil {
 			s.logger.Debug("GetReminders upstream fallback to DB", paramAccountID, accountID, keyThreadID, threadID, "error", err)
 		}
@@ -82,6 +86,183 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"boards": out})
+}
+
+func (s *Server) handleSetMessagePinned(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	rawMsgID := strings.TrimSpace(r.PathValue("mid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	if threadID == "" || rawMsgID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "thread_id and message_id are required")
+		return
+	}
+	var req struct {
+		Pinned bool `json:"pinned"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	var (
+		rowID, zaloMsgID, cliMsgID, contentText, msgType string
+	)
+	if err := s.db.SQL().QueryRowContext(r.Context(), `
+		SELECT id, zalo_msg_id, cli_msg_id, content_text, msg_type
+		FROM messages
+		WHERE account_id = ? AND thread_id = ?
+		  AND (id = ? OR zalo_msg_id = ? OR cli_msg_id = ?)
+		LIMIT 1
+	`, accountID, threadID, rawMsgID, rawMsgID, rawMsgID).Scan(&rowID, &zaloMsgID, &cliMsgID, &contentText, &msgType); err != nil {
+		writeError(w, http.StatusNotFound, "message_not_found", "Message not found")
+		return
+	}
+
+	pinInt := boolToInt(req.Pinned)
+	if _, err := s.db.SQL().ExecContext(r.Context(), `
+		UPDATE messages SET is_pinned = ?
+		WHERE id = ? AND account_id = ?
+	`, pinInt, rowID, accountID); err != nil {
+		s.writeInternalError(w, "pin_message_failed", "Failed to update message pin state", err)
+		return
+	}
+
+	targetMsgID := zaloMsgID
+	if targetMsgID == "" {
+		targetMsgID = rowID
+	}
+	boardID := "pin-" + targetMsgID
+	now := time.Now().UTC().Unix()
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
+
+	if req.Pinned {
+		title := strings.TrimSpace(contentText)
+		if title == "" {
+			title = "[" + msgType + "]"
+		}
+		if len([]rune(title)) > 160 {
+			title = string([]rune(title)[:160])
+		}
+		if tt == threadTypeGroup && s.zaloMgr != nil {
+			if noteID, noteErr := s.zaloMgr.CreateNote(r.Context(), accountID, threadID, title, true); noteErr == nil && noteID != "" {
+				boardID = noteID
+			} else if noteErr != nil {
+				s.logger.Debug("CreateNote for pinned group message failed; persisting local pin", paramAccountID, accountID, keyThreadID, threadID, "error", noteErr)
+			}
+		}
+		payloadBytes, _ := json.Marshal(map[string]any{
+			"msg_id":        targetMsgID,
+			"global_msg_id": zaloMsgID,
+			"cli_msg_id":    cliMsgID,
+			"row_id":        rowID,
+		})
+		_, _ = s.db.SQL().ExecContext(r.Context(), `
+			INSERT INTO zalo_boards (
+				account_id, thread_id, board_id, board_type, title, creator_uid,
+				is_pinned, is_closed, start_at, repeat_mode, payload_json, updated_at
+			) VALUES (?, ?, ?, 'pinned_msg', ?, 'self', 1, 0, 0, 0, ?, ?)
+			ON CONFLICT(account_id, thread_id, board_id) DO UPDATE SET
+				board_type = 'pinned_msg',
+				title = excluded.title,
+				is_pinned = 1,
+				payload_json = excluded.payload_json,
+				updated_at = excluded.updated_at
+		`, accountID, threadID, boardID, title, string(payloadBytes), now)
+	} else {
+		s.clearPinnedBoardsForMessage(r.Context(), accountID, threadID, boardID, rowID, zaloMsgID, cliMsgID, contentText, now)
+	}
+	s.db.MarkDirty()
+
+	s.broadcastBoardUpdated(accountID, threadID, "pinned_msg")
+	s.wsHub.Broadcast(ai.RealtimeEvent{
+		Type:      wsEventMessageUpdated,
+		AccountID: accountID,
+		Timestamp: time.Now().UTC().UnixMilli(),
+		Payload: map[string]any{
+			keyThreadID:  threadID,
+			keyZaloMsgID: targetMsgID,
+			keyAction:    "pin",
+			keyIsPinned:  req.Pinned,
+		},
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		keyIsPinned: req.Pinned,
+		"board_id":  boardID,
+	})
+}
+
+func (s *Server) findMatchingPinnedBoardIDs(
+	ctx context.Context,
+	accountID, threadID, boardID, rowID, zaloMsgID, cliMsgID, contentText string,
+) []string {
+	rows, err := s.db.SQL().QueryContext(ctx, `
+		SELECT board_id, board_type, title, payload_json
+		FROM zalo_boards
+		WHERE account_id = ? AND thread_id = ? AND (is_pinned = 1 OR board_type = 'pinned_msg')
+	`, accountID, threadID)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+
+	var toClear []string
+	for rows.Next() {
+		var bid, btype, btitle, pjson string
+		if rows.Scan(&bid, &btype, &btitle, &pjson) != nil {
+			continue
+		}
+		if bid == boardID || boardPayloadMatchesMessage(pjson, rowID, zaloMsgID, cliMsgID) || (btype == "pinned_msg" && strings.TrimSpace(contentText) != "" && strings.TrimSpace(btitle) == strings.TrimSpace(contentText)) {
+			toClear = append(toClear, bid)
+		}
+	}
+	return toClear
+}
+
+func (s *Server) clearPinnedBoardsForMessage(
+	ctx context.Context,
+	accountID, threadID, boardID, rowID, zaloMsgID, cliMsgID, contentText string,
+	now int64,
+) {
+	toClear := s.findMatchingPinnedBoardIDs(ctx, accountID, threadID, boardID, rowID, zaloMsgID, cliMsgID, contentText)
+	for _, bid := range toClear {
+		_, _ = s.db.SQL().ExecContext(ctx, `
+			DELETE FROM zalo_boards WHERE account_id = ? AND thread_id = ? AND board_id = ? AND board_type = 'pinned_msg'
+		`, accountID, threadID, bid)
+		_, _ = s.db.SQL().ExecContext(ctx, `
+			UPDATE zalo_boards SET is_pinned = 0, updated_at = ?
+			WHERE account_id = ? AND thread_id = ? AND board_id = ?
+		`, now, accountID, threadID, bid)
+	}
+}
+
+func boardPayloadMatchesMessage(payloadJSON, rowID, zaloMsgID, cliMsgID string) bool {
+	if payloadJSON == "" || payloadJSON == "{}" {
+		return false
+	}
+	var p struct {
+		MsgID       string `json:"msg_id"`
+		GlobalMsgID string `json:"global_msg_id"`
+		CliMsgID    string `json:"cli_msg_id"`
+		RowID       string `json:"row_id"`
+	}
+	if json.Unmarshal([]byte(payloadJSON), &p) != nil {
+		return false
+	}
+	if rowID != "" && p.RowID == rowID {
+		return true
+	}
+	if zaloMsgID != "" && (p.MsgID == zaloMsgID || p.GlobalMsgID == zaloMsgID) {
+		return true
+	}
+	if cliMsgID != "" && p.CliMsgID == cliMsgID {
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleCreateNote(w http.ResponseWriter, r *http.Request) {

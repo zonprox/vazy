@@ -24,10 +24,12 @@ import (
 	"vazy/internal/auth"
 	"vazy/internal/config"
 	"vazy/internal/logging"
+	"vazy/internal/mediaarchive"
 	"vazy/internal/netguard"
 	"vazy/internal/policy"
 	"vazy/internal/server"
 	"vazy/internal/storage"
+	"vazy/internal/storage/mediavault"
 	"vazy/internal/task"
 	"vazy/internal/zalo"
 	"vazy/internal/zalobot"
@@ -127,6 +129,35 @@ func runServe() error {
 		return fmt.Errorf("init vault: %w", err)
 	}
 
+	var (
+		blobBackend mediavault.BlobBackend
+		blobTmpDir  string
+		r2Backend   *mediavault.R2Backend
+	)
+	if cfg.R2BlobsEndpoint != "" {
+		rb, rbErr := mediavault.NewR2Backend(cfg.R2BlobsEndpoint, cfg.DataDir, 0)
+		if rbErr != nil {
+			return fmt.Errorf("init R2 media backend: %w", rbErr)
+		}
+		defer func() { _ = rb.Close() }()
+		blobBackend = rb
+		blobTmpDir = rb.TempDir()
+		r2Backend = rb
+	} else {
+		lb, lbErr := mediavault.NewLocalBackend(cfg.DataDir)
+		if lbErr != nil {
+			return fmt.Errorf("init local media backend: %w", lbErr)
+		}
+		defer func() { _ = lb.Close() }()
+		blobBackend = lb
+		blobTmpDir = lb.TempDir()
+	}
+	mediaVault, err := mediavault.NewVault(cfg.MasterKey, blobBackend, blobTmpDir)
+	if err != nil {
+		return fmt.Errorf("init media vault: %w", err)
+	}
+	cacheRegistry := storage.NewCacheRegistry()
+
 	// 3. Turnstile & Operator Auth Service.
 	turnstile, err := auth.NewTurnstileVerifier(cfg.RequireTurnstile, cfg.TurnstileSiteKey, cfg.TurnstileSecret, cfg.TurnstileHostnames)
 	if err != nil {
@@ -154,8 +185,56 @@ func runServe() error {
 		return fmt.Errorf("init zalobot manager: %w", err)
 	}
 
-	// 5. Policy, Tasks, Approvals, AI Registry & Agent, and WebSocket Hub.
+	// 5. Policy, Tasks, Approvals, Storage Governance, Media Archiver, AI Registry & Agent, and WebSocket Hub.
 	wsHub := server.NewWSHub(logger)
+
+	var (
+		srv           *server.Server
+		mediaArchiver *mediaarchive.Archiver
+	)
+	storageSvc, err := storage.NewStorageService(db, storage.StorageServiceOptions{
+		Backend: blobBackend,
+		Caches:  cacheRegistry,
+		Logger:  logger,
+		OnEvent: func(eventType string, payload map[string]any) {
+			wsHub.Broadcast(ai.RealtimeEvent{
+				Type:      eventType,
+				Timestamp: time.Now().UTC().UnixMilli(),
+				Payload:   payload,
+			})
+		},
+		OnSettingsChanged: func(st storage.StorageSettings) {
+			if mediaArchiver != nil {
+				mediaArchiver.Configure(st)
+			}
+			if srv != nil {
+				srv.ApplyStorageSettings(st)
+			}
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("init storage service: %w", err)
+	}
+	initStorageSettings, err := storageSvc.GetSettings(bootCtx)
+	if err != nil {
+		return fmt.Errorf("load storage settings: %w", err)
+	}
+	if r2Backend != nil {
+		r2Backend.SetLocalHotCacheBytes(bootCtx, int64(initStorageSettings.LocalHotCacheMB)<<20)
+	}
+
+	mediaArchiver, err = mediaarchive.New(mediaarchive.Options{
+		DB:             db,
+		Vault:          mediaVault,
+		StorageService: storageSvc,
+		Fetcher:        fetcher,
+		Logger:         logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init media archiver: %w", err)
+	}
+	mediaArchiver.Configure(initStorageSettings)
+	zaloMgr.SetMediaArchiveSink(mediaArchiver)
 
 	policyEng, err := policy.NewEngine(db, cfg.Timezone, nil)
 	if err != nil {
@@ -226,29 +305,40 @@ func runServe() error {
 		}
 	}
 
-	srv, err := server.New(server.Dependencies{
-		Config:    cfg,
-		DB:        db,
-		Auth:      authSvc,
-		ZaloMgr:   zaloMgr,
-		BotMgr:    botMgr,
-		PolicyEng: policyEng,
-		Approvals: approvals,
-		Tasks:     taskSvc,
-		Agent:     agent,
-		Registry:  registry,
-		WSHub:     wsHub,
-		Logger:    logger,
-		StaticFS:  staticFS,
+	srv, err = server.New(server.Dependencies{
+		Config:         cfg,
+		DB:             db,
+		Auth:           authSvc,
+		ZaloMgr:        zaloMgr,
+		BotMgr:         botMgr,
+		PolicyEng:      policyEng,
+		Approvals:      approvals,
+		Tasks:          taskSvc,
+		Agent:          agent,
+		Registry:       registry,
+		WSHub:          wsHub,
+		Logger:         logger,
+		StaticFS:       staticFS,
+		Fetcher:        fetcher,
+		MediaVault:     mediaVault,
+		MediaArchiver:  mediaArchiver,
+		StorageService: storageSvc,
+		CacheRegistry:  cacheRegistry,
 	})
 	if err != nil {
 		return fmt.Errorf("init HTTP server: %w", err)
 	}
 
+	agent.RegisterBotRoutes(botMgr, ai.BotRouteDeps{
+		Storage:                storageSvc,
+		InvalidateChatSettings: srv.InvalidateChatSettingsCache,
+	})
+
 	// 6. Start background services & HTTP server.
 	runCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
 
+	mediaArchiver.Start(runCtx)
 	agent.Start(runCtx)
 	if err := zaloMgr.Start(runCtx); err != nil {
 		return fmt.Errorf("start zalo manager: %w", err)
@@ -260,6 +350,7 @@ func runServe() error {
 	var bgWG sync.WaitGroup
 	bgWG.Go(func() { r2Syncer.Run(runCtx) })
 	bgWG.Go(func() { scheduler.Run(runCtx) })
+	bgWG.Go(func() { storageSvc.Run(runCtx) })
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -282,6 +373,7 @@ func runServe() error {
 		stopSignals()
 		srv.Close()
 		agent.Stop(false)
+		_ = mediaArchiver.Stop(context.Background())
 		_ = botMgr.Stop(context.Background())
 		_ = zaloMgr.Stop(context.Background())
 		bgWG.Wait()
@@ -298,6 +390,9 @@ func runServe() error {
 	}
 	srv.Close()
 	agent.StopContext(shutdownCtx, true)
+	if err := mediaArchiver.Stop(shutdownCtx); err != nil {
+		logger.Warn("media archiver stop error", slog.Any("error", err))
+	}
 	if err := botMgr.Stop(shutdownCtx); err != nil {
 		logger.Warn("zalobot stop error", slog.Any("error", err))
 	}

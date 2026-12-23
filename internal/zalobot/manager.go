@@ -44,6 +44,7 @@ type BotManager struct {
 	unauthAuditMu     sync.Mutex
 	unauthAuditLastAt map[string]time.Time
 	handler           CommandHandler
+	router            *Router
 	onStatusChange    func(botID string, status BotStatus, reason string)
 	runCtx            context.Context
 	runCancel         context.CancelFunc
@@ -108,6 +109,13 @@ func NewManager(db *storage.DB, vault *storage.Vault, client *Client, publicWebh
 func (m *BotManager) SetCommandHandler(h CommandHandler) {
 	m.mu.Lock()
 	m.handler = h
+	m.mu.Unlock()
+}
+
+// SetRouter registers a declarative command and filter Router for owner updates.
+func (m *BotManager) SetRouter(r *Router) {
+	m.mu.Lock()
+	m.router = r
 	m.mu.Unlock()
 }
 
@@ -557,11 +565,10 @@ func (m *BotManager) GetBot(ctx context.Context, botID string) (BotDTO, error) {
 	return dto, err
 }
 
-// SendBotMessage sends a message through botID and tracks monthly quota + 429 handling.
-func (m *BotManager) SendBotMessage(ctx context.Context, botID string, req SendMessageRequest) error {
+func (m *BotManager) prepareOutboundBot(botID string) (*botRuntime, string, error) {
 	rt, err := m.getRuntime(botID)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	rt.mu.RLock()
 	token := rt.token
@@ -569,21 +576,95 @@ func (m *BotManager) SendBotMessage(ctx context.Context, botID string, req SendM
 	enabled := rt.enabled
 	rt.mu.RUnlock()
 	if !enabled || token == "" {
-		return errors.New("bot is disabled or missing token")
+		return nil, "", errors.New("bot is disabled or missing token")
 	}
 	if status == StatusQuotaPaused {
-		return ErrQuotaExceeded
+		return nil, "", ErrQuotaExceeded
+	}
+	return rt, token, nil
+}
+
+func (m *BotManager) handleOutboundError(ctx context.Context, rt *botRuntime, err error) error {
+	if err != nil && errors.Is(err, ErrQuotaExceeded) {
+		m.setBotStatus(ctx, rt, StatusQuotaPaused, "429 quota exceeded")
+	}
+	return err
+}
+
+// SendBotMessage sends a message through botID and tracks monthly quota + 429 handling.
+func (m *BotManager) SendBotMessage(ctx context.Context, botID string, req SendMessageRequest) error {
+	rt, token, err := m.prepareOutboundBot(botID)
+	if err != nil {
+		return err
 	}
 
 	msgs, err := m.client.SendMessage(ctx, token, req)
 	if len(msgs) > 0 {
 		m.incrementMonthlySent(ctx, botID, len(msgs))
 	}
+	return m.handleOutboundError(ctx, rt, err)
+}
+
+// SendPhoto sends a photo through botID with rate/quota tracking and 429 handling.
+func (m *BotManager) SendPhoto(ctx context.Context, botID string, req SendPhotoRequest) error {
+	rt, token, err := m.prepareOutboundBot(botID)
 	if err != nil {
-		if errors.Is(err, ErrQuotaExceeded) {
-			m.setBotStatus(ctx, rt, StatusQuotaPaused, "429 quota exceeded")
-		}
 		return err
+	}
+	if _, err := m.client.SendPhoto(ctx, token, req); err != nil {
+		return m.handleOutboundError(ctx, rt, err)
+	}
+	m.incrementMonthlySent(ctx, botID, 1)
+	return nil
+}
+
+// SendSticker sends a sticker through botID with rate/quota tracking and 429 handling.
+func (m *BotManager) SendSticker(ctx context.Context, botID string, req SendStickerRequest) error {
+	rt, token, err := m.prepareOutboundBot(botID)
+	if err != nil {
+		return err
+	}
+	if _, err := m.client.SendSticker(ctx, token, req); err != nil {
+		return m.handleOutboundError(ctx, rt, err)
+	}
+	m.incrementMonthlySent(ctx, botID, 1)
+	return nil
+}
+
+// SendVoice sends a voice message through botID with rate/quota tracking and 429 handling.
+func (m *BotManager) SendVoice(ctx context.Context, botID string, req SendVoiceRequest) error {
+	rt, token, err := m.prepareOutboundBot(botID)
+	if err != nil {
+		return err
+	}
+	if _, err := m.client.SendVoice(ctx, token, req); err != nil {
+		return m.handleOutboundError(ctx, rt, err)
+	}
+	m.incrementMonthlySent(ctx, botID, 1)
+	return nil
+}
+
+// SendFile sends a file through botID with rate/quota tracking and 429 handling.
+func (m *BotManager) SendFile(ctx context.Context, botID string, req SendFileRequest) error {
+	rt, token, err := m.prepareOutboundBot(botID)
+	if err != nil {
+		return err
+	}
+	if _, err := m.client.SendFile(ctx, token, req); err != nil {
+		return m.handleOutboundError(ctx, rt, err)
+	}
+	m.incrementMonthlySent(ctx, botID, 1)
+	return nil
+}
+
+// SendChatAction emits a chat action ("typing" | "upload_photo") through botID.
+func (m *BotManager) SendChatAction(ctx context.Context, botID, chatID, action string) error {
+	rt, token, err := m.prepareOutboundBot(botID)
+	if err != nil {
+		return err
+	}
+	if err := m.client.SendChatAction(ctx, token, chatID, action); err != nil {
+		return m.handleOutboundError(ctx, rt, err)
 	}
 	return nil
 }

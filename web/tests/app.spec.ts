@@ -745,6 +745,177 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
         return;
       }
 
+      if (path === "/api/v1/settings/chat" && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            settings: {
+              block_seen: false,
+              block_typing: false,
+              block_delivered: false,
+              preserve_recalled: true,
+              enter_to_send: true,
+              show_link_previews: true,
+              updated_at: 0,
+            },
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/settings/chat" && req.method() === "PUT") {
+        const body = req.postDataJSON() as Record<string, unknown>;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            settings: {
+              block_seen: false,
+              block_typing: false,
+              block_delivered: false,
+              preserve_recalled: true,
+              enter_to_send: true,
+              show_link_previews: true,
+              ...body,
+              updated_at: Math.floor(Date.now() / 1000),
+            },
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/settings/storage" && (req.method() === "GET" || req.method() === "PUT")) {
+        const body = req.method() === "PUT" ? (req.postDataJSON() as Record<string, unknown>) : {};
+        const reqSettings =
+          body.settings && typeof body.settings === "object"
+            ? (body.settings as Record<string, unknown>)
+            : {};
+        const reqAntiRecall =
+          body.anti_recall && typeof body.anti_recall === "object"
+            ? (body.anti_recall as Record<string, unknown>)
+            : {};
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            settings: {
+              ram_cache_enabled: true,
+              ram_cache_max_mb: 48,
+              ram_cache_max_object_mb: 2,
+              ram_cache_ttl_minutes: 15,
+              media_archive_enabled: true,
+              media_archive_mode: "recall_window",
+              rolling_window_hours: 48,
+              media_quota_mb: 2048,
+              local_hot_cache_mb: 512,
+              evict_high_watermark_pct: 85,
+              evict_low_watermark_pct: 70,
+              max_image_mb: 15,
+              max_voice_mb: 16,
+              max_video_mb: 50,
+              max_file_mb: 25,
+              image_retention_days: 30,
+              video_retention_days: 7,
+              voice_retention_days: 30,
+              file_retention_days: 14,
+              sticker_retention_days: 90,
+              recalled_media_retention_days: 0,
+              protect_pinned_media: true,
+              protect_recalled_media: true,
+              message_retention_days: 0,
+              deleted_message_purge_days: 7,
+              approval_history_retention_days: 30,
+              audit_log_retention_days: 90,
+              auto_cleanup_enabled: true,
+              auto_cleanup_interval_hours: 6,
+              last_cleanup_at: 0,
+              updated_at: 0,
+              ...reqSettings,
+            },
+            anti_recall: {
+              account_id: "*",
+              enabled: true,
+              archive_media: true,
+              notify_via_bot: false,
+              updated_at: 0,
+              ...reqAntiRecall,
+            },
+            stats: {
+              ram_cache: {
+                enabled: true,
+                used_bytes: 1048576,
+                max_bytes: 50331648,
+                max_object_bytes: 2097152,
+                entries: 3,
+                hits: 12,
+                misses: 2,
+              },
+              media_categories: {
+                images: { count: 2, bytes: 204800 },
+                videos: { count: 0, bytes: 0 },
+                voices: { count: 1, bytes: 65536 },
+                files: { count: 0, bytes: 0 },
+                stickers: { count: 1, bytes: 16384 },
+                thumbs: { count: 1, bytes: 8192 },
+                recalled_pinned: { count: 1, bytes: 102400 },
+              },
+              total_media_bytes: 294912,
+              quota_bytes: 2147483648,
+              local_hot_cache_bytes: 294912,
+              db_bytes: 524288,
+              r2_snapshot_limit_bytes: 536870912,
+              message_count: 14,
+              recalled_count: 1,
+              recent_runs: [],
+            },
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/settings/storage/cleanup" && req.method() === "POST") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            result: {
+              dry_run: true,
+              trigger: "manual_ui",
+              files_removed: 0,
+              rows_removed: 0,
+              bytes_freed: 0,
+              files_to_remove: 0,
+              rows_to_remove: 0,
+              bytes_to_free: 0,
+              duration_ms: 4,
+              category_breakdown: {},
+            },
+            stats: {
+              ram_cache: {
+                enabled: true,
+                used_bytes: 0,
+                max_bytes: 50331648,
+                max_object_bytes: 2097152,
+                entries: 0,
+                hits: 12,
+                misses: 2,
+              },
+              media_categories: {},
+              total_media_bytes: 0,
+              quota_bytes: 2147483648,
+              local_hot_cache_bytes: 0,
+              db_bytes: 524288,
+              r2_snapshot_limit_bytes: 536870912,
+              message_count: 14,
+              recalled_count: 1,
+              recent_runs: [],
+            },
+          }),
+        });
+        return;
+      }
+
       if (path.startsWith("/api/v1/approvals/") && path.endsWith("/approve")) {
         await route.fulfill({ status: 204, body: "" });
         return;
@@ -841,7 +1012,7 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     await pauseAiBtn.click();
     await expect(page.getByText("AI paused", { exact: true })).toBeVisible();
     await expect(page.getByText(/AI replies paused until/)).toBeVisible();
-    const resumeAiBtn = page.getByRole("button", { name: "Resume AI" });
+    const resumeAiBtn = page.getByRole("button", { name: "Resume AI" }).first();
     await expect(resumeAiBtn).toBeVisible();
 
     // WCAG 2.2 AA Axe scan on Inbox (paused state)
@@ -972,6 +1143,13 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
       .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
       .analyze();
     expect(settingsAxe.violations).toEqual([]);
+
+    await page.getByRole("tab", { name: "Storage & Cache" }).click();
+    await expect(page.getByText("Storage overview")).toBeVisible();
+    const storageAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(storageAxe.violations).toEqual([]);
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);

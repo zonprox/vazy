@@ -13,6 +13,7 @@ import (
 	"uuid"
 
 	"vazy/internal/approval"
+	"vazy/internal/logging"
 	"vazy/internal/policy"
 	"vazy/internal/storage"
 	"vazy/internal/task"
@@ -101,11 +102,31 @@ type Agent struct {
 	now       func() time.Time
 	eventSink func(RealtimeEvent)
 
-	mu          sync.Mutex
-	coalescer   *Coalescer
-	runCancel   context.CancelFunc
-	wg          sync.WaitGroup
-	signMediaFn func(accountID, rawURL string, dl bool) string
+	mu            sync.Mutex
+	coalescer     *Coalescer
+	runCancel     context.CancelFunc
+	wg            sync.WaitGroup
+	signMediaFn   func(accountID, rawURL string, dl bool) string
+	recallMu      sync.Mutex
+	recallBuckets map[string]*recallNotifyBucket
+	recallClosed  bool
+}
+
+const recallNotifyDebounce = 3 * time.Second
+
+type recallNotifyItem struct {
+	senderName string
+	summary    string
+}
+
+type recallNotifyBucket struct {
+	accountID    string
+	threadID     string
+	accountLabel string
+	threadName   string
+	items        []recallNotifyItem
+	timer        *time.Timer
+	gen          uint64
 }
 
 type pendingAIAction struct {
@@ -159,17 +180,18 @@ func NewAgent(
 		nowFn = time.Now
 	}
 	a := &Agent{
-		db:        db,
-		registry:  registry,
-		policyEng: policyEng,
-		approvals: approvals,
-		tasks:     tasks,
-		zaloMgr:   zaloMgr,
-		botMgr:    botMgr,
-		media:     media,
-		logger:    logger,
-		now:       nowFn,
-		eventSink: cfg.EventSink,
+		db:            db,
+		registry:      registry,
+		policyEng:     policyEng,
+		approvals:     approvals,
+		tasks:         tasks,
+		zaloMgr:       zaloMgr,
+		botMgr:        botMgr,
+		media:         media,
+		logger:        logger,
+		now:           nowFn,
+		eventSink:     cfg.EventSink,
+		recallBuckets: make(map[string]*recallNotifyBucket),
 	}
 	a.coalescer = NewCoalescer(context.Background(), cfg.CoalesceWindow, cfg.MaxCoalesceWindow, nowFn, a.processCoalescedBatch)
 	return a, nil
@@ -186,6 +208,10 @@ func (a *Agent) Start(ctx context.Context) {
 	a.runCancel = cancel
 	a.coalescer = NewCoalescer(runCtx, a.coalescer.window, a.coalescer.maxWindow, a.now, a.processCoalescedBatch)
 	a.mu.Unlock()
+
+	a.recallMu.Lock()
+	a.recallClosed = false
+	a.recallMu.Unlock()
 
 	if a.zaloMgr == nil {
 		return
@@ -227,6 +253,17 @@ func (a *Agent) StopContext(flushCtx context.Context, flushPending bool) {
 	a.runCancel = nil
 	c := a.coalescer
 	a.mu.Unlock()
+
+	a.recallMu.Lock()
+	a.recallClosed = true
+	for k, b := range a.recallBuckets {
+		if b.timer != nil {
+			b.timer.Stop()
+		}
+		b.gen++
+		delete(a.recallBuckets, k)
+	}
+	a.recallMu.Unlock()
 
 	if c != nil {
 		c.StopContext(flushCtx, flushPending)
@@ -314,6 +351,9 @@ func (a *Agent) HandleZaloEvent(ctx context.Context, ev zalo.IncomingEvent) erro
 		return nil
 
 	case zalo.EventUndo:
+		if a.coalescer != nil {
+			a.coalescer.RemoveMessage(ev.AccountID, ev.ThreadID, ev.ZaloMsgID, ev.CliMsgID, ev.RealMsgID)
+		}
 		a.emitWS("zalo.message_updated", ev.AccountID, map[string]any{
 			keyThreadID:   ev.ThreadID,
 			keyZaloMsgID:  ev.ZaloMsgID,
@@ -321,7 +361,14 @@ func (a *Agent) HandleZaloEvent(ctx context.Context, ev zalo.IncomingEvent) erro
 			keySenderUID:  ev.SenderUID,
 			keyAction:     "undo",
 			"is_recalled": true,
+			"recalled_at": ev.TimestampMs,
+			"recalled_by": ev.SenderUID,
 		})
+		a.emitWS("zalo.conversation_updated", ev.AccountID, map[string]any{
+			keyThreadID: ev.ThreadID,
+			keyAction:   "message_recalled",
+		})
+		a.enqueueRecallBotNotification(ctx, ev)
 		return nil
 
 	case zalo.EventDelete:
@@ -454,9 +501,12 @@ func (a *Agent) HandleZaloEvent(ctx context.Context, ev zalo.IncomingEvent) erro
 			if err != nil {
 				return err
 			}
+			_, _, err = a.persistIncomingMessage(ctx, &ev, scope.Mode != policy.ModeIgnore && !isEncrypted)
+			if err != nil {
+				return err
+			}
 			a.ensureConversationRow(ctx, ev)
-			_, _, err = a.persistIncomingMessage(ctx, ev, scope.Mode != policy.ModeIgnore && !isEncrypted)
-			return err
+			return nil
 		}
 
 		decision, err := a.policyEng.EvaluateIncoming(ctx, ev)
@@ -475,13 +525,13 @@ func (a *Agent) HandleZaloEvent(ctx context.Context, ev zalo.IncomingEvent) erro
 			}
 		}
 		_ = a.policyEng.EnsureThreadKnown(ctx, ev.AccountID, ev.ThreadID, ev.ThreadType, displayName, "")
-		a.ensureConversationRow(ctx, ev)
 
 		allowRAGIndex := decision.Action != policy.ActionDropIgnore && !isEncrypted
-		msgID, inserted, err := a.persistIncomingMessage(ctx, ev, allowRAGIndex)
+		msgID, inserted, err := a.persistIncomingMessage(ctx, &ev, allowRAGIndex)
 		if err != nil {
 			return err
 		}
+		a.ensureConversationRow(ctx, ev)
 		if inserted {
 			a.emitWS("zalo.message", ev.AccountID, a.buildWSMessagePayload(msgID, ev))
 		}
@@ -490,18 +540,62 @@ func (a *Agent) HandleZaloEvent(ctx context.Context, ev zalo.IncomingEvent) erro
 			a.maybeNotifyMention(ctx, ev)
 		}
 
-		if isEncrypted || decision.Action == policy.ActionDropIgnore || ev.IsSelf || decision.Action == policy.ActionTakeover {
-			// Ignore/encrypted mode skips AI/RAG; manual owner reply triggers 30m takeover cooldown.
+		if isEncrypted || ev.IsRecalled || zalo.IsCallOnlyMessage(ev.MsgType, ev.Text, ev.Attachments) || decision.Action == policy.ActionDropIgnore || ev.IsSelf || decision.Action == policy.ActionTakeover {
+			// Ignore/encrypted/recalled/call-log skips AI/RAG; manual owner reply triggers takeover on autonomous threads.
 			return nil
 		}
 
 		if a.coalescer != nil {
+			a.logger.Info("ai coalescer enqueued",
+				keyAccountID, ev.AccountID,
+				keyThreadID, ev.ThreadID,
+				"mode", string(decision.Scope.Mode),
+				"action", string(decision.Action),
+				"reason", decision.Reason,
+			)
 			a.coalescer.AddMessage(ev)
 		}
 		return nil
 	default:
 		return nil
 	}
+}
+
+func (a *Agent) isEventRecalledInDB(ctx context.Context, ev zalo.IncomingEvent) bool {
+	if ev.IsRecalled {
+		return true
+	}
+	if a.db == nil || ev.AccountID == "" {
+		return false
+	}
+	if ev.PersistedMsgID != "" {
+		var recalled int
+		if err := a.db.SQL().QueryRowContext(ctx, `
+			SELECT is_recalled FROM messages WHERE account_id = ? AND id = ? LIMIT 1
+		`, ev.AccountID, ev.PersistedMsgID).Scan(&recalled); err == nil && recalled == 1 {
+			return true
+		}
+	}
+	zID := strings.TrimSpace(ev.ZaloMsgID)
+	cID := strings.TrimSpace(ev.CliMsgID)
+	rID := strings.TrimSpace(ev.RealMsgID)
+	if zID == "" && cID == "" && rID == "" {
+		return false
+	}
+	var recalled int
+	err := a.db.SQL().QueryRowContext(ctx, `
+		SELECT is_recalled
+		FROM messages
+		WHERE account_id = ?
+		  AND (
+			  (? != '' AND zalo_msg_id = ?)
+		   OR (? != '' AND cli_msg_id = ?)
+		   OR (? != '' AND real_msg_id = ?)
+		  )
+		ORDER BY sent_at DESC
+		LIMIT 1
+	`, ev.AccountID, zID, zID, cID, cID, rID, rID).Scan(&recalled)
+	return err == nil && recalled == 1
 }
 
 // ProcessBatchNow runs Stages 2-5 synchronously for a coalesced batch (useful for deterministic tests).
@@ -513,11 +607,14 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 	if len(batch.Events) == 0 {
 		return
 	}
-	// Never pass undecryptable E2EE messages to AI triage, task extraction, or auto-reply drafting.
+	// Never pass undecryptable E2EE or already-recalled messages to AI triage, task extraction, or auto-reply drafting.
 	filtered := make([]zalo.IncomingEvent, 0, len(batch.Events))
 	var combinedParts []string
 	for _, ev := range batch.Events {
 		if ev.IsEncrypted || zalo.IsEncryptedMsgType(ev.MsgType) || zalo.IsEncryptedE2EEPayload(ev.Text) {
+			continue
+		}
+		if a.isEventRecalledInDB(ctx, ev) {
 			continue
 		}
 		filtered = append(filtered, ev)
@@ -529,9 +626,7 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 		return
 	}
 	batch.Events = filtered
-	if len(combinedParts) > 0 {
-		batch.Combined = strings.Join(combinedParts, "\n")
-	}
+	batch.Combined = strings.Join(combinedParts, "\n")
 	lastEv := batch.Events[len(batch.Events)-1]
 
 	// Re-evaluate latest policy state (takeover / quiet hours may have started during coalesce window).
@@ -541,12 +636,23 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 		return
 	}
 	if decision.Action == policy.ActionDropIgnore || decision.Action == policy.ActionDropAntiLoop || decision.Action == policy.ActionTakeover {
+		a.logger.Info("ai batch skipped by policy",
+			keyAccountID, batch.AccountID,
+			keyThreadID, batch.ThreadID,
+			"action", string(decision.Action),
+			"reason", decision.Reason,
+		)
 		return
 	}
 
 	provider, err := a.registry.ActiveProvider(ctx)
 	if err != nil {
-		a.logger.Debug("skipping AI pipeline: no active provider", "error", err)
+		a.logger.Warn("skipping AI pipeline: no active provider",
+			keyAccountID, batch.AccountID,
+			keyThreadID, batch.ThreadID,
+			"mode", string(decision.Scope.Mode),
+			"error", err,
+		)
 		return
 	}
 	embedder, err := a.registry.ActiveEmbedder(ctx)
@@ -557,6 +663,10 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 	// Stage 3: SSRF-safe media download + <untrusted_input> encapsulation.
 	mediaExtract, wrappedInput := a.media.ExtractBatchMedia(ctx, batch, provider)
 	if strings.TrimSpace(wrappedInput) == "" {
+		a.logger.Info("ai batch skipped: empty wrapped input",
+			keyAccountID, batch.AccountID,
+			keyThreadID, batch.ThreadID,
+		)
 		return
 	}
 	if mediaExtract != "" {
@@ -571,15 +681,38 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 		UntrustedInput: wrappedInput,
 	})
 	if err != nil {
-		a.logger.Warn("AI triage failed", "account_id", batch.AccountID, "thread_id", batch.ThreadID, "error", err)
+		a.logger.Warn("AI triage failed", keyAccountID, batch.AccountID, keyThreadID, batch.ThreadID, "provider", provider.ID(), "error", err)
 		return
 	}
+	a.logger.Info("ai triage completed",
+		keyAccountID, batch.AccountID,
+		keyThreadID, batch.ThreadID,
+		"provider", provider.ID(),
+		"mode", string(decision.Scope.Mode),
+		"action", string(decision.Action),
+		"reason", decision.Reason,
+		"intent", triageRes.Intent,
+		"needs_reply", triageRes.NeedsReply,
+		"confidence", triageRes.Confidence,
+	)
 	if triageRes.Intent == intentIgnore {
+		a.logger.Info("ai batch ignored by triage",
+			keyAccountID, batch.AccountID,
+			keyThreadID, batch.ThreadID,
+			"provider", provider.ID(),
+		)
 		return
 	}
 
 	// Stage 5a: Observe-only mode extracts tasks if allowed and never drafts/sends replies.
 	if decision.Action == policy.ActionObserve {
+		a.logger.Info("ai pipeline observe-only; skipping reply draft",
+			keyAccountID, batch.AccountID,
+			keyThreadID, batch.ThreadID,
+			"mode", string(decision.Scope.Mode),
+			"reason", decision.Reason,
+			"takeover_until", decision.Scope.TakeoverUntil,
+		)
 		if decision.Scope.AllowAutoTask && triageRes.HasTask {
 			title := triageRes.Summary
 			if strings.TrimSpace(title) == "" {
@@ -637,6 +770,7 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 	}
 	messages = append(messages, ChatMessage{Role: roleUser, Content: wrappedInput})
 
+	var lastNonEmptyText string
 	toolCallsExecuted := 0
 	for range maxToolCallsPerTurn + 1 {
 		resp, err := provider.Reason(ctx, ReasonRequest{
@@ -646,8 +780,11 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 			MaxOutputTokens:   1024,
 		})
 		if err != nil {
-			a.logger.Warn("AI reason failed", keyAccountID, batch.AccountID, "error", err)
+			a.logger.Warn("AI reason failed", keyAccountID, batch.AccountID, keyThreadID, batch.ThreadID, "provider", provider.ID(), "error", err)
 			return
+		}
+		if trimmed := strings.TrimSpace(resp.Text); trimmed != "" {
+			lastNonEmptyText = trimmed
 		}
 		if len(resp.ToolCalls) == 0 {
 			if strings.TrimSpace(resp.Text) != "" && draftedReply == "" && len(queuedActions) == 0 {
@@ -680,6 +817,21 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 		messages = append(messages, ChatMessage{Role: roleTool, ToolResults: toolResults})
 		if draftedReply != "" {
 			break
+		}
+	}
+	if draftedReply == "" && len(queuedActions) == 0 {
+		if lastNonEmptyText != "" {
+			draftedReply = lastNonEmptyText
+		} else if toolCallsExecuted > 0 {
+			// Final tool-less synthesis pass when tool turns completed without calling draft_reply.
+			if synth, synthErr := provider.Reason(ctx, ReasonRequest{
+				SystemInstruction: systemPrompt,
+				Messages:          messages,
+				Tools:             nil,
+				MaxOutputTokens:   1024,
+			}); synthErr == nil && strings.TrimSpace(synth.Text) != "" {
+				draftedReply = strings.TrimSpace(synth.Text)
+			}
 		}
 	}
 
@@ -733,7 +885,15 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 		}
 	}
 
-	if strings.TrimSpace(draftedReply) == "" || (!triageRes.NeedsReply && draftedReply == "") {
+	if strings.TrimSpace(draftedReply) == "" {
+		if len(queuedActions) == 0 {
+			a.logger.Warn("ai reason produced empty draft",
+				keyAccountID, batch.AccountID,
+				keyThreadID, batch.ThreadID,
+				"provider", provider.ID(),
+				"tool_calls", toolCallsExecuted,
+			)
+		}
 		return
 	}
 
@@ -795,9 +955,16 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 		SourceQuote: truncateTitle(batch.Combined),
 	})
 	if err != nil {
-		a.logger.Warn("enqueue approval failed", "error", err)
+		a.logger.Warn("enqueue approval failed", keyAccountID, batch.AccountID, keyThreadID, batch.ThreadID, "error", err)
 		return
 	}
+	a.logger.Info("ai approval draft enqueued",
+		keyAccountID, batch.AccountID,
+		keyThreadID, batch.ThreadID,
+		"short_code", item.ShortCode,
+		"action_type", item.ActionType,
+		"confidence", item.Confidence,
+	)
 	if a.botMgr != nil {
 		alert := fmt.Sprintf("*Approval Needed* (`%s`)\nAccount: %s\nThread: %s\nQuote: %s\nDraft: %s\nReply `/approve %s` or `/reject %s`",
 			item.ShortCode, item.AccountLabel, item.ThreadName, item.SourceQuote, draftedReply, item.ShortCode, item.ShortCode)
@@ -951,7 +1118,19 @@ func (a *Agent) executeContactTool(
 		return `{"ok":true,"queued":"task_upsert"}`, false
 
 	case "draft_reply":
-		*draftedReply = strings.TrimSpace(strArg(tc.Arguments, keyText))
+		draftText := strings.TrimSpace(strArg(tc.Arguments, keyText))
+		if draftText == "" {
+			for _, altKey := range []string{"reply", "message", keyContent} {
+				if v := strings.TrimSpace(strArg(tc.Arguments, altKey)); v != "" {
+					draftText = v
+					break
+				}
+			}
+		}
+		if draftText == "" {
+			return "text is required", true
+		}
+		*draftedReply = draftText
 		return `{"ok":true,"draft_recorded":true}`, false
 
 	case "quote_reply":
@@ -1675,12 +1854,9 @@ func (a *Agent) HandleNaturalLanguage(ctx context.Context, cmd zalobot.CommandCo
 
 // --- Internal helpers ---
 
-func (a *Agent) persistIncomingMessage(ctx context.Context, ev zalo.IncomingEvent, allowRAGIndex bool) (string, bool, error) {
-	msgID := uuid.NewV7().String()
-	now := a.now().UTC().Unix()
-	sentAt := ev.TimestampMs
-	if sentAt == 0 {
-		sentAt = now * 1000
+func (a *Agent) persistIncomingMessage(ctx context.Context, ev *zalo.IncomingEvent, allowRAGIndex bool) (string, bool, error) {
+	if ev == nil {
+		return "", false, nil
 	}
 	msgType := strings.TrimSpace(ev.MsgType)
 	if msgType == "" {
@@ -1694,6 +1870,36 @@ func (a *Agent) persistIncomingMessage(ctx context.Context, ev zalo.IncomingEven
 	if isEncrypted {
 		msgType = zalo.MsgTypeE2EE
 		contentText = ""
+	}
+
+	if ev.PersistedMsgID != "" {
+		if ev.IsRecalled {
+			return ev.PersistedMsgID, true, nil
+		}
+		if allowRAGIndex && !isEncrypted && strings.TrimSpace(contentText) != "" {
+			var ftsExists int
+			_ = a.db.SQL().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM message_fts WHERE msg_id = ?)`, ev.PersistedMsgID).Scan(&ftsExists)
+			if ftsExists == 0 {
+				_, _ = a.db.SQL().ExecContext(ctx, `
+					INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
+					VALUES (?, ?, ?, ?, '')
+				`, ev.PersistedMsgID, ev.AccountID, ev.ThreadID, contentText)
+			}
+			var vecExists int
+			_ = a.db.SQL().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM message_vector_index WHERE msg_id = ?)`, ev.PersistedMsgID).Scan(&vecExists)
+			if vecExists == 0 {
+				a.embedAndStoreMessageVector(ctx, ev.PersistedMsgID, ev.AccountID, ev.ThreadID, contentText)
+			}
+			a.db.MarkDirty()
+		}
+		return ev.PersistedMsgID, true, nil
+	}
+
+	msgID := uuid.NewV7().String()
+	now := a.now().UTC().Unix()
+	sentAt := ev.TimestampMs
+	if sentAt == 0 {
+		sentAt = now * 1000
 	}
 	rawMeta, _ := json.Marshal(ev.Attachments)
 	attsJSON := marshalAttachmentDTOs(ev.Attachments)
@@ -1736,7 +1942,17 @@ func (a *Agent) persistIncomingMessage(ctx context.Context, ev zalo.IncomingEven
 	if zaloMsgID == "" {
 		zaloMsgID = "ws-" + msgID
 	}
-	res, err := a.db.SQL().ExecContext(ctx, `
+	if ev.ZaloMsgID == "" {
+		ev.ZaloMsgID = zaloMsgID
+	}
+
+	tx, err := a.db.BeginImmediate(ctx)
+	if err != nil {
+		return "", false, fmt.Errorf("begin incoming message tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (
 			id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name,
 			msg_type, content_text, media_extract, raw_meta_json, is_self, is_bot_sent, sent_at, created_at,
@@ -1753,11 +1969,55 @@ func (a *Agent) persistIncomingMessage(ctx context.Context, ev zalo.IncomingEven
 	if n == 0 {
 		return "", false, nil
 	}
-	if allowRAGIndex && !isEncrypted && strings.TrimSpace(contentText) != "" {
-		_, _ = a.db.SQL().ExecContext(ctx, `
+
+	var pendingBy string
+	var pendingAt int64
+	if pErr := tx.QueryRowContext(ctx, `
+		SELECT recalled_by, recalled_at
+		FROM pending_recalls
+		WHERE account_id = ?
+		  AND (
+			  (? != '' AND zalo_msg_id != '' AND zalo_msg_id = ?)
+		   OR (? != '' AND cli_msg_id != '' AND cli_msg_id = ?)
+		   OR (? != '' AND real_msg_id != '' AND real_msg_id = ?)
+		  )
+		ORDER BY created_at DESC
+		LIMIT 1
+	`, ev.AccountID, zaloMsgID, zaloMsgID, ev.CliMsgID, ev.CliMsgID, ev.RealMsgID, ev.RealMsgID).Scan(&pendingBy, &pendingAt); pErr == nil {
+		ev.IsRecalled = true
+		ev.RecalledAt = pendingAt
+		ev.RecalledBy = pendingBy
+		recallPreserved := 0
+		if !isEncrypted && (strings.TrimSpace(contentText) != "" || (attsJSON != "" && attsJSON != "[]")) {
+			recallPreserved = 1
+		}
+		_, _ = tx.ExecContext(ctx, `
+			UPDATE messages
+			SET is_recalled = 1, recalled_at = ?, recalled_by = ?, recall_preserved = ?
+			WHERE id = ? AND account_id = ?
+		`, pendingAt, pendingBy, recallPreserved, msgID, ev.AccountID)
+		_, _ = tx.ExecContext(ctx, `
+			DELETE FROM pending_recalls
+			WHERE account_id = ?
+			  AND (
+				  (? != '' AND zalo_msg_id != '' AND zalo_msg_id = ?)
+			   OR (? != '' AND cli_msg_id != '' AND cli_msg_id = ?)
+			   OR (? != '' AND real_msg_id != '' AND real_msg_id = ?)
+			  )
+		`, ev.AccountID, zaloMsgID, zaloMsgID, ev.CliMsgID, ev.CliMsgID, ev.RealMsgID, ev.RealMsgID)
+	}
+
+	if !ev.IsRecalled && allowRAGIndex && !isEncrypted && strings.TrimSpace(contentText) != "" {
+		_, _ = tx.ExecContext(ctx, `
 			INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
 			VALUES (?, ?, ?, ?, '')
 		`, msgID, ev.AccountID, ev.ThreadID, contentText)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return "", false, fmt.Errorf("commit incoming message tx: %w", err)
+	}
+	if !ev.IsRecalled && allowRAGIndex && !isEncrypted && strings.TrimSpace(contentText) != "" {
 		a.embedAndStoreMessageVector(ctx, msgID, ev.AccountID, ev.ThreadID, contentText)
 	}
 	a.db.MarkDirty()
@@ -1794,17 +2054,22 @@ func (a *Agent) ensureConversationRow(ctx context.Context, ev zalo.IncomingEvent
 	_, _ = a.db.SQL().ExecContext(ctx, `
 		INSERT INTO zalo_conversations (
 			account_id, thread_id, thread_type, display_name, last_msg_id, last_cli_msg_id,
-			last_sender_uid, last_msg_preview, last_msg_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			last_sender_uid, last_msg_preview, last_msg_at, last_message_recalled, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, thread_id) DO UPDATE SET
 			display_name = CASE WHEN zalo_conversations.display_name = '' AND excluded.display_name != '' THEN excluded.display_name ELSE zalo_conversations.display_name END,
 			last_msg_id = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_id ELSE zalo_conversations.last_msg_id END,
 			last_cli_msg_id = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_cli_msg_id ELSE zalo_conversations.last_cli_msg_id END,
 			last_sender_uid = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_sender_uid ELSE zalo_conversations.last_sender_uid END,
 			last_msg_preview = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_preview ELSE zalo_conversations.last_msg_preview END,
+			last_message_recalled = CASE
+				WHEN excluded.last_msg_at > zalo_conversations.last_msg_at THEN excluded.last_message_recalled
+				WHEN excluded.last_msg_at = zalo_conversations.last_msg_at THEN MAX(zalo_conversations.last_message_recalled * (zalo_conversations.last_msg_id = excluded.last_msg_id), excluded.last_message_recalled)
+				ELSE zalo_conversations.last_message_recalled
+			END,
 			last_msg_at = MAX(zalo_conversations.last_msg_at, excluded.last_msg_at),
 			updated_at = excluded.updated_at
-	`, ev.AccountID, ev.ThreadID, tt, displayName, ev.ZaloMsgID, ev.CliMsgID, ev.SenderUID, preview, sentAt, now)
+	`, ev.AccountID, ev.ThreadID, tt, displayName, ev.ZaloMsgID, ev.CliMsgID, ev.SenderUID, preview, sentAt, boolToInt(ev.IsRecalled), now)
 }
 
 func (a *Agent) buildWSMessagePayload(msgID string, ev zalo.IncomingEvent) map[string]any {
@@ -1843,6 +2108,9 @@ func (a *Agent) buildWSMessagePayload(msgID string, ev zalo.IncomingEvent) map[s
 		if att.StickerCat > 0 {
 			item["sticker_cat_id"] = att.StickerCat
 		}
+		if len(att.Payload) > 0 {
+			item["payload"] = att.Payload
+		}
 		atts = append(atts, item)
 	}
 	isEncrypted := ev.IsEncrypted || zalo.IsEncryptedMsgType(ev.MsgType) || zalo.IsEncryptedE2EEPayload(ev.Text)
@@ -1872,6 +2140,11 @@ func (a *Agent) buildWSMessagePayload(msgID string, ev zalo.IncomingEvent) map[s
 	if ev.QuoteMsgID != "" {
 		payload["reply_to_msg_id"] = ev.QuoteMsgID
 	}
+	if ev.IsRecalled {
+		payload["is_recalled"] = true
+		payload["recalled_at"] = ev.RecalledAt
+		payload["recalled_by"] = ev.RecalledBy
+	}
 	if len(ev.Mentions) > 0 {
 		payload["mentions"] = ev.Mentions
 	}
@@ -1879,6 +2152,178 @@ func (a *Agent) buildWSMessagePayload(msgID string, ev zalo.IncomingEvent) map[s
 		payload["styles"] = ev.Styles
 	}
 	return payload
+}
+
+func (a *Agent) enqueueRecallBotNotification(ctx context.Context, ev zalo.IncomingEvent) {
+	if a.botMgr == nil || ev.AccountID == "" {
+		return
+	}
+	var ownUID, accountLabel string
+	_ = a.db.SQL().QueryRowContext(ctx, `
+		SELECT COALESCE(zalo_uid, ''), COALESCE(NULLIF(label, ''), id)
+		FROM zalo_accounts WHERE id = ?
+	`, ev.AccountID).Scan(&ownUID, &accountLabel)
+
+	sender := strings.TrimSpace(ev.SenderUID)
+	if sender == "0" || (ownUID != "" && sender == ownUID) {
+		return
+	}
+
+	var enabled, notifyViaBot int
+	err := a.db.SQL().QueryRowContext(ctx, `
+		SELECT enabled, notify_via_bot
+		FROM anti_recall_settings
+		WHERE account_id IN (?, '*')
+		ORDER BY CASE WHEN account_id = ? THEN 0 ELSE 1 END
+		LIMIT 1
+	`, ev.AccountID, ev.AccountID).Scan(&enabled, &notifyViaBot)
+	if err != nil || enabled != 1 || notifyViaBot != 1 {
+		return
+	}
+
+	var threadName string
+	_ = a.db.SQL().QueryRowContext(ctx, `
+		SELECT COALESCE(NULLIF(display_name, ''), thread_id)
+		FROM zalo_conversations WHERE account_id = ? AND thread_id = ?
+	`, ev.AccountID, ev.ThreadID).Scan(&threadName)
+	if threadName == "" {
+		threadName = ev.ThreadID
+	}
+	if accountLabel == "" {
+		accountLabel = ev.AccountID
+	}
+
+	var senderName, contentText, attsJSON, msgType string
+	_ = a.db.SQL().QueryRowContext(ctx, `
+		SELECT sender_name, content_text, attachments_json, msg_type
+		FROM messages
+		WHERE account_id = ? AND is_deleted_local = 0
+		  AND (
+			  (? != '' AND zalo_msg_id = ?)
+		   OR (? != '' AND cli_msg_id = ?)
+		   OR (? != '' AND real_msg_id = ?)
+		  )
+		ORDER BY sent_at DESC
+		LIMIT 1
+	`, ev.AccountID, ev.ZaloMsgID, ev.ZaloMsgID, ev.CliMsgID, ev.CliMsgID, ev.RealMsgID, ev.RealMsgID).Scan(&senderName, &contentText, &attsJSON, &msgType)
+
+	who := sanitizeRecallAlertText(senderName)
+	if who == "" {
+		who = sanitizeRecallAlertText(ev.SenderName)
+	}
+	if who == "" {
+		who = sanitizeRecallAlertText(sender)
+	}
+	if who == "" {
+		who = "Contact"
+	}
+
+	summary := ""
+	switch {
+	case zalo.IsEncryptedMsgType(msgType):
+		summary = "[Encrypted message]"
+	case strings.TrimSpace(contentText) != "":
+		summary = sanitizeRecallAlertText(contentText)
+	case attsJSON != "" && attsJSON != "[]":
+		var atts []struct {
+			Kind     string `json:"kind"`
+			FileName string `json:"file_name"`
+			URL      string `json:"url"`
+		}
+		if json.Unmarshal([]byte(attsJSON), &atts) == nil && len(atts) > 0 {
+			summary = sanitizeRecallAlertText(zalo.FormatContentPreview("", []zalo.AttachmentMeta{{
+				Type:     atts[0].Kind,
+				FileName: atts[0].FileName,
+				URL:      atts[0].URL,
+			}}))
+		}
+	}
+	if summary == "" {
+		summary = "[Message recalled]"
+	}
+	if runes := []rune(summary); len(runes) > 160 {
+		summary = string(runes[:157]) + "..."
+	}
+
+	key := scopeKey(ev.AccountID, ev.ThreadID)
+	a.recallMu.Lock()
+	defer a.recallMu.Unlock()
+	if a.recallClosed {
+		return
+	}
+	if a.recallBuckets == nil {
+		a.recallBuckets = make(map[string]*recallNotifyBucket)
+	}
+	b, exists := a.recallBuckets[key]
+	if !exists {
+		b = &recallNotifyBucket{
+			accountID:    ev.AccountID,
+			threadID:     ev.ThreadID,
+			accountLabel: sanitizeRecallAlertText(accountLabel),
+			threadName:   sanitizeRecallAlertText(threadName),
+		}
+		a.recallBuckets[key] = b
+	}
+	if len(b.items) < 10 {
+		b.items = append(b.items, recallNotifyItem{
+			senderName: who,
+			summary:    summary,
+		})
+	}
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	b.gen++
+	gen := b.gen
+	baseCtx := context.WithoutCancel(ctx)
+	b.timer = time.AfterFunc(recallNotifyDebounce, func() {
+		a.flushRecallNotify(baseCtx, key, gen)
+	})
+}
+
+func (a *Agent) flushRecallNotify(ctx context.Context, key string, gen uint64) {
+	a.recallMu.Lock()
+	if a.recallClosed {
+		a.recallMu.Unlock()
+		return
+	}
+	b, exists := a.recallBuckets[key]
+	if !exists || b.gen != gen {
+		a.recallMu.Unlock()
+		return
+	}
+	delete(a.recallBuckets, key)
+	snapshot := *b
+	a.recallMu.Unlock()
+
+	if a.botMgr == nil || len(snapshot.items) == 0 {
+		return
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "*[%s] Message Recalled* in %s\n", snapshot.accountLabel, snapshot.threadName)
+	limit := min(len(snapshot.items), 5)
+	for i := range limit {
+		it := snapshot.items[i]
+		fmt.Fprintf(&sb, "• %s: %s\n", it.senderName, it.summary)
+	}
+	if len(snapshot.items) > limit {
+		fmt.Fprintf(&sb, "(+%d more)", len(snapshot.items)-limit)
+	}
+	msg := strings.TrimSpace(sb.String())
+
+	a.wg.Go(func() {
+		notifyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := a.botMgr.SendNotification(notifyCtx, snapshot.accountID, msg, "markdown"); err != nil {
+			a.logger.Debug("recall bot notification skipped", keyAccountID, snapshot.accountID, keyThreadID, snapshot.threadID, "error", err)
+		}
+	})
+}
+
+func sanitizeRecallAlertText(s string) string {
+	clean := logging.SanitizeString(strings.TrimSpace(s))
+	return strings.NewReplacer("*", "", "`", "'", "_", " ").Replace(clean)
 }
 
 func (a *Agent) maybeNotifyMention(ctx context.Context, ev zalo.IncomingEvent) {
@@ -1938,6 +2383,9 @@ func marshalAttachmentDTOs(atts []zalo.AttachmentMeta) string {
 		if att.StickerCat > 0 {
 			item["sticker_cat_id"] = att.StickerCat
 		}
+		if len(att.Payload) > 0 {
+			item["payload"] = att.Payload
+		}
 		out = append(out, item)
 	}
 	b, err := json.Marshal(out)
@@ -1957,7 +2405,7 @@ func normalizeAttachmentKind(attType, mimeType string) string {
 		return "video"
 	case t == "voice" || t == "audio" || strings.HasPrefix(m, "audio/"):
 		return "audio"
-	case t == "sticker" || t == "gif" || t == "link" || t == "card" || t == "bank_card" || t == "poll" || t == "note" || t == "reminder":
+	case t == "sticker" || t == "gif" || t == "link" || t == "call" || t == "card" || t == "bank_card" || t == "poll" || t == "note" || t == "reminder":
 		return t
 	default:
 		return "file"

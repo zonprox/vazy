@@ -40,7 +40,40 @@ func (m *BotManager) processUpdate(ctx context.Context, botID string, upd Update
 		return
 	}
 
-	text := strings.TrimSpace(msg.Text)
+	text := msg.EffectiveText()
+	hasMedia := msg.HasPhoto() || msg.HasSticker() || msg.HasVoice() || msg.HasFile() || len(msg.Attachments) > 0
+
+	m.mu.RLock()
+	router := m.router
+	handler := m.handler
+	m.mu.RUnlock()
+
+	if router != nil {
+		if text == "" && !hasMedia {
+			return
+		}
+		cmd, args, rawArgs, _ := parseSlashCommand(text)
+		cbCtx := &CallbackContext{
+			BotID:          botID,
+			BoundAccountID: boundAccountID,
+			FromID:         fromID,
+			ChatID:         chatID,
+			RawText:        text,
+			Command:        cmd,
+			Args:           args,
+			RawArgs:        rawArgs,
+			Update:         upd,
+			manager:        m,
+		}
+		if err := router.Dispatch(ctx, cbCtx); err != nil {
+			m.logger.Error("zalobot router failed", "bot_id", botID, "error", err)
+			if sendErr := cbCtx.ReplyText(ctx, "Error: "+err.Error()); sendErr != nil {
+				m.logger.Warn("failed to send zalobot error reply", "bot_id", botID, "error", sendErr)
+			}
+		}
+		return
+	}
+
 	if text == "" {
 		return
 	}
@@ -52,10 +85,6 @@ func (m *BotManager) processUpdate(ctx context.Context, botID string, upd Update
 		ChatID:         chatID,
 		RawText:        text,
 	}
-
-	m.mu.RLock()
-	handler := m.handler
-	m.mu.RUnlock()
 
 	var reply string
 	if handler == nil {
@@ -80,19 +109,30 @@ func (m *BotManager) processUpdate(ctx context.Context, botID string, upd Update
 	}
 }
 
-func dispatchCommand(ctx context.Context, h CommandHandler, cmd CommandContext, text string) (string, error) {
-	if !strings.HasPrefix(text, "/") {
-		return h.HandleNaturalLanguage(ctx, cmd, text)
+func parseSlashCommand(rawText string) (cmd string, args []string, rawArgs string, isCmd bool) {
+	trimmed := strings.TrimSpace(rawText)
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", nil, "", false
 	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return "", nil, "", false
+	}
+	verb := normalizeCommandName(fields[0])
+	if verb == "" {
+		return "", nil, "", false
+	}
+	rawArgs = strings.TrimSpace(trimmed[len(fields[0]):])
+	if len(fields) > 1 {
+		args = fields[1:]
+	}
+	return verb, args, rawArgs, true
+}
 
-	parts := strings.Fields(text)
-	if len(parts) == 0 {
-		return "", nil
-	}
-	verb := strings.ToLower(parts[0])
-	// Strip optional @botusername suffix
-	if at := strings.IndexByte(verb, '@'); at != -1 {
-		verb = verb[:at]
+func dispatchCommand(ctx context.Context, h CommandHandler, cmd CommandContext, text string) (string, error) {
+	verb, args, rawArgs, isCmd := parseSlashCommand(text)
+	if !isCmd {
+		return h.HandleNaturalLanguage(ctx, cmd, text)
 	}
 
 	switch verb {
@@ -104,36 +144,31 @@ func dispatchCommand(ctx context.Context, h CommandHandler, cmd CommandContext, 
 		return h.HandlePending(ctx, cmd)
 	case "/approve":
 		code := ""
-		if len(parts) > 1 {
-			code = parts[1]
+		if len(args) > 0 {
+			code = args[0]
 		}
 		return h.HandleApprove(ctx, cmd, code)
 	case "/edit":
-		if len(parts) < 3 {
+		if len(args) < 2 {
 			return "Usage: /edit <short_code> <edited_text>", nil
 		}
-		code := parts[1]
-		afterVerb := strings.TrimSpace(text[len(parts[0]):])
-		restIdx := strings.Index(afterVerb, code)
-		if restIdx < 0 {
-			return "Usage: /edit <short_code> <edited_text>", nil
-		}
-		edited := strings.TrimSpace(afterVerb[restIdx+len(code):])
+		code := args[0]
+		edited := strings.TrimSpace(rawArgs[len(code):])
 		return h.HandleEdit(ctx, cmd, code, edited)
 	case "/reject":
 		code := ""
-		if len(parts) > 1 {
-			code = parts[1]
+		if len(args) > 0 {
+			code = args[0]
 		}
 		return h.HandleReject(ctx, cmd, code)
 	case "/pause":
 		threadRef := ""
 		dur := ""
-		if len(parts) > 1 {
-			threadRef = parts[1]
+		if len(args) > 0 {
+			threadRef = args[0]
 		}
-		if len(parts) > 2 {
-			dur = parts[2]
+		if len(args) > 1 {
+			dur = args[1]
 		}
 		return h.HandlePause(ctx, cmd, threadRef, dur)
 	case "/status":

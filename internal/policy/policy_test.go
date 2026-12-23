@@ -112,25 +112,37 @@ func TestModesAntiLoopTakeoverAndQuietHours(t *testing.T) {
 		t.Fatalf("EvaluateIncoming bot echo = (%+v, %v), want drop_anti_loop", res, err)
 	}
 
-	// Owner manual reply -> triggers 30m human takeover.
+	// Owner manual reply in Copilot mode does NOT auto-pause Copilot drafting for 30m.
 	res, err = eng.EvaluateIncoming(t.Context(), zalo.IncomingEvent{
 		AccountID: acctID, ThreadID: "thread-1", ThreadType: "user", ZaloMsgID: "owner-msg-1", IsSelf: true,
 	})
-	if err != nil || res.Action != ActionTakeover {
-		t.Fatalf("EvaluateIncoming owner reply = (%+v, %v), want takeover", res, err)
+	if err != nil || res.Action != ActionTakeover || res.Reason != "owner_manual_reply" {
+		t.Fatalf("EvaluateIncoming copilot owner reply = (%+v, %v), want takeover/owner_manual_reply", res, err)
 	}
 
-	// Follow-up contact message 5m later -> downgraded to observe during takeover.
+	// Follow-up contact message 5m later in Copilot mode still drafts (no auto-pause).
 	now = now.Add(5 * time.Minute)
 	res, err = eng.EvaluateIncoming(t.Context(), zalo.IncomingEvent{
 		AccountID: acctID, ThreadID: "thread-1", ThreadType: "user", ZaloMsgID: "m2", Text: "Ping",
 	})
+	if err != nil || res.Action != ActionCopilot {
+		t.Fatalf("EvaluateIncoming copilot after owner reply = (%+v, %v), want copilot", res, err)
+	}
+
+	// Explicit manual pause via TriggerTakeover(30m) DOES pause Copilot until resumed or expired.
+	until, err := eng.TriggerTakeover(t.Context(), acctID, "thread-1", "user", DefaultTakeoverDuration)
+	if err != nil || until <= now.Unix() {
+		t.Fatalf("TriggerTakeover(30m) = (%d, %v), want > %d", until, err, now.Unix())
+	}
+	res, err = eng.EvaluateIncoming(t.Context(), zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "thread-1", ThreadType: "user", ZaloMsgID: "m2-paused", Text: "Ping paused",
+	})
 	if err != nil || res.Action != ActionObserve || res.Reason != "human_takeover_cooldown" {
-		t.Fatalf("EvaluateIncoming during takeover = (%+v, %v), want observe/takeover", res, err)
+		t.Fatalf("EvaluateIncoming during explicit pause = (%+v, %v), want observe/human_takeover_cooldown", res, err)
 	}
 
 	// Early manual resume via TriggerTakeover(0) clears cooldown immediately.
-	until, err := eng.TriggerTakeover(t.Context(), acctID, "thread-1", "user", 0)
+	until, err = eng.TriggerTakeover(t.Context(), acctID, "thread-1", "user", 0)
 	if err != nil || until != 0 {
 		t.Fatalf("TriggerTakeover(0) = (%d, %v), want (0, nil)", until, err)
 	}
@@ -139,6 +151,31 @@ func TestModesAntiLoopTakeoverAndQuietHours(t *testing.T) {
 	})
 	if err != nil || res.Action != ActionCopilot {
 		t.Fatalf("EvaluateIncoming after manual resume = (%+v, %v), want copilot", res, err)
+	}
+
+	// In Autonomous mode, owner manual reply triggers 30m human takeover cooldown automatically.
+	autoMode := ModeAutonomous
+	if _, err := eng.UpsertScope(t.Context(), acctID, "thread-1", ScopeUpdate{Mode: &autoMode}); err != nil {
+		t.Fatalf("UpsertScope autonomous: %v", err)
+	}
+	res, err = eng.EvaluateIncoming(t.Context(), zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "thread-1", ThreadType: "user", ZaloMsgID: "owner-auto-1", IsSelf: true,
+	})
+	if err != nil || res.Action != ActionTakeover || res.Reason != "owner_manual_reply_takeover" {
+		t.Fatalf("EvaluateIncoming autonomous owner reply = (%+v, %v), want takeover/owner_manual_reply_takeover", res, err)
+	}
+	res, err = eng.EvaluateIncoming(t.Context(), zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "thread-1", ThreadType: "user", ZaloMsgID: "m2c", Text: "Ping during auto takeover",
+	})
+	if err != nil || res.Action != ActionObserve || res.Reason != "human_takeover_cooldown" {
+		t.Fatalf("EvaluateIncoming autonomous during takeover = (%+v, %v), want observe/human_takeover_cooldown", res, err)
+	}
+
+	// Switching mode via UpsertScope clears stale takeover immediately.
+	copilotAgain := ModeCopilot
+	switched, err := eng.UpsertScope(t.Context(), acctID, "thread-1", ScopeUpdate{Mode: &copilotAgain})
+	if err != nil || switched.TakeoverUntil != 0 {
+		t.Fatalf("UpsertScope mode switch takeover_until = (%d, %v), want (0, nil)", switched.TakeoverUntil, err)
 	}
 
 	// Re-pause via TriggerTakeover(30m) and verify natural expiry past 30m.
@@ -156,7 +193,6 @@ func TestModesAntiLoopTakeoverAndQuietHours(t *testing.T) {
 	}
 
 	// Enable overnight quiet hours (22:00 - 07:00 Asia/Ho_Chi_Minh; current UTC 15:35 = 22:35 ICT).
-	autoMode := ModeAutonomous
 	if _, err := eng.UpsertScope(t.Context(), acctID, "thread-1", ScopeUpdate{
 		Mode: &autoMode,
 		QuietHours: &QuietHours{

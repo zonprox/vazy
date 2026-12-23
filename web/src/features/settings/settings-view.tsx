@@ -53,10 +53,18 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AIProvidersSection } from "@/features/settings/ai-providers-section";
+import { ChatSettingsSection } from "@/features/settings/chat-settings-section";
+import { StorageSettingsSection } from "@/features/settings/storage-settings-section";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatDateTime } from "@/i18n/formatters";
-import { api, type AIProviderDTO, type AuditLogDTO, type Locale } from "@/lib/api";
+import {
+  api,
+  type AIProviderDTO,
+  type AuditLogDTO,
+  type ChatSettingsDTO,
+  type Locale,
+} from "@/lib/api";
 import { type ThemePreference, useColorScheme } from "@/lib/theme";
 
 interface PasswordFieldErrors {
@@ -75,6 +83,7 @@ export default function SettingsView() {
   };
 
   const [providers, setProviders] = React.useState<AIProviderDTO[]>([]);
+  const [chatSettings, setChatSettings] = React.useState<ChatSettingsDTO | null>(null);
 
   const [currentPassword, setCurrentPassword] = React.useState("");
   const [newPassword, setNewPassword] = React.useState("");
@@ -92,12 +101,16 @@ export default function SettingsView() {
     setLoadingAll(true);
     setLoadError(null);
     try {
-      const [providerList, auditList] = await Promise.all([
+      const [providerList, auditList, chatRes] = await Promise.all([
         api.settings.listProviders(),
         api.settings.listAuditLogs(),
+        api.settings.getChatSettings(),
       ]);
       setProviders(providerList);
       setLogs(auditList);
+      if (chatRes && typeof chatRes === "object" && "settings" in chatRes && chatRes.settings) {
+        setChatSettings(chatRes.settings);
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
@@ -176,11 +189,13 @@ export default function SettingsView() {
       ) : null}
 
       <Tabs defaultValue="providers">
-        <TabsList>
-          <TabsTrigger value="providers">{t.settings.aiProvidersTab}</TabsTrigger>
-          <TabsTrigger value="appearance">{t.settings.appearanceTab}</TabsTrigger>
-          <TabsTrigger value="security">{t.settings.securityTab}</TabsTrigger>
-          <TabsTrigger value="audit">{t.settings.auditTab}</TabsTrigger>
+        <TabsList className="flex-wrap rounded-2xl group-data-horizontal/tabs:h-auto lg:flex-nowrap lg:rounded-full lg:group-data-horizontal/tabs:h-9">
+          <TabsTrigger value="providers" className="flex-none lg:flex-1">{t.settings.aiProvidersTab}</TabsTrigger>
+          <TabsTrigger value="chat" className="flex-none lg:flex-1">{t.settings.chatTab}</TabsTrigger>
+          <TabsTrigger value="storage" className="flex-none lg:flex-1">{t.settings.tabs.storage}</TabsTrigger>
+          <TabsTrigger value="appearance" className="flex-none lg:flex-1">{t.settings.appearanceTab}</TabsTrigger>
+          <TabsTrigger value="security" className="flex-none lg:flex-1">{t.settings.securityTab}</TabsTrigger>
+          <TabsTrigger value="audit" className="flex-none lg:flex-1">{t.settings.auditTab}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="providers" className="pt-4">
@@ -191,6 +206,18 @@ export default function SettingsView() {
             onCompositionEnd={onCompositionEnd}
             blockImeEnter={blockImeEnter}
           />
+        </TabsContent>
+
+        <TabsContent value="chat" className="pt-4">
+          <ChatSettingsSection
+            settings={chatSettings}
+            loading={loadingAll}
+            onChange={setChatSettings}
+          />
+        </TabsContent>
+
+        <TabsContent value="storage" className="pt-4">
+          <StorageSettingsSection />
         </TabsContent>
 
         <TabsContent value="appearance" className="pt-4">

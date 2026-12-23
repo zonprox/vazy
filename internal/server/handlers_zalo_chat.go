@@ -768,15 +768,68 @@ func (s *Server) handleUndoMessage(w http.ResponseWriter, r *http.Request) {
 		s.writeZaloDomainError(w, "undo_failed", err)
 		return
 	}
+
+	nowMs := time.Now().UTC().UnixMilli()
+	var selfUID string
+	_ = s.db.SQL().QueryRowContext(r.Context(), `SELECT COALESCE(zalo_uid, '') FROM zalo_accounts WHERE id = ?`, accountID).Scan(&selfUID)
+
+	var (
+		isRecalledInt   int
+		recalledAt      int64
+		recalledBy      string
+		recallPreserved int
+	)
+	_ = s.db.SQL().QueryRowContext(r.Context(), `
+		SELECT is_recalled, recalled_at, recalled_by, recall_preserved
+		FROM messages
+		WHERE account_id = ? AND (zalo_msg_id = ? OR cli_msg_id = ? OR id = ?)
+		LIMIT 1
+	`, accountID, msgID, cliMsgID, msgID).Scan(&isRecalledInt, &recalledAt, &recalledBy, &recallPreserved)
+
+	if isRecalledInt == 0 {
+		type recallMarker interface {
+			MarkMessageRecalled(ctx context.Context, accountID, selfUID, zaloMsgID, cliMsgID, realMsgID, recalledBy string, recalledAtMs int64) ([]string, string)
+		}
+		if marker, ok := s.zaloMgr.(recallMarker); ok {
+			marker.MarkMessageRecalled(r.Context(), accountID, selfUID, msgID, cliMsgID, "", selfUID, nowMs)
+			_ = s.db.SQL().QueryRowContext(r.Context(), `
+				SELECT is_recalled, recalled_at, recalled_by, recall_preserved
+				FROM messages
+				WHERE account_id = ? AND (zalo_msg_id = ? OR cli_msg_id = ? OR id = ?)
+				LIMIT 1
+			`, accountID, msgID, cliMsgID, msgID).Scan(&isRecalledInt, &recalledAt, &recalledBy, &recallPreserved)
+		}
+	}
+
+	if recalledAt <= 0 {
+		recalledAt = nowMs
+	}
+	if recalledBy == "" {
+		recalledBy = selfUID
+	}
+
 	s.wsHub.Broadcast(ai.RealtimeEvent{
 		Type:      wsEventMessageUpdated,
 		AccountID: accountID,
-		Timestamp: time.Now().UTC().UnixMilli(),
+		Timestamp: recalledAt,
 		Payload: map[string]any{
-			keyThreadID:   req.ThreadID,
-			keyZaloMsgID:  msgID,
-			keyAction:     "undo",
-			"is_recalled": true,
+			keyThreadID:        req.ThreadID,
+			keyZaloMsgID:       msgID,
+			keyCliMsgID:        cliMsgID,
+			keyAction:          "undo",
+			keyIsRecalled:      true,
+			"recalled_at":      recalledAt,
+			"recalled_by":      recalledBy,
+			"recall_preserved": recallPreserved == 1,
+		},
+	})
+	s.wsHub.Broadcast(ai.RealtimeEvent{
+		Type:      eventConvUpdated,
+		AccountID: accountID,
+		Timestamp: recalledAt,
+		Payload: map[string]any{
+			keyAction:   "message_recalled",
+			keyThreadID: req.ThreadID,
 		},
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -826,18 +879,88 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 		s.writeZaloDomainError(w, "delete_message_failed", err)
 		return
 	}
+	if req.OnlyMe {
+		s.wsHub.Broadcast(ai.RealtimeEvent{
+			Type:      wsEventMessageUpdated,
+			AccountID: accountID,
+			Timestamp: time.Now().UTC().UnixMilli(),
+			Payload: map[string]any{
+				keyThreadID:        req.ThreadID,
+				keyZaloMsgID:       msgID,
+				keyAction:          "delete",
+				"is_deleted_local": true,
+			},
+		})
+	} else {
+		s.broadcastRecalledUpdate(r.Context(), accountID, req.ThreadID, msgID, cliMsgID)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) broadcastRecalledUpdate(ctx context.Context, accountID, threadID, msgID, cliMsgID string) {
+	nowMs := time.Now().UTC().UnixMilli()
+	var selfUID string
+	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COALESCE(zalo_uid, '') FROM zalo_accounts WHERE id = ?`, accountID).Scan(&selfUID)
+
+	var (
+		isRecalledInt   int
+		recalledAt      int64
+		recalledBy      string
+		recallPreserved int
+	)
+	_ = s.db.SQL().QueryRowContext(ctx, `
+		SELECT is_recalled, recalled_at, recalled_by, recall_preserved
+		FROM messages
+		WHERE account_id = ? AND (zalo_msg_id = ? OR cli_msg_id = ? OR id = ?)
+		LIMIT 1
+	`, accountID, msgID, cliMsgID, msgID).Scan(&isRecalledInt, &recalledAt, &recalledBy, &recallPreserved)
+
+	if isRecalledInt == 0 {
+		type recallMarker interface {
+			MarkMessageRecalled(ctx context.Context, accountID, selfUID, zaloMsgID, cliMsgID, realMsgID, recalledBy string, recalledAtMs int64) ([]string, string)
+		}
+		if marker, ok := s.zaloMgr.(recallMarker); ok {
+			marker.MarkMessageRecalled(ctx, accountID, selfUID, msgID, cliMsgID, "", selfUID, nowMs)
+			_ = s.db.SQL().QueryRowContext(ctx, `
+				SELECT is_recalled, recalled_at, recalled_by, recall_preserved
+				FROM messages
+				WHERE account_id = ? AND (zalo_msg_id = ? OR cli_msg_id = ? OR id = ?)
+				LIMIT 1
+			`, accountID, msgID, cliMsgID, msgID).Scan(&isRecalledInt, &recalledAt, &recalledBy, &recallPreserved)
+		}
+	}
+
+	if recalledAt <= 0 {
+		recalledAt = nowMs
+	}
+	if recalledBy == "" {
+		recalledBy = selfUID
+	}
+
 	s.wsHub.Broadcast(ai.RealtimeEvent{
 		Type:      wsEventMessageUpdated,
 		AccountID: accountID,
-		Timestamp: time.Now().UTC().UnixMilli(),
+		Timestamp: recalledAt,
 		Payload: map[string]any{
-			keyThreadID:        req.ThreadID,
+			keyThreadID:        threadID,
 			keyZaloMsgID:       msgID,
-			keyAction:          "delete",
-			"is_deleted_local": req.OnlyMe,
+			keyCliMsgID:        cliMsgID,
+			keyAction:          "undo",
+			keyIsRecalled:      true,
+			"recalled_at":      recalledAt,
+			"recalled_by":      recalledBy,
+			"recall_preserved": recallPreserved == 1,
 		},
 	})
-	w.WriteHeader(http.StatusNoContent)
+	s.wsHub.Broadcast(ai.RealtimeEvent{
+		Type:      eventConvUpdated,
+		AccountID: accountID,
+		Timestamp: recalledAt,
+		Payload: map[string]any{
+			keyAction:   "message_recalled",
+			keyThreadID: threadID,
+		},
+	})
 }
 
 func (s *Server) handleSendTyping(w http.ResponseWriter, r *http.Request) {
@@ -849,6 +972,10 @@ func (s *Server) handleSendTyping(w http.ResponseWriter, r *http.Request) {
 	threadID := strings.TrimSpace(r.PathValue("tid"))
 	if !s.accountExists(r.Context(), accountID) {
 		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	if s.getChatSettings(r.Context()).BlockTyping {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
@@ -875,6 +1002,17 @@ func (s *Server) handleSendSeen(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if s.getChatSettings(r.Context()).BlockSeen {
+		// Suppress outbound Zalo seenv2 receipt while still clearing local Vazy unread badge.
+		_, _ = s.db.SQL().ExecContext(r.Context(), `
+			UPDATE zalo_conversations
+			SET unread_count = 0, unread_marked = 0, updated_at = ?
+			WHERE account_id = ? AND thread_id = ?
+		`, time.Now().UTC().Unix(), accountID, threadID)
+		s.db.MarkDirty()
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
@@ -1257,7 +1395,7 @@ func isAllowedUploadMIME(detected string) bool {
 	case m == mimeImageJPEG, m == mimeImagePNG, m == mimeImageWebP, m == "image/gif",
 		m == mimeVideoMP4,
 		m == mimeAudioAAC, m == "audio/mp4", m == "audio/mpeg", m == "audio/ogg", m == "audio/wave", m == "audio/webm",
-		m == "application/pdf", m == "application/zip", m == "application/octet-stream",
+		m == "application/pdf", m == "application/zip", m == mimeOctetStream,
 		strings.HasPrefix(m, "text/plain"):
 		return true
 	default:

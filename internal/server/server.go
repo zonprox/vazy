@@ -20,9 +20,11 @@ import (
 	"vazy/internal/approval"
 	"vazy/internal/auth"
 	"vazy/internal/config"
+	"vazy/internal/mediaarchive"
 	"vazy/internal/netguard"
 	"vazy/internal/policy"
 	"vazy/internal/storage"
+	"vazy/internal/storage/mediavault"
 	"vazy/internal/task"
 	"vazy/internal/zalo"
 	"vazy/internal/zalobot"
@@ -37,20 +39,24 @@ const (
 
 // Dependencies groups all subsystem dependencies required by Server.
 type Dependencies struct {
-	Config    config.Config
-	DB        *storage.DB
-	Auth      *auth.Service
-	ZaloMgr   zalo.AccountManager
-	BotMgr    *zalobot.BotManager
-	PolicyEng *policy.Engine
-	Approvals *approval.Queue
-	Tasks     *task.Service
-	Agent     *ai.Agent
-	Registry  *ai.Registry
-	WSHub     *WSHub
-	Logger    *slog.Logger
-	StaticFS  fs.FS             // Optional override; defaults to EmbeddedWebDist()
-	Fetcher   *netguard.Fetcher // Optional override; defaults to netguard.NewFetcher()
+	Config         config.Config
+	DB             *storage.DB
+	Auth           *auth.Service
+	ZaloMgr        zalo.AccountManager
+	BotMgr         *zalobot.BotManager
+	PolicyEng      *policy.Engine
+	Approvals      *approval.Queue
+	Tasks          *task.Service
+	Agent          *ai.Agent
+	Registry       *ai.Registry
+	WSHub          *WSHub
+	Logger         *slog.Logger
+	StaticFS       fs.FS                   // Optional override; defaults to EmbeddedWebDist()
+	Fetcher        *netguard.Fetcher       // Optional override; defaults to netguard.NewFetcher()
+	MediaVault     *mediavault.Vault       // Optional encrypted media blob vault
+	MediaArchiver  *mediaarchive.Archiver  // Optional 2-tier media archive worker pool
+	StorageService *storage.StorageService // Optional storage, quota, and cleanup service
+	CacheRegistry  storage.CacheRegistry   // Optional unified RAM cache registry
 }
 
 type qrSessionState struct {
@@ -66,25 +72,29 @@ type qrSessionState struct {
 
 // Server exposes Vazy's REST API, WebSocket event hub, Zalo Bot webhooks, and embedded SPA.
 type Server struct {
-	cfg         config.Config
-	db          *storage.DB
-	auth        *auth.Service
-	zaloMgr     zalo.AccountManager
-	botMgr      *zalobot.BotManager
-	policyEng   *policy.Engine
-	approvals   *approval.Queue
-	tasks       *task.Service
-	agent       *ai.Agent
-	registry    *ai.Registry
-	wsHub       *WSHub
-	logger      *slog.Logger
-	headers     *HeaderPolicy
-	spa         *SPAHandler
-	mux         *http.ServeMux
-	preMux      *http.ServeMux
-	fetcher     *netguard.Fetcher
-	mediaSigner *MediaProxySigner
-	mediaCache  *mediaProxyCache
+	cfg           config.Config
+	db            *storage.DB
+	auth          *auth.Service
+	zaloMgr       zalo.AccountManager
+	botMgr        *zalobot.BotManager
+	policyEng     *policy.Engine
+	approvals     *approval.Queue
+	tasks         *task.Service
+	agent         *ai.Agent
+	registry      *ai.Registry
+	wsHub         *WSHub
+	logger        *slog.Logger
+	headers       *HeaderPolicy
+	spa           *SPAHandler
+	mux           *http.ServeMux
+	preMux        *http.ServeMux
+	fetcher       *netguard.Fetcher
+	mediaSigner   *MediaProxySigner
+	mediaCache    *mediaProxyCache
+	mediaVault    *mediavault.Vault
+	mediaArchiver *mediaarchive.Archiver
+	storageSvc    *storage.StorageService
+	cacheRegistry storage.CacheRegistry
 
 	qrMu       sync.RWMutex
 	qrSessions map[string]qrSessionState
@@ -98,6 +108,10 @@ type Server struct {
 
 	syncMu       sync.Mutex
 	syncInFlight map[string]string
+
+	chatSettingsMu     sync.RWMutex
+	chatSettings       ChatSettingsDTO
+	chatSettingsLoaded bool
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -169,6 +183,10 @@ func New(deps Dependencies) (*Server, error) {
 		fetcher:         fetcher,
 		mediaSigner:     mediaSigner,
 		mediaCache:      newMediaProxyCache(),
+		mediaVault:      deps.MediaVault,
+		mediaArchiver:   deps.MediaArchiver,
+		storageSvc:      deps.StorageService,
+		cacheRegistry:   deps.CacheRegistry,
 		qrSessions:      make(map[string]qrSessionState),
 		uploadSlots:     make(map[string]chan struct{}),
 		hydrateInFlight: make(map[string]bool),
@@ -180,8 +198,66 @@ func New(deps Dependencies) (*Server, error) {
 	if deps.Agent != nil && mediaSigner != nil {
 		deps.Agent.SetMediaSigner(s.signMediaURL)
 	}
+	if deps.CacheRegistry != nil {
+		deps.CacheRegistry.Register("media_proxy_ram", s.mediaCache)
+		deps.CacheRegistry.Register("zalo_friends_cache", &storage.FuncCache{
+			CacheName: "zalo_friends_cache",
+			FlushFn: func() (int, int64) {
+				if deps.ZaloMgr != nil {
+					if flusher, ok := deps.ZaloMgr.(interface{ FlushMetadataCaches() }); ok {
+						flusher.FlushMetadataCaches()
+					}
+				}
+				return 0, 0
+			},
+		})
+		deps.CacheRegistry.Register("ai_provider_cache", &storage.FuncCache{
+			CacheName: "ai_provider_cache",
+			FlushFn: func() (int, int64) {
+				if deps.Registry != nil {
+					deps.Registry.InvalidateCache()
+				}
+				return 0, 0
+			},
+		})
+	}
+	if deps.StorageService != nil {
+		if st, stErr := deps.StorageService.GetSettings(context.Background()); stErr == nil {
+			s.ApplyStorageSettings(st)
+		}
+	}
+	_ = s.getChatSettings(context.Background())
 	s.registerRoutes()
 	return s, nil
+}
+
+// ApplyStorageSettings pushes updated RAM cache and archiver settings live without restart.
+func (s *Server) ApplyStorageSettings(st storage.StorageSettings) {
+	if s == nil {
+		return
+	}
+	if s.mediaCache != nil {
+		s.mediaCache.Configure(
+			st.RAMCacheEnabled,
+			int64(st.RAMCacheMaxMB)<<20,
+			int64(st.RAMCacheMaxObjectMB)<<20,
+			time.Duration(st.RAMCacheTTLMinutes)*time.Minute,
+		)
+	}
+	if s.mediaArchiver != nil {
+		s.mediaArchiver.Configure(st)
+	}
+}
+
+// InvalidateChatSettingsCache reloads chat_settings from SQLite and syncs stealth policy to ZaloMgr.
+func (s *Server) InvalidateChatSettingsCache(_ string) {
+	if s == nil {
+		return
+	}
+	s.chatSettingsMu.Lock()
+	s.chatSettingsLoaded = false
+	s.chatSettingsMu.Unlock()
+	_ = s.getChatSettings(context.Background())
 }
 
 // Close cancels background server goroutines (e.g. QR watchers) and active WebSocket streams,
@@ -234,6 +310,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/settings/ai/test", s.authedMutationAPI(s.handleTestAIProvider))
 	s.mux.HandleFunc("PUT /api/v1/settings/ai/{provider_id}", s.authedMutationAPI(s.handleUpdateAIProvider))
 	s.mux.HandleFunc("DELETE /api/v1/settings/ai/{provider_id}", s.authedMutationAPI(s.handleDeleteAIProvider))
+	s.mux.HandleFunc("GET /api/v1/settings/chat", s.authedAPI(s.handleGetChatSettings))
+	s.mux.HandleFunc("PUT /api/v1/settings/chat", s.authedMutationAPI(s.handleUpdateChatSettings))
+	s.mux.HandleFunc("GET /api/v1/settings/storage", s.authedAPI(s.handleGetStorageSettings))
+	s.mux.HandleFunc("PUT /api/v1/settings/storage", s.authedMutationAPI(s.handleUpdateStorageSettings))
+	s.mux.HandleFunc("POST /api/v1/settings/storage/cleanup", s.authedMutationAPI(s.handleCleanupStorage))
 	s.mux.HandleFunc("GET /api/v1/audit-logs", s.authedAPI(s.handleListAuditLogs))
 
 	// Connections Hub: Personal Zalo Accounts
@@ -346,6 +427,7 @@ func (s *Server) registerRoutes() {
 
 	// Personal Zalo Group Boards, Polls, Notes & Reminders
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/threads/{tid}/boards", s.authedAPI(s.handleListBoards))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/threads/{tid}/messages/{mid}/pin", s.authedMutationAPI(s.handleSetMessagePinned))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/notes", s.authedMutationAPI(s.handleCreateNote))
 	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/groups/{gid}/notes/{nid}", s.authedMutationAPI(s.handleEditNote))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/{gid}/polls", s.authedMutationAPI(s.handleCreatePoll))
@@ -409,6 +491,7 @@ func (s *Server) registerRoutes() {
 
 	// Unified Inbox
 	s.mux.HandleFunc("GET /api/v1/inbox/threads", s.authedAPI(s.handleListInboxThreads))
+	s.mux.HandleFunc("GET /api/v1/inbox/recalled", s.authedAPI(s.handleListRecalledMessages))
 	s.mux.HandleFunc("GET /api/v1/inbox/threads/{account_id}/{thread_id}/messages", s.authedAPI(s.handleListThreadMessages))
 	s.mux.HandleFunc("POST /api/v1/inbox/threads/{account_id}/{thread_id}/messages", s.authedMutationAPI(s.handleSendThreadMessage))
 

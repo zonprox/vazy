@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"strings"
@@ -26,15 +27,18 @@ type ReminderResponseRecord struct {
 	Status int    `json:"status"`
 }
 
-// BoardRecord describes a group board note, poll, or pinned message.
+// BoardRecord describes a group or 1-1 board note, poll, reminder, or pinned message.
 type BoardRecord struct {
-	ID         string   `json:"id"`
-	Type       string   `json:"type"` // "note" | "poll" | "pinned_msg" | "reminder"
-	Title      string   `json:"title"`
-	CreatorUID string   `json:"creator_uid,omitempty"`
-	IsPinned   bool     `json:"is_pinned,omitempty"`
-	Options    []string `json:"options,omitempty"`
-	CreatedAt  int64    `json:"created_at"`
+	ID          string   `json:"id"`
+	Type        string   `json:"type"` // "note" | "poll" | "pinned_msg" | "reminder"
+	Title       string   `json:"title"`
+	CreatorUID  string   `json:"creator_uid,omitempty"`
+	IsPinned    bool     `json:"is_pinned,omitempty"`
+	Options     []string `json:"options,omitempty"`
+	CreatedAt   int64    `json:"created_at"`
+	MsgID       string   `json:"msg_id,omitempty"`
+	CliMsgID    string   `json:"cli_msg_id,omitempty"`
+	GlobalMsgID string   `json:"global_msg_id,omitempty"`
 }
 
 // PollOption describes a single poll option with vote counts.
@@ -509,13 +513,27 @@ func (c *Client) GetBoardList(ctx context.Context, groupID string) ([]BoardRecor
 func parseBoardItems(data []byte) ([]BoardRecord, error) {
 	var res struct {
 		Items []struct {
-			ID         wire.FlexibleString `json:"id"`
-			BoardType  int                 `json:"boardType"`
-			Title      string              `json:"title"`
-			CreatorUID wire.FlexibleString `json:"creatorId"`
-			IsPinned   int                 `json:"isPinned"`
-			Options    []string            `json:"options"`
-			CreatedAt  wire.FlexibleInt64  `json:"createdTime"`
+			ID          wire.FlexibleString `json:"id"`
+			BoardType   int                 `json:"boardType"`
+			Title       string              `json:"title"`
+			CreatorUID  wire.FlexibleString `json:"creatorId"`
+			IsPinned    int                 `json:"isPinned"`
+			Options     []string            `json:"options"`
+			CreatedAt   wire.FlexibleInt64  `json:"createdTime"`
+			MsgID       wire.FlexibleString `json:"msgId"`
+			GlobalMsgID wire.FlexibleString `json:"globalMsgId"`
+			CliMsgID    wire.FlexibleString `json:"cliMsgId"`
+			Params      jsontext.Value      `json:"params"`
+			Data        *struct {
+				ID          wire.FlexibleString `json:"id"`
+				Title       string              `json:"title"`
+				CreatorUID  wire.FlexibleString `json:"creatorId"`
+				Params      jsontext.Value      `json:"params"`
+				MsgID       wire.FlexibleString `json:"msgId"`
+				GlobalMsgID wire.FlexibleString `json:"globalMsgId"`
+				CliMsgID    wire.FlexibleString `json:"cliMsgId"`
+				CreatedAt   wire.FlexibleInt64  `json:"createdTime"`
+			} `json:"data"`
 		} `json:"items"`
 	}
 	if err := json.Unmarshal(data, &res); err != nil {
@@ -532,15 +550,125 @@ func parseBoardItems(data []byte) ([]BoardRecord, error) {
 		case 3:
 			typ = "reminder"
 		}
+		id := string(it.ID)
+		title := it.Title
+		creator := string(it.CreatorUID)
+		createdAt := int64(it.CreatedAt)
+		msgID := cleanBoardMsgID(string(it.MsgID))
+		globalMsgID := cleanBoardMsgID(string(it.GlobalMsgID))
+		cliMsgID := cleanBoardMsgID(string(it.CliMsgID))
+		paramsRaw := it.Params
+		if it.Data != nil {
+			if id == "" {
+				id = string(it.Data.ID)
+			}
+			if title == "" {
+				title = it.Data.Title
+			}
+			if creator == "" {
+				creator = string(it.Data.CreatorUID)
+			}
+			if createdAt == 0 {
+				createdAt = int64(it.Data.CreatedAt)
+			}
+			if msgID == "" {
+				msgID = cleanBoardMsgID(string(it.Data.MsgID))
+			}
+			if globalMsgID == "" {
+				globalMsgID = cleanBoardMsgID(string(it.Data.GlobalMsgID))
+			}
+			if cliMsgID == "" {
+				cliMsgID = cleanBoardMsgID(string(it.Data.CliMsgID))
+			}
+			if len(paramsRaw) == 0 {
+				paramsRaw = it.Data.Params
+			}
+		}
+		pTitle, pMsgID, pGlobalID, pCliID := parseBoardParamsMeta(paramsRaw)
+		if title == "" {
+			title = pTitle
+		}
+		if msgID == "" {
+			msgID = pMsgID
+		}
+		if globalMsgID == "" {
+			globalMsgID = pGlobalID
+		}
+		if cliMsgID == "" {
+			cliMsgID = pCliID
+		}
+		if msgID == "" {
+			msgID = globalMsgID
+		}
 		out[i] = BoardRecord{
-			ID:         string(it.ID),
-			Type:       typ,
-			Title:      it.Title,
-			CreatorUID: string(it.CreatorUID),
-			IsPinned:   it.IsPinned == 1,
-			Options:    it.Options,
-			CreatedAt:  int64(it.CreatedAt),
+			ID:          id,
+			Type:        typ,
+			Title:       title,
+			CreatorUID:  creator,
+			IsPinned:    it.IsPinned == 1 || typ == "pinned_msg",
+			Options:     it.Options,
+			CreatedAt:   createdAt,
+			MsgID:       msgID,
+			CliMsgID:    cliMsgID,
+			GlobalMsgID: globalMsgID,
 		}
 	}
 	return out, nil
+}
+
+func cleanBoardMsgID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" {
+		return ""
+	}
+	return s
+}
+
+func parseBoardParamsMeta(raw jsontext.Value) (title, msgID, globalMsgID, cliMsgID string) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", "", "", ""
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var unquoted string
+		if err := json.Unmarshal([]byte(trimmed), &unquoted); err == nil {
+			trimmed = strings.TrimSpace(unquoted)
+		}
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return "", "", "", ""
+	}
+	var p struct {
+		Title       string              `json:"title"`
+		Msg         string              `json:"msg"`
+		Content     string              `json:"content"`
+		MsgID       wire.FlexibleString `json:"msgId"`
+		GlobalMsgID wire.FlexibleString `json:"globalMsgId"`
+		CliMsgID    wire.FlexibleString `json:"cliMsgId"`
+		ClientID    wire.FlexibleString `json:"clientId"`
+		ClientMsgID wire.FlexibleString `json:"clientMsgId"`
+	}
+	if json.Unmarshal([]byte(trimmed), &p) != nil {
+		return "", "", "", ""
+	}
+	title = strings.TrimSpace(p.Title)
+	if title == "" {
+		title = strings.TrimSpace(p.Msg)
+	}
+	if title == "" {
+		title = strings.TrimSpace(p.Content)
+	}
+	globalMsgID = cleanBoardMsgID(string(p.GlobalMsgID))
+	msgID = cleanBoardMsgID(string(p.MsgID))
+	if msgID == "" {
+		msgID = globalMsgID
+	}
+	cliMsgID = cleanBoardMsgID(string(p.CliMsgID))
+	if cliMsgID == "" {
+		cliMsgID = cleanBoardMsgID(string(p.ClientMsgID))
+	}
+	if cliMsgID == "" {
+		cliMsgID = cleanBoardMsgID(string(p.ClientID))
+	}
+	return title, msgID, globalMsgID, cliMsgID
 }

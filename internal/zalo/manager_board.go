@@ -2,9 +2,12 @@ package zalo
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"strings"
 
 	"vazy/internal/zalo/api"
+	"vazy/internal/zalo/wire"
 )
 
 const fieldEmoji = "emoji"
@@ -312,6 +315,8 @@ func (m *Manager) GetReminderResponses(ctx context.Context, accountID, reminderI
 }
 
 func (m *Manager) persistBoardItemsDB(ctx context.Context, accountID, threadID string, items []BoardItem) {
+	pinnedMsgIDs := make([]string, 0, len(items))
+	pinnedCliIDs := make([]string, 0, len(items))
 	for _, it := range items {
 		if it.ID == "" {
 			continue
@@ -322,7 +327,156 @@ func (m *Manager) persistBoardItemsDB(ctx context.Context, accountID, threadID s
 		default:
 			boardType = boardTypeNote
 		}
-		m.upsertBoardDB(ctx, accountID, threadID, it.ID, boardType, it.Title, it.CreatorUID, it.IsPinned, false, it.CreatedAt, 0, it)
+		isPinned := it.IsPinned || boardType == "pinned_msg"
+		m.upsertBoardDB(ctx, accountID, threadID, it.ID, boardType, it.Title, it.CreatorUID, isPinned, false, it.CreatedAt, 0, it)
+		if isPinned {
+			if id := normalizeControlID(firstNonEmptyString(it.GlobalMsgID, it.MsgID)); id != "" {
+				pinnedMsgIDs = append(pinnedMsgIDs, id)
+			}
+			if cid := normalizeControlID(it.CliMsgID); cid != "" {
+				pinnedCliIDs = append(pinnedCliIDs, cid)
+			}
+		}
+	}
+	m.syncPinnedMessagesDB(ctx, accountID, threadID, pinnedMsgIDs, pinnedCliIDs)
+}
+
+func (m *Manager) syncPinnedMessagesDB(ctx context.Context, accountID, threadID string, msgIDs, cliIDs []string) {
+	if m.db == nil || accountID == "" || threadID == "" || (len(msgIDs) == 0 && len(cliIDs) == 0) {
+		return
+	}
+	changed := false
+	for _, mid := range msgIDs {
+		res, err := m.db.SQL().ExecContext(ctx, `
+			UPDATE messages SET is_pinned = 1
+			WHERE account_id = ? AND thread_id = ? AND (zalo_msg_id = ? OR real_msg_id = ?) AND is_pinned = 0
+		`, accountID, threadID, mid, mid)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				changed = true
+			}
+		}
+	}
+	for _, cid := range cliIDs {
+		res, err := m.db.SQL().ExecContext(ctx, `
+			UPDATE messages SET is_pinned = 1
+			WHERE account_id = ? AND thread_id = ? AND cli_msg_id = ? AND is_pinned = 0
+		`, accountID, threadID, cid)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				changed = true
+			}
+		}
+	}
+	if changed {
+		m.db.MarkDirty()
+	}
+}
+
+func (m *Manager) applyPinTopicControlDB(ctx context.Context, accountID, groupID string, rawData jsontext.Value, pinned bool) {
+	if m.db == nil || accountID == "" || groupID == "" || len(rawData) == 0 {
+		return
+	}
+	var probe struct {
+		TopicID     wire.FlexibleString `json:"topicId"`
+		ID          wire.FlexibleString `json:"id"`
+		MsgID       wire.FlexibleString `json:"msgId"`
+		GlobalMsgID wire.FlexibleString `json:"globalMsgId"`
+		CliMsgID    wire.FlexibleString `json:"cliMsgId"`
+		ClientID    wire.FlexibleString `json:"clientId"`
+		Title       string              `json:"title"`
+		Topic       *struct {
+			ID          wire.FlexibleString `json:"id"`
+			Params      jsontext.Value      `json:"params"`
+			MsgID       wire.FlexibleString `json:"msgId"`
+			GlobalMsgID wire.FlexibleString `json:"globalMsgId"`
+			CliMsgID    wire.FlexibleString `json:"cliMsgId"`
+			Title       string              `json:"title"`
+		} `json:"topic"`
+		Params jsontext.Value `json:"params"`
+	}
+	if json.Unmarshal(rawData, &probe) != nil {
+		return
+	}
+	msgID := normalizeControlID(firstNonEmptyString(string(probe.GlobalMsgID), string(probe.MsgID)))
+	cliID := normalizeControlID(firstNonEmptyString(string(probe.CliMsgID), string(probe.ClientID)))
+	topicID := normalizeControlID(firstNonEmptyString(string(probe.TopicID), string(probe.ID)))
+	title := strings.TrimSpace(probe.Title)
+	paramsRaw := probe.Params
+	if probe.Topic != nil {
+		if topicID == "" {
+			topicID = normalizeControlID(string(probe.Topic.ID))
+		}
+		if msgID == "" {
+			msgID = normalizeControlID(firstNonEmptyString(string(probe.Topic.GlobalMsgID), string(probe.Topic.MsgID)))
+		}
+		if cliID == "" {
+			cliID = normalizeControlID(string(probe.Topic.CliMsgID))
+		}
+		if title == "" {
+			title = strings.TrimSpace(probe.Topic.Title)
+		}
+		if len(paramsRaw) == 0 {
+			paramsRaw = probe.Topic.Params
+		}
+	}
+	if pStr := unwrapJSONString(paramsRaw); strings.HasPrefix(pStr, "{") {
+		var p struct {
+			MsgID       wire.FlexibleString `json:"msgId"`
+			GlobalMsgID wire.FlexibleString `json:"globalMsgId"`
+			CliMsgID    wire.FlexibleString `json:"cliMsgId"`
+			ClientID    wire.FlexibleString `json:"clientId"`
+			Title       string              `json:"title"`
+			Msg         string              `json:"msg"`
+		}
+		if json.Unmarshal([]byte(pStr), &p) == nil {
+			if msgID == "" {
+				msgID = normalizeControlID(firstNonEmptyString(string(p.GlobalMsgID), string(p.MsgID)))
+			}
+			if cliID == "" {
+				cliID = normalizeControlID(firstNonEmptyString(string(p.CliMsgID), string(p.ClientID)))
+			}
+			if title == "" {
+				title = firstNonEmptyString(p.Title, p.Msg)
+			}
+		}
+	}
+
+	pinInt := boolToInt(pinned)
+	changed := false
+	if msgID != "" || cliID != "" {
+		res, err := m.db.SQL().ExecContext(ctx, `
+			UPDATE messages SET is_pinned = ?
+			WHERE account_id = ? AND thread_id = ?
+			  AND ((? != '' AND (zalo_msg_id = ? OR real_msg_id = ?)) OR (? != '' AND cli_msg_id = ?))
+		`, pinInt, accountID, groupID, msgID, msgID, msgID, cliID, cliID)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				changed = true
+			}
+		}
+	}
+	if topicID != "" {
+		if pinned {
+			m.upsertBoardDB(ctx, accountID, groupID, topicID, "pinned_msg", title, "", true, false, 0, 0, map[string]any{
+				"msg_id":        msgID,
+				"cli_msg_id":    cliID,
+				"global_msg_id": msgID,
+			})
+			changed = true
+		} else {
+			res, err := m.db.SQL().ExecContext(ctx, `
+				DELETE FROM zalo_boards WHERE account_id = ? AND thread_id = ? AND board_id = ?
+			`, accountID, groupID, topicID)
+			if err == nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					changed = true
+				}
+			}
+		}
+	}
+	if changed {
+		m.db.MarkDirty()
 	}
 }
 
@@ -366,13 +520,16 @@ func toBoardItems(recs []api.BoardRecord) []BoardItem {
 	out := make([]BoardItem, len(recs))
 	for i, r := range recs {
 		out[i] = BoardItem{
-			ID:         r.ID,
-			Type:       r.Type,
-			Title:      r.Title,
-			CreatorUID: r.CreatorUID,
-			IsPinned:   r.IsPinned,
-			Options:    r.Options,
-			CreatedAt:  r.CreatedAt,
+			ID:          r.ID,
+			Type:        r.Type,
+			Title:       r.Title,
+			CreatorUID:  r.CreatorUID,
+			IsPinned:    r.IsPinned,
+			Options:     r.Options,
+			CreatedAt:   r.CreatedAt,
+			MsgID:       r.MsgID,
+			CliMsgID:    r.CliMsgID,
+			GlobalMsgID: r.GlobalMsgID,
 		}
 	}
 	return out

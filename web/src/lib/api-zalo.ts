@@ -1078,6 +1078,17 @@ export const zaloApi = {
         { method: "POST", body: JSON.stringify(body) },
       ),
 
+    setMessagePinned: (
+      accountId: string,
+      threadId: string,
+      msgId: string,
+      pinned: boolean,
+    ) =>
+      requestJSON<{ ok: boolean; is_pinned: boolean; board_id: string }>(
+        `${acctBase(accountId)}/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(msgId)}/pin`,
+        { method: "PUT", body: JSON.stringify({ pinned }) },
+      ),
+
     editNote: (
       accountId: string,
       groupId: string,

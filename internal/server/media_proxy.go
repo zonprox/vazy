@@ -16,14 +16,19 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
 
+	"vazy/internal/mediacodec"
 	"vazy/internal/netguard"
+	"vazy/internal/storage"
+	"vazy/internal/storage/mediavault"
 	"vazy/internal/zalo"
 )
 
@@ -35,10 +40,12 @@ const (
 	mediaProxyMaxBytes       = 25 << 20 // 25 MiB default
 	mediaProxyRangeBytes     = 50 << 20 // 50 MiB range streaming
 	mediaCacheMaxEntries     = 1024
-	mediaCacheMaxObjectBytes = 2 << 20  // 2 MiB ceiling per cached avatar/animated sticker/thumbnail
-	mediaCacheMaxTotalBytes  = 48 << 20 // 48 MiB total in-memory media cache ceiling
+	mediaCacheMaxObjectBytes = 2 << 20  // 2 MiB default ceiling per cached object
+	mediaCacheMaxTotalBytes  = 48 << 20 // 48 MiB default total in-memory media cache ceiling
 	mediaCacheTTL            = 15 * time.Minute
 	stickerSpriteProbeTime   = 4 * time.Second
+	mimeOctetStream          = "application/octet-stream"
+	blobStatusStored         = "stored"
 )
 
 type cachedMediaObject struct {
@@ -48,16 +55,107 @@ type cachedMediaObject struct {
 }
 
 type mediaProxyCache struct {
-	mu         sync.RWMutex
-	entries    map[string]cachedMediaObject
-	totalBytes int64
-	sf         singleflight.Group
+	mu             sync.RWMutex
+	enabled        bool
+	maxBytes       int64
+	maxObjectBytes int64
+	ttl            time.Duration
+	entries        map[string]cachedMediaObject
+	totalBytes     int64
+	hits           atomic.Uint64
+	misses         atomic.Uint64
+	sf             singleflight.Group
 }
 
 func newMediaProxyCache() *mediaProxyCache {
 	return &mediaProxyCache{
-		entries: make(map[string]cachedMediaObject),
+		enabled:        true,
+		maxBytes:       mediaCacheMaxTotalBytes,
+		maxObjectBytes: mediaCacheMaxObjectBytes,
+		ttl:            mediaCacheTTL,
+		entries:        make(map[string]cachedMediaObject),
 	}
+}
+
+// Configure updates the cache enabled flag, byte ceilings, and TTL, immediately
+// evicting oldest entries on shrink or clearing all entries when disabled.
+func (c *mediaProxyCache) Configure(enabled bool, maxBytes, maxObjectBytes int64, ttl time.Duration) {
+	if c == nil {
+		return
+	}
+	if maxBytes <= 0 {
+		maxBytes = mediaCacheMaxTotalBytes
+	}
+	if maxObjectBytes <= 0 {
+		maxObjectBytes = mediaCacheMaxObjectBytes
+	}
+	if ttl <= 0 {
+		ttl = mediaCacheTTL
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.enabled = enabled
+	c.maxBytes = maxBytes
+	c.maxObjectBytes = maxObjectBytes
+	c.ttl = ttl
+
+	if !enabled {
+		clear(c.entries)
+		c.totalBytes = 0
+		return
+	}
+
+	c.evictLocked(time.Now(), 0)
+}
+
+// Stats returns live RAM cache telemetry for storage.CacheRegistry.
+func (c *mediaProxyCache) Stats() storage.CacheStats {
+	if c == nil {
+		return storage.CacheStats{Name: "media_proxy_ram"}
+	}
+	c.mu.RLock()
+	st := storage.CacheStats{
+		Name:           "media_proxy_ram",
+		Enabled:        c.enabled,
+		Entries:        len(c.entries),
+		UsedBytes:      c.totalBytes,
+		MaxBytes:       c.maxBytes,
+		MaxObjectBytes: c.maxObjectBytes,
+		TTLSeconds:     int64(c.ttl.Seconds()),
+		Hits:           c.hits.Load(),
+		Misses:         c.misses.Load(),
+	}
+	c.mu.RUnlock()
+	return st
+}
+
+// Flush clears all cached media bytes and returns the reclaimed entry count and bytes.
+func (c *mediaProxyCache) Flush() (int, int64) {
+	if c == nil {
+		return 0, 0
+	}
+	c.mu.Lock()
+	removed := len(c.entries)
+	freed := c.totalBytes
+	clear(c.entries)
+	c.totalBytes = 0
+	c.mu.Unlock()
+	return removed, freed
+}
+
+func (c *mediaProxyCache) maxObjectBytesLimit() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	enabled := c.enabled
+	limit := c.maxObjectBytes
+	c.mu.RUnlock()
+	if !enabled {
+		return 0
+	}
+	return limit
 }
 
 func (c *mediaProxyCache) get(key string, now time.Time) (cachedMediaObject, bool) {
@@ -65,56 +163,70 @@ func (c *mediaProxyCache) get(key string, now time.Time) (cachedMediaObject, boo
 		return cachedMediaObject{}, false
 	}
 	c.mu.RLock()
+	if !c.enabled {
+		c.mu.RUnlock()
+		return cachedMediaObject{}, false
+	}
 	entry, ok := c.entries[key]
 	c.mu.RUnlock()
 	if !ok || !now.Before(entry.expiresAt) {
+		c.misses.Add(1)
 		return cachedMediaObject{}, false
 	}
+	c.hits.Add(1)
 	return entry, true
 }
 
 func (c *mediaProxyCache) set(key string, data []byte, mimeType string, now time.Time) {
-	if c == nil || len(data) == 0 || len(data) > mediaCacheMaxObjectBytes {
+	if c == nil || len(data) == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.enabled || int64(len(data)) > c.maxObjectBytes || int64(len(data)) > c.maxBytes {
+		return
+	}
 	if existing, ok := c.entries[key]; ok {
 		c.totalBytes -= int64(len(existing.data))
 		delete(c.entries, key)
 	}
-	if len(c.entries) >= mediaCacheMaxEntries || c.totalBytes+int64(len(data)) > mediaCacheMaxTotalBytes {
-		for k, v := range c.entries {
-			if !now.Before(v.expiresAt) {
-				c.totalBytes -= int64(len(v.data))
-				delete(c.entries, k)
-			}
-		}
-		for len(c.entries) >= mediaCacheMaxEntries || (len(c.entries) > 0 && c.totalBytes+int64(len(data)) > mediaCacheMaxTotalBytes) {
-			// Evict oldest expiring entry to stay strictly bounded in both count and bytes.
-			var oldestKey string
-			var oldestExp time.Time
-			for k, v := range c.entries {
-				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
-					oldestKey = k
-					oldestExp = v.expiresAt
-				}
-			}
-			if oldestKey == "" {
-				break
-			}
-			c.totalBytes -= int64(len(c.entries[oldestKey].data))
-			delete(c.entries, oldestKey)
-		}
-	}
+	c.evictLocked(now, int64(len(data)))
 	copied := make([]byte, len(data))
 	copy(copied, data)
 	c.entries[key] = cachedMediaObject{
 		data:      copied,
 		mime:      mimeType,
-		expiresAt: now.Add(mediaCacheTTL),
+		expiresAt: now.Add(c.ttl),
 	}
 	c.totalBytes += int64(len(copied))
+}
+
+func (c *mediaProxyCache) evictLocked(now time.Time, incomingBytes int64) {
+	for k, v := range c.entries {
+		if !now.Before(v.expiresAt) {
+			c.totalBytes -= int64(len(v.data))
+			delete(c.entries, k)
+		}
+	}
+	maxEntries := mediaCacheMaxEntries
+	if incomingBytes > 0 {
+		maxEntries--
+	}
+	for len(c.entries) > maxEntries || (len(c.entries) > 0 && c.totalBytes+incomingBytes > c.maxBytes) {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range c.entries {
+			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		c.totalBytes -= int64(len(c.entries[oldestKey].data))
+		delete(c.entries, oldestKey)
+	}
 }
 
 var (
@@ -125,11 +237,13 @@ var (
 
 // MediaProxyPayload represents the HMAC-signed media proxy token claims.
 type MediaProxyPayload struct {
-	AID     string `json:"aid"`
-	URL     string `json:"url"`
-	Exp     int64  `json:"exp"`
-	DL      bool   `json:"dl"`
-	FrameMs int    `json:"fm,omitempty"`
+	AID          string `json:"aid"`
+	URL          string `json:"url"`
+	BlobID       string `json:"bid,omitempty"`
+	StaticBlobID string `json:"sbid,omitempty"`
+	Exp          int64  `json:"exp"`
+	DL           bool   `json:"dl"`
+	FrameMs      int    `json:"fm,omitempty"`
 }
 
 // MediaProxySigner mints and verifies HKDF-SHA256 HMAC-SHA256 media proxy tokens
@@ -167,12 +281,18 @@ func (s *MediaProxySigner) SetNowFunc(fn func() time.Time) {
 // SignURL mints a 15-minute same-origin media proxy URL for accountID and rawURL.
 // Non-HTTPS or malformed URLs return an empty string so raw external URLs never leak to UI.
 func (s *MediaProxySigner) SignURL(accountID, rawURL string, dl bool) string {
-	return s.SignURLWithFrameMs(accountID, rawURL, dl, 0)
+	return s.SignURLWithOptions(accountID, rawURL, "", "", dl, 0)
 }
 
 // SignURLWithFrameMs mints a 15-minute same-origin media proxy URL with an optional
 // per-frame animation delay hint (in ms) for Zalo sprite-sheet stickers.
 func (s *MediaProxySigner) SignURLWithFrameMs(accountID, rawURL string, dl bool, frameMs int) string {
+	return s.SignURLWithOptions(accountID, rawURL, "", "", dl, frameMs)
+}
+
+// SignURLWithOptions mints a 15-minute same-origin media proxy URL carrying optional
+// archive blob IDs for Archive-First encrypted MediaVault streaming.
+func (s *MediaProxySigner) SignURLWithOptions(accountID, rawURL, blobID, staticBlobID string, dl bool, frameMs int) string {
 	if s == nil {
 		return ""
 	}
@@ -205,11 +325,13 @@ func (s *MediaProxySigner) SignURLWithFrameMs(accountID, rawURL string, dl bool,
 	}
 
 	payload := MediaProxyPayload{
-		AID:     accountID,
-		URL:     trimmed,
-		Exp:     expUnix,
-		DL:      dl,
-		FrameMs: frameMs,
+		AID:          accountID,
+		URL:          trimmed,
+		BlobID:       strings.TrimSpace(blobID),
+		StaticBlobID: strings.TrimSpace(staticBlobID),
+		Exp:          expUnix,
+		DL:           dl,
+		FrameMs:      frameMs,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -312,6 +434,13 @@ func (s *Server) signMediaURL(accountID, rawURL string, dl bool) string {
 	return s.mediaSigner.SignURL(accountID, rawURL, dl)
 }
 
+func (s *Server) signMediaURLWithBlobs(accountID, rawURL, blobID, staticBlobID string, dl bool, frameMs int) string {
+	if s.mediaSigner == nil {
+		return rawURL
+	}
+	return s.mediaSigner.SignURLWithOptions(accountID, rawURL, blobID, staticBlobID, dl, frameMs)
+}
+
 func (s *Server) signStickerMediaURL(accountID, rawURL string, frameMs int) string {
 	if s.mediaSigner == nil {
 		return rawURL
@@ -328,6 +457,184 @@ func (s *Server) unwrapMediaURL(accountID, rawURL string) string {
 		return target
 	}
 	return trimmed
+}
+
+type lazyArchiveResponseWriter struct {
+	w           http.ResponseWriter
+	status      int
+	wroteHeader bool
+	prepare     func(http.Header)
+}
+
+func (l *lazyArchiveResponseWriter) Write(p []byte) (int, error) {
+	if !l.wroteHeader {
+		if l.prepare != nil {
+			l.prepare(l.w.Header())
+		}
+		l.w.WriteHeader(l.status)
+		l.wroteHeader = true
+	}
+	return l.w.Write(p)
+}
+
+func (l *lazyArchiveResponseWriter) finalizeEmpty() {
+	if !l.wroteHeader {
+		if l.prepare != nil {
+			l.prepare(l.w.Header())
+		}
+		l.w.WriteHeader(l.status)
+		l.wroteHeader = true
+	}
+}
+
+func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, accountID string, payload MediaProxyPayload, rangeHeader string, staticOnly bool) bool {
+	if s.mediaVault == nil {
+		return false
+	}
+	effectiveBlobID := strings.TrimSpace(payload.BlobID)
+	if staticOnly && strings.TrimSpace(payload.StaticBlobID) != "" {
+		effectiveBlobID = strings.TrimSpace(payload.StaticBlobID)
+	}
+	if effectiveBlobID == "" {
+		return false
+	}
+
+	var (
+		blobAcct   string
+		shaHex     string
+		mimeType   string
+		byteSize   int64
+		storageKey string
+		status     string
+	)
+	err := s.db.SQL().QueryRowContext(r.Context(), `
+		SELECT account_id, sha256, mime_type, byte_size, storage_key, status
+		FROM media_blobs
+		WHERE id = ? AND (account_id = ? OR account_id = '')
+		LIMIT 1
+	`, effectiveBlobID, accountID).Scan(&blobAcct, &shaHex, &mimeType, &byteSize, &storageKey, &status)
+	if err != nil || status != blobStatusStored || strings.TrimSpace(storageKey) == "" {
+		return false
+	}
+
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = mimeOctetStream
+	}
+	forceAttachment := payload.DL || isForceAttachmentRiskyMIME(mimeType)
+	if !payload.DL && !isSafeInlineMediaMIME(mimeType) && !isForceAttachmentRiskyMIME(mimeType) {
+		writeError(w, http.StatusUnsupportedMediaType, "disallowed_media_type", "Unsupported media content type")
+		return true
+	}
+
+	start, end, hasRange, rangeErr := mediavault.ParseByteRange(rangeHeader, byteSize)
+	if rangeErr != nil {
+		if errors.Is(rangeErr, mediavault.ErrRangeUnsatisfiable) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", byteSize))
+			writeError(w, http.StatusRequestedRangeNotSatisfiable, "range_not_satisfiable", "Requested range not satisfiable")
+			return true
+		}
+		writeError(w, http.StatusBadRequest, "invalid_range", "Invalid Range header")
+		return true
+	}
+
+	// If ?static=1 was requested for a sticker whose StaticBlobID wasn't populated,
+	// extract frame 0 from the stored APNG blob on the fly.
+	if staticOnly && strings.TrimSpace(payload.StaticBlobID) == "" && !hasRange && strings.EqualFold(mimeType, mimeImagePNG) && byteSize <= mediacodec.StickerAPNGMaxZIPBytes {
+		var buf bytes.Buffer
+		if readErr := s.mediaVault.ReadRange(r.Context(), storageKey, blobAcct, shaHex, byteSize, 0, -1, &buf); readErr != nil {
+			if errors.Is(readErr, mediavault.ErrBlobNotFound) {
+				s.markBlobEvicted(r.Context(), effectiveBlobID)
+				return false
+			}
+			s.logger.Warn("mediaarchive read static fallback failed", "blob_id", effectiveBlobID, "error", readErr)
+			writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived media")
+			return true
+		}
+		outBytes := buf.Bytes()
+		if mediacodec.IsAnimatedPNG(outBytes) || mediacodec.IsHorizontalSpritePNG(outBytes) {
+			if extracted, exErr := mediacodec.ExtractStaticPNGFromAPNG(outBytes); exErr == nil {
+				outBytes = extracted
+			}
+		}
+		s.touchBlobAccessAsync(r.Context(), effectiveBlobID)
+		writeInlineMediaResponse(w, mimeImagePNG, outBytes)
+		return true
+	}
+
+	statusCode := http.StatusOK
+	contentLen := byteSize
+	if hasRange {
+		statusCode = http.StatusPartialContent
+		contentLen = end - start + 1
+	}
+
+	lw := &lazyArchiveResponseWriter{
+		w:      w,
+		status: statusCode,
+		prepare: func(h http.Header) {
+			h.Set("Content-Type", mimeType)
+			h.Set("X-Content-Type-Options", "nosniff")
+			h.Set("Cache-Control", "private, max-age=600, immutable")
+			h.Set("Accept-Ranges", "bytes")
+			h.Set("Content-Length", strconv.FormatInt(contentLen, 10))
+			if hasRange {
+				h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, byteSize))
+			}
+			if forceAttachment {
+				h.Set("Content-Disposition", buildSafeAttachmentDisposition(payload.URL))
+				h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+			} else {
+				h.Set("Content-Security-Policy", "default-src 'none'")
+				h.Del("Content-Disposition")
+			}
+		},
+	}
+
+	readErr := s.mediaVault.ReadRange(r.Context(), storageKey, blobAcct, shaHex, byteSize, start, end, lw)
+	if readErr != nil {
+		if !lw.wroteHeader && errors.Is(readErr, mediavault.ErrBlobNotFound) {
+			s.markBlobEvicted(r.Context(), effectiveBlobID)
+			return false
+		}
+		if !lw.wroteHeader {
+			s.logger.Warn("mediaarchive read failed", "blob_id", effectiveBlobID, "error", readErr)
+			writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived media")
+		}
+		return true
+	}
+	lw.finalizeEmpty()
+	s.touchBlobAccessAsync(r.Context(), effectiveBlobID)
+	return true
+}
+
+func (s *Server) markBlobEvicted(ctx context.Context, blobID string) {
+	if s.db == nil || blobID == "" {
+		return
+	}
+	wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_, _ = s.db.SQL().ExecContext(wCtx, `
+		UPDATE media_blobs
+		SET status = 'evicted', storage_backend = 'none'
+		WHERE id = ?
+	`, blobID)
+	s.db.MarkDirty()
+}
+
+func (s *Server) touchBlobAccessAsync(ctx context.Context, blobID string) {
+	if s.db == nil || blobID == "" || s.bgCtx == nil || s.bgCtx.Err() != nil {
+		return
+	}
+	detached := context.WithoutCancel(ctx)
+	s.bgWG.Go(func() {
+		wCtx, cancel := context.WithTimeout(detached, 3*time.Second)
+		defer cancel()
+		_, _ = s.db.SQL().ExecContext(wCtx, `
+			UPDATE media_blobs
+			SET last_accessed_at = ?
+			WHERE id = ?
+		`, time.Now().UTC().Unix(), blobID)
+	})
 }
 
 func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
@@ -356,10 +663,16 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 
 	rangeHeader := strings.TrimSpace(r.Header.Get("Range"))
 	staticOnly := strings.TrimSpace(r.URL.Query().Get("static")) == "1"
+
+	// Archive-First: stream decrypted bytes from MediaVault without touching Zalo CDN.
+	if s.tryServeFromArchive(w, r, accountID, payload, rangeHeader, staticOnly) {
+		return
+	}
+
 	preferJXLCompat := !payload.DL && !strings.Contains(strings.ToLower(r.Header.Get("Accept")), "image/jxl")
-	fetchURL, hasJXLCompat := resolveZaloJXLCompatURL(payload.URL, preferJXLCompat)
+	fetchURL, hasJXLCompat := mediacodec.ResolveZaloJXLCompatURL(payload.URL, preferJXLCompat)
 	isZaloSticker := !payload.DL && rangeHeader == "" && isZaloStickerAssetURL(fetchURL)
-	cacheable := !payload.DL && rangeHeader == "" && s.mediaCache != nil
+	cacheable := !payload.DL && rangeHeader == "" && s.mediaCache != nil && s.mediaCache.maxObjectBytesLimit() > 0
 
 	cacheKey := accountID + "\x00" + fetchURL
 	if isZaloSticker {
@@ -403,7 +716,7 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Deduplicate concurrent cold fetches for identical account-scoped avatars/stickers/thumbnails.
-	// Only small safe inline images (<= 2 MiB) are buffered and shared via singleflight;
+	// Only small safe inline images (<= maxObjectBytes) are buffered and shared via singleflight;
 	// larger media, risky MIMEs (SVG/PDF), and range requests bypass and stream independently per request.
 	if cacheable && !isZaloSticker {
 		cached, canceled, sfErr := s.fetchAndCacheSmallImage(r.Context(), cacheKey, fetchURL)
@@ -538,7 +851,11 @@ func (s *Server) loadZaloStickerForCache(baseCtx context.Context, cacheKey, targ
 		outMIME = mimeImagePNG
 		switch {
 		case isAnimatedPNG(bodyBytes):
-			// Already animated APNG.
+			if staticOnly {
+				if extracted, exErr := mediacodec.ExtractStaticPNGFromAPNG(bodyBytes); exErr == nil {
+					outData = extracted
+				}
+			}
 		case isHorizontalSpritePNG(bodyBytes):
 			if convBytes, convErr := transcodeZaloSpriteToAPNG(bodyBytes, frameMs, staticOnly); convErr == nil {
 				outData = convBytes
@@ -566,7 +883,7 @@ func (s *Server) loadZaloStickerForCache(baseCtx context.Context, cacheKey, targ
 		return nil, errBypassMediaCache
 	}
 
-	if s.mediaCache != nil && len(outData) > 0 && len(outData) <= mediaCacheMaxObjectBytes {
+	if maxObj := s.mediaCache.maxObjectBytesLimit(); maxObj > 0 && len(outData) > 0 && int64(len(outData)) <= maxObj {
 		s.mediaCache.set(cacheKey, outData, outMIME, time.Now())
 	}
 	return &cachedMediaObject{data: outData, mime: outMIME}, nil
@@ -590,6 +907,10 @@ func (s *Server) loadSmallImageForCache(baseCtx context.Context, cacheKey, targe
 	if hit, ok := s.mediaCache.get(cacheKey, time.Now()); ok {
 		return &hit, nil
 	}
+	maxObj := s.mediaCache.maxObjectBytesLimit()
+	if maxObj <= 0 {
+		return nil, errBypassMediaCache
+	}
 	fetchCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 	defer cancel()
 
@@ -604,15 +925,15 @@ func (s *Server) loadSmallImageForCache(baseCtx context.Context, cacheKey, targe
 		strings.HasPrefix(strings.ToLower(detectedMIME), "image/") &&
 		isSafeInlineMediaMIME(detectedMIME) &&
 		!isForceAttachmentRiskyMIME(detectedMIME) &&
-		streamRes.ContentLength <= mediaCacheMaxObjectBytes
+		streamRes.ContentLength <= maxObj
 	if !isCandidateImage {
 		return nil, errBypassMediaCache
 	}
-	bodyBytes, readErr := io.ReadAll(io.LimitReader(streamRes.Body, mediaCacheMaxObjectBytes+1))
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(streamRes.Body, maxObj+1))
 	if readErr != nil {
 		return nil, readErr
 	}
-	if len(bodyBytes) > mediaCacheMaxObjectBytes {
+	if int64(len(bodyBytes)) > maxObj {
 		return nil, errBypassMediaCache
 	}
 	if len(bodyBytes) > 0 {
@@ -687,6 +1008,75 @@ func (s *Server) writeMediaProxyStream(w http.ResponseWriter, accountID, targetH
 	_, _ = io.Copy(w, streamRes.Body)
 }
 
+type messageBlobLookup map[int]attachmentBlobRef // attachment_index -> refs
+
+type attachmentBlobRef struct {
+	PrimaryBlobID     string
+	PrimaryStatus     string
+	ThumbBlobID       string
+	ThumbStatus       string
+	StaticStickerBlob string
+}
+
+func (s *Server) batchLoadMessageBlobs(ctx context.Context, accountID string, messageIDs []string) map[string]messageBlobLookup {
+	out := make(map[string]messageBlobLookup)
+	if s.db == nil || len(messageIDs) == 0 {
+		return out
+	}
+	const chunkSize = 200
+	for chunk := range slices.Chunk(messageIDs, chunkSize) {
+		s.loadMessageBlobChunk(ctx, accountID, chunk, out)
+	}
+	return out
+}
+
+func (s *Server) loadMessageBlobChunk(ctx context.Context, accountID string, chunk []string, out map[string]messageBlobLookup) {
+	idsJSON, err := json.Marshal(chunk)
+	if err != nil {
+		return
+	}
+	rows, err := s.db.SQL().QueryContext(ctx, `
+		SELECT mm.message_id, mm.attachment_index, mm.role, b.id, b.status
+		FROM message_media mm
+		JOIN media_blobs b ON b.id = mm.blob_id
+		WHERE mm.account_id = ?
+		  AND mm.message_id IN (SELECT value FROM json_each(?))
+	`, accountID, string(idsJSON))
+	if err != nil {
+		return
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			msgID, role, blobID, status string
+			attIdx                      int
+		)
+		if rows.Scan(&msgID, &attIdx, &role, &blobID, &status) != nil {
+			continue
+		}
+		byIdx := out[msgID]
+		if byIdx == nil {
+			byIdx = make(messageBlobLookup)
+			out[msgID] = byIdx
+		}
+		ref := byIdx[attIdx]
+		switch role {
+		case "primary":
+			ref.PrimaryBlobID = blobID
+			ref.PrimaryStatus = status
+		case "thumb":
+			ref.ThumbBlobID = blobID
+			ref.ThumbStatus = status
+		case "static_sticker":
+			if status == blobStatusStored {
+				ref.StaticStickerBlob = blobID
+			}
+		}
+		byIdx[attIdx] = ref
+	}
+}
+
 func (s *Server) handleMediaResign(w http.ResponseWriter, r *http.Request) {
 	if s.mediaSigner == nil {
 		writeError(w, http.StatusServiceUnavailable, "media_proxy_unavailable", "Media proxy unavailable")
@@ -712,18 +1102,21 @@ func (s *Server) handleMediaResign(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resigned := make(map[string]string, len(req.URLs))
+	unwrappedInputs := make(map[string]MediaProxyPayload, len(req.URLs))
 	for _, raw := range req.URLs {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
 		}
 		if p, ok := s.mediaSigner.UnwrapProxyPayload(trimmed, accountID, false); ok {
-			if next := s.mediaSigner.SignURLWithFrameMs(accountID, p.URL, p.DL, p.FrameMs); next != "" {
+			unwrappedInputs[raw] = p
+			if next := s.mediaSigner.SignURLWithOptions(accountID, p.URL, p.BlobID, p.StaticBlobID, p.DL, p.FrameMs); next != "" {
 				resigned[raw] = next
 			}
 			continue
 		}
 		if isSafeProxyTargetURL(trimmed) {
+			unwrappedInputs[raw] = MediaProxyPayload{AID: accountID, URL: trimmed}
 			if next := s.mediaSigner.SignURL(accountID, trimmed, false); next != "" {
 				resigned[raw] = next
 			}
@@ -731,44 +1124,109 @@ func (s *Server) handleMediaResign(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if msgID := strings.TrimSpace(req.MsgID); msgID != "" {
-		var attsJSON, rawMetaJSON, msgType, contentText string
+		var resolvedID, attsJSON, rawMetaJSON, msgType, contentText string
 		if err := s.db.SQL().QueryRowContext(r.Context(), `
-			SELECT attachments_json, raw_meta_json, msg_type, content_text
+			SELECT id, attachments_json, raw_meta_json, msg_type, content_text
 			FROM messages
 			WHERE account_id = ? AND (id = ? OR zalo_msg_id = ?)
 			LIMIT 1
-		`, accountID, msgID, msgID).Scan(&attsJSON, &rawMetaJSON, &msgType, &contentText); err == nil {
+		`, accountID, msgID, msgID).Scan(&resolvedID, &attsJSON, &rawMetaJSON, &msgType, &contentText); err == nil {
+			blobLookup := s.batchLoadMessageBlobs(r.Context(), accountID, []string{resolvedID})[resolvedID]
+			type resolvedBlobPair struct {
+				primaryBid string
+				staticBid  string
+				dl         bool
+			}
+			resolvedByURL := make(map[string]resolvedBlobPair)
+			recordResolved := func(targetURL, primaryBid, staticBid string, dl bool) {
+				if !isSafeProxyTargetURL(targetURL) {
+					return
+				}
+				resolvedByURL[targetURL] = resolvedBlobPair{
+					primaryBid: primaryBid,
+					staticBid:  staticBid,
+					dl:         dl,
+				}
+				if _, exists := resigned[targetURL]; !exists {
+					resigned[targetURL] = s.mediaSigner.SignURLWithOptions(accountID, targetURL, primaryBid, staticBid, dl, 0)
+				}
+			}
+
 			var atts []map[string]any
 			if attsJSON != "" && attsJSON != "[]" {
 				_ = json.Unmarshal([]byte(attsJSON), &atts)
 			} else if rawMetaJSON != "" && rawMetaJSON != "[]" {
 				_ = json.Unmarshal([]byte(rawMetaJSON), &atts)
 			}
-			for _, att := range atts {
+			for i, att := range atts {
 				kind, _ := att["kind"].(string)
 				if kind == "" {
 					kind, _ = att["type"].(string)
 				}
-				for _, field := range []string{keyURL, keyThumbURL} {
-					if u, ok := att[field].(string); ok && isSafeProxyTargetURL(u) {
-						if _, exists := resigned[u]; !exists {
-							resigned[u] = s.mediaSigner.SignURL(accountID, u, field == keyURL && kind == keyFile)
-						}
+				ref := blobLookup[i]
+				primaryBid := ""
+				staticBid := ""
+				thumbBid := ""
+				if ref.PrimaryStatus == blobStatusStored {
+					primaryBid = ref.PrimaryBlobID
+					staticBid = ref.StaticStickerBlob
+				}
+				if ref.ThumbStatus == blobStatusStored {
+					thumbBid = ref.ThumbBlobID
+				}
+				if u, ok := att[keyURL].(string); ok {
+					recordResolved(u, primaryBid, staticBid, kind == keyFile)
+				}
+				if u, ok := att[keyThumbURL].(string); ok {
+					tStatic := ""
+					if kind == kindSticker {
+						thumbBid = primaryBid
+						tStatic = staticBid
 					}
+					recordResolved(u, thumbBid, tStatic, false)
 				}
 			}
 			if len(atts) == 0 && (strings.HasPrefix(strings.TrimSpace(contentText), "{") || strings.HasPrefix(strings.TrimSpace(contentText), "\"{")) {
 				_, parsedAtts := zalo.ParseWireContent(msgType, []byte(contentText))
-				for _, pa := range parsedAtts {
-					for _, pair := range []struct {
-						u  string
-						dl bool
-					}{{pa.URL, pa.Type == keyFile}, {pa.ThumbURL, false}} {
-						if isSafeProxyTargetURL(pair.u) {
-							if _, exists := resigned[pair.u]; !exists {
-								resigned[pair.u] = s.mediaSigner.SignURL(accountID, pair.u, pair.dl)
-							}
-						}
+				for i, pa := range parsedAtts {
+					ref := blobLookup[i]
+					primaryBid := ""
+					staticBid := ""
+					thumbBid := ""
+					if ref.PrimaryStatus == blobStatusStored {
+						primaryBid = ref.PrimaryBlobID
+						staticBid = ref.StaticStickerBlob
+					}
+					if ref.ThumbStatus == blobStatusStored {
+						thumbBid = ref.ThumbBlobID
+					}
+					recordResolved(pa.URL, primaryBid, staticBid, pa.Type == keyFile)
+					tStatic := ""
+					if pa.Type == kindSticker {
+						thumbBid = primaryBid
+						tStatic = staticBid
+					}
+					recordResolved(pa.ThumbURL, thumbBid, tStatic, false)
+				}
+			}
+
+			// Upgrade any matching req.URLs proxy entries whose underlying target URL now has stored archive IDs.
+			for raw, p := range unwrappedInputs {
+				resolved, ok := resolvedByURL[p.URL]
+				if !ok {
+					continue
+				}
+				bid := p.BlobID
+				if resolved.primaryBid != "" {
+					bid = resolved.primaryBid
+				}
+				sbid := p.StaticBlobID
+				if resolved.staticBid != "" {
+					sbid = resolved.staticBid
+				}
+				if bid != p.BlobID || sbid != p.StaticBlobID {
+					if next := s.mediaSigner.SignURLWithOptions(accountID, p.URL, bid, sbid, p.DL, p.FrameMs); next != "" {
+						resigned[raw] = next
 					}
 				}
 			}
@@ -796,25 +1254,6 @@ func isSafeProxyTargetURL(rawURL string) bool {
 		}
 	}
 	return true
-}
-
-func resolveZaloJXLCompatURL(rawURL string, preferJPEG bool) (string, bool) {
-	if !preferJPEG {
-		return rawURL, false
-	}
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || !strings.EqualFold(u.Scheme, "https") {
-		return rawURL, false
-	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if !strings.HasSuffix(host, ".zadn.vn") && !strings.HasSuffix(host, ".zdn.vn") {
-		return rawURL, false
-	}
-	if !strings.HasSuffix(strings.ToLower(u.Path), ".jxl") {
-		return rawURL, false
-	}
-	u.Path = u.Path[:len(u.Path)-4] + ".jpg"
-	return u.String(), true
 }
 
 func isSafeInlineMediaMIME(m string) bool {

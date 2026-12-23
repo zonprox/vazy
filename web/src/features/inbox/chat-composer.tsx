@@ -133,6 +133,7 @@ interface ChatComposerProps {
   mentionSelections: Array<{ uid: string; label: string }>;
   onAddMentionSelection: (item: { uid: string; label: string }) => void;
   onNotifyTyping: () => void;
+  enterToSend?: boolean;
 }
 
 export function ChatComposer({
@@ -160,6 +161,7 @@ export function ChatComposer({
   groupMembers,
   onAddMentionSelection,
   onNotifyTyping,
+  enterToSend = true,
 }: ChatComposerProps) {
   const { locale, t } = useI18n();
   const prefersReducedMotion = usePrefersReducedMotion();
@@ -954,7 +956,9 @@ export function ChatComposer({
           ref={textareaRef}
           rows={2}
           aria-label={t.inbox.composerPlaceholder}
-          placeholder={t.inbox.composerPlaceholder}
+          placeholder={
+            enterToSend ? t.inbox.composerPlaceholder : t.inbox.composerCtrlEnterPlaceholder
+          }
           value={draft}
           onChange={(e) => {
             onDraftChange(e.target.value);
@@ -971,9 +975,12 @@ export function ChatComposer({
           }}
           onCompositionEnd={onCompositionEnd}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !isImeComposing(e)) {
-              e.preventDefault();
-              if (canSend) onSend();
+            if (e.key === "Enter" && !isImeComposing(e)) {
+              const shouldSend = enterToSend ? !e.shiftKey : e.ctrlKey || e.metaKey;
+              if (shouldSend) {
+                e.preventDefault();
+                if (canSend) onSend();
+              }
             }
           }}
         />

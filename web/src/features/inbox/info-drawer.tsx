@@ -22,6 +22,7 @@ import {
   StickyNoteIcon,
   TimerIcon,
   Trash2Icon,
+  Undo2Icon,
   UserMinusIcon,
   UserPlusIcon,
   UsersIcon,
@@ -117,6 +118,7 @@ interface InfoDrawerProps {
   friends: ZaloContactDTO[];
   scope: ScopeDTO | null;
   loadingDetails: boolean;
+  preserveRecalled?: boolean | undefined;
   nowMs: number;
   onRefreshDetails: () => void;
   onSelectThread: (accountId: string, threadId: string) => void;
@@ -157,6 +159,114 @@ const GROUP_SETTING_KEYS: Array<{
   { field: "lock_send_msg", labelKey: "lockSendMsg" },
 ];
 
+function SharedMediaTile({
+  accountId,
+  msgId,
+  att,
+  isRecalled,
+  onOpenLightbox,
+}: {
+  accountId: string;
+  msgId: string;
+  att: MessageAttachmentDTO;
+  isRecalled: boolean;
+  onOpenLightbox: (item: MediaLightboxItem) => void;
+}) {
+  const { t } = useI18n();
+  const rawThumb = att.thumb_url || att.url || "";
+  const [resignedThumb, setResignedThumb] = React.useState<string | null>(null);
+  const [resignedOpenUrl, setResignedOpenUrl] = React.useState<string | null>(null);
+  const [failed, setFailed] = React.useState(false);
+  const triedResignRef = React.useRef(false);
+
+  React.useEffect(() => {
+    setResignedThumb(null);
+    setResignedOpenUrl(null);
+    setFailed(false);
+    triedResignRef.current = false;
+  }, [rawThumb, att.url]);
+
+  const displayThumb = resignedThumb ?? rawThumb;
+  const openUrl = resignedOpenUrl ?? att.url ?? displayThumb;
+
+  const handleError = async () => {
+    if (!rawThumb || triedResignRef.current) {
+      setFailed(true);
+      return;
+    }
+    triedResignRef.current = true;
+    try {
+      const urls = att.url && att.url !== rawThumb ? [rawThumb, att.url] : [rawThumb];
+      const res = await zaloApi.inbox.resignMedia(accountId, {
+        urls,
+        ...(msgId ? { msg_id: msgId } : {}),
+      });
+      const nextThumb = res.urls[rawThumb];
+      const nextOpen = att.url ? (res.urls[att.url] ?? nextThumb) : nextThumb;
+      if (nextThumb) {
+        setResignedThumb(nextThumb);
+        if (nextOpen) setResignedOpenUrl(nextOpen);
+        return;
+      }
+    } catch {
+      // Fall through to unavailable fallback
+    }
+    setFailed(true);
+  };
+
+  const recalledUnavailable = Boolean(
+    isRecalled &&
+      (att.archive_status === "too_large" ||
+        att.archive_status === "failed" ||
+        att.archive_status === "evicted"),
+  );
+
+  const label = isRecalled
+    ? `${att.file_name || t.inbox.imageAlt} (${t.inbox.recalledBadge})`
+    : att.file_name || t.inbox.imageAlt;
+
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      aria-label={label}
+      title={failed && recalledUnavailable ? t.inbox.recalledMediaUnavailable : undefined}
+      onClick={() => {
+        if (openUrl && !(failed && recalledUnavailable)) {
+          onOpenLightbox({
+            accountId,
+            url: openUrl,
+            title: att.file_name || t.inbox.imageAlt,
+          });
+        }
+      }}
+      className="relative aspect-square h-auto overflow-hidden rounded-xl bg-muted p-0"
+    >
+      {displayThumb && !failed ? (
+        <img
+          src={displayThumb}
+          alt={att.file_name || t.inbox.imageAlt}
+          loading="lazy"
+          decoding="async"
+          onError={() => void handleError()}
+          className="size-full object-cover"
+        />
+      ) : (
+        <ImageIcon aria-hidden="true" className="text-muted-foreground" />
+      )}
+      {isRecalled ? (
+        <Badge
+          variant="secondary"
+          className="pointer-events-none absolute right-1 bottom-1 max-w-[calc(100%-0.5rem)] gap-0.5 px-1.5 py-0 text-xs"
+        >
+          <Undo2Icon data-icon="inline-start" aria-hidden="true" />
+          <span className="sr-only">{t.inbox.recalledBadge}</span>
+        </Badge>
+      ) : null}
+    </Button>
+  );
+}
+
 export function InfoDrawer({
   thread,
   messages,
@@ -169,6 +279,7 @@ export function InfoDrawer({
   friends,
   scope,
   loadingDetails,
+  preserveRecalled = true,
   nowMs,
   onRefreshDetails,
   onSelectThread,
@@ -225,24 +336,26 @@ export function InfoDrawer({
 
   // Extract Shared Media / Files / Links from loaded messages
   const sharedItems = React.useMemo(() => {
-    const media: Array<{ id: string; att: MessageAttachmentDTO }> = [];
-    const files: Array<{ id: string; att: MessageAttachmentDTO }> = [];
-    const links: Array<{ id: string; att: MessageAttachmentDTO }> = [];
+    const media: Array<{ id: string; msgId: string; att: MessageAttachmentDTO; isRecalled: boolean }> = [];
+    const files: Array<{ id: string; att: MessageAttachmentDTO; isRecalled: boolean }> = [];
+    const links: Array<{ id: string; att: MessageAttachmentDTO; isRecalled: boolean }> = [];
     for (const msg of messages) {
-      if (msg.is_recalled || msg.is_deleted_local) continue;
+      if (msg.is_deleted_local || (msg.is_recalled && !preserveRecalled)) continue;
+      const isRecalled = Boolean(msg.is_recalled);
+      const msgId = msg.zalo_msg_id || msg.id;
       for (const [idx, att] of (msg.attachments ?? []).entries()) {
         const key = `${msg.id}-${att.id ?? idx}`;
         if (att.kind === "image" || att.kind === "video") {
-          media.push({ id: key, att });
+          media.push({ id: key, msgId, att, isRecalled });
         } else if (att.kind === "file" || att.kind === "audio") {
-          files.push({ id: key, att });
+          files.push({ id: key, att, isRecalled });
         } else if (att.kind === "link") {
-          links.push({ id: key, att });
+          links.push({ id: key, att, isRecalled });
         }
       }
     }
     return { media, files, links };
-  }, [messages]);
+  }, [messages, preserveRecalled]);
 
   const boardNotes = React.useMemo(
     () => boards.filter((b) => b.board_type === "note"),
@@ -737,7 +850,7 @@ export function InfoDrawer({
 
             {/* Disappearing Messages Auto-Delete TTL */}
             <Field>
-              <FieldLabel>{t.inbox.autoDeleteAction}</FieldLabel>
+              <FieldLabel htmlFor="info-auto-delete-select">{t.inbox.autoDeleteAction}</FieldLabel>
               <Select
                 items={ttlItems}
                 value={String(thread.auto_delete_ttl_ms ?? 0)}
@@ -745,7 +858,11 @@ export function InfoDrawer({
                   if (val !== null) onAutoDeleteChange(thread, Number(val));
                 }}
               >
-                <SelectTrigger className="w-full">
+                <SelectTrigger
+                  id="info-auto-delete-select"
+                  aria-label={t.inbox.autoDeleteAction}
+                  className="w-full"
+                >
                   <TimerIcon aria-hidden="true" />
                   <SelectValue />
                 </SelectTrigger>
@@ -827,39 +944,16 @@ export function InfoDrawer({
                   <p className="py-3 text-center text-xs text-muted-foreground">—</p>
                 ) : (
                   <div className="grid grid-cols-3 gap-1.5">
-                    {sharedItems.media.map(({ id, att }) => {
-                      const thumb = att.thumb_url || att.url || "";
-                      return (
-                        <Button
-                          key={id}
-                          type="button"
-                          variant="outline"
-                          aria-label={att.file_name || t.inbox.imageAlt}
-                          onClick={() => {
-                            if (att.url) {
-                              onOpenLightbox({
-                                accountId: thread.account_id,
-                                url: att.url,
-                                title: att.file_name || t.inbox.imageAlt,
-                              });
-                            }
-                          }}
-                          className="aspect-square h-auto overflow-hidden rounded-xl bg-muted p-0"
-                        >
-                          {thumb ? (
-                            <img
-                              src={thumb}
-                              alt={att.file_name || t.inbox.imageAlt}
-                              loading="lazy"
-                              decoding="async"
-                              className="size-full object-cover"
-                            />
-                          ) : (
-                            <ImageIcon aria-hidden="true" className="text-muted-foreground" />
-                          )}
-                        </Button>
-                      );
-                    })}
+                    {sharedItems.media.map(({ id, msgId, att, isRecalled }) => (
+                      <SharedMediaTile
+                        key={id}
+                        accountId={thread.account_id}
+                        msgId={msgId}
+                        att={att}
+                        isRecalled={isRecalled}
+                        onOpenLightbox={onOpenLightbox}
+                      />
+                    ))}
                   </div>
                 )}
               </TabsContent>
@@ -868,15 +962,23 @@ export function InfoDrawer({
                 {sharedItems.files.length === 0 ? (
                   <p className="py-3 text-center text-xs text-muted-foreground">—</p>
                 ) : (
-                  sharedItems.files.map(({ id, att }) => (
+                  sharedItems.files.map(({ id, att, isRecalled }) => (
                     <Item key={id} size="xs" variant="outline">
                       <ItemMedia variant="icon">
                         <FileIcon aria-hidden="true" />
                       </ItemMedia>
                       <ItemContent className="min-w-0">
-                        <ItemTitle className="truncate">
-                          {att.file_name || att.title || t.inbox.fileLabel}
-                        </ItemTitle>
+                        <div className="flex items-center gap-1.5">
+                          <ItemTitle className="min-w-0 flex-1 truncate">
+                            {att.file_name || att.title || t.inbox.fileLabel}
+                          </ItemTitle>
+                          {isRecalled ? (
+                            <Badge variant="outline" className="shrink-0 gap-1 text-xs text-muted-foreground">
+                              <Undo2Icon data-icon="inline-start" aria-hidden="true" />
+                              <span>{t.inbox.recalledBadge}</span>
+                            </Badge>
+                          ) : null}
+                        </div>
                         <ItemDescription className="text-xs">
                           {att.file_size ? formatFileSize(att.file_size, locale) : att.mime_type || "—"}
                         </ItemDescription>
@@ -905,7 +1007,7 @@ export function InfoDrawer({
                 {sharedItems.links.length === 0 ? (
                   <p className="py-3 text-center text-xs text-muted-foreground">—</p>
                 ) : (
-                  sharedItems.links.map(({ id, att }) => {
+                  sharedItems.links.map(({ id, att, isRecalled }) => {
                     const href = att.href || att.url || "";
                     return (
                       <Item key={id} size="xs" variant="outline">
@@ -913,7 +1015,17 @@ export function InfoDrawer({
                           <Link2Icon aria-hidden="true" />
                         </ItemMedia>
                         <ItemContent className="min-w-0">
-                          <ItemTitle className="truncate">{att.title || href}</ItemTitle>
+                          <div className="flex items-center gap-1.5">
+                            <ItemTitle className="min-w-0 flex-1 truncate">
+                              {att.title || href}
+                            </ItemTitle>
+                            {isRecalled ? (
+                              <Badge variant="outline" className="shrink-0 gap-1 text-xs text-muted-foreground">
+                                <Undo2Icon data-icon="inline-start" aria-hidden="true" />
+                                <span>{t.inbox.recalledBadge}</span>
+                              </Badge>
+                            ) : null}
+                          </div>
                           <ItemDescription className="truncate text-xs">{href}</ItemDescription>
                         </ItemContent>
                         {href.startsWith("https://") ? (

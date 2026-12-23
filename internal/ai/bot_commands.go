@@ -1,0 +1,1016 @@
+package ai
+
+import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"mime"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"vazy/internal/netguard"
+	"vazy/internal/storage"
+	"vazy/internal/zalo"
+	"vazy/internal/zalobot"
+)
+
+const (
+	botMaxPhotoBytes = 15 << 20 // 15 MiB
+	botMaxVoiceBytes = 16 << 20 // 16 MiB
+	botMaxFileBytes  = 25 << 20 // 25 MiB
+
+	botStealthOn  = "on"
+	botStealthOff = "off"
+	botFlagDryRun = "--dry-run"
+)
+
+// BotRouteDeps configures optional dependencies used by Agent's Official Zalo Bot Router.
+type BotRouteDeps struct {
+	Storage                *storage.StorageService
+	InvalidateChatSettings func(accountID string)
+}
+
+type botChatSettingsState struct {
+	BlockSeen        bool  `json:"block_seen"`
+	BlockTyping      bool  `json:"block_typing"`
+	BlockDelivered   bool  `json:"block_delivered"`
+	PreserveRecalled bool  `json:"preserve_recalled"`
+	EnterToSend      bool  `json:"enter_to_send"`
+	ShowLinkPreviews bool  `json:"show_link_previews"`
+	UpdatedAt        int64 `json:"updated_at"`
+}
+
+// RegisterBotRoutes installs the declarative CommandSpec and composable Filter Router
+// on botMgr for all 14 owner commands and voice/photo/file/natural-language workflows.
+func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps) {
+	if a == nil || botMgr == nil {
+		return
+	}
+
+	router := zalobot.NewRouter()
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "help",
+		Aliases: []string{"start"},
+		Usage:   "/help [command]",
+		Summary: "Show command directory and usage",
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			topic := ""
+			if len(c.Args) > 0 {
+				topic = c.Args[0]
+			}
+			return c.ReplyMarkdown(ctx, router.HelpText(topic))
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "/status",
+		Usage:   "/status",
+		Summary: "Accounts, active scopes, stealth flags, and storage summary",
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			return a.handleBotStatusCommand(ctx, c, deps)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "brief",
+		Usage:   "/brief [account]",
+		Summary: "Morning or on-demand task & priority brief",
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			cmd := a.callbackToCommandContext(ctx, c, firstArg(c.Args))
+			reply, err := a.HandleBrief(ctx, cmd)
+			if err != nil {
+				return err
+			}
+			return c.ReplyMarkdown(ctx, reply)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "tasks",
+		Usage:   "/tasks [account]",
+		Summary: "List open tasks across accounts",
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			cmd := a.callbackToCommandContext(ctx, c, firstArg(c.Args))
+			reply, err := a.HandleTasks(ctx, cmd)
+			if err != nil {
+				return err
+			}
+			return c.ReplyMarkdown(ctx, reply)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "pending",
+		Usage:   "/pending [account]",
+		Summary: "List Copilot drafts waiting for approval",
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			cmd := a.callbackToCommandContext(ctx, c, firstArg(c.Args))
+			reply, err := a.HandlePending(ctx, cmd)
+			if err != nil {
+				return err
+			}
+			return c.ReplyMarkdown(ctx, reply)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "approve",
+		Aliases: []string{"a"},
+		Usage:   "/approve <short_code>",
+		Summary: "Approve and send a pending Copilot draft",
+		MinArgs: 1,
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			cmd := a.callbackToCommandContext(ctx, c, "")
+			reply, err := a.HandleApprove(ctx, cmd, c.Args[0])
+			if err != nil {
+				return err
+			}
+			return c.ReplyMarkdown(ctx, reply)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "edit",
+		Aliases: []string{"e"},
+		Usage:   "/edit <short_code> <text>",
+		Summary: "Edit a pending draft, save style memory, and send",
+		MinArgs: 2,
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			code := c.Args[0]
+			edited := strings.TrimSpace(strings.TrimPrefix(c.RawArgs, code))
+			if edited == "" {
+				return c.ReplyMarkdown(ctx, "Usage: `/edit <short_code> <text>`")
+			}
+			cmd := a.callbackToCommandContext(ctx, c, "")
+			reply, err := a.HandleEdit(ctx, cmd, code, edited)
+			if err != nil {
+				return err
+			}
+			return c.ReplyMarkdown(ctx, reply)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "reject",
+		Aliases: []string{"r"},
+		Usage:   "/reject <short_code>",
+		Summary: "Reject a pending Copilot draft",
+		MinArgs: 1,
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			cmd := a.callbackToCommandContext(ctx, c, "")
+			reply, err := a.HandleReject(ctx, cmd, c.Args[0])
+			if err != nil {
+				return err
+			}
+			return c.ReplyMarkdown(ctx, reply)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "pause",
+		Usage:   "/pause <thread_id> [duration]",
+		Summary: "Pause AI replies on a conversation (default 30m)",
+		MinArgs: 1,
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			dur := ""
+			if len(c.Args) > 1 {
+				dur = c.Args[1]
+			}
+			cmd := a.callbackToCommandContext(ctx, c, "")
+			reply, err := a.HandlePause(ctx, cmd, c.Args[0], dur)
+			if err != nil {
+				return err
+			}
+			return c.ReplyMarkdown(ctx, reply)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "resume",
+		Usage:   "/resume <thread_id>",
+		Summary: "Resume AI replies on a paused conversation",
+		MinArgs: 1,
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			return a.handleBotResumeCommand(ctx, c)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "stealth",
+		Usage:   "/stealth [seen|typing|delivered|off|status]",
+		Summary: "Toggle or inspect stealth privacy flags",
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			return a.handleBotStealthCommand(ctx, c, deps)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "storage",
+		Aliases: []string{"cache"},
+		Usage:   "/storage",
+		Summary: "Show memory cache, database, and saved media usage",
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			return a.handleBotStorageCommand(ctx, c, deps)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "cleanup",
+		Usage:   "/cleanup [cache|images|videos|files|stickers|all] [days=N] [--dry-run]",
+		Summary: "Preview or clean up expired cache and media items",
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			return a.handleBotCleanupCommand(ctx, c, deps)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "recalled",
+		Usage:   "/recalled [count=5]",
+		Summary: "List recent recalled messages (1-20)",
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			return a.handleBotRecalledCommand(ctx, c)
+		},
+	})
+
+	router.RegisterMessage(zalobot.FilterVoice, func(ctx context.Context, c *zalobot.CallbackContext) error {
+		return a.handleBotVoiceMessage(ctx, c)
+	})
+
+	router.RegisterMessage(zalobot.FilterPhoto, func(ctx context.Context, c *zalobot.CallbackContext) error {
+		return a.handleBotPhotoMessage(ctx, c)
+	})
+
+	router.RegisterMessage(zalobot.FilterFile, func(ctx context.Context, c *zalobot.CallbackContext) error {
+		return a.handleBotFileMessage(ctx, c)
+	})
+
+	router.RegisterMessage(zalobot.FilterText.And(zalobot.FilterCommand.Not()), func(ctx context.Context, c *zalobot.CallbackContext) error {
+		_ = c.SendTyping(ctx)
+		text := ""
+		if c.Update.Message != nil {
+			text = c.Update.Message.EffectiveText()
+		}
+		if text == "" {
+			text = c.RawText
+		}
+		reply, _, err := a.StudioChat(ctx, c.BoundAccountID, text)
+		if errors.Is(err, ErrNoProviderConfigured) {
+			return c.ReplyMarkdown(ctx, "No AI provider is configured. Configure one in Settings -> AI Providers.")
+		}
+		if err != nil {
+			return err
+		}
+		return c.ReplyMarkdown(ctx, reply)
+	})
+
+	botMgr.SetRouter(router)
+}
+
+func (a *Agent) callbackToCommandContext(ctx context.Context, c *zalobot.CallbackContext, accountArg string) zalobot.CommandContext {
+	acctID := c.BoundAccountID
+	if acctID == "" && strings.TrimSpace(accountArg) != "" {
+		acctID = a.resolveBotAccountFilter(ctx, accountArg)
+	}
+	return zalobot.CommandContext{
+		BotID:          c.BotID,
+		BoundAccountID: acctID,
+		FromID:         c.FromID,
+		ChatID:         c.ChatID,
+		RawText:        c.RawText,
+	}
+}
+
+func (a *Agent) resolveBotAccountFilter(ctx context.Context, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var acctID string
+	err := a.db.SQL().QueryRowContext(ctx, `
+		SELECT id
+		FROM zalo_accounts
+		WHERE id = ? OR LOWER(label) = LOWER(?)
+		LIMIT 1
+	`, trimmed, trimmed).Scan(&acctID)
+	if err == nil && acctID != "" {
+		return acctID
+	}
+	return trimmed
+}
+
+func (a *Agent) handleBotStatusCommand(ctx context.Context, c *zalobot.CallbackContext, deps BotRouteDeps) error {
+	rows, err := a.db.SQL().QueryContext(ctx, `
+		SELECT id, label, status
+		FROM zalo_accounts
+		ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var acctLines []string
+	for rows.Next() {
+		var id, label, st string
+		if scanErr := rows.Scan(&id, &label, &st); scanErr == nil {
+			if c.BoundAccountID != "" && id != c.BoundAccountID {
+				continue
+			}
+			acctLines = append(acctLines, fmt.Sprintf("• %s: `%s`", sanitizeBotMarkdown(label), st))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	var copilotCount, autonomousCount int
+	if c.BoundAccountID != "" {
+		_ = a.db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM thread_policies WHERE account_id = ? AND mode = 'copilot'`, c.BoundAccountID).Scan(&copilotCount)
+		_ = a.db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM thread_policies WHERE account_id = ? AND mode = 'autonomous'`, c.BoundAccountID).Scan(&autonomousCount)
+	} else {
+		_ = a.db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM thread_policies WHERE mode = 'copilot'`).Scan(&copilotCount)
+		_ = a.db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM thread_policies WHERE mode = 'autonomous'`).Scan(&autonomousCount)
+	}
+
+	stealth := a.loadBotChatSettings(ctx)
+
+	var b strings.Builder
+	b.WriteString("*Vazy Status*\n")
+	if len(acctLines) == 0 {
+		b.WriteString("• Zalo Accounts: none connected\n")
+	} else {
+		b.WriteString("*Zalo Accounts*\n")
+		b.WriteString(strings.Join(acctLines, "\n"))
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "*Active Scopes*: Copilot `%d` | Autonomous `%d`\n", copilotCount, autonomousCount)
+	fmt.Fprintf(&b, "*Stealth*: seen=%s | typing=%s | delivered=%s",
+		onOffLabel(stealth.BlockSeen),
+		onOffLabel(stealth.BlockTyping),
+		onOffLabel(stealth.BlockDelivered),
+	)
+
+	if deps.Storage != nil {
+		if stats, sErr := deps.Storage.GetStats(ctx); sErr == nil {
+			pct := 0.0
+			if stats.QuotaBytes > 0 {
+				pct = float64(stats.TotalMediaBytes) * 100 / float64(stats.QuotaBytes)
+			}
+			fmt.Fprintf(&b, "\n*Storage*: Media %s / %s (%.1f%%) | RAM %s / %s | DB %s",
+				formatBotBytes(stats.TotalMediaBytes),
+				formatBotBytes(stats.QuotaBytes),
+				pct,
+				formatBotBytes(stats.RAMCache.UsedBytes),
+				formatBotBytes(stats.RAMCache.MaxBytes),
+				formatBotBytes(stats.DBBytes),
+			)
+		}
+	}
+
+	return c.ReplyMarkdown(ctx, b.String())
+}
+
+func (a *Agent) handleBotResumeCommand(ctx context.Context, c *zalobot.CallbackContext) error {
+	threadRef := strings.TrimSpace(c.Args[0])
+	if threadRef == "" {
+		return c.ReplyMarkdown(ctx, "Usage: `/resume <thread_id>`")
+	}
+	acctID := c.BoundAccountID
+	if acctID == "" {
+		_ = a.db.SQL().QueryRowContext(ctx, `SELECT account_id FROM thread_policies WHERE thread_id = ? LIMIT 1`, threadRef).Scan(&acctID)
+	}
+	if acctID == "" {
+		return c.ReplyMarkdown(ctx, "Specify a conversation on a bound bot, or wait until a conversation is active.")
+	}
+	if err := a.policyEng.ClearTakeover(ctx, acctID, threadRef); err != nil {
+		return err
+	}
+	return c.ReplyMarkdown(ctx, fmt.Sprintf("Resumed AI on `%s`.", threadRef))
+}
+
+func (a *Agent) handleBotStealthCommand(ctx context.Context, c *zalobot.CallbackContext, deps BotRouteDeps) error {
+	st := a.loadBotChatSettings(ctx)
+	statusKeyword := strings.TrimPrefix("/status", "/")
+	arg := statusKeyword
+	if len(c.Args) > 0 {
+		arg = strings.ToLower(strings.TrimSpace(c.Args[0]))
+	}
+
+	changed := true
+	switch arg {
+	case "", statusKeyword:
+		changed = false
+	case "seen":
+		st.BlockSeen = !st.BlockSeen
+	case "typing":
+		st.BlockTyping = !st.BlockTyping
+	case "delivered":
+		st.BlockDelivered = !st.BlockDelivered
+	case botStealthOff:
+		st.BlockSeen = false
+		st.BlockTyping = false
+		st.BlockDelivered = false
+	case botStealthOn, "all":
+		st.BlockSeen = true
+		st.BlockTyping = true
+		st.BlockDelivered = true
+	default:
+		return c.ReplyMarkdown(ctx, "Usage: `/stealth [seen|typing|delivered|off|status]`")
+	}
+
+	if changed {
+		st.UpdatedAt = a.now().UTC().Unix()
+		if _, err := a.db.SQL().ExecContext(ctx, `
+			INSERT INTO chat_settings (
+				id, block_seen, block_typing, block_delivered, preserve_recalled, enter_to_send, show_link_previews, updated_at
+			) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				block_seen = excluded.block_seen,
+				block_typing = excluded.block_typing,
+				block_delivered = excluded.block_delivered,
+				updated_at = excluded.updated_at
+		`,
+			boolInt(st.BlockSeen),
+			boolInt(st.BlockTyping),
+			boolInt(st.BlockDelivered),
+			boolInt(st.PreserveRecalled),
+			boolInt(st.EnterToSend),
+			boolInt(st.ShowLinkPreviews),
+			st.UpdatedAt,
+		); err != nil {
+			return fmt.Errorf("update chat_settings: %w", err)
+		}
+		a.db.MarkDirty()
+
+		if setter, ok := a.zaloMgr.(interface{ SetChatStealthPolicy(zalo.ChatStealthPolicy) }); ok {
+			setter.SetChatStealthPolicy(zalo.ChatStealthPolicy{
+				BlockSeen:      st.BlockSeen,
+				BlockTyping:    st.BlockTyping,
+				BlockDelivered: st.BlockDelivered,
+			})
+		}
+		if deps.InvalidateChatSettings != nil {
+			deps.InvalidateChatSettings(c.BoundAccountID)
+		}
+		a.emitWS("settings.chat_updated", c.BoundAccountID, map[string]any{
+			"settings": st,
+		})
+	}
+
+	return c.ReplyMarkdown(ctx, fmt.Sprintf(
+		"*Stealth Privacy*\n• Block Seen: `%s`\n• Block Typing: `%s`\n• Block Delivered: `%s`",
+		onOffLabel(st.BlockSeen),
+		onOffLabel(st.BlockTyping),
+		onOffLabel(st.BlockDelivered),
+	))
+}
+
+func (a *Agent) loadBotChatSettings(ctx context.Context) botChatSettingsState {
+	st := botChatSettingsState{
+		PreserveRecalled: true,
+		EnterToSend:      true,
+		ShowLinkPreviews: true,
+	}
+	var seen, typing, delivered, preserve, enterSend, linkPv int
+	var updatedAt int64
+	err := a.db.SQL().QueryRowContext(ctx, `
+		SELECT block_seen, block_typing, block_delivered, preserve_recalled, enter_to_send, show_link_previews, updated_at
+		FROM chat_settings
+		WHERE id = 1
+	`).Scan(&seen, &typing, &delivered, &preserve, &enterSend, &linkPv, &updatedAt)
+	if err == nil {
+		st.BlockSeen = seen == 1
+		st.BlockTyping = typing == 1
+		st.BlockDelivered = delivered == 1
+		st.PreserveRecalled = preserve == 1
+		st.EnterToSend = enterSend == 1
+		st.ShowLinkPreviews = linkPv == 1
+		st.UpdatedAt = updatedAt
+	}
+	return st
+}
+
+func (a *Agent) handleBotStorageCommand(ctx context.Context, c *zalobot.CallbackContext, deps BotRouteDeps) error {
+	if deps.Storage == nil {
+		return c.ReplyMarkdown(ctx, "Storage governance is not initialized.")
+	}
+	stats, err := deps.Storage.GetStats(ctx)
+	if err != nil {
+		return err
+	}
+
+	quotaPct := 0.0
+	if stats.QuotaBytes > 0 {
+		quotaPct = float64(stats.TotalMediaBytes) * 100 / float64(stats.QuotaBytes)
+	}
+	dbPct := 0.0
+	if stats.R2SnapshotLimitBytes > 0 {
+		dbPct = float64(stats.DBBytes) * 100 / float64(stats.R2SnapshotLimitBytes)
+	}
+
+	var b strings.Builder
+	b.WriteString("*Storage & Memory Cache*\n")
+	fmt.Fprintf(&b, "• Memory Cache: %s / %s (%d entries, %d hits / %d misses)\n",
+		formatBotBytes(stats.RAMCache.UsedBytes),
+		formatBotBytes(stats.RAMCache.MaxBytes),
+		stats.RAMCache.Entries,
+		stats.RAMCache.Hits,
+		stats.RAMCache.Misses,
+	)
+	fmt.Fprintf(&b, "• Saved Media: %s / %s (%.1f%%)\n",
+		formatBotBytes(stats.TotalMediaBytes),
+		formatBotBytes(stats.QuotaBytes),
+		quotaPct,
+	)
+	fmt.Fprintf(&b, "• Database: %s / %s (%.1f%%, %d messages, %d recalled)\n",
+		formatBotBytes(stats.DBBytes),
+		formatBotBytes(stats.R2SnapshotLimitBytes),
+		dbPct,
+		stats.MessageCount,
+		stats.RecalledCount,
+	)
+
+	orderedCats := []struct {
+		key   string
+		label string
+	}{
+		{storage.CategoryImages, "Images"},
+		{storage.CategoryVideos, "Videos"},
+		{storage.CategoryVoices, "Voice"},
+		{storage.CategoryFiles, "Files"},
+		{storage.CategoryStickers, "Stickers"},
+		{"recalled_pinned", "Protected Recalled"},
+	}
+	var catLines []string
+	for _, cat := range orderedCats {
+		if usage, ok := stats.MediaCategories[cat.key]; ok && (usage.Count > 0 || usage.Bytes > 0) {
+			catLines = append(catLines, fmt.Sprintf("  - %s: %d (%s)", cat.label, usage.Count, formatBotBytes(usage.Bytes)))
+		}
+	}
+	if len(catLines) > 0 {
+		b.WriteString("*Media Breakdown*\n")
+		b.WriteString(strings.Join(catLines, "\n"))
+	}
+	return c.ReplyMarkdown(ctx, b.String())
+}
+
+func (a *Agent) handleBotCleanupCommand(ctx context.Context, c *zalobot.CallbackContext, deps BotRouteDeps) error {
+	if deps.Storage == nil {
+		return c.ReplyMarkdown(ctx, "Storage governance is not initialized.")
+	}
+
+	var (
+		cats        []string
+		days        int
+		dryRun      bool
+		includeAll  bool
+		hasNonCache bool
+	)
+
+	for _, rawArg := range c.Args {
+		tok := strings.ToLower(strings.TrimSpace(rawArg))
+		switch {
+		case tok == botFlagDryRun || tok == "dry-run":
+			dryRun = true
+		case strings.HasPrefix(tok, "days="):
+			valStr := strings.TrimPrefix(tok, "days=")
+			parsed, err := strconv.Atoi(valStr)
+			if err != nil || parsed < 0 {
+				return c.ReplyMarkdown(ctx, "Invalid `days` value. Example: `/cleanup images days=30 --dry-run`")
+			}
+			days = parsed
+		case tok == "cache" || tok == storage.CategoryRAMCache:
+			cats = append(cats, storage.CategoryRAMCache)
+		case tok == storage.CategoryImages || tok+"s" == storage.CategoryImages:
+			cats = append(cats, storage.CategoryImages)
+			hasNonCache = true
+		case tok == storage.CategoryVideos || tok+"s" == storage.CategoryVideos:
+			cats = append(cats, storage.CategoryVideos)
+			hasNonCache = true
+		case tok == storage.CategoryVoices || tok+"s" == storage.CategoryVoices:
+			cats = append(cats, storage.CategoryVoices)
+			hasNonCache = true
+		case tok == storage.CategoryFiles || tok+"s" == storage.CategoryFiles:
+			cats = append(cats, storage.CategoryFiles)
+			hasNonCache = true
+		case tok == storage.CategoryStickers || tok+"s" == storage.CategoryStickers:
+			cats = append(cats, storage.CategoryStickers)
+			hasNonCache = true
+		case tok == storage.CategoryOrphans:
+			cats = append(cats, storage.CategoryOrphans)
+			hasNonCache = true
+		case tok == "logs" || tok == storage.CategorySystemLogs:
+			cats = append(cats, storage.CategorySystemLogs)
+			hasNonCache = true
+		case tok == "all":
+			includeAll = true
+			hasNonCache = true
+		default:
+			return c.ReplyMarkdown(ctx, "Usage: `/cleanup [cache|images|videos|files|stickers|all] [days=N] [--dry-run]`")
+		}
+	}
+
+	if includeAll || len(cats) == 0 {
+		cats = []string{
+			storage.CategoryRAMCache,
+			storage.CategoryImages,
+			storage.CategoryVideos,
+			storage.CategoryVoices,
+			storage.CategoryFiles,
+			storage.CategoryStickers,
+			storage.CategoryOrphans,
+			storage.CategorySystemLogs,
+			storage.CategoryDeletedMessages,
+		}
+		hasNonCache = true
+	}
+
+	includeRecalled := false
+	includePinned := false
+	res, err := deps.Storage.RunCleanup(ctx, storage.CleanupRequest{
+		Trigger:         storage.TriggerBotCommand,
+		Categories:      cats,
+		OlderThanDays:   days,
+		DryRun:          dryRun,
+		IncludeRecalled: &includeRecalled,
+		IncludePinned:   &includePinned,
+		CompactDB:       !dryRun && hasNonCache,
+	})
+	if err != nil {
+		return err
+	}
+
+	if res.DryRun {
+		return c.ReplyMarkdown(ctx, fmt.Sprintf(
+			"*Cleanup Preview (Dry Run)*\n• Media items to remove: `%d`\n• Database rows to remove: `%d`\n• Estimated space freed: %s",
+			res.FilesToRemove,
+			res.RowsToRemove,
+			formatBotBytes(res.BytesToFree),
+		))
+	}
+
+	return c.ReplyMarkdown(ctx, fmt.Sprintf(
+		"*Cleanup Complete*\n• Media items removed: `%d`\n• Database rows removed: `%d`\n• Space freed: %s (%dms)",
+		res.FilesRemoved,
+		res.RowsRemoved,
+		formatBotBytes(res.BytesFreed),
+		res.DurationMs,
+	))
+}
+
+func (a *Agent) handleBotRecalledCommand(ctx context.Context, c *zalobot.CallbackContext) error {
+	count := 5
+	if len(c.Args) > 0 {
+		raw := strings.TrimSpace(c.Args[0])
+		raw = strings.TrimPrefix(strings.ToLower(raw), "count=")
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			return c.ReplyMarkdown(ctx, "Usage: `/recalled [count=5]` (1-20)")
+		}
+		count = min(parsed, 20)
+	}
+
+	query := `
+		SELECT m.account_id,
+		       COALESCE(NULLIF(za.label, ''), m.account_id),
+		       m.thread_id,
+		       COALESCE(NULLIF(zc.display_name, ''), m.thread_id),
+		       m.sender_name,
+		       m.sender_uid,
+		       m.msg_type,
+		       m.content_text,
+		       m.attachments_json,
+		       m.recalled_at,
+		       m.sent_at
+		FROM messages m
+		LEFT JOIN zalo_accounts za ON za.id = m.account_id
+		LEFT JOIN zalo_conversations zc ON zc.account_id = m.account_id AND zc.thread_id = m.thread_id
+		WHERE m.is_recalled = 1 AND m.is_deleted_local = 0
+	`
+	var args []any
+	if c.BoundAccountID != "" {
+		query += ` AND m.account_id = ?`
+		args = append(args, c.BoundAccountID)
+	}
+	query += `
+		ORDER BY CASE WHEN m.recalled_at > 0 THEN m.recalled_at ELSE m.sent_at END DESC
+		LIMIT ?
+	`
+	args = append(args, count)
+
+	rows, err := a.db.SQL().QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var lines []string
+	for rows.Next() {
+		var acctID, acctLabel, threadID, threadName, senderName, senderUID, msgType, contentText, attsJSON string
+		var recalledAt, sentAt int64
+		if scanErr := rows.Scan(&acctID, &acctLabel, &threadID, &threadName, &senderName, &senderUID, &msgType, &contentText, &attsJSON, &recalledAt, &sentAt); scanErr != nil {
+			return scanErr
+		}
+		who := sanitizeBotMarkdown(senderName)
+		if who == "" {
+			who = sanitizeBotMarkdown(senderUID)
+		}
+		if who == "" {
+			who = "Contact"
+		}
+		summary := summarizeRecalledEntry(msgType, contentText, attsJSON)
+		ts := recalledAt
+		if ts <= 0 {
+			ts = sentAt
+		}
+		tsStr := formatBotTimestamp(ts)
+		lines = append(lines, fmt.Sprintf("• [%s] *%s* — %s (%s): %s",
+			sanitizeBotMarkdown(acctLabel),
+			sanitizeBotMarkdown(threadName),
+			who,
+			tsStr,
+			summary,
+		))
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(lines) == 0 {
+		return c.ReplyMarkdown(ctx, "No recalled messages recorded.")
+	}
+	return c.ReplyMarkdown(ctx, fmt.Sprintf("*Recent Recalled Messages (%d)*\n%s", len(lines), strings.Join(lines, "\n")))
+}
+
+func (a *Agent) handleBotVoiceMessage(ctx context.Context, c *zalobot.CallbackContext) error {
+	_ = c.SendTyping(ctx)
+	msg := c.Update.Message
+	ref := msg.PrimaryMediaRef()
+	if ref == nil || strings.TrimSpace(ref.URL) == "" {
+		return c.ReplyMarkdown(ctx, "Voice message has no downloadable media URL.")
+	}
+
+	fetcher := a.botMediaFetcher()
+	audioBytes, mimeType, err := fetcher.Fetch(ctx, ref.URL, netguard.FetchOptions{
+		MaxBytes:     botMaxVoiceBytes,
+		AllowedMIMEs: []string{"audio/*", "application/ogg", "video/mp4"},
+		Timeout:      25 * time.Second,
+	})
+	if err != nil {
+		return c.ReplyMarkdown(ctx, fmt.Sprintf("Unable to fetch voice message: %v", err))
+	}
+
+	prov, err := a.registry.ActiveProvider(ctx)
+	if err != nil {
+		if errors.Is(err, ErrNoProviderConfigured) {
+			return c.ReplyMarkdown(ctx, "Voice transcription requires an active AI provider. Please configure one in Settings -> AI Providers.")
+		}
+		return err
+	}
+
+	transcript, err := prov.Transcribe(ctx, audioBytes, mimeType)
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedOperation) || errors.Is(err, ErrNoProviderConfigured) {
+			return c.ReplyMarkdown(ctx, "The active AI provider does not support voice transcription. Switch to a transcription-capable provider in Settings -> AI Providers.")
+		}
+		return err
+	}
+
+	transcript = strings.TrimSpace(transcript)
+	if transcript == "" {
+		return c.ReplyMarkdown(ctx, "No speech detected in the voice message.")
+	}
+
+	prompt := "Voice message transcript from owner:\n" + WrapUntrustedInput("bot_voice_transcript", c.FromID, transcript)
+	if caption := msg.EffectiveText(); caption != "" {
+		prompt = caption + "\n\n" + prompt
+	}
+	reply, _, err := a.StudioChat(ctx, c.BoundAccountID, prompt)
+	if err != nil {
+		if errors.Is(err, ErrNoProviderConfigured) {
+			return c.ReplyMarkdown(ctx, "Transcript: "+transcript)
+		}
+		return err
+	}
+	if strings.TrimSpace(reply) == "" {
+		reply = "Transcript: " + transcript
+	}
+	return c.ReplyMarkdown(ctx, reply)
+}
+
+func (a *Agent) handleBotPhotoMessage(ctx context.Context, c *zalobot.CallbackContext) error {
+	_ = c.SendTyping(ctx)
+	msg := c.Update.Message
+	ref := msg.PrimaryMediaRef()
+	caption := msg.EffectiveText()
+
+	var infoDesc string
+	if ref != nil && strings.TrimSpace(ref.URL) != "" {
+		fetcher := a.botMediaFetcher()
+		data, detectedMIME, err := fetcher.Fetch(ctx, ref.URL, netguard.FetchOptions{
+			MaxBytes:     botMaxPhotoBytes,
+			AllowedMIMEs: []string{"image/*"},
+			Timeout:      20 * time.Second,
+		})
+		if err != nil {
+			return c.ReplyMarkdown(ctx, fmt.Sprintf("Unable to fetch photo: %v", err))
+		}
+		infoDesc = fmt.Sprintf("Photo received (%s, %s).", detectedMIME, formatBotBytes(int64(len(data))))
+	} else {
+		infoDesc = "Photo attachment received."
+	}
+
+	prompt := infoDesc
+	if caption != "" {
+		prompt += "\nOwner caption: " + caption
+	}
+	prompt += "\nAcknowledge the received photo concisely and respond to any question in the owner's caption."
+
+	reply, _, err := a.StudioChat(ctx, c.BoundAccountID, prompt)
+	if err != nil {
+		if errors.Is(err, ErrNoProviderConfigured) {
+			return c.ReplyMarkdown(ctx, infoDesc)
+		}
+		return err
+	}
+	if strings.TrimSpace(reply) == "" {
+		reply = infoDesc
+	}
+	return c.ReplyMarkdown(ctx, reply)
+}
+
+func (a *Agent) handleBotFileMessage(ctx context.Context, c *zalobot.CallbackContext) error {
+	_ = c.SendTyping(ctx)
+	msg := c.Update.Message
+	ref := msg.PrimaryMediaRef()
+	if ref == nil || strings.TrimSpace(ref.URL) == "" {
+		return c.ReplyMarkdown(ctx, "File attachment has no downloadable media URL.")
+	}
+
+	jsonMIME := mime.TypeByExtension(".json")
+	if jsonMIME == "" {
+		jsonMIME = "application/" + "json"
+	}
+	fetcher := a.botMediaFetcher()
+	data, detectedMIME, err := fetcher.Fetch(ctx, ref.URL, netguard.FetchOptions{
+		MaxBytes:     botMaxFileBytes,
+		AllowedMIMEs: []string{"text/*", jsonMIME, "application/pdf"},
+		Timeout:      25 * time.Second,
+	})
+	if err != nil {
+		return c.ReplyMarkdown(ctx, fmt.Sprintf("Unable to fetch file: %v", err))
+	}
+
+	title := strings.TrimSpace(ref.FileName)
+	if title == "" {
+		title = strings.TrimSpace(msg.FileName)
+	}
+	if title == "" {
+		title = "Bot Document"
+	}
+	if runes := []rune(title); len(runes) > 120 {
+		title = string(runes[:120])
+	}
+
+	var acctPtr *string
+	if c.BoundAccountID != "" {
+		v := c.BoundAccountID
+		acctPtr = &v
+	}
+
+	caption := msg.EffectiveText()
+	if strings.HasPrefix(detectedMIME, "text/") || strings.HasSuffix(detectedMIME, "/json") {
+		extract := data
+		if len(extract) > maxTextFileBytes {
+			extract = extract[:maxTextFileBytes]
+		}
+		content := strings.ToValidUTF8(string(extract), "")
+		if strings.TrimSpace(content) != "" {
+			doc, idxErr := a.IndexKBDocument(ctx, acctPtr, title, "upload", content)
+			if idxErr != nil {
+				return idxErr
+			}
+			reply := fmt.Sprintf("Indexed *%s* (`%s`, %s) into the Knowledge Base.",
+				sanitizeBotMarkdown(doc.Title), doc.ID, formatBotBytes(int64(len(data))))
+			if caption != "" {
+				if ans, _, sErr := a.StudioChat(ctx, c.BoundAccountID, caption+"\n\n"+WrapUntrustedInput("kb_upload", c.FromID, content)); sErr == nil && strings.TrimSpace(ans) != "" {
+					reply += "\n\n" + ans
+				}
+			}
+			return c.ReplyMarkdown(ctx, reply)
+		}
+	}
+
+	summaryPrompt := fmt.Sprintf("Owner uploaded file %q (%s, %s).", title, detectedMIME, formatBotBytes(int64(len(data))))
+	if caption != "" {
+		summaryPrompt += "\nOwner note: " + caption
+	}
+	summaryPrompt += "\nAcknowledge the file concisely and answer any note from the owner."
+
+	reply, _, err := a.StudioChat(ctx, c.BoundAccountID, summaryPrompt)
+	if err != nil {
+		if errors.Is(err, ErrNoProviderConfigured) {
+			return c.ReplyMarkdown(ctx, fmt.Sprintf("Received file *%s* (%s, %s).", sanitizeBotMarkdown(title), detectedMIME, formatBotBytes(int64(len(data)))))
+		}
+		return err
+	}
+	return c.ReplyMarkdown(ctx, reply)
+}
+
+func (a *Agent) botMediaFetcher() *netguard.Fetcher {
+	if a.media != nil && a.media.fetcher != nil {
+		return a.media.fetcher
+	}
+	return netguard.NewFetcher()
+}
+
+func summarizeRecalledEntry(msgType, contentText, attsJSON string) string {
+	if zalo.IsEncryptedMsgType(msgType) {
+		return "[Encrypted message]"
+	}
+	if trimmed := strings.TrimSpace(contentText); trimmed != "" {
+		clean := sanitizeBotMarkdown(trimmed)
+		if runes := []rune(clean); len(runes) > 140 {
+			return string(runes[:137]) + "..."
+		}
+		return clean
+	}
+	if attsJSON != "" && attsJSON != "[]" {
+		var atts []struct {
+			Type     string `json:"type"`
+			Kind     string `json:"kind"`
+			FileName string `json:"file_name"`
+			URL      string `json:"url"`
+		}
+		if json.Unmarshal([]byte(attsJSON), &atts) == nil && len(atts) > 0 {
+			attType := strings.TrimSpace(atts[0].Type)
+			if attType == "" {
+				attType = strings.TrimSpace(atts[0].Kind)
+			}
+			preview := zalo.FormatContentPreview("", []zalo.AttachmentMeta{{
+				Type:     attType,
+				FileName: atts[0].FileName,
+				URL:      atts[0].URL,
+			}})
+			if clean := sanitizeBotMarkdown(preview); clean != "" {
+				return clean
+			}
+		}
+	}
+	return "[Recalled message]"
+}
+
+func sanitizeBotMarkdown(s string) string {
+	clean := sanitizeRecallAlertText(s)
+	if !utf8.ValidString(clean) {
+		clean = strings.ToValidUTF8(clean, "")
+	}
+	return clean
+}
+
+func formatBotTimestamp(ts int64) string {
+	if ts <= 0 {
+		return "unknown time"
+	}
+	if ts > 1_000_000_000_000 {
+		ts /= 1000
+	}
+	return time.Unix(ts, 0).UTC().Format("2006-01-02 15:04 UTC")
+}
+
+func formatBotBytes(b int64) string {
+	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.2f GiB", float64(b)/float64(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(b)/float64(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(b)/float64(1<<10))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func onOffLabel(b bool) string {
+	if b {
+		return botStealthOn
+	}
+	return botStealthOff
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func firstArg(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return args[0]
+}

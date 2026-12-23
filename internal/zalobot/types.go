@@ -4,7 +4,15 @@
 // strict Owner allowlist enforcement, and command/NL routing.
 package zalobot
 
-import "context"
+import (
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+)
 
 // BotMode defines the mutually exclusive update transport for an Official Zalo Bot.
 type BotMode string
@@ -83,13 +91,281 @@ type Chat struct {
 	ChatType string `json:"chat_type"`
 }
 
+var messageLinkPattern = regexp.MustCompile(`https?://[^\s<>()"'\]]+`)
+
+// FlexibleMediaRef decodes an Official Zalo Bot Platform media field that may arrive
+// either as a JSON string (URL or file_id) or as a structured JSON object.
+type FlexibleMediaRef struct {
+	URL      string `json:"url,omitempty"`
+	FileID   string `json:"file_id,omitempty"`
+	FileName string `json:"file_name,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+	Raw      string `json:"-"`
+}
+
+// IsSet reports whether any media reference field is populated.
+func (f FlexibleMediaRef) IsSet() bool {
+	return strings.TrimSpace(f.URL) != "" ||
+		strings.TrimSpace(f.FileID) != "" ||
+		strings.TrimSpace(f.FileName) != "" ||
+		strings.TrimSpace(f.Raw) != ""
+}
+
+// IsZero reports whether the FlexibleMediaRef has no populated fields (used by json/v2 omitempty).
+func (f FlexibleMediaRef) IsZero() bool {
+	return !f.IsSet() && f.FileSize == 0 && strings.TrimSpace(f.MimeType) == ""
+}
+
+// EffectiveURL returns the URL if present (either URL field or HTTP(S) Raw value).
+func (f FlexibleMediaRef) EffectiveURL() string {
+	if u := strings.TrimSpace(f.URL); u != "" {
+		return u
+	}
+	raw := strings.TrimSpace(f.Raw)
+	if strings.HasPrefix(strings.ToLower(raw), "http://") || strings.HasPrefix(strings.ToLower(raw), "https://") {
+		return raw
+	}
+	return ""
+}
+
+// UnmarshalJSONFrom decodes either a JSON string, JSON null, or JSON object into FlexibleMediaRef.
+func (f *FlexibleMediaRef) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	switch dec.PeekKind() {
+	case 'n':
+		if _, err := dec.ReadToken(); err != nil {
+			return err
+		}
+		*f = FlexibleMediaRef{}
+		return nil
+	case '"':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return err
+		}
+		val := strings.TrimSpace(tok.String())
+		*f = FlexibleMediaRef{Raw: val}
+		low := strings.ToLower(val)
+		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+			f.URL = val
+		} else if val != "" {
+			f.FileID = val
+		}
+		return nil
+	case '{':
+		var obj struct {
+			URL      string `json:"url"`
+			FileID   string `json:"file_id"`
+			FileName string `json:"file_name"`
+			FileSize int64  `json:"file_size"`
+			MimeType string `json:"mime_type"`
+		}
+		if err := json.UnmarshalDecode(dec, &obj); err != nil {
+			return err
+		}
+		*f = FlexibleMediaRef{
+			URL:      strings.TrimSpace(obj.URL),
+			FileID:   strings.TrimSpace(obj.FileID),
+			FileName: strings.TrimSpace(obj.FileName),
+			FileSize: obj.FileSize,
+			MimeType: strings.TrimSpace(obj.MimeType),
+		}
+		if f.URL != "" {
+			f.Raw = f.URL
+		} else {
+			f.Raw = f.FileID
+		}
+		return nil
+	default:
+		return fmt.Errorf("unexpected JSON token %v for FlexibleMediaRef", dec.PeekKind())
+	}
+}
+
+// MessageAttachment models a normalized attachment entry on an incoming Bot message.
+type MessageAttachment struct {
+	Type     string `json:"type,omitempty"` // "photo" | "image" | "sticker" | "voice" | "audio" | "file" | "link"
+	URL      string `json:"url,omitempty"`
+	FileID   string `json:"file_id,omitempty"`
+	FileName string `json:"file_name,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+	Sticker  string `json:"sticker,omitempty"`
+}
+
 // Message models an incoming or outgoing Zalo Bot Platform message.
 type Message struct {
-	MessageID string `json:"message_id"`
-	From      User   `json:"from"`
-	Chat      Chat   `json:"chat"`
-	Date      int64  `json:"date"`
-	Text      string `json:"text"`
+	MessageID   string              `json:"message_id"`
+	From        User                `json:"from"`
+	Chat        Chat                `json:"chat"`
+	Date        int64               `json:"date"`
+	Text        string              `json:"text"`
+	Caption     string              `json:"caption,omitempty"`
+	Photo       FlexibleMediaRef    `json:"photo,omitzero"`
+	Sticker     FlexibleMediaRef    `json:"sticker,omitzero"`
+	Voice       FlexibleMediaRef    `json:"voice,omitzero"`
+	File        FlexibleMediaRef    `json:"file,omitzero"`
+	FileName    string              `json:"file_name,omitempty"`
+	Attachments []MessageAttachment `json:"attachments,omitempty"`
+}
+
+// EffectiveText returns the trimmed message Text, falling back to Caption.
+func (m *Message) EffectiveText() string {
+	if m == nil {
+		return ""
+	}
+	if t := strings.TrimSpace(m.Text); t != "" {
+		return t
+	}
+	return strings.TrimSpace(m.Caption)
+}
+
+// HasPhoto reports whether the message carries a photo or image payload.
+func (m *Message) HasPhoto() bool {
+	if m == nil {
+		return false
+	}
+	return m.Photo.IsSet() || m.hasAttachmentType("photo", "image")
+}
+
+// HasSticker reports whether the message carries a sticker payload.
+func (m *Message) HasSticker() bool {
+	if m == nil {
+		return false
+	}
+	return m.Sticker.IsSet() || m.hasAttachmentType("sticker")
+}
+
+// HasVoice reports whether the message carries a voice or audio payload.
+func (m *Message) HasVoice() bool {
+	if m == nil {
+		return false
+	}
+	return m.Voice.IsSet() || m.hasAttachmentType("voice", "audio")
+}
+
+// HasFile reports whether the message carries a file or document payload.
+func (m *Message) HasFile() bool {
+	if m == nil {
+		return false
+	}
+	return m.File.IsSet() || m.hasAttachmentType("file", "document")
+}
+
+func (m *Message) hasAttachmentType(types ...string) bool {
+	for _, att := range m.Attachments {
+		t := strings.ToLower(strings.TrimSpace(att.Type))
+		if slices.Contains(types, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtractLinks extracts deduplicated HTTP/HTTPS URLs from the message text/caption
+// and any link attachments.
+func (m *Message) ExtractLinks() []string {
+	if m == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(raw string) {
+		cleaned := strings.TrimRight(strings.TrimSpace(raw), ".,;:!?)")
+		if cleaned == "" {
+			return
+		}
+		if _, ok := seen[cleaned]; ok {
+			return
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+	}
+
+	if text := m.EffectiveText(); text != "" {
+		for _, match := range messageLinkPattern.FindAllString(text, -1) {
+			add(match)
+		}
+	}
+	for _, att := range m.Attachments {
+		if strings.EqualFold(strings.TrimSpace(att.Type), "link") && att.URL != "" {
+			add(att.URL)
+		}
+	}
+	return out
+}
+
+// PrimaryMediaRef returns the primary media attachment carried by the message, or nil.
+func (m *Message) PrimaryMediaRef() *MessageAttachment {
+	if m == nil {
+		return nil
+	}
+	if m.Voice.IsSet() {
+		return &MessageAttachment{
+			Type:     "voice",
+			URL:      m.Voice.EffectiveURL(),
+			FileID:   m.Voice.FileID,
+			FileName: firstNonEmpty(m.Voice.FileName, m.FileName),
+			FileSize: m.Voice.FileSize,
+			MimeType: m.Voice.MimeType,
+		}
+	}
+	if m.Photo.IsSet() {
+		return &MessageAttachment{
+			Type:     "photo",
+			URL:      m.Photo.EffectiveURL(),
+			FileID:   m.Photo.FileID,
+			FileName: firstNonEmpty(m.Photo.FileName, m.FileName),
+			FileSize: m.Photo.FileSize,
+			MimeType: m.Photo.MimeType,
+		}
+	}
+	if m.File.IsSet() {
+		return &MessageAttachment{
+			Type:     "file",
+			URL:      m.File.EffectiveURL(),
+			FileID:   m.File.FileID,
+			FileName: firstNonEmpty(m.File.FileName, m.FileName),
+			FileSize: m.File.FileSize,
+			MimeType: m.File.MimeType,
+		}
+	}
+	if m.Sticker.IsSet() {
+		return &MessageAttachment{
+			Type:     "sticker",
+			URL:      m.Sticker.EffectiveURL(),
+			FileID:   m.Sticker.FileID,
+			FileName: m.Sticker.FileName,
+			FileSize: m.Sticker.FileSize,
+			MimeType: m.Sticker.MimeType,
+			Sticker:  firstNonEmpty(m.Sticker.FileID, m.Sticker.Raw),
+		}
+	}
+	for _, att := range m.Attachments {
+		if att.URL != "" || att.FileID != "" || att.FileName != "" || att.Sticker != "" {
+			cp := att
+			cp.FileName = firstNonEmpty(cp.FileName, m.FileName)
+			return &cp
+		}
+	}
+	return nil
+}
+
+// PrimaryMediaURL returns the primary downloadable URL from the message's media payloads, if any.
+func (m *Message) PrimaryMediaURL() string {
+	ref := m.PrimaryMediaRef()
+	if ref == nil {
+		return ""
+	}
+	return strings.TrimSpace(ref.URL)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 // Update models one event returned by getUpdates or delivered via webhook.

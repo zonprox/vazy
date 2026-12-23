@@ -144,7 +144,20 @@ export interface MessageStyleDTO {
 
 export interface MessageAttachmentDTO {
   id?: string;
-  kind: "image" | "video" | "audio" | "file" | "sticker" | "gif" | "link" | "card" | "bank_card" | "poll" | "note" | "reminder";
+  kind:
+    | "image"
+    | "video"
+    | "audio"
+    | "file"
+    | "sticker"
+    | "gif"
+    | "link"
+    | "call"
+    | "card"
+    | "bank_card"
+    | "poll"
+    | "note"
+    | "reminder";
   url?: string;
   thumb_url?: string;
   file_name?: string;
@@ -158,6 +171,7 @@ export interface MessageAttachmentDTO {
   href?: string;
   sticker_id?: number;
   sticker_cat_id?: number;
+  archive_status?: "stored" | "pending" | "too_large" | "failed" | "evicted" | undefined;
   payload?: Record<string, unknown>;
 }
 
@@ -181,6 +195,7 @@ export interface InboxThreadDTO {
   takeover_until: number;
   last_message: string;
   last_message_encrypted?: boolean;
+  last_message_recalled?: boolean | undefined;
   last_sent_at: number;
   pending_approvals: number;
   is_my_cloud?: boolean;
@@ -222,7 +237,11 @@ export interface MessageDTO {
   attachments?: MessageAttachmentDTO[];
   reactions?: MessageReactionSummaryDTO[];
   is_recalled?: boolean;
+  recalled_at?: number | undefined;
+  recalled_by?: string | undefined;
+  recall_preserved?: boolean | undefined;
   is_deleted_local?: boolean;
+  is_pinned?: boolean;
   delivery_status?: "sending" | "sent" | "delivered" | "seen" | "failed";
   seen_by?: string[];
   ttl_ms?: number;
@@ -346,6 +365,169 @@ export interface AIProviderTestResultDTO {
   message: string;
 }
 
+export interface ChatSettingsDTO {
+  block_seen: boolean;
+  block_typing: boolean;
+  block_delivered: boolean;
+  preserve_recalled: boolean;
+  enter_to_send: boolean;
+  show_link_previews: boolean;
+  updated_at: number;
+}
+
+export type MediaArchiveMode = "recall_window" | "archive_all";
+
+export type CleanupTrigger =
+  | "scheduled"
+  | "quota_watermark"
+  | "manual_ui"
+  | "bot_command";
+
+export type CleanupCategory =
+  | "ram_cache"
+  | "images"
+  | "videos"
+  | "voices"
+  | "files"
+  | "stickers"
+  | "thumbs"
+  | "orphans"
+  | "system_logs"
+  | "deleted_messages"
+  | "old_messages"
+  | "all";
+
+export interface StorageSettingsDTO {
+  ram_cache_enabled: boolean;
+  ram_cache_max_mb: number;
+  ram_cache_max_object_mb: number;
+  ram_cache_ttl_minutes: number;
+  media_archive_enabled: boolean;
+  media_archive_mode: MediaArchiveMode;
+  rolling_window_hours: number;
+  media_quota_mb: number;
+  local_hot_cache_mb: number;
+  evict_high_watermark_pct: number;
+  evict_low_watermark_pct: number;
+  max_image_mb: number;
+  max_voice_mb: number;
+  max_video_mb: number;
+  max_file_mb: number;
+  image_retention_days: number;
+  video_retention_days: number;
+  voice_retention_days: number;
+  file_retention_days: number;
+  sticker_retention_days: number;
+  recalled_media_retention_days: number;
+  protect_pinned_media: boolean;
+  protect_recalled_media: boolean;
+  message_retention_days: number;
+  deleted_message_purge_days: number;
+  approval_history_retention_days: number;
+  audit_log_retention_days: number;
+  auto_cleanup_enabled: boolean;
+  auto_cleanup_interval_hours: number;
+  last_cleanup_at: number;
+  updated_at: number;
+}
+
+export interface AntiRecallSettingsDTO {
+  account_id: string;
+  enabled: boolean;
+  archive_media: boolean;
+  notify_via_bot: boolean;
+  updated_at: number;
+}
+
+export interface RAMCacheStatsDTO {
+  enabled: boolean;
+  used_bytes: number;
+  max_bytes: number;
+  max_object_bytes: number;
+  entries: number;
+  hits: number;
+  misses: number;
+}
+
+export interface CacheStatsDTO {
+  name: string;
+  enabled: boolean;
+  entries: number;
+  used_bytes: number;
+  max_bytes: number;
+  max_object_bytes?: number;
+  ttl_seconds?: number;
+  hits: number;
+  misses: number;
+}
+
+export interface CategoryUsageDTO {
+  count: number;
+  bytes: number;
+}
+
+export interface CleanupRunRecordDTO {
+  id: string;
+  trigger: CleanupTrigger;
+  categories: string[];
+  older_than_days: number;
+  files_removed: number;
+  rows_removed: number;
+  bytes_freed: number;
+  duration_ms: number;
+  created_at: number;
+}
+
+export interface StorageStatsDTO {
+  ram_cache: RAMCacheStatsDTO;
+  caches?: CacheStatsDTO[];
+  media_categories: Record<string, CategoryUsageDTO>;
+  total_media_bytes: number;
+  quota_bytes: number;
+  local_hot_cache_bytes: number;
+  db_bytes: number;
+  r2_snapshot_limit_bytes: number;
+  message_count: number;
+  recalled_count: number;
+  recent_runs: CleanupRunRecordDTO[];
+}
+
+export interface StorageSettingsResponse {
+  settings: StorageSettingsDTO;
+  stats: StorageStatsDTO;
+  anti_recall: AntiRecallSettingsDTO;
+}
+
+export interface CleanupRequestDTO {
+  trigger?: CleanupTrigger;
+  categories: CleanupCategory[];
+  older_than_days?: number;
+  dry_run?: boolean;
+  include_recalled?: boolean;
+  include_pinned?: boolean;
+  compact_db?: boolean;
+}
+
+export interface CleanupResultDTO {
+  dry_run: boolean;
+  trigger: CleanupTrigger;
+  files_removed: number;
+  rows_removed: number;
+  bytes_freed: number;
+  files_to_remove?: number;
+  rows_to_remove?: number;
+  bytes_to_free?: number;
+  duration_ms: number;
+  category_breakdown: Record<string, CategoryUsageDTO>;
+  cache_entries_cleared?: number;
+  cache_bytes_freed?: number;
+}
+
+export interface CleanupResponse {
+  result: CleanupResultDTO;
+  stats: StorageStatsDTO;
+}
+
 export interface AuditLogDTO {
   id: string;
   event_type: string;
@@ -371,7 +553,9 @@ export interface WSEventEnvelope {
     | "approval.created"
     | "approval.resolved"
     | "task.upserted"
-    | "bot.status";
+    | "bot.status"
+    | "settings.chat_updated"
+    | "settings.storage_updated";
   account_id?: string;
   timestamp: number;
   payload: Record<string, unknown>;
@@ -653,16 +837,32 @@ export const api = {
           }),
         },
       ),
+    getRecalledMessages: async (params?: {
+      account_id?: string;
+      thread_id?: string;
+      limit?: number;
+    }) => {
+      const qs = new URLSearchParams();
+      if (params?.account_id) qs.set("account_id", params.account_id);
+      if (params?.thread_id) qs.set("thread_id", params.thread_id);
+      if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+      const query = qs.toString();
+      return unwrapList<MessageDTO>(
+        await requestJSON<unknown>(`/api/v1/inbox/recalled${query ? `?${query}` : ""}`),
+        "messages",
+      );
+    },
   },
 
   approvals: {
     list: async (
       accountId: string | null,
       status = "pending",
-      options?: { priority?: "high" | "low" | "auto" },
+      options?: { priority?: "high" | "low" | "auto"; threadId?: string },
     ) => {
       const params = new URLSearchParams({ status });
       if (accountId) params.set("account_id", accountId);
+      if (options?.threadId) params.set("thread_id", options.threadId);
       return unwrapList<ApprovalDTO>(
         await requestJSON<unknown>(
           `/api/v1/approvals?${params.toString()}`,
@@ -804,6 +1004,30 @@ export const api = {
         method: "POST",
         body: JSON.stringify(body),
       }),
+    getChatSettings: () => requestJSON<{ settings: ChatSettingsDTO }>("/api/v1/settings/chat"),
+    updateChatSettings: (body: Partial<Omit<ChatSettingsDTO, "updated_at">>) =>
+      requestJSON<{ settings: ChatSettingsDTO }>("/api/v1/settings/chat", {
+        method: "PUT",
+        body: JSON.stringify(body),
+      }),
+    getStorageSettings: () => requestJSON<StorageSettingsResponse>("/api/v1/settings/storage"),
+    updateStorageSettings: (
+      body:
+        | {
+            settings?: Partial<StorageSettingsDTO>;
+            anti_recall?: Partial<AntiRecallSettingsDTO>;
+          }
+        | Partial<StorageSettingsDTO>,
+    ) =>
+      requestJSON<StorageSettingsResponse>("/api/v1/settings/storage", {
+        method: "PUT",
+        body: JSON.stringify(body),
+      }),
+    runStorageCleanup: (req: CleanupRequestDTO) =>
+      requestJSON<CleanupResponse>("/api/v1/settings/storage/cleanup", {
+        method: "POST",
+        body: JSON.stringify(req),
+      }),
     listAuditLogs: async () =>
       unwrapList<AuditLogDTO>(
         await requestJSON<unknown>("/api/v1/audit-logs", { priority: "low" }),
@@ -811,3 +1035,8 @@ export const api = {
       ),
   },
 };
+
+export const getStorageSettings = api.settings.getStorageSettings;
+export const updateStorageSettings = api.settings.updateStorageSettings;
+export const runStorageCleanup = api.settings.runStorageCleanup;
+export const getRecalledMessages = api.inbox.getRecalledMessages;

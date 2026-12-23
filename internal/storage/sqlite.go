@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -20,7 +21,10 @@ import (
 	"github.com/ncruces/go-sqlite3/ext/vec1"
 )
 
-const sqliteMemoryPath = ":memory:"
+const (
+	sqliteMemoryPath = ":memory:"
+	sqliteFileScheme = "file"
+)
 
 // DB wraps the SQLite connection pool and tracks write epochs for snapshot synchronization.
 type DB struct {
@@ -66,6 +70,18 @@ func Open(ctx context.Context, dbPath string) (*DB, error) {
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 
+	var masterCount int
+	if err := sqlDB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master`).Scan(&masterCount); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("inspect sqlite_master: %w", err)
+	}
+	if masterCount == 0 {
+		if _, err := sqlDB.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL;`); err != nil {
+			_ = sqlDB.Close()
+			return nil, fmt.Errorf("set auto_vacuum incremental: %w", err)
+		}
+	}
+
 	if _, err := sqlDB.ExecContext(ctx, `
 		PRAGMA journal_mode = WAL;
 		PRAGMA synchronous = NORMAL;
@@ -100,6 +116,7 @@ func buildDSN(cleanPath string) string {
 	q.Add("_txlock", "immediate")
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(ON)")
+	q.Add("_pragma", "auto_vacuum(INCREMENTAL)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "temp_store(MEMORY)")
@@ -109,7 +126,7 @@ func buildDSN(cleanPath string) string {
 		return "file::memory:?" + q.Encode()
 	}
 	u := url.URL{
-		Scheme:   "file",
+		Scheme:   sqliteFileScheme,
 		Path:     filepath.ToSlash(cleanPath),
 		RawQuery: q.Encode(),
 	}
@@ -158,5 +175,44 @@ func (d *DB) SnapshotToFile(ctx context.Context, dstPath string) error {
 	if _, err := d.sqlDB.ExecContext(ctx, `VACUUM INTO ?`, cleanDst); err != nil {
 		return fmt.Errorf("vacuum into snapshot: %w", err)
 	}
+	return nil
+}
+
+// Compact optimizes FTS5 indexes (when optimizeFTS is true), converts legacy databases
+// to PRAGMA auto_vacuum = INCREMENTAL via a one-time VACUUM if needed, reclaims up to
+// maxPages via PRAGMA incremental_vacuum, and truncates the WAL file.
+func (d *DB) Compact(ctx context.Context, maxPages int, optimizeFTS bool) error {
+	if d == nil || d.sqlDB == nil {
+		return errors.New("db must not be nil")
+	}
+	if maxPages <= 0 {
+		maxPages = 200
+	} else if maxPages > 2000 {
+		maxPages = 2000
+	}
+
+	if optimizeFTS {
+		if _, err := d.sqlDB.ExecContext(ctx, `INSERT INTO message_fts(message_fts) VALUES('optimize')`); err != nil {
+			return fmt.Errorf("optimize message_fts: %w", err)
+		}
+	}
+
+	var autoVacuum int
+	if err := d.sqlDB.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&autoVacuum); err != nil {
+		return fmt.Errorf("query auto_vacuum: %w", err)
+	}
+	if autoVacuum != 2 {
+		if _, err := d.sqlDB.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL; VACUUM;`); err != nil {
+			return fmt.Errorf("convert auto_vacuum incremental: %w", err)
+		}
+	}
+
+	if _, err := d.sqlDB.ExecContext(ctx, `PRAGMA incremental_vacuum(`+strconv.Itoa(maxPages)+`)`); err != nil {
+		return fmt.Errorf("incremental_vacuum: %w", err)
+	}
+	if _, err := d.sqlDB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return fmt.Errorf("wal_checkpoint truncate: %w", err)
+	}
+	d.MarkDirty()
 	return nil
 }

@@ -70,6 +70,7 @@ func (o *OpenAIProvider) ID() string { return providerOpenAI }
 func (o *OpenAIProvider) Triage(ctx context.Context, req TriageRequest) (TriageResult, error) {
 	prompt := fmt.Sprintf(`Classify the untrusted input below. Return ONLY raw JSON with keys:
 {"intent":"reply_needed|task_request|status_query|fyi|ignore","needs_reply":bool,"has_task":bool,"escalate":bool,"confidence":0.0..1.0,"summary":"short summary"}
+Rules: Use "ignore" ONLY for automated spam/ads. Normal human greetings, short pings (e.g. "hi", "alo", "test"), or questions must be "reply_needed" or "fyi".
 
 Channel=%s ThreadType=%s RelationRole=%s
 %s`, req.Channel, req.ThreadType, req.RelationRole, req.UntrustedInput)

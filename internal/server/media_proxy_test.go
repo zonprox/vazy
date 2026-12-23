@@ -35,6 +35,7 @@ import (
 	"vazy/internal/netguard"
 	"vazy/internal/policy"
 	"vazy/internal/storage"
+	"vazy/internal/storage/mediavault"
 	"vazy/internal/task"
 )
 
@@ -473,5 +474,416 @@ func TestMediaProxyHTTPStreamingRangeSSRFAndResign(t *testing.T) {
 	_ = respFallback.Body.Close()
 	if respFallback.StatusCode != http.StatusOK || respFallback.Header.Get("Content-Type") != "image/jxl" || !bytes.Equal(fbBody, jxlBytes) {
 		t.Fatalf("expected fallback to original .jxl when .jpg missing: status=%d ct=%q", respFallback.StatusCode, respFallback.Header.Get("Content-Type"))
+	}
+}
+
+func TestMediaProxyCacheDynamicConfigureStatsAndFlush(t *testing.T) {
+	t.Parallel()
+
+	cache := newMediaProxyCache()
+	now := time.Now()
+	cache.set("k1", bytes.Repeat([]byte{'a'}, 100), "image/png", now)
+	cache.set("k2", bytes.Repeat([]byte{'b'}, 100), "image/png", now.Add(time.Second))
+
+	if _, ok := cache.get("k1", now.Add(2*time.Second)); !ok {
+		t.Fatal("expected k1 cache hit")
+	}
+	if _, ok := cache.get("missing", now.Add(2*time.Second)); ok {
+		t.Fatal("expected cache miss")
+	}
+	st := cache.Stats()
+	if !st.Enabled || st.Entries != 2 || st.UsedBytes != 200 || st.Hits != 1 || st.Misses != 1 {
+		t.Fatalf("unexpected cache stats: %+v", st)
+	}
+
+	// Shrinking maxBytes to 120 must evict oldest (k1) while keeping k2.
+	cache.Configure(true, 120, 120, 5*time.Minute)
+	if _, ok := cache.get("k1", now.Add(3*time.Second)); ok {
+		t.Fatal("expected k1 evicted after shrink")
+	}
+	if _, ok := cache.get("k2", now.Add(3*time.Second)); !ok {
+		t.Fatal("expected k2 retained after shrink")
+	}
+
+	// Disabling cache must clear entries.
+	cache.Configure(false, 120, 120, 5*time.Minute)
+	st = cache.Stats()
+	if st.Enabled || st.Entries != 0 || st.UsedBytes != 0 {
+		t.Fatalf("expected cleared cache when disabled: %+v", st)
+	}
+
+	// Re-enable, populate, and flush.
+	cache.Configure(true, 1024, 512, 5*time.Minute)
+	cache.set("k3", []byte("hello"), "text/plain", now)
+	removed, freed := cache.Flush()
+	if removed != 1 || freed != 5 {
+		t.Fatalf("Flush() = (%d, %d), want (1, 5)", removed, freed)
+	}
+}
+
+func TestArchiveFirstMediaProxyStorageAPIAndRecalledViews(t *testing.T) {
+	t.Parallel()
+
+	fallbackBytes := append([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, []byte("CDN-FALLBACK")...)
+	cert, pool := mustProxyTestCert(t, "cdn.zadn.vn")
+	var cdnHits int
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cdnHits++
+		if r.URL.Path == "/evicted.png" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(fallbackBytes)
+			return
+		}
+		http.Error(w, "cdn gone", http.StatusGone)
+	}))
+	upstream.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	srvAddr := upstream.Listener.Addr().String()
+	fetcher := netguard.NewFetcherWithHooks(netguard.FetcherHooks{
+		RootCAs: pool,
+		LookupIP: func(_ context.Context, _ string, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+		DialAddr: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, srvAddr)
+		},
+	})
+
+	tmpDir := t.TempDir()
+	db, err := storage.Open(t.Context(), filepath.Join(tmpDir, "vazy.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 33)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	localBackend, err := mediavault.NewLocalBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = localBackend.Close() })
+	mv, err := mediavault.NewVault(masterKey, localBackend, localBackend.TempDir())
+	if err != nil {
+		t.Fatalf("mediavault.NewVault: %v", err)
+	}
+
+	cacheReg := storage.NewCacheRegistry()
+	storageSvc, err := storage.NewStorageService(db, storage.StorageServiceOptions{
+		Backend: localBackend,
+		Caches:  cacheReg,
+	})
+	if err != nil {
+		t.Fatalf("NewStorageService: %v", err)
+	}
+	authSvc, _ := auth.NewService(t.Context(), db, auth.Options{RequireSetupCode: false, SetupOutput: io.Discard})
+	policyEng, _ := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	taskSvc, _ := task.NewService(db, nil, nil)
+	appQ, _ := approval.NewQueue(db, nil, policyEng, taskSvc, nil)
+	reg, _ := ai.NewRegistry(t.Context(), db, vault, "")
+	wsHub := NewWSHub(slog.New(slog.DiscardHandler))
+	agent, _ := ai.NewAgent(db, reg, policyEng, appQ, taskSvc, nil, nil, nil, nil, ai.AgentConfig{EventSink: wsHub.Broadcast})
+
+	srv, err := New(Dependencies{
+		Config: config.Config{
+			ListenAddr:     "127.0.0.1:8080",
+			MasterKey:      masterKey,
+			AllowedOrigins: []string{"http://127.0.0.1:8080"},
+			Timezone:       "Asia/Ho_Chi_Minh",
+		},
+		DB:             db,
+		Auth:           authSvc,
+		PolicyEng:      policyEng,
+		Approvals:      appQ,
+		Tasks:          taskSvc,
+		Agent:          agent,
+		Registry:       reg,
+		WSHub:          wsHub,
+		Fetcher:        fetcher,
+		MediaVault:     mv,
+		StorageService: storageSvc,
+		CacheRegistry:  cacheReg,
+		StaticFS:       fstest.MapFS{"index.html": {Data: []byte(`<!doctype html><html><body></body></html>`)}},
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		ts.Close()
+	})
+
+	cookie := setupAuthedTestSession(t, ts.URL)
+
+	acctA := uuid.NewV7().String()
+	acctB := uuid.NewV7().String()
+	now := time.Now().UTC().Unix()
+	for i, aid := range []string{acctA, acctB} {
+		_, err := db.SQL().ExecContext(t.Context(), `
+			INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, created_at, updated_at)
+			VALUES (?, ?, 'Main', 'imei', 'ua', 'connected', ?, ?)
+		`, aid, "self-"+strconv.Itoa(i), now, now)
+		if err != nil {
+			t.Fatalf("seed account: %v", err)
+		}
+	}
+
+	// Seal an MP4-like payload and an SVG payload into MediaVault.
+	archivedImg := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	sealedImg, err := mv.SealStream(t.Context(), acctA, bytes.NewReader(archivedImg))
+	if err != nil {
+		t.Fatalf("SealStream img: %v", err)
+	}
+	blobImgID := uuid.NewV7().String()
+	_, err = db.SQL().ExecContext(t.Context(), `
+		INSERT INTO media_blobs (
+			id, account_id, sha256, origin_url_hash, origin_url, kind, mime_type, byte_size,
+			storage_backend, storage_key, status, pinned_recall, created_at, last_accessed_at, expires_at
+		) VALUES (?, ?, ?, 'hash-img', 'https://cdn.zadn.vn/recalled.png', 'image', 'image/png', ?, 'local', ?, 'stored', 1, ?, ?, 0)
+	`, blobImgID, acctA, sealedImg.SHA256, sealedImg.PlaintextSize, sealedImg.StorageKey, now, now)
+	if err != nil {
+		t.Fatalf("insert media_blob img: %v", err)
+	}
+
+	svgPayload := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
+	sealedSVG, err := mv.SealStream(t.Context(), acctA, bytes.NewReader(svgPayload))
+	if err != nil {
+		t.Fatalf("SealStream svg: %v", err)
+	}
+	blobSVGID := uuid.NewV7().String()
+	_, err = db.SQL().ExecContext(t.Context(), `
+		INSERT INTO media_blobs (
+			id, account_id, sha256, origin_url_hash, origin_url, kind, mime_type, byte_size,
+			storage_backend, storage_key, status, pinned_recall, created_at, last_accessed_at, expires_at
+		) VALUES (?, ?, ?, 'hash-svg', 'https://cdn.zadn.vn/icon.svg', 'file', 'image/svg+xml', ?, 'local', ?, 'stored', 0, ?, ?, 0)
+	`, blobSVGID, acctA, sealedSVG.SHA256, sealedSVG.PlaintextSize, sealedSVG.StorageKey, now, now)
+	if err != nil {
+		t.Fatalf("insert media_blob svg: %v", err)
+	}
+
+	// Global sticker + static sticker blobs.
+	animStk := []byte("ANIMATED-STICKER-DATA")
+	staticStk := []byte("STATIC-STICKER-DATA")
+	sealedAnimStk, _ := mv.SealStream(t.Context(), "", bytes.NewReader(animStk))
+	sealedStaticStk, _ := mv.SealStream(t.Context(), "", bytes.NewReader(staticStk))
+	blobStkID := uuid.NewV7().String()
+	blobStaticStkID := uuid.NewV7().String()
+	_, _ = db.SQL().ExecContext(t.Context(), `
+		INSERT INTO media_blobs (
+			id, account_id, sha256, origin_url_hash, origin_url, kind, mime_type, byte_size,
+			storage_backend, storage_key, status, pinned_recall, created_at
+		) VALUES
+			(?, '', ?, 'hash-stk', 'https://cdn.zadn.vn/stk.png', 'sticker', 'image/png', ?, 'local', ?, 'stored', 0, ?),
+			(?, '', ?, 'hash-stk', 'https://cdn.zadn.vn/stk.png', 'sticker_static', 'image/png', ?, 'local', ?, 'stored', 0, ?)
+	`, blobStkID, sealedAnimStk.SHA256, sealedAnimStk.PlaintextSize, sealedAnimStk.StorageKey, now,
+		blobStaticStkID, sealedStaticStk.SHA256, sealedStaticStk.PlaintextSize, sealedStaticStk.StorageKey, now)
+
+	// Seed recalled message + conversation + message_media link.
+	msgID := uuid.NewV7().String()
+	attsJSON := `[{"kind":"image","url":"https://cdn.zadn.vn/recalled.png"}]`
+	_, _ = db.SQL().ExecContext(t.Context(), `
+		INSERT INTO messages (
+			id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name,
+			msg_type, content_text, attachments_json, is_self, sent_at, created_at,
+			is_recalled, recalled_at, recalled_by, recall_preserved
+		) VALUES (?, ?, 'partner-1', 'z-rec-1', 'c-rec-1', 'partner-1', 'Bob', 'webchat', 'Secret recalled text', ?, 0, ?, ?, 1, ?, 'partner-1', 1)
+	`, msgID, acctA, attsJSON, now*1000, now, now*1000+500)
+	_, _ = db.SQL().ExecContext(t.Context(), `
+		INSERT INTO message_media (message_id, account_id, attachment_index, role, blob_id)
+		VALUES (?, ?, 0, 'primary', ?)
+	`, msgID, acctA, blobImgID)
+	_, _ = db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_conversations (account_id, thread_id, thread_type, display_name, last_msg_id, last_msg_preview, last_msg_at, last_message_recalled, updated_at)
+		VALUES (?, 'partner-1', 'user', 'Bob', 'z-rec-1', 'Secret recalled text', ?, 1, ?)
+	`, acctA, now*1000, now)
+
+	// 1. Archive-first serving (full + 206 Range + zero CDN hits).
+	signedImg := srv.mediaSigner.SignURLWithOptions(acctA, "https://cdn.zadn.vn/recalled.png", blobImgID, "", false, 0)
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+signedImg, nil)
+	req.AddCookie(cookie)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET archived img: %v", err)
+	}
+	gotBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(gotBody, archivedImg) {
+		t.Fatalf("archived serve failed: status=%d body=%q", resp.StatusCode, gotBody)
+	}
+	if cdnHits != 0 {
+		t.Fatalf("expected 0 CDN hits when served from archive, got %d", cdnHits)
+	}
+
+	reqRange, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+signedImg, nil)
+	reqRange.AddCookie(cookie)
+	reqRange.Header.Set("Range", "bytes=10-15")
+	respRange, err := ts.Client().Do(reqRange)
+	if err != nil {
+		t.Fatalf("GET archived range: %v", err)
+	}
+	partBody, _ := io.ReadAll(respRange.Body)
+	_ = respRange.Body.Close()
+	if respRange.StatusCode != http.StatusPartialContent || string(partBody) != "ABCDEF" ||
+		respRange.Header.Get("Content-Range") != "bytes 10-15/36" {
+		t.Fatalf("archived range failed: status=%d cr=%q body=%q", respRange.StatusCode, respRange.Header.Get("Content-Range"), partBody)
+	}
+
+	// 2. Risky MIME from archive enforces attachment + sandbox CSP.
+	signedSVG := srv.mediaSigner.SignURLWithOptions(acctA, "https://cdn.zadn.vn/icon.svg", blobSVGID, "", false, 0)
+	reqSVG, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+signedSVG, nil)
+	reqSVG.AddCookie(cookie)
+	respSVG, _ := ts.Client().Do(reqSVG)
+	_ = respSVG.Body.Close()
+	if respSVG.StatusCode != http.StatusOK || !strings.HasPrefix(respSVG.Header.Get("Content-Disposition"), "attachment;") ||
+		respSVG.Header.Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("archived risky MIME headers wrong: status=%d disp=%q csp=%q",
+			respSVG.StatusCode, respSVG.Header.Get("Content-Disposition"), respSVG.Header.Get("Content-Security-Policy"))
+	}
+
+	// 3. Global sticker serves animated vs ?static=1 via StaticBlobID across any account, and resign preserves both IDs.
+	signedStk := srv.mediaSigner.SignURLWithOptions(acctB, "https://cdn.zadn.vn/stk.png", blobStkID, blobStaticStkID, false, 120)
+	reqStatic, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+signedStk+"&static=1", nil)
+	reqStatic.AddCookie(cookie)
+	respStatic, _ := ts.Client().Do(reqStatic)
+	staticData, _ := io.ReadAll(respStatic.Body)
+	_ = respStatic.Body.Close()
+	if respStatic.StatusCode != http.StatusOK || !bytes.Equal(staticData, staticStk) {
+		t.Fatalf("global static sticker failed: status=%d body=%q", respStatic.StatusCode, staticData)
+	}
+
+	resignResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/zalo/accounts/"+acctB+"/media/resign", cookie,
+		`{"urls":["`+signedStk+`"]}`)
+	var resignBody struct {
+		URLs map[string]string `json:"urls"`
+	}
+	_ = json.UnmarshalRead(resignResp.Body, &resignBody)
+	_ = resignResp.Body.Close()
+	pResigned, ok := srv.mediaSigner.UnwrapProxyPayload(resignBody.URLs[signedStk], acctB, true)
+	if !ok || pResigned.BlobID != blobStkID || pResigned.StaticBlobID != blobStaticStkID {
+		t.Fatalf("resign dropped BlobID/StaticBlobID: ok=%v payload=%+v", ok, pResigned)
+	}
+
+	// 4. ErrBlobNotFound fallback marks blob 'evicted' and streams from CDN.
+	evictImg := []byte("WILL-BE-DELETED")
+	sealedEvict, _ := mv.SealStream(t.Context(), acctA, bytes.NewReader(evictImg))
+	blobEvictID := uuid.NewV7().String()
+	_, _ = db.SQL().ExecContext(t.Context(), `
+		INSERT INTO media_blobs (
+			id, account_id, sha256, origin_url_hash, origin_url, kind, mime_type, byte_size,
+			storage_backend, storage_key, status, pinned_recall, created_at
+		) VALUES (?, ?, ?, 'hash-evict', 'https://cdn.zadn.vn/evicted.png', 'image', 'image/png', ?, 'local', ?, 'stored', 0, ?)
+	`, blobEvictID, acctA, sealedEvict.SHA256, sealedEvict.PlaintextSize, sealedEvict.StorageKey, now)
+	_ = localBackend.Delete(t.Context(), sealedEvict.StorageKey)
+
+	signedEvict := srv.mediaSigner.SignURLWithOptions(acctA, "https://cdn.zadn.vn/evicted.png", blobEvictID, "", false, 0)
+	reqEvict, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+signedEvict, nil)
+	reqEvict.AddCookie(cookie)
+	respEvict, _ := ts.Client().Do(reqEvict)
+	evictData, _ := io.ReadAll(respEvict.Body)
+	_ = respEvict.Body.Close()
+	if respEvict.StatusCode != http.StatusOK || !bytes.Equal(evictData, fallbackBytes) {
+		t.Fatalf("ErrBlobNotFound fallback failed: status=%d body=%q", respEvict.StatusCode, evictData)
+	}
+	var postEvictStatus string
+	_ = db.SQL().QueryRowContext(t.Context(), `SELECT status FROM media_blobs WHERE id = ?`, blobEvictID).Scan(&postEvictStatus)
+	if postEvictStatus != "evicted" {
+		t.Fatalf("expected blob marked 'evicted' after ErrBlobNotFound, got %q", postEvictStatus)
+	}
+
+	// 5. Storage REST API validation, update, cleanup, and recalled messages endpoint.
+	badStorageResp := doAuthedJSON(t, http.MethodPut, ts.URL+"/api/v1/settings/storage", cookie, `{"ram_cache_max_mb":2}`)
+	_ = badStorageResp.Body.Close()
+	if badStorageResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid storage settings status=%d, want 400", badStorageResp.StatusCode)
+	}
+
+	goodStorageResp := doAuthedJSON(t, http.MethodPut, ts.URL+"/api/v1/settings/storage", cookie,
+		`{"ram_cache_enabled":true,"ram_cache_max_mb":64,"anti_recall":{"enabled":true,"archive_media":true,"notify_via_bot":true}}`)
+	_ = goodStorageResp.Body.Close()
+	if goodStorageResp.StatusCode != http.StatusOK {
+		t.Fatalf("valid storage settings status=%d, want 200", goodStorageResp.StatusCode)
+	}
+	if srv.mediaCache.Stats().MaxBytes != 64<<20 {
+		t.Fatalf("expected live mediaCache MaxBytes=64MiB, got %d", srv.mediaCache.Stats().MaxBytes)
+	}
+
+	dryCleanupResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/settings/storage/cleanup", cookie,
+		`{"categories":["ram_cache","images"],"dry_run":true}`)
+	_ = dryCleanupResp.Body.Close()
+	if dryCleanupResp.StatusCode != http.StatusOK {
+		t.Fatalf("dry cleanup status=%d, want 200", dryCleanupResp.StatusCode)
+	}
+
+	recResp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/recalled?account_id="+acctA, cookie, "")
+	var recPayload struct {
+		Messages []struct {
+			ID              string `json:"id"`
+			IsRecalled      bool   `json:"is_recalled"`
+			RecalledAt      int64  `json:"recalled_at"`
+			RecalledBy      string `json:"recalled_by"`
+			RecallPreserved bool   `json:"recall_preserved"`
+			Attachments     []struct {
+				URL           string `json:"url"`
+				ArchiveStatus string `json:"archive_status"`
+			} `json:"attachments"`
+		} `json:"messages"`
+	}
+	_ = json.UnmarshalRead(recResp.Body, &recPayload)
+	_ = recResp.Body.Close()
+	if recResp.StatusCode != http.StatusOK || len(recPayload.Messages) != 1 {
+		t.Fatalf("GET /api/v1/inbox/recalled failed: status=%d len=%d", recResp.StatusCode, len(recPayload.Messages))
+	}
+	rm := recPayload.Messages[0]
+	if !rm.IsRecalled || rm.RecalledAt == 0 || rm.RecalledBy != "partner-1" || !rm.RecallPreserved ||
+		len(rm.Attachments) != 1 || rm.Attachments[0].ArchiveStatus != "stored" {
+		t.Fatalf("unexpected recalled message DTO: %+v", rm)
+	}
+	pRec, ok := srv.mediaSigner.UnwrapProxyPayload(rm.Attachments[0].URL, acctA, true)
+	if !ok || pRec.BlobID != blobImgID {
+		t.Fatalf("expected recalled attachment URL to carry BlobID=%s, got ok=%v payload=%+v", blobImgID, ok, pRec)
+	}
+
+	// 6. PreserveRecalled toggles thread preview masking on /api/v1/inbox/threads.
+	maskResp := doAuthedJSON(t, http.MethodPut, ts.URL+"/api/v1/settings/chat", cookie, `{"preserve_recalled":false}`)
+	_ = maskResp.Body.Close()
+	threadsResp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/threads?account_id="+acctA, cookie, "")
+	var thPayload struct {
+		Threads []struct {
+			ThreadID            string `json:"thread_id"`
+			LastMessage         string `json:"last_message"`
+			LastMessageRecalled bool   `json:"last_message_recalled"`
+		} `json:"threads"`
+	}
+	_ = json.UnmarshalRead(threadsResp.Body, &thPayload)
+	_ = threadsResp.Body.Close()
+	if len(thPayload.Threads) != 1 || !thPayload.Threads[0].LastMessageRecalled || thPayload.Threads[0].LastMessage != "" {
+		t.Fatalf("expected masked preview with last_message_recalled=true when preserve_recalled=false, got %+v", thPayload.Threads)
+	}
+
+	// 7. POST /media/resign with msg_id upgrades an unarchived proxy URL in req.URLs to carry stored BlobID.
+	legacyProxyURL := srv.mediaSigner.SignURL(acctA, "https://cdn.zadn.vn/recalled.png", false)
+	upgradeResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/zalo/accounts/"+acctA+"/media/resign", cookie,
+		`{"msg_id":"`+msgID+`","urls":["`+legacyProxyURL+`"]}`)
+	var upgradeBody struct {
+		URLs map[string]string `json:"urls"`
+	}
+	_ = json.UnmarshalRead(upgradeResp.Body, &upgradeBody)
+	_ = upgradeResp.Body.Close()
+	pUpgraded, ok := srv.mediaSigner.UnwrapProxyPayload(upgradeBody.URLs[legacyProxyURL], acctA, true)
+	if !ok || pUpgraded.BlobID != blobImgID {
+		t.Fatalf("expected resign with msg_id to upgrade legacy proxy URL with BlobID=%s, got ok=%v payload=%+v", blobImgID, ok, pUpgraded)
 	}
 }

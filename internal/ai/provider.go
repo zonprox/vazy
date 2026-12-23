@@ -298,6 +298,11 @@ type Registry struct {
 	cachedEmbedderValid bool
 }
 
+// InvalidateCache clears the cached active default and embedding Provider instances.
+func (r *Registry) InvalidateCache() {
+	r.invalidateCache()
+}
+
 func (r *Registry) invalidateCache() {
 	r.mu.Lock()
 	r.cacheGen++

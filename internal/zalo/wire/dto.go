@@ -649,6 +649,7 @@ type WSActionWire struct {
 	Data       string         `json:"data"`
 	MsgID      FlexibleString `json:"msgId"`
 	CliMsgID   FlexibleString `json:"cliMsgId"`
+	RealMsgID  FlexibleString `json:"realMsgId"`
 	UIDFrom    FlexibleString `json:"uidFrom"`
 	IDTo       FlexibleString `json:"idTo"`
 	TS         FlexibleInt64  `json:"ts"`
@@ -661,6 +662,7 @@ type wsActionWireAlias struct {
 	Data       jsontext.Value `json:"data"`
 	MsgID      FlexibleString `json:"msgId"`
 	CliMsgID   FlexibleString `json:"cliMsgId"`
+	RealMsgID  FlexibleString `json:"realMsgId"`
 	UIDFrom    FlexibleString `json:"uidFrom"`
 	IDTo       FlexibleString `json:"idTo"`
 	TS         FlexibleInt64  `json:"ts"`
@@ -681,6 +683,7 @@ func (a *WSActionWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	a.Act = alias.Act
 	a.MsgID = alias.MsgID
 	a.CliMsgID = alias.CliMsgID
+	a.RealMsgID = alias.RealMsgID
 	a.UIDFrom = alias.UIDFrom
 	a.IDTo = alias.IDTo
 	a.TS = alias.TS
@@ -707,37 +710,54 @@ func (a WSActionWire) IsUndo() bool {
 }
 
 func (a *WSActionWire) populateUndoFromData() {
-	if a.MsgID != "" && a.UIDFrom != "" {
-		return
-	}
 	raw := strings.TrimSpace(a.Data)
 	if raw == "" || !strings.HasPrefix(raw, "{") {
 		return
 	}
 	var inner struct {
-		MsgID    FlexibleString `json:"msgId"`
-		CliMsgID FlexibleString `json:"cliMsgId"`
-		UIDFrom  FlexibleString `json:"uidFrom"`
-		IDTo     FlexibleString `json:"idTo"`
-		TS       FlexibleInt64  `json:"ts"`
+		MsgID     FlexibleString `json:"msgId"`
+		CliMsgID  FlexibleString `json:"cliMsgId"`
+		RealMsgID FlexibleString `json:"realMsgId"`
+		UIDFrom   FlexibleString `json:"uidFrom"`
+		IDTo      FlexibleString `json:"idTo"`
+		TS        FlexibleInt64  `json:"ts"`
 	}
-	if err := json.Unmarshal([]byte(raw), &inner); err != nil {
-		return
+	if err := json.Unmarshal([]byte(raw), &inner); err == nil {
+		if a.MsgID == "" {
+			a.MsgID = inner.MsgID
+		}
+		if a.CliMsgID == "" {
+			a.CliMsgID = inner.CliMsgID
+		}
+		if a.RealMsgID == "" {
+			a.RealMsgID = inner.RealMsgID
+		}
+		if a.UIDFrom == "" {
+			a.UIDFrom = inner.UIDFrom
+		}
+		if a.IDTo == "" {
+			a.IDTo = inner.IDTo
+		}
+		if a.TS == 0 {
+			a.TS = inner.TS
+		}
 	}
-	if a.MsgID == "" {
-		a.MsgID = inner.MsgID
-	}
-	if a.CliMsgID == "" {
-		a.CliMsgID = inner.CliMsgID
-	}
-	if a.UIDFrom == "" {
-		a.UIDFrom = inner.UIDFrom
-	}
-	if a.IDTo == "" {
-		a.IDTo = inner.IDTo
-	}
-	if a.TS == 0 {
-		a.TS = inner.TS
+	if parsed, ok := ParseUndoPayload([]byte(raw)); ok {
+		if parsed.GlobalMsgID != "" {
+			a.MsgID = FlexibleString(parsed.GlobalMsgID)
+		}
+		if parsed.CliMsgID != "" {
+			a.CliMsgID = FlexibleString(parsed.CliMsgID)
+		}
+		if parsed.RealMsgID != "" {
+			a.RealMsgID = FlexibleString(parsed.RealMsgID)
+		}
+		if a.UIDFrom == "" && parsed.UIDFrom != "" {
+			a.UIDFrom = FlexibleString(parsed.UIDFrom)
+		}
+		if a.IDTo == "" && parsed.IDTo != "" {
+			a.IDTo = FlexibleString(parsed.IDTo)
+		}
 	}
 }
 
@@ -1398,6 +1418,95 @@ func extractDeleteMsgTargets(msg WSMessageWire, isGroup bool) ([]WSDeleteWire, b
 	}
 }
 
+// UndoPayloadFields holds normalized target identifiers extracted from a Zalo undo/deleteMsg payload.
+type UndoPayloadFields struct {
+	HasDeleteMsg bool
+	GlobalMsgID  string
+	CliMsgID     string
+	RealMsgID    string
+	UIDFrom      string
+	IDTo         string
+}
+
+type undoTargetWire struct {
+	GlobalMsgID FlexibleString `json:"globalMsgId"`
+	CliMsgID    FlexibleString `json:"cliMsgId"`
+	RealMsgID   FlexibleString `json:"realMsgId"`
+	UIDFrom     FlexibleString `json:"uidFrom"`
+	SrcID       FlexibleString `json:"srcId"`
+	IDTo        FlexibleString `json:"idTo"`
+	DestID      FlexibleString `json:"destId"`
+}
+
+// ParseUndoPayload extracts and unwraps deleteMsg (object, JSON string, or array)
+// alongside top-level globalMsgId/cliMsgId/realMsgId/uidFrom/srcId/idTo/destId fields.
+func ParseUndoPayload(raw []byte) (UndoPayloadFields, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return UndoPayloadFields{}, false
+	}
+	var probe struct {
+		DeleteMsg   jsontext.Value `json:"deleteMsg"`
+		GlobalMsgID FlexibleString `json:"globalMsgId"`
+		CliMsgID    FlexibleString `json:"cliMsgId"`
+		RealMsgID   FlexibleString `json:"realMsgId"`
+		UIDFrom     FlexibleString `json:"uidFrom"`
+		SrcID       FlexibleString `json:"srcId"`
+		IDTo        FlexibleString `json:"idTo"`
+		DestID      FlexibleString `json:"destId"`
+	}
+	if err := json.Unmarshal(trimmed, &probe); err != nil {
+		return UndoPayloadFields{}, false
+	}
+	delTrim := bytes.TrimSpace(probe.DeleteMsg)
+	hasDeleteMsg := len(delTrim) > 0 &&
+		!bytes.Equal(delTrim, []byte("null")) &&
+		!bytes.Equal(delTrim, []byte("false")) &&
+		!bytes.Equal(delTrim, []byte("0")) &&
+		!bytes.Equal(delTrim, []byte(`"0"`)) &&
+		!bytes.Equal(delTrim, []byte(`""`))
+
+	var inner undoTargetWire
+	if hasDeleteMsg {
+		unwrappedDel := unwrapJSONStringOrObject(probe.DeleteMsg)
+		if len(unwrappedDel) > 0 {
+			switch unwrappedDel[0] {
+			case '{':
+				_ = json.Unmarshal(unwrappedDel, &inner)
+			case '[':
+				var arr []undoTargetWire
+				if err := json.Unmarshal(unwrappedDel, &arr); err == nil && len(arr) > 0 {
+					inner = arr[0]
+				}
+			}
+		}
+	}
+
+	globalID := string(firstNonEmptyFlex(normalizeNonZeroFlex(inner.GlobalMsgID), normalizeNonZeroFlex(probe.GlobalMsgID)))
+	cliID := string(firstNonEmptyFlex(normalizeNonZeroFlex(inner.CliMsgID), normalizeNonZeroFlex(probe.CliMsgID)))
+	realID := string(firstNonEmptyFlex(normalizeNonZeroFlex(inner.RealMsgID), normalizeNonZeroFlex(probe.RealMsgID)))
+	uidFrom := string(firstNonEmptyFlex(
+		firstNonEmptyFlex(normalizeNonZeroFlex(inner.UIDFrom), normalizeNonZeroFlex(inner.SrcID)),
+		firstNonEmptyFlex(normalizeNonZeroFlex(probe.UIDFrom), normalizeNonZeroFlex(probe.SrcID)),
+	))
+	if uidFrom == "" && (inner.UIDFrom == "0" || probe.UIDFrom == "0") {
+		uidFrom = "0"
+	}
+	idTo := string(firstNonEmptyFlex(
+		firstNonEmptyFlex(normalizeNonZeroFlex(inner.IDTo), normalizeNonZeroFlex(inner.DestID)),
+		firstNonEmptyFlex(normalizeNonZeroFlex(probe.IDTo), normalizeNonZeroFlex(probe.DestID)),
+	))
+
+	return UndoPayloadFields{
+		HasDeleteMsg: hasDeleteMsg,
+		GlobalMsgID:  globalID,
+		CliMsgID:     cliID,
+		RealMsgID:    realID,
+		UIDFrom:      uidFrom,
+		IDTo:         idTo,
+	}, true
+}
+
 func extractDeleteMsgUndo(msg WSMessageWire) (WSActionWire, bool) {
 	isExplicitUndo := strings.EqualFold(strings.TrimSpace(msg.MsgType), actionTypeChatUndo)
 	contentBytes := unwrapJSONStringOrObject(msg.Content)
@@ -1409,19 +1518,14 @@ func extractDeleteMsgUndo(msg WSMessageWire) (WSActionWire, bool) {
 			ActionType: actionTypeChatUndo,
 			MsgID:      normalizeNonZeroFlex(msg.MsgID),
 			CliMsgID:   normalizeNonZeroFlex(msg.CliMsgID),
+			RealMsgID:  normalizeNonZeroFlex(msg.RealMsgID),
 			UIDFrom:    msg.UIDFrom,
 			IDTo:       msg.IDTo,
 			TS:         msg.TS,
 		}, true
 	}
-	var probe struct {
-		DeleteMsg   jsontext.Value `json:"deleteMsg"`
-		GlobalMsgID FlexibleString `json:"globalMsgId"`
-		CliMsgID    FlexibleString `json:"cliMsgId"`
-		SrcID       FlexibleString `json:"srcId"`
-		DestID      FlexibleString `json:"destId"`
-	}
-	if err := json.Unmarshal(contentBytes, &probe); err != nil {
+	parsed, ok := ParseUndoPayload(contentBytes)
+	if !ok {
 		if !isExplicitUndo {
 			return WSActionWire{}, false
 		}
@@ -1429,24 +1533,42 @@ func extractDeleteMsgUndo(msg WSMessageWire) (WSActionWire, bool) {
 			ActionType: actionTypeChatUndo,
 			MsgID:      normalizeNonZeroFlex(msg.MsgID),
 			CliMsgID:   normalizeNonZeroFlex(msg.CliMsgID),
+			RealMsgID:  normalizeNonZeroFlex(msg.RealMsgID),
 			UIDFrom:    msg.UIDFrom,
 			IDTo:       msg.IDTo,
 			TS:         msg.TS,
 		}, true
 	}
-	delTrim := bytes.TrimSpace(probe.DeleteMsg)
-	hasDeleteMsg := len(delTrim) > 0 && !bytes.Equal(delTrim, []byte("null"))
-	if !hasDeleteMsg && !isExplicitUndo {
+	if !parsed.HasDeleteMsg && !isExplicitUndo {
 		return WSActionWire{}, false
 	}
-	targetMsgID := firstNonEmptyFlex(normalizeNonZeroFlex(probe.GlobalMsgID), normalizeNonZeroFlex(msg.MsgID))
-	targetCliID := firstNonEmptyFlex(normalizeNonZeroFlex(probe.CliMsgID), normalizeNonZeroFlex(msg.CliMsgID))
+
+	targetMsgID := FlexibleString(parsed.GlobalMsgID)
+	targetCliID := FlexibleString(parsed.CliMsgID)
+	targetRealID := FlexibleString(parsed.RealMsgID)
+	// Never match the control wrapper's own msg.MsgID when an inner/top-level target ID exists.
+	if targetMsgID == "" && targetCliID == "" && targetRealID == "" {
+		targetMsgID = normalizeNonZeroFlex(msg.MsgID)
+		targetCliID = normalizeNonZeroFlex(msg.CliMsgID)
+		targetRealID = normalizeNonZeroFlex(msg.RealMsgID)
+	}
+
+	uidFrom := FlexibleString(parsed.UIDFrom)
+	if uidFrom == "" {
+		uidFrom = msg.UIDFrom
+	}
+	idTo := FlexibleString(parsed.IDTo)
+	if idTo == "" {
+		idTo = msg.IDTo
+	}
+
 	return WSActionWire{
 		ActionType: actionTypeChatUndo,
 		MsgID:      targetMsgID,
 		CliMsgID:   targetCliID,
-		UIDFrom:    firstNonEmptyFlex(msg.UIDFrom, normalizeNonZeroFlex(probe.SrcID)),
-		IDTo:       firstNonEmptyFlex(msg.IDTo, normalizeNonZeroFlex(probe.DestID)),
+		RealMsgID:  targetRealID,
+		UIDFrom:    uidFrom,
+		IDTo:       idTo,
 		TS:         msg.TS,
 	}, true
 }

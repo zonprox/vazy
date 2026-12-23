@@ -35,6 +35,7 @@ const (
 	attKindFile    = "file"
 	attKindSticker = "sticker"
 	attKindLink    = "link"
+	attKindCall    = "call"
 
 	minSignalCiphertextBytes = 40
 	minSignalBase64Chars     = 52
@@ -437,6 +438,9 @@ type ControlMessage struct {
 	DeleteTargets []DeleteTarget
 	UndoMsgID     string
 	UndoCliMsgID  string
+	UndoRealMsgID string
+	UndoUIDFrom   string
+	UndoIDTo      string
 	ReactTargets  []ReactionTarget
 	ReactIcon     string
 	ReactType     int
@@ -631,26 +635,31 @@ func parseUndoControl(isExplicit bool, unwrapped string) (ControlMessage, bool) 
 		}
 		return ControlMessage{}, false
 	}
-	var probe struct {
-		DeleteMsg   jsontext.Value      `json:"deleteMsg"`
-		GlobalMsgID wire.FlexibleString `json:"globalMsgId"`
-		CliMsgID    wire.FlexibleString `json:"cliMsgId"`
-	}
-	if err := json.Unmarshal([]byte(unwrapped), &probe); err != nil {
+	parsed, ok := wire.ParseUndoPayload([]byte(unwrapped))
+	if !ok {
 		if isExplicit {
 			return ControlMessage{Kind: ControlKindUndo}, true
 		}
 		return ControlMessage{}, false
 	}
-	delTrim := bytes.TrimSpace(probe.DeleteMsg)
-	hasDeleteMsg := len(delTrim) > 0 && !bytes.Equal(delTrim, []byte(jsonNullLiteral))
-	if !hasDeleteMsg && !isExplicit {
-		return ControlMessage{}, false
+	if !parsed.HasDeleteMsg && !isExplicit {
+		// Preserve compatibility for Zalo control envelopes where deleteMsg is 0 alongside explicit target IDs.
+		var rawProbe struct {
+			DeleteMsg jsontext.Value `json:"deleteMsg"`
+		}
+		if json.Unmarshal([]byte(unwrapped), &rawProbe) != nil ||
+			!bytes.Equal(bytes.TrimSpace(rawProbe.DeleteMsg), []byte("0")) ||
+			(parsed.GlobalMsgID == "" && parsed.CliMsgID == "") {
+			return ControlMessage{}, false
+		}
 	}
 	return ControlMessage{
-		Kind:         ControlKindUndo,
-		UndoMsgID:    normalizeControlID(string(probe.GlobalMsgID)),
-		UndoCliMsgID: normalizeControlID(string(probe.CliMsgID)),
+		Kind:          ControlKindUndo,
+		UndoMsgID:     parsed.GlobalMsgID,
+		UndoCliMsgID:  parsed.CliMsgID,
+		UndoRealMsgID: parsed.RealMsgID,
+		UndoUIDFrom:   parsed.UIDFrom,
+		UndoIDTo:      parsed.IDTo,
 	}, true
 }
 
@@ -772,7 +781,14 @@ func ParseWireContentFull(msgType string, raw []byte) (string, []AttachmentMeta,
 		return "", nil, false
 	}
 	if !strings.HasPrefix(unwrapped, "{") {
+		if IsCallMsgType(msgType) || IsCallPlaceholderText(unwrapped) {
+			return "", []AttachmentMeta{SynthesizeCallAttachment(msgType, "")}, false
+		}
 		return unwrapped, nil, false
+	}
+
+	if callAtt, isCall := parseWireCallEnvelope(msgType, unwrapped); isCall {
+		return "", []AttachmentMeta{callAtt}, false
 	}
 
 	var obj struct {
@@ -942,6 +958,8 @@ func FormatContentPreview(text string, atts []AttachmentMeta) string {
 		return "[Sticker]"
 	case attKindLink:
 		return firstNonEmptyString(atts[0].FileName, atts[0].URL, "[Link]")
+	case attKindCall:
+		return "[Call]"
 	case attKindFile:
 		if atts[0].FileName != "" {
 			return "[File] " + atts[0].FileName

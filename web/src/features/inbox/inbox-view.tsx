@@ -2,20 +2,26 @@ import * as React from "react";
 import { cn } from "cn";
 import {
   ArrowLeftIcon,
+  CheckIcon,
   CirclePauseIcon,
   CirclePlayIcon,
   CloudIcon,
+  EyeOffIcon,
   HistoryIcon,
   MessageSquareIcon,
   MessagesSquareIcon,
   PanelRightIcon,
+  PencilIcon,
   PinIcon,
   RefreshCwIcon,
+  SlidersHorizontalIcon,
+  SparklesIcon,
+  XIcon,
 } from "lucide-react";
 import { ContactName } from "@/components/contact-name";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { PageHeader } from "@/components/page-header";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Avatar, AvatarBadge, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -42,6 +48,13 @@ import {
   EmptyTitle,
   EmptyDescription,
 } from "@/components/ui/empty";
+import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+} from "@/components/ui/field";
 import { Marker, MarkerContent } from "@/components/ui/marker";
 import { MessageGroup } from "@/components/ui/message";
 import {
@@ -52,6 +65,7 @@ import {
   MessageScrollerProvider,
   MessageScrollerViewport,
 } from "@/components/ui/message-scroller";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import {
   Sheet,
@@ -62,6 +76,8 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
@@ -74,6 +90,8 @@ import {
 } from "@/i18n/formatters";
 import {
   api,
+  type ApprovalDTO,
+  type ChatSettingsDTO,
   type InboxThreadDTO,
   type MessageAttachmentDTO,
   type MessageDTO,
@@ -248,6 +266,64 @@ export default function InboxView() {
   const [pendingMembers, setPendingMembers] = React.useState<ZaloGroupMemberDTO[]>([]);
   const [blockedMembers, setBlockedMembers] = React.useState<ZaloGroupMemberDTO[]>([]);
   const [activeScope, setActiveScope] = React.useState<ScopeDTO | null>(null);
+  const [threadApprovals, setThreadApprovals] = React.useState<ApprovalDTO[]>([]);
+  const [busyApprovalId, setBusyApprovalId] = React.useState<string | null>(null);
+  const [editingApprovalId, setEditingApprovalId] = React.useState<string | null>(null);
+  const [editingApprovalText, setEditingApprovalText] = React.useState("");
+
+  // Global Chat Privacy & Behavior Settings
+  const [chatSettings, setChatSettings] = React.useState<ChatSettingsDTO>({
+    block_seen: false,
+    block_typing: false,
+    block_delivered: false,
+    preserve_recalled: true,
+    enter_to_send: true,
+    show_link_previews: true,
+    updated_at: 0,
+  });
+  const [savingChatSetting, setSavingChatSetting] = React.useState(false);
+  const chatSettingsRef = React.useRef<ChatSettingsDTO>(chatSettings);
+  chatSettingsRef.current = chatSettings;
+
+  React.useEffect(() => {
+    let active = true;
+    void api.settings
+      .getChatSettings()
+      .then((res) => {
+        if (active && res && typeof res === "object" && "settings" in res && res.settings) {
+          setChatSettings(res.settings);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleToggleChatSetting = async (
+    key: keyof Omit<ChatSettingsDTO, "updated_at">,
+    checked: boolean,
+  ) => {
+    if (savingChatSetting) return;
+    const prev = chatSettings;
+    setChatSettings((cur) => ({ ...cur, [key]: checked }));
+    setSavingChatSetting(true);
+    try {
+      const res = await api.settings.updateChatSettings({ [key]: checked });
+      if (res && typeof res === "object" && "settings" in res && res.settings) {
+        setChatSettings(res.settings);
+      }
+      toast.add({ title: t.settings.chatSettingsSavedToast, type: "success" });
+    } catch (err) {
+      setChatSettings(prev);
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setSavingChatSetting(false);
+    }
+  };
 
   // Modals State
   const [newChatOpen, setNewChatOpen] = React.useState(false);
@@ -456,7 +532,7 @@ export default function InboxView() {
         setMessages(list);
         const lastMsg = list[list.length - 1];
         const lastMsgId = lastMsg ? lastMsg.zalo_msg_id || lastMsg.id : "";
-        if (lastMsg && !lastMsg.is_self && lastMsgId) {
+        if (lastMsg && !lastMsg.is_self && lastMsgId && !chatSettingsRef.current.block_seen) {
           const seenKey = `${accountId}:${threadId}:${lastMsgId}`;
           if (!seenSentRef.current.has(seenKey)) {
             if (seenSentRef.current.size >= 500) {
@@ -674,6 +750,63 @@ export default function InboxView() {
     [loadMessages],
   );
 
+  const loadThreadApprovals = React.useCallback(async (aid: string, tid: string) => {
+    try {
+      const list = await api.approvals.list(aid, "pending", { threadId: tid });
+      setThreadApprovals(list);
+    } catch {
+      // Keep existing pending list on transient failure
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (!selectedAccountId || !selectedThreadId) {
+      setThreadApprovals([]);
+      setEditingApprovalId(null);
+      return;
+    }
+    setEditingApprovalId(null);
+    void loadThreadApprovals(selectedAccountId, selectedThreadId);
+  }, [selectedAccountId, selectedThreadId, loadThreadApprovals]);
+
+  const handleApproveInlineDraft = async (item: ApprovalDTO, editedText?: string) => {
+    setBusyApprovalId(item.id);
+    try {
+      await api.approvals.approve(item.id, editedText);
+      toast.add({ title: t.approvals.approvedToast, type: "success" });
+      setEditingApprovalId(null);
+      setEditingApprovalText("");
+      if (selectedAccountId && selectedThreadId) {
+        void loadThreadApprovals(selectedAccountId, selectedThreadId);
+        void loadMessages(selectedAccountId, selectedThreadId, true);
+      }
+      scheduleLoadThreads();
+    } catch (err) {
+      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
+    } finally {
+      setBusyApprovalId(null);
+    }
+  };
+
+  const handleRejectInlineDraft = async (item: ApprovalDTO) => {
+    setBusyApprovalId(item.id);
+    try {
+      await api.approvals.reject(item.id);
+      toast.add({ title: t.approvals.rejectedToast, type: "info" });
+      if (editingApprovalId === item.id) {
+        setEditingApprovalId(null);
+      }
+      if (selectedAccountId && selectedThreadId) {
+        void loadThreadApprovals(selectedAccountId, selectedThreadId);
+      }
+      scheduleLoadThreads();
+    } catch (err) {
+      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
+    } finally {
+      setBusyApprovalId(null);
+    }
+  };
+
   // Realtime WS Events Subscription (coalesced to prevent redundant refetch bursts)
   React.useEffect(() => {
     return subscribeEvents((event) => {
@@ -692,6 +825,49 @@ export default function InboxView() {
           break;
         case "zalo.message_updated": {
           const act = typeof event.payload.action === "string" ? event.payload.action : "";
+          if (act === "undo") {
+            const zMsgId =
+              typeof event.payload.zalo_msg_id === "string" ? event.payload.zalo_msg_id : "";
+            const cliMsgId =
+              typeof event.payload.cli_msg_id === "string" ? event.payload.cli_msg_id : "";
+            const recalledAt =
+              typeof event.payload.recalled_at === "number"
+                ? event.payload.recalled_at
+                : event.timestamp;
+            const recalledBy =
+              typeof event.payload.recalled_by === "string"
+                ? event.payload.recalled_by
+                : typeof event.payload.sender_uid === "string"
+                  ? event.payload.sender_uid
+                  : "";
+            if (
+              selectedAccountId &&
+              selectedThreadId &&
+              evAid === selectedAccountId &&
+              (!evTid || evTid === selectedThreadId) &&
+              (zMsgId || cliMsgId)
+            ) {
+              setMessages((prev) =>
+                prev.map((m) => {
+                  const matches =
+                    (zMsgId !== "" && m.zalo_msg_id === zMsgId) ||
+                    (cliMsgId !== "" && m.zalo_cli_msg_id === cliMsgId);
+                  if (!matches) return m;
+                  const isEnc = Boolean(m.is_encrypted || m.msg_type === "e2ee");
+                  const hasContent =
+                    !isEnc &&
+                    (m.content_text.trim().length > 0 || (m.attachments?.length ?? 0) > 0);
+                  return {
+                    ...m,
+                    is_recalled: true,
+                    recalled_at: recalledAt,
+                    recalled_by: recalledBy,
+                    recall_preserved: hasContent,
+                  };
+                }),
+              );
+            }
+          }
           if (act === "delete" || act === "undo") {
             scheduleLoadThreads();
           }
@@ -757,6 +933,21 @@ export default function InboxView() {
           }));
           break;
         }
+        case "approval.created":
+        case "approval.resolved": {
+          scheduleLoadThreads();
+          if (selectedAccountId && selectedThreadId) {
+            void loadThreadApprovals(selectedAccountId, selectedThreadId);
+          }
+          break;
+        }
+        case "settings.chat_updated": {
+          const next = event.payload.settings;
+          if (next && typeof next === "object") {
+            setChatSettings(next as ChatSettingsDTO);
+          }
+          break;
+        }
       }
     });
   }, [
@@ -767,6 +958,7 @@ export default function InboxView() {
     scheduleLoadMessages,
     loadAccountMetadata,
     loadThreadDetails,
+    loadThreadApprovals,
   ]);
 
   // Catch up immediately whenever WS recovers or tab returns to foreground,
@@ -1235,7 +1427,7 @@ export default function InboxView() {
   };
 
   const handleNotifyTyping = React.useCallback(() => {
-    if (!selectedThread) return;
+    if (!selectedThread || chatSettingsRef.current.block_typing) return;
     const now = Date.now();
     if (now - lastTypingSentRef.current < 4_000) return;
     lastTypingSentRef.current = now;
@@ -1309,15 +1501,26 @@ export default function InboxView() {
     }
   };
 
-  const handlePinMessageToBoard = async (msg: MessageDTO) => {
-    if (!selectedThread || selectedThread.thread_type !== "group") return;
+  const handleTogglePinMessage = async (msg: MessageDTO, nextPinned: boolean) => {
+    if (!selectedThread) return;
+    const targetId = msg.zalo_msg_id || msg.id;
     try {
-      await zaloApi.boards.createNote(selectedThread.account_id, selectedThread.thread_id, {
-        title: msg.content_text || t.inbox.attachmentLabel,
-        pin_act: true,
+      await zaloApi.boards.setMessagePinned(
+        selectedThread.account_id,
+        selectedThread.thread_id,
+        targetId,
+        nextPinned,
+      );
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msg.id ? { ...m, is_pinned: nextPinned } : m)),
+      );
+      invalidateCache(`inbox:details:${selectedThread.account_id}:${selectedThread.thread_id}`);
+      invalidateCache(`inbox:messages:${selectedThread.account_id}:${selectedThread.thread_id}`);
+      void loadThreadDetails(true);
+      toast.add({
+        title: nextPinned ? t.inbox.pinnedMessageToast : t.inbox.unpinnedMessageToast,
+        type: "success",
       });
-      void loadThreadDetails();
-      toast.add({ title: t.inbox.pinAction, type: "success" });
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     }
@@ -1457,6 +1660,43 @@ export default function InboxView() {
     [boards],
   );
 
+  const pinnedMsgMatcher = React.useMemo(() => {
+    const idSet = new Set<string>();
+    const titleSet = new Set<string>();
+    for (const b of pinnedBoards) {
+      const payload = (b.payload ?? {}) as Record<string, unknown>;
+      let hasID = false;
+      for (const k of ["msg_id", "global_msg_id", "cli_msg_id", "row_id"]) {
+        const v = payload[k];
+        if (typeof v === "string" && v.trim() !== "" && v !== "0") {
+          idSet.add(v.trim());
+          hasID = true;
+        }
+      }
+      if (!hasID && b.title.trim()) {
+        titleSet.add(b.title.trim());
+      }
+    }
+    return { idSet, titleSet };
+  }, [pinnedBoards]);
+
+  const firstPinnedJumpId = React.useMemo(() => {
+    const first = pinnedBoards[0];
+    if (!first) return null;
+    const payload = (first.payload ?? {}) as Record<string, unknown>;
+    for (const k of ["msg_id", "global_msg_id", "row_id"]) {
+      const v = payload[k];
+      if (typeof v === "string" && v.trim() !== "" && v !== "0") return v.trim();
+    }
+    const byTitle = messages.find(
+      (m) => m.is_pinned || (first.title.trim() && m.content_text.trim() === first.title.trim()),
+    );
+    return byTitle ? byTitle.zalo_msg_id || byTitle.id : null;
+  }, [pinnedBoards, messages]);
+
+  const stealthActive =
+    chatSettings.block_seen || chatSettings.block_typing || chatSettings.block_delivered;
+
   const showThreadListPane = isDesktopSplit || !selectedThread;
   const showActiveChatPane = isDesktopSplit || Boolean(selectedThread);
   const showDesktopInfoPane = isDesktopThreePane && infoDrawerOpen && Boolean(selectedThread);
@@ -1489,6 +1729,7 @@ export default function InboxView() {
       hiddenUnlocked={Boolean(hiddenPin)}
       syncingHistory={syncingHistory}
       canSyncHistory={syncableAccountIds.length > 0}
+      preserveRecalled={chatSettings.preserve_recalled}
       nowMs={nowMs}
       onQueryChange={setThreadQuery}
       onBucketChange={setThreadBucket}
@@ -1535,6 +1776,7 @@ export default function InboxView() {
           friends={selectedFriends}
           scope={activeScope}
           loadingDetails={loadingDetails}
+          preserveRecalled={chatSettings.preserve_recalled}
           nowMs={nowMs}
           onRefreshDetails={() => void loadThreadDetails()}
           onSelectThread={(aid, tid) => {
@@ -1728,6 +1970,132 @@ export default function InboxView() {
                       <MessagesSquareIcon data-icon="inline-start" aria-hidden="true" />
                       <span>{t.inbox.conversationsAction}</span>
                     </Button>
+                    <Popover>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <PopoverTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  variant={stealthActive ? "secondary" : "outline"}
+                                  size="sm"
+                                  aria-label={t.inbox.chatPrivacyButton}
+                                />
+                              }
+                            />
+                          }
+                        >
+                          {stealthActive ? (
+                            <EyeOffIcon data-icon="inline-start" aria-hidden="true" />
+                          ) : (
+                            <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
+                          )}
+                          <span className="hidden sm:inline">
+                            {stealthActive ? t.inbox.stealthActiveBadge : t.inbox.chatPrivacyButton}
+                          </span>
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">{t.inbox.chatPrivacyButton}</TooltipContent>
+                      </Tooltip>
+                      <PopoverContent align="end" className="w-80 p-4">
+                        <div className="flex flex-col gap-3">
+                          <div className="flex flex-col gap-0.5">
+                            <p className="text-sm font-medium">{t.settings.chatPrivacyTitle}</p>
+                            <p className="text-xs text-muted-foreground">
+                              {t.settings.chatPrivacyDescription}
+                            </p>
+                          </div>
+                          <Separator />
+                          <FieldGroup className="gap-3.5">
+                            <Field orientation="horizontal" className="items-start justify-between gap-3">
+                              <FieldContent>
+                                <FieldLabel htmlFor="inbox-quick-block-seen" className="text-xs">
+                                  {t.settings.blockSeenLabel}
+                                </FieldLabel>
+                                <FieldDescription className="text-xs">
+                                  {t.settings.blockSeenHint}
+                                </FieldDescription>
+                              </FieldContent>
+                              <Switch
+                                id="inbox-quick-block-seen"
+                                checked={chatSettings.block_seen}
+                                disabled={savingChatSetting}
+                                onCheckedChange={(checked) =>
+                                  void handleToggleChatSetting("block_seen", checked)
+                                }
+                              />
+                            </Field>
+                            <Field orientation="horizontal" className="items-start justify-between gap-3">
+                              <FieldContent>
+                                <FieldLabel htmlFor="inbox-quick-block-typing" className="text-xs">
+                                  {t.settings.blockTypingLabel}
+                                </FieldLabel>
+                                <FieldDescription className="text-xs">
+                                  {t.settings.blockTypingHint}
+                                </FieldDescription>
+                              </FieldContent>
+                              <Switch
+                                id="inbox-quick-block-typing"
+                                checked={chatSettings.block_typing}
+                                disabled={savingChatSetting}
+                                onCheckedChange={(checked) =>
+                                  void handleToggleChatSetting("block_typing", checked)
+                                }
+                              />
+                            </Field>
+                            <Field orientation="horizontal" className="items-start justify-between gap-3">
+                              <FieldContent>
+                                <FieldLabel htmlFor="inbox-quick-block-delivered" className="text-xs">
+                                  {t.settings.blockDeliveredLabel}
+                                </FieldLabel>
+                                <FieldDescription className="text-xs">
+                                  {t.settings.blockDeliveredHint}
+                                </FieldDescription>
+                              </FieldContent>
+                              <Switch
+                                id="inbox-quick-block-delivered"
+                                checked={chatSettings.block_delivered}
+                                disabled={savingChatSetting}
+                                onCheckedChange={(checked) =>
+                                  void handleToggleChatSetting("block_delivered", checked)
+                                }
+                              />
+                            </Field>
+                            <Separator />
+                            <Field orientation="horizontal" className="items-start justify-between gap-3">
+                              <FieldContent>
+                                <FieldLabel htmlFor="inbox-quick-preserve-recalled" className="text-xs">
+                                  {t.settings.preserveRecalledLabel}
+                                </FieldLabel>
+                              </FieldContent>
+                              <Switch
+                                id="inbox-quick-preserve-recalled"
+                                checked={chatSettings.preserve_recalled}
+                                disabled={savingChatSetting}
+                                onCheckedChange={(checked) =>
+                                  void handleToggleChatSetting("preserve_recalled", checked)
+                                }
+                              />
+                            </Field>
+                            <Field orientation="horizontal" className="items-start justify-between gap-3">
+                              <FieldContent>
+                                <FieldLabel htmlFor="inbox-quick-enter-send" className="text-xs">
+                                  {t.settings.enterToSendLabel}
+                                </FieldLabel>
+                              </FieldContent>
+                              <Switch
+                                id="inbox-quick-enter-send"
+                                checked={chatSettings.enter_to_send}
+                                disabled={savingChatSetting}
+                                onCheckedChange={(checked) =>
+                                  void handleToggleChatSetting("enter_to_send", checked)
+                                }
+                              />
+                            </Field>
+                          </FieldGroup>
+                        </div>
+                      </PopoverContent>
+                    </Popover>
                     <Button
                       type="button"
                       variant={takeoverActive ? "secondary" : "outline"}
@@ -1769,9 +2137,19 @@ export default function InboxView() {
                 {pinnedBoards.length > 0 ? (
                   <>
                     <div className="flex items-center justify-between gap-2 bg-surface px-4 py-2 text-xs">
-                      <div className="flex min-w-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (firstPinnedJumpId) {
+                            handleJumpToMessage(firstPinnedJumpId);
+                          } else {
+                            setInfoDrawerOpen(true);
+                          }
+                        }}
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-start hover:opacity-85"
+                      >
                         <PinIcon aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
-                        <span className="font-medium text-foreground">
+                        <span className="shrink-0 font-medium text-foreground">
                           {interpolate(t.inbox.pinnedCount, {
                             count: formatNumber(pinnedBoards.length, locale),
                           })}
@@ -1779,7 +2157,7 @@ export default function InboxView() {
                         <span className="truncate text-muted-foreground">
                           {pinnedBoards[0]?.title}
                         </span>
-                      </div>
+                      </button>
                       <Button
                         type="button"
                         variant="ghost"
@@ -1802,6 +2180,22 @@ export default function InboxView() {
                           time: formatShortTime(selectedThread.takeover_until, locale),
                         })}
                       </AlertDescription>
+                      <AlertAction>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          disabled={isTogglingCurrentPause}
+                          onClick={() => void handleToggleAiPause()}
+                        >
+                          {isTogglingCurrentPause ? (
+                            <Spinner data-icon="inline-start" />
+                          ) : (
+                            <CirclePlayIcon data-icon="inline-start" aria-hidden="true" />
+                          )}
+                          <span>{t.inbox.resumeAiAction}</span>
+                        </Button>
+                      </AlertAction>
                     </Alert>
                   </div>
                 ) : null}
@@ -1912,26 +2306,42 @@ export default function InboxView() {
                                       scrollAnchor={first.is_self}
                                     >
                                       <MessageGroup>
-                                        {group.map((msg, idx) => (
-                                          <RichMessageRow
-                                            key={msg.id}
-                                            message={msg}
-                                            isFirstInGroup={idx === 0}
-                                            isLastInGroup={idx === group.length - 1}
-                                            threadType={selectedThread.thread_type}
-                                            highlighted={
-                                              highlightedMsgId === (msg.zalo_msg_id || msg.id)
-                                            }
-                                            resignedUrls={resignedUrls}
-                                            onResignMediaUrl={handleResignMediaUrl}
-                                            onOpenLightbox={setLightboxItem}
-                                            onJumpToMessage={handleJumpToMessage}
-                                            onReply={(m) => setReplyTo(m)}
-                                            onReact={(m, code) => void handleReactMessage(m, code)}
-                                            onForward={(m) =>
-                                              setComposerModal({ kind: "forward", message: m })
-                                            }
-                                            onPinToBoard={(m) => void handlePinMessageToBoard(m)}
+                                        {group.map((msg, idx) => {
+                                          const msgPinned =
+                                            Boolean(msg.is_pinned) ||
+                                            pinnedMsgMatcher.idSet.has(msg.zalo_msg_id) ||
+                                            pinnedMsgMatcher.idSet.has(msg.id) ||
+                                            (Boolean(msg.zalo_cli_msg_id) &&
+                                              pinnedMsgMatcher.idSet.has(msg.zalo_cli_msg_id!)) ||
+                                            (msg.content_text.trim().length > 0 &&
+                                              pinnedMsgMatcher.titleSet.has(
+                                                msg.content_text.trim(),
+                                              ));
+                                          return (
+                                            <RichMessageRow
+                                              key={msg.id}
+                                              message={msg}
+                                              isFirstInGroup={idx === 0}
+                                              isLastInGroup={idx === group.length - 1}
+                                              threadType={selectedThread.thread_type}
+                                              highlighted={
+                                                highlightedMsgId === (msg.zalo_msg_id || msg.id)
+                                              }
+                                              isPinned={msgPinned}
+                                              preserveRecalled={chatSettings.preserve_recalled}
+                                              showLinkPreviews={chatSettings.show_link_previews}
+                                              resignedUrls={resignedUrls}
+                                              onResignMediaUrl={handleResignMediaUrl}
+                                              onOpenLightbox={setLightboxItem}
+                                              onJumpToMessage={handleJumpToMessage}
+                                              onReply={(m) => setReplyTo(m)}
+                                              onReact={(m, code) => void handleReactMessage(m, code)}
+                                              onForward={(m) =>
+                                                setComposerModal({ kind: "forward", message: m })
+                                              }
+                                              onTogglePinMessage={(m, nextPinned) =>
+                                                void handleTogglePinMessage(m, nextPinned)
+                                              }
                                             onCreateReminder={(m) =>
                                               setComposerModal({
                                                 kind: "reminder",
@@ -1990,7 +2400,8 @@ export default function InboxView() {
                                               });
                                             }}
                                           />
-                                        ))}
+                                          );
+                                        })}
                                       </MessageGroup>
                                     </MessageScrollerItem>
                                   );
@@ -2014,6 +2425,149 @@ export default function InboxView() {
                 </CardContent>
 
                 <Separator />
+
+                {/* Inline Copilot Pending Approval Drafts */}
+                {threadApprovals.length > 0 ? (
+                  <>
+                    <div className="flex max-h-56 flex-col gap-2 overflow-y-auto bg-surface px-4 py-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                          <SparklesIcon className="size-3.5 text-brand" aria-hidden="true" />
+                          <span>{t.inbox.pendingDraftsTitle}</span>
+                        </div>
+                        <Badge variant="secondary" className="tabular-nums">
+                          {interpolate(t.inbox.pendingDraftsCount, {
+                            count: formatNumber(threadApprovals.length, locale),
+                          })}
+                        </Badge>
+                      </div>
+                      {threadApprovals.map((item) => {
+                        const draftText =
+                          typeof item.payload.text === "string"
+                            ? item.payload.text
+                            : typeof item.payload.title === "string"
+                              ? item.payload.title
+                              : item.source_quote || item.action_type;
+                        const canEdit =
+                          item.action_type === "send_reply" || item.action_type === "quote_reply";
+                        const isEditing = editingApprovalId === item.id;
+                        const isBusy = busyApprovalId === item.id;
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex flex-col gap-2 rounded-2xl border border-border bg-card p-3 text-sm"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-1.5">
+                                <Badge variant="outline" className="font-mono text-xs">
+                                  {item.short_code}
+                                </Badge>
+                                <Badge variant="secondary">
+                                  {t.approvals.actionTypes[item.action_type]}
+                                </Badge>
+                              </div>
+                              <span className="text-xs text-muted-foreground tabular-nums">
+                                {Math.round(item.confidence * 100)}%
+                              </span>
+                            </div>
+
+                            {isEditing ? (
+                              <Textarea
+                                rows={2}
+                                value={editingApprovalText}
+                                onChange={(e) => setEditingApprovalText(e.target.value)}
+                                aria-label={t.approvals.editDraftLabel}
+                              />
+                            ) : (
+                              <p className="whitespace-pre-wrap text-sm text-foreground">
+                                {draftText}
+                              </p>
+                            )}
+
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                              {isEditing ? (
+                                <>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="xs"
+                                    disabled={isBusy}
+                                    onClick={() => {
+                                      setEditingApprovalId(null);
+                                      setEditingApprovalText("");
+                                    }}
+                                  >
+                                    {t.common.cancel}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="xs"
+                                    disabled={isBusy || !editingApprovalText.trim()}
+                                    onClick={() =>
+                                      void handleApproveInlineDraft(
+                                        item,
+                                        editingApprovalText.trim(),
+                                      )
+                                    }
+                                  >
+                                    {isBusy ? (
+                                      <Spinner data-icon="inline-start" />
+                                    ) : (
+                                      <CheckIcon data-icon="inline-start" aria-hidden="true" />
+                                    )}
+                                    <span>{t.approvals.approveSend}</span>
+                                  </Button>
+                                </>
+                              ) : (
+                                <>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="xs"
+                                    disabled={isBusy}
+                                    onClick={() => void handleRejectInlineDraft(item)}
+                                  >
+                                    <XIcon data-icon="inline-start" aria-hidden="true" />
+                                    <span>{t.approvals.reject}</span>
+                                  </Button>
+                                  {canEdit ? (
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="xs"
+                                      disabled={isBusy}
+                                      onClick={() => {
+                                        setEditingApprovalId(item.id);
+                                        setEditingApprovalText(draftText);
+                                      }}
+                                    >
+                                      <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                                      <span>{t.inbox.draftEditInComposer}</span>
+                                    </Button>
+                                  ) : null}
+                                  <Button
+                                    type="button"
+                                    size="xs"
+                                    disabled={isBusy}
+                                    onClick={() => void handleApproveInlineDraft(item)}
+                                  >
+                                    {isBusy ? (
+                                      <Spinner data-icon="inline-start" />
+                                    ) : (
+                                      <CheckIcon data-icon="inline-start" aria-hidden="true" />
+                                    )}
+                                    <span>{t.approvals.approveSend}</span>
+                                  </Button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <Separator />
+                  </>
+                ) : null}
 
                 {/* Rich Composer */}
                 <CardFooter className="py-3">
@@ -2051,6 +2605,7 @@ export default function InboxView() {
                       )
                     }
                     onNotifyTyping={handleNotifyTyping}
+                    enterToSend={chatSettings.enter_to_send}
                   />
                 </CardFooter>
               </>

@@ -441,8 +441,46 @@ func TestMigrationsV4ToV6UpgradeActionTypesAndCascades(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 10 {
-		t.Fatalf("schema version = %d, want 10", version)
+	if version != 12 {
+		t.Fatalf("schema version = %d, want 12", version)
+	}
+	var storageQuotaMB, storageHighPct, storageLowPct int
+	if err := db.SQL().QueryRowContext(ctx, `
+		SELECT media_quota_mb, evict_high_watermark_pct, evict_low_watermark_pct
+		FROM storage_settings WHERE id = 1
+	`).Scan(&storageQuotaMB, &storageHighPct, &storageLowPct); err != nil {
+		t.Fatalf("query storage_settings defaults: %v", err)
+	}
+	if storageQuotaMB != 2048 || storageHighPct != 85 || storageLowPct != 70 {
+		t.Fatalf("unexpected storage_settings defaults: quota=%d high=%d low=%d", storageQuotaMB, storageHighPct, storageLowPct)
+	}
+	var antiRecallEnabled, antiRecallArchive, antiRecallBot int
+	if err := db.SQL().QueryRowContext(ctx, `
+		SELECT enabled, archive_media, notify_via_bot FROM anti_recall_settings WHERE account_id = '*'
+	`).Scan(&antiRecallEnabled, &antiRecallArchive, &antiRecallBot); err != nil {
+		t.Fatalf("query anti_recall_settings defaults: %v", err)
+	}
+	if antiRecallEnabled != 1 || antiRecallArchive != 1 || antiRecallBot != 0 {
+		t.Fatalf("unexpected anti_recall_settings defaults: %d/%d/%d", antiRecallEnabled, antiRecallArchive, antiRecallBot)
+	}
+	// Verify v12 CHECK constraint rejects invalid media_blobs kind and watermark ordering.
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO media_blobs (id, account_id, origin_url_hash, origin_url, kind, created_at)
+		VALUES ('b-bad', '', 'h1', 'https://example.com/1', 'invalid_kind', ?)
+	`, now); err == nil {
+		t.Fatal("expected CHECK constraint error for invalid media_blobs kind")
+	}
+	if _, err := db.SQL().ExecContext(ctx, `
+		UPDATE storage_settings SET evict_low_watermark_pct = 90, evict_high_watermark_pct = 85 WHERE id = 1
+	`); err == nil {
+		t.Fatal("expected CHECK constraint error when low watermark >= high watermark")
+	}
+	var blockSeen, preserveRecalled, enterToSend int
+	if err := db.SQL().QueryRowContext(ctx, `SELECT block_seen, preserve_recalled, enter_to_send FROM chat_settings WHERE id = 1`).Scan(&blockSeen, &preserveRecalled, &enterToSend); err != nil {
+		t.Fatalf("query chat_settings defaults: %v", err)
+	}
+	if blockSeen != 0 || preserveRecalled != 1 || enterToSend != 1 {
+		t.Fatalf("unexpected chat_settings defaults: block_seen=%d preserve_recalled=%d enter_to_send=%d", blockSeen, preserveRecalled, enterToSend)
 	}
 	var priorityBucket string
 	if err := db.SQL().QueryRowContext(ctx, `SELECT priority_bucket FROM zalo_conversations WHERE account_id = ? AND thread_id = ?`, acctID, "t-v3").Scan(&priorityBucket); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -474,16 +512,38 @@ func TestMigrationsV4ToV6UpgradeActionTypesAndCascades(t *testing.T) {
 		t.Fatalf("v7 performance index count = %d, want 7", perfIdxCount)
 	}
 
-	// Existing message row preserved with v4 defaults.
-	var deliveryStatus, realMsgID string
-	var isRecalled int
+	// Existing message row preserved with v4 & v12 defaults.
+	var deliveryStatus, realMsgID, recalledBy string
+	var isRecalled, recalledAt, recallPreserved int
 	if err := db.SQL().QueryRowContext(ctx, `
-		SELECT delivery_status, real_msg_id, is_recalled FROM messages WHERE id = ?
-	`, msgID).Scan(&deliveryStatus, &realMsgID, &isRecalled); err != nil {
+		SELECT delivery_status, real_msg_id, is_recalled, recalled_at, recalled_by, recall_preserved FROM messages WHERE id = ?
+	`, msgID).Scan(&deliveryStatus, &realMsgID, &isRecalled, &recalledAt, &recalledBy, &recallPreserved); err != nil {
 		t.Fatalf("query upgraded message: %v", err)
 	}
-	if deliveryStatus != "sent" || realMsgID != "" || isRecalled != 0 {
-		t.Fatalf("unexpected upgraded message defaults: status=%q realMsgID=%q isRecalled=%d", deliveryStatus, realMsgID, isRecalled)
+	if deliveryStatus != "sent" || realMsgID != "" || isRecalled != 0 || recalledAt != 0 || recalledBy != "" || recallPreserved != 0 {
+		t.Fatalf("unexpected upgraded message defaults: status=%q realMsgID=%q isRecalled=%d recalledAt=%d recalledBy=%q recallPreserved=%d",
+			deliveryStatus, realMsgID, isRecalled, recalledAt, recalledBy, recallPreserved)
+	}
+
+	// Verify v12 media_blobs + message_media + pending_recalls + cascade delete.
+	blobID := uuid.NewV7().String()
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO media_blobs (id, account_id, sha256, origin_url_hash, origin_url, kind, mime_type, byte_size, storage_backend, storage_key, status, created_at)
+		VALUES (?, ?, 'abcd', 'hash1', 'https://cdn.example.com/1.jpg', 'image', 'image/jpeg', 1024, 'local', 'key1.vzb', 'stored', ?)
+	`, blobID, acctID, now); err != nil {
+		t.Fatalf("insert media_blobs: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO message_media (message_id, account_id, attachment_index, role, blob_id)
+		VALUES (?, ?, 0, 'primary', ?)
+	`, msgID, acctID, blobID); err != nil {
+		t.Fatalf("insert message_media: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO pending_recalls (account_id, zalo_msg_id, cli_msg_id, real_msg_id, recalled_by, recalled_at, created_at)
+		VALUES (?, 'zm-missing', 'cm-missing', '', 'u-2', ?, ?)
+	`, acctID, now*1000, now); err != nil {
+		t.Fatalf("insert pending_recalls: %v", err)
 	}
 
 	// Existing approval_queue row preserved & index recreated.
@@ -561,7 +621,7 @@ func TestMigrationsV4ToV6UpgradeActionTypesAndCascades(t *testing.T) {
 	if _, err := db.SQL().ExecContext(ctx, `DELETE FROM zalo_accounts WHERE id = ?`, acctID); err != nil {
 		t.Fatalf("delete zalo_account: %v", err)
 	}
-	for _, tbl := range append(newTables, "messages", "approval_queue") {
+	for _, tbl := range append(newTables, "messages", "approval_queue", "message_media") {
 		var cnt int
 		if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM `+tbl+` WHERE account_id = ?`, acctID).Scan(&cnt); err != nil {
 			t.Fatalf("count %s after cascade: %v", tbl, err)

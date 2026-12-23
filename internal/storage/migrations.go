@@ -654,6 +654,181 @@ SET display_name = ''
 WHERE display_name = thread_id;
 `,
 	},
+	{
+		version: 11,
+		sql: `
+-- Chat privacy/behavior settings, pinned message flag, and legacy sendBubbleMessage call preview cleanup.
+ALTER TABLE messages ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1));
+
+CREATE INDEX IF NOT EXISTS idx_messages_pinned
+    ON messages(account_id, thread_id, is_pinned) WHERE is_pinned = 1;
+
+CREATE TABLE IF NOT EXISTS chat_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    block_seen INTEGER NOT NULL DEFAULT 0 CHECK (block_seen IN (0, 1)),
+    block_typing INTEGER NOT NULL DEFAULT 0 CHECK (block_typing IN (0, 1)),
+    block_delivered INTEGER NOT NULL DEFAULT 0 CHECK (block_delivered IN (0, 1)),
+    preserve_recalled INTEGER NOT NULL DEFAULT 1 CHECK (preserve_recalled IN (0, 1)),
+    enter_to_send INTEGER NOT NULL DEFAULT 1 CHECK (enter_to_send IN (0, 1)),
+    show_link_previews INTEGER NOT NULL DEFAULT 1 CHECK (show_link_previews IN (0, 1)),
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT OR IGNORE INTO chat_settings (id, updated_at) VALUES (1, 0);
+
+UPDATE zalo_conversations
+SET last_msg_preview = '[Call]'
+WHERE LOWER(TRIM(last_msg_preview)) = 'sendbubblemessage';
+`,
+	},
+	{
+		version: 12,
+		sql: `
+-- 1. Extended recall metadata on messages
+ALTER TABLE messages ADD COLUMN recalled_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN recalled_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN recall_preserved INTEGER NOT NULL DEFAULT 0 CHECK (recall_preserved IN (0, 1));
+
+CREATE INDEX IF NOT EXISTS idx_messages_real_msg_id
+    ON messages(account_id, real_msg_id) WHERE real_msg_id != '';
+CREATE INDEX IF NOT EXISTS idx_messages_recalled
+    ON messages(account_id, thread_id, is_recalled, recalled_at DESC) WHERE is_recalled = 1;
+
+-- Track recalled state on conversation preview
+ALTER TABLE zalo_conversations ADD COLUMN last_message_recalled INTEGER NOT NULL DEFAULT 0 CHECK (last_message_recalled IN (0, 1));
+
+-- 2. Content-addressed encrypted media blob index (binary payloads stored in /data/media & R2 /blobs/)
+CREATE TABLE IF NOT EXISTS media_blobs (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL, -- '' for global sticker cache, otherwise zalo_accounts.id
+    sha256 TEXT NOT NULL DEFAULT '',
+    origin_url_hash TEXT NOT NULL, -- lowercase hex SHA-256 of canonicalized HTTPS URL (no signed params leaked in index)
+    origin_url TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('image', 'video', 'audio', 'sticker', 'sticker_static', 'gif', 'file', 'thumb')),
+    mime_type TEXT NOT NULL DEFAULT '',
+    byte_size INTEGER NOT NULL DEFAULT 0,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    storage_backend TEXT NOT NULL DEFAULT 'none' CHECK (storage_backend IN ('none', 'local', 'r2', 'both')),
+    storage_key TEXT NOT NULL DEFAULT '',
+    enc_key_version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'downloading', 'stored', 'failed', 'too_large', 'evicted')),
+    failure_reason TEXT NOT NULL DEFAULT '',
+    pinned_recall INTEGER NOT NULL DEFAULT 0 CHECK (pinned_recall IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    last_accessed_at INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL DEFAULT 0, -- 0 = no time expiry (e.g. pinned_recall or retention=0)
+    UNIQUE (account_id, origin_url_hash, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_media_blobs_gc
+    ON media_blobs(pinned_recall, status, expires_at) WHERE pinned_recall = 0;
+CREATE INDEX IF NOT EXISTS idx_media_blobs_sha
+    ON media_blobs(account_id, sha256) WHERE sha256 != '';
+CREATE INDEX IF NOT EXISTS idx_media_blobs_kind_access
+    ON media_blobs(kind, status, pinned_recall, last_accessed_at ASC, byte_size DESC);
+
+-- 3. N:N link between messages and media_blobs
+CREATE TABLE IF NOT EXISTS message_media (
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    attachment_index INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('primary', 'thumb', 'static_sticker')),
+    blob_id TEXT NOT NULL REFERENCES media_blobs(id) ON DELETE CASCADE,
+    PRIMARY KEY (message_id, attachment_index, role)
+);
+CREATE INDEX IF NOT EXISTS idx_message_media_blob ON message_media(blob_id);
+
+-- 4. Tombstone buffer for out-of-order / race-condition recalls (TTL 24h)
+CREATE TABLE IF NOT EXISTS pending_recalls (
+    account_id TEXT NOT NULL,
+    zalo_msg_id TEXT NOT NULL DEFAULT '',
+    cli_msg_id TEXT NOT NULL DEFAULT '',
+    real_msg_id TEXT NOT NULL DEFAULT '',
+    recalled_by TEXT NOT NULL DEFAULT '',
+    recalled_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, zalo_msg_id, cli_msg_id, real_msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_recalls_created ON pending_recalls(created_at);
+
+-- 5. Anti-recall per-account toggles & bot alert policy ('*' = global default)
+CREATE TABLE IF NOT EXISTS anti_recall_settings (
+    account_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    archive_media INTEGER NOT NULL DEFAULT 1 CHECK (archive_media IN (0, 1)),
+    notify_via_bot INTEGER NOT NULL DEFAULT 0 CHECK (notify_via_bot IN (0, 1)),
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO anti_recall_settings (account_id, enabled, archive_media, notify_via_bot, updated_at)
+VALUES ('*', 1, 1, 0, 0);
+
+-- 6. Unified Storage, Cache, Quota & Retention Governance (singleton id = 1)
+CREATE TABLE IF NOT EXISTS storage_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+
+    -- RAM Media Proxy Cache
+    ram_cache_enabled INTEGER NOT NULL DEFAULT 1 CHECK (ram_cache_enabled IN (0, 1)),
+    ram_cache_max_mb INTEGER NOT NULL DEFAULT 48 CHECK (ram_cache_max_mb BETWEEN 8 AND 512),
+    ram_cache_max_object_mb INTEGER NOT NULL DEFAULT 2 CHECK (ram_cache_max_object_mb BETWEEN 1 AND 16),
+    ram_cache_ttl_minutes INTEGER NOT NULL DEFAULT 15 CHECK (ram_cache_ttl_minutes BETWEEN 1 AND 1440),
+
+    -- Persistent MediaVault Archive (Disk / R2)
+    media_archive_enabled INTEGER NOT NULL DEFAULT 1 CHECK (media_archive_enabled IN (0, 1)),
+    media_archive_mode TEXT NOT NULL DEFAULT 'recall_window'
+        CHECK (media_archive_mode IN ('recall_window', 'archive_all')),
+    rolling_window_hours INTEGER NOT NULL DEFAULT 48 CHECK (rolling_window_hours BETWEEN 24 AND 720),
+    media_quota_mb INTEGER NOT NULL DEFAULT 2048 CHECK (media_quota_mb BETWEEN 128 AND 102400),
+    local_hot_cache_mb INTEGER NOT NULL DEFAULT 512 CHECK (local_hot_cache_mb BETWEEN 64 AND 16384),
+    evict_high_watermark_pct INTEGER NOT NULL DEFAULT 85 CHECK (evict_high_watermark_pct BETWEEN 50 AND 98),
+    evict_low_watermark_pct INTEGER NOT NULL DEFAULT 70 CHECK (evict_low_watermark_pct BETWEEN 30 AND 90),
+
+    -- Per-Category Download Size Caps (MiB)
+    max_image_mb INTEGER NOT NULL DEFAULT 15 CHECK (max_image_mb BETWEEN 1 AND 100),
+    max_voice_mb INTEGER NOT NULL DEFAULT 16 CHECK (max_voice_mb BETWEEN 1 AND 100),
+    max_video_mb INTEGER NOT NULL DEFAULT 50 CHECK (max_video_mb BETWEEN 5 AND 500),
+    max_file_mb INTEGER NOT NULL DEFAULT 25 CHECK (max_file_mb BETWEEN 1 AND 500),
+
+    -- Per-Category Media Retention (days; 0 = permanent)
+    image_retention_days INTEGER NOT NULL DEFAULT 30 CHECK (image_retention_days >= 0),
+    video_retention_days INTEGER NOT NULL DEFAULT 7 CHECK (video_retention_days >= 0),
+    voice_retention_days INTEGER NOT NULL DEFAULT 30 CHECK (voice_retention_days >= 0),
+    file_retention_days INTEGER NOT NULL DEFAULT 14 CHECK (file_retention_days >= 0),
+    sticker_retention_days INTEGER NOT NULL DEFAULT 90 CHECK (sticker_retention_days >= 0),
+    recalled_media_retention_days INTEGER NOT NULL DEFAULT 0 CHECK (recalled_media_retention_days >= 0),
+    protect_pinned_media INTEGER NOT NULL DEFAULT 1 CHECK (protect_pinned_media IN (0, 1)),
+    protect_recalled_media INTEGER NOT NULL DEFAULT 1 CHECK (protect_recalled_media IN (0, 1)),
+
+    -- SQLite System Data Retention (days; 0 = permanent for messages/deleted)
+    message_retention_days INTEGER NOT NULL DEFAULT 0 CHECK (message_retention_days >= 0),
+    deleted_message_purge_days INTEGER NOT NULL DEFAULT 7 CHECK (deleted_message_purge_days >= 0),
+    approval_history_retention_days INTEGER NOT NULL DEFAULT 30 CHECK (approval_history_retention_days >= 1),
+    audit_log_retention_days INTEGER NOT NULL DEFAULT 90 CHECK (audit_log_retention_days >= 7),
+
+    -- Scheduled Auto-Cleanup
+    auto_cleanup_enabled INTEGER NOT NULL DEFAULT 1 CHECK (auto_cleanup_enabled IN (0, 1)),
+    auto_cleanup_interval_hours INTEGER NOT NULL DEFAULT 6 CHECK (auto_cleanup_interval_hours BETWEEN 1 AND 168),
+    last_cleanup_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    CHECK (evict_low_watermark_pct < evict_high_watermark_pct)
+);
+INSERT OR IGNORE INTO storage_settings (id, updated_at) VALUES (1, 0);
+
+-- 7. Audit history of storage cleanup runs
+CREATE TABLE IF NOT EXISTS storage_cleanup_runs (
+    id TEXT PRIMARY KEY,
+    trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'quota_watermark', 'manual_ui', 'bot_command')),
+    categories_json TEXT NOT NULL DEFAULT '[]',
+    older_than_days INTEGER NOT NULL DEFAULT 0,
+    files_removed INTEGER NOT NULL DEFAULT 0,
+    rows_removed INTEGER NOT NULL DEFAULT 0,
+    bytes_freed INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_storage_cleanup_runs_time ON storage_cleanup_runs(created_at DESC);
+`,
+	},
 }
 
 func (d *DB) migrate(ctx context.Context) error {

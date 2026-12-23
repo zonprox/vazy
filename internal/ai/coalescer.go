@@ -132,6 +132,65 @@ func (c *Coalescer) NotifyTyping(accountID, threadID string) {
 	c.rescheduleLocked(key, b, now)
 }
 
+// RemoveMessage removes any pending buffered event matching zaloMsgID, cliMsgID, or realMsgID
+// from the (account_id, thread_id) bucket, rebuilding Combined and cancelling the bucket if empty.
+func (c *Coalescer) RemoveMessage(accountID, threadID, zaloMsgID, cliMsgID, realMsgID string) {
+	if c == nil {
+		return
+	}
+	zMsg := strings.TrimSpace(zaloMsgID)
+	cMsg := strings.TrimSpace(cliMsgID)
+	rMsg := strings.TrimSpace(realMsgID)
+	if zMsg == "" && cMsg == "" && rMsg == "" {
+		return
+	}
+	key := scopeKey(accountID, threadID)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	b, exists := c.buckets[key]
+	if !exists {
+		return
+	}
+
+	kept := make([]zalo.IncomingEvent, 0, len(b.batch.Events))
+	removed := false
+	for _, ev := range b.batch.Events {
+		matchZ := zMsg != "" && (ev.ZaloMsgID == zMsg || (ev.ZaloMsgID == "" && ev.CliMsgID == zMsg))
+		matchC := cMsg != "" && (ev.CliMsgID == cMsg || (ev.ZaloMsgID == cMsg && ev.CliMsgID == ""))
+		matchR := rMsg != "" && ev.RealMsgID != "" && ev.RealMsgID == rMsg
+		if matchZ || matchC || matchR {
+			removed = true
+			continue
+		}
+		kept = append(kept, ev)
+	}
+	if !removed {
+		return
+	}
+
+	if len(kept) == 0 {
+		if b.timer != nil {
+			b.timer.Stop()
+		}
+		b.gen++
+		delete(c.buckets, key)
+		return
+	}
+
+	b.batch.Events = kept
+	parts := make([]string, 0, len(kept))
+	for _, ev := range kept {
+		if text := strings.TrimSpace(ev.Text); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	b.batch.Combined = strings.Join(parts, "\n")
+}
+
 // Stop cancels pending timers, optionally flushing remaining batches synchronously using a bounded 10s context.
 func (c *Coalescer) Stop(flushPending bool) {
 	if !flushPending {
