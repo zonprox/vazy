@@ -549,11 +549,16 @@ func (q *Queue) dispatchAction(ctx context.Context, accountID, threadID, actionT
 		if quoteID == "" {
 			quoteID = stringFromMap(payload, "qmsg_id")
 		}
+		outCliMsgID := strconv.FormatInt(q.now().UTC().UnixMilli(), 10)
+		if q.policyEng != nil {
+			q.policyEng.RecordBotSent(accountID, outCliMsgID)
+		}
 		zaloMsgID, err := q.zaloMgr.SendText(ctx, accountID, zalo.SendTextRequest{
-			ThreadID:   threadID,
-			ThreadType: threadType,
-			Text:       text,
-			QuoteMsgID: quoteID,
+			ThreadID:    threadID,
+			ThreadType:  threadType,
+			Text:        text,
+			ClientMsgID: outCliMsgID,
+			QuoteMsgID:  quoteID,
 		})
 		if err != nil {
 			return err
@@ -561,7 +566,7 @@ func (q *Queue) dispatchAction(ctx context.Context, accountID, threadID, actionT
 		if q.policyEng != nil && zaloMsgID != "" {
 			q.policyEng.RecordBotSent(accountID, zaloMsgID)
 		}
-		q.recordBotMessage(ctx, accountID, threadID, zaloMsgID, text)
+		q.recordBotMessage(ctx, accountID, threadID, zaloMsgID, outCliMsgID, text)
 		return nil
 
 	case ActionAddReaction:
@@ -702,7 +707,7 @@ func (q *Queue) dispatchAction(ctx context.Context, accountID, threadID, actionT
 		if q.policyEng != nil && zaloMsgID != "" {
 			q.policyEng.RecordBotSent(accountID, zaloMsgID)
 		}
-		q.recordBotMessage(ctx, accountID, threadID, zaloMsgID, strings.TrimSpace(title+" "+linkURL))
+		q.recordBotMessage(ctx, accountID, threadID, zaloMsgID, "", strings.TrimSpace(title+" "+linkURL))
 		return nil
 
 	default:
@@ -726,7 +731,7 @@ func (q *Queue) insertStyleMemoryTx(ctx context.Context, tx *sql.Tx, accountID, 
 	return err
 }
 
-func (q *Queue) recordBotMessage(ctx context.Context, accountID, threadID, zaloMsgID, text string) {
+func (q *Queue) recordBotMessage(ctx context.Context, accountID, threadID, zaloMsgID, cliMsgID, text string) {
 	if zaloMsgID == "" {
 		zaloMsgID = "bot-" + uuid.NewV7().String()
 	}
@@ -734,10 +739,12 @@ func (q *Queue) recordBotMessage(ctx context.Context, accountID, threadID, zaloM
 	now := q.now().UTC().Unix()
 	nowMs := q.now().UTC().UnixMilli()
 	res, err := q.db.SQL().ExecContext(ctx, `
-		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, sender_name, msg_type, content_text, is_self, is_bot_sent, sent_at, created_at)
-		VALUES (?, ?, ?, ?, 'self', 'Vazy AI', 'text', ?, 1, 1, ?, ?)
-		ON CONFLICT(account_id, zalo_msg_id) DO NOTHING
-	`, msgID, accountID, threadID, zaloMsgID, text, nowMs, now)
+		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name, msg_type, content_text, is_self, is_bot_sent, sent_at, created_at)
+		VALUES (?, ?, ?, ?, ?, 'self', 'Vazy AI', 'text', ?, 1, 1, ?, ?)
+		ON CONFLICT(account_id, zalo_msg_id) DO UPDATE SET
+			is_bot_sent = 1,
+			cli_msg_id = CASE WHEN messages.cli_msg_id = '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END
+	`, msgID, accountID, threadID, zaloMsgID, cliMsgID, text, nowMs, now)
 	if err == nil {
 		if n, _ := res.RowsAffected(); n > 0 {
 			_, _ = q.db.SQL().ExecContext(ctx, `

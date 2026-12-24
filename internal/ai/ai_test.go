@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -127,6 +128,7 @@ func TestUntrustedInputIsolation(t *testing.T) {
 
 type fakeProvider struct {
 	mu              sync.Mutex
+	lastTriageReq   TriageRequest
 	lastReasonReq   ReasonRequest
 	triageResult    TriageResult
 	reasonResponses []ReasonResponse
@@ -137,9 +139,10 @@ type fakeProvider struct {
 
 func (f *fakeProvider) ID() string { return "fake" }
 
-func (f *fakeProvider) Triage(_ context.Context, _ TriageRequest) (TriageResult, error) {
+func (f *fakeProvider) Triage(_ context.Context, req TriageRequest) (TriageResult, error) {
 	f.mu.Lock()
 	f.triageCalls++
+	f.lastTriageReq = req
 	res := f.triageResult
 	f.mu.Unlock()
 	return res, nil
@@ -1224,5 +1227,228 @@ func TestDraftThreadRepliesStructuredAndE2EEIsolation(t *testing.T) {
 	}
 	if !strings.Contains(userPrompt, "Hẹn 3h chiều") {
 		t.Fatalf("owner instruction missing from draft prompt: %s", userPrompt)
+	}
+}
+
+func TestCustomPromptReplySettingsGroupPolicyAndQuoteToggle(t *testing.T) {
+	t.Parallel()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "ai-custom-prompt.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 9)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	now := time.Now().UTC().Unix()
+	acctID := uuid.NewV7().String()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, created_at, updated_at)
+		VALUES (?, 'owner-uid-99', 'Work', 'imei-prompt', 'ua', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", time.Now)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	mode := policy.ModeAutonomous
+	tt := "group"
+	tone := policy.ReplyToneProfessional
+	lang := policy.ReplyLanguageVI
+	length := policy.ReplyLengthShort
+	quoteReply := false
+	gp := policy.GroupReplyMentionsOnly
+	customPrompt := "Đây là nhóm dự án Vazy. Luôn trả lời ngắn gọn, không tiết lộ chi phí nội bộ."
+	if _, err := pol.UpsertScope(t.Context(), acctID, "g-vazy", policy.ScopeUpdate{
+		ThreadType:       &tt,
+		Mode:             &mode,
+		CustomPrompt:     &customPrompt,
+		ReplyTone:        &tone,
+		ReplyLanguage:    &lang,
+		ReplyLength:      &length,
+		QuoteReply:       &quoteReply,
+		GroupReplyPolicy: &gp,
+	}); err != nil {
+		t.Fatalf("UpsertScope: %v", err)
+	}
+
+	// Seed prior thread message so HistorySnippets is non-empty (verifies single merged user message).
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, sender_name, msg_type, content_text, is_self, sent_at, created_at)
+		VALUES (?, ?, 'g-vazy', 'zm-old', 'u-dev', 'Dev', 'text', 'Bản build hôm qua ổn rồi', 0, ?, ?)
+	`, uuid.NewV7().String(), acctID, (now-60)*1000, now-60); err != nil {
+		t.Fatalf("seed prior message: %v", err)
+	}
+
+	fakeZ := &fakeZaloMgr{}
+	tasksSvc, err := task.NewService(db, nil, time.Now)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	approvals, err := approval.NewQueue(db, fakeZ, pol, tasksSvc, time.Now)
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+	prov := &fakeProvider{
+		triageResult: TriageResult{Intent: "reply_needed", NeedsReply: true, Confidence: 0.95, Escalate: false},
+		reasonResponses: []ReasonResponse{
+			{ToolCalls: []ToolCall{{ID: "c1", Name: "draft_reply", Arguments: map[string]any{"text": "Đã kiểm tra xong, hệ thống đang ổn định ạ."}}}},
+			{Text: `{"suggestions":[{"label":"Chuyên nghiệp","text":"Hệ thống hiện đang hoạt động ổn định ạ."}]}`},
+		},
+	}
+	reg, err := NewRegistry(t.Context(), db, vault, "")
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	reg.SetOverrideProvider(prov)
+
+	agent, err := NewAgent(db, reg, pol, approvals, tasksSvc, fakeZ, nil, nil, nil, AgentConfig{})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+
+	// 1. Unmentioned message in mentions_only group -> triage gets custom prompt, but reply generation is skipped.
+	agent.processCoalescedBatch(t.Context(), CoalescedBatch{
+		AccountID:  acctID,
+		ThreadID:   "g-vazy",
+		ThreadType: "group",
+		Combined:   "Mọi người ăn trưa chưa?",
+		Events: []zalo.IncomingEvent{{
+			AccountID: acctID, Type: zalo.EventMessage, ThreadID: "g-vazy", ThreadType: "group",
+			ZaloMsgID: "zm-unmentioned", SenderUID: "u-dev", Text: "Mọi người ăn trưa chưa?", TimestampMs: now * 1000,
+		}},
+	})
+
+	prov.mu.Lock()
+	if prov.triageCalls != 1 || prov.reasonCalls != 0 {
+		t.Fatalf("unmentioned group msg: triage=%d reason=%d, want 1 and 0", prov.triageCalls, prov.reasonCalls)
+	}
+	if prov.lastTriageReq.CustomContext != customPrompt || prov.lastTriageReq.GroupReplyPolicy != policy.GroupReplyMentionsOnly {
+		t.Fatalf("unexpected triage request context: %+v", prov.lastTriageReq)
+	}
+	prov.mu.Unlock()
+
+	// 2. Mentioned message -> runs Reason with custom prompt & style preferences, merges user turn, sends without quote, pre-registers cli_msg_id.
+	agent.processCoalescedBatch(t.Context(), CoalescedBatch{
+		AccountID:  acctID,
+		ThreadID:   "g-vazy",
+		ThreadType: "group",
+		Combined:   "@Boss kiểm tra deploy giúp em",
+		Events: []zalo.IncomingEvent{{
+			AccountID: acctID, Type: zalo.EventMessage, ThreadID: "g-vazy", ThreadType: "group",
+			ZaloMsgID: "zm-mentioned", CliMsgID: "cm-mentioned", SenderUID: "u-dev",
+			Text:        "@Boss kiểm tra deploy giúp em",
+			Mentions:    []zalo.Mention{{UID: "owner-uid-99", Pos: 0, Len: 5}},
+			TimestampMs: (now + 1) * 1000,
+		}},
+	})
+
+	prov.mu.Lock()
+	reasonReq := prov.lastReasonReq
+	prov.mu.Unlock()
+	if !strings.Contains(reasonReq.SystemInstruction, customPrompt) {
+		t.Fatalf("expected custom prompt in system instruction, got: %s", reasonReq.SystemInstruction)
+	}
+	if !strings.Contains(reasonReq.SystemInstruction, "tone=professional, language=vi, length=short") {
+		t.Fatalf("expected reply preferences in system instruction, got: %s", reasonReq.SystemInstruction)
+	}
+	if len(reasonReq.Messages) != 1 || reasonReq.Messages[0].Role != roleUser {
+		t.Fatalf("expected single merged user message to avoid consecutive user turns, got %d messages", len(reasonReq.Messages))
+	}
+
+	fakeZ.mu.Lock()
+	if len(fakeZ.sent) != 1 {
+		fakeZ.mu.Unlock()
+		t.Fatalf("expected 1 autonomous send, got %d", len(fakeZ.sent))
+	}
+	sentReq := fakeZ.sent[0]
+	fakeZ.mu.Unlock()
+	if sentReq.Quote != nil || sentReq.QuoteMsgID != "" {
+		t.Fatalf("quote_reply=false must omit quote, got quote=%+v quoteMsgID=%q", sentReq.Quote, sentReq.QuoteMsgID)
+	}
+	if sentReq.ClientMsgID == "" {
+		t.Fatal("expected pre-generated ClientMsgID for anti-loop protection")
+	}
+
+	// Simulate immediate WS echo matching only ClientMsgID: must drop as anti-loop and NOT trigger takeover.
+	echoDec, err := pol.EvaluateIncoming(t.Context(), zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "g-vazy", ThreadType: "group",
+		ZaloMsgID: "server-echo-1", CliMsgID: sentReq.ClientMsgID, IsSelf: true, Text: sentReq.Text,
+	})
+	if err != nil || echoDec.Action != policy.ActionDropAntiLoop {
+		t.Fatalf("expected anti-loop drop on autonomous echo, got (%+v, %v)", echoDec, err)
+	}
+
+	// 3. DraftThreadReplies must also include custom_prompt and reply preferences.
+	if _, err := agent.DraftThreadReplies(t.Context(), DraftThreadRepliesInput{
+		AccountID:  acctID,
+		ThreadID:   "g-vazy",
+		ThreadType: "group",
+		Count:      1,
+	}); err != nil {
+		t.Fatalf("DraftThreadReplies: %v", err)
+	}
+	prov.mu.Lock()
+	draftSys := prov.lastReasonReq.SystemInstruction
+	prov.mu.Unlock()
+	if !strings.Contains(draftSys, customPrompt) || !strings.Contains(draftSys, "tone=professional") {
+		t.Fatalf("expected custom prompt & tone in DraftThreadReplies system instruction, got: %s", draftSys)
+	}
+}
+
+func TestOpenAICompatibleNilToolArgsAndDetailed400Error(t *testing.T) {
+	t.Parallel()
+
+	var capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		capturedBody = string(body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid_request: unsupported model parameter"}}`))
+	}))
+	defer srv.Close()
+
+	testToken := "demo-key-" + uuid.NewV7().String()
+	p := NewOpenAICompatibleProvider(OpenAICompatibleConfig{
+		ID:            "compat-err",
+		APIKey:        testToken,
+		BaseURL:       srv.URL,
+		ReasonerModel: "demo-model",
+		HTTPClient:    srv.Client(),
+	})
+
+	_, err := p.Reason(t.Context(), ReasonRequest{
+		SystemInstruction: "sys",
+		Messages: []ChatMessage{
+			{Role: roleUser, Content: "hi"},
+			{Role: roleAssistant, ToolCalls: []ToolCall{{ID: "tc-1", Name: "get_my_tasks", Arguments: nil}}},
+			{Role: roleTool, ToolResults: []ToolResult{{CallID: "tc-1", Name: "get_my_tasks", Content: "[]"}}},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected 400 error from compat server")
+	}
+	if !strings.Contains(err.Error(), "unsupported model parameter") {
+		t.Fatalf("expected detailed upstream error message in error string, got: %v", err)
+	}
+	if strings.Contains(err.Error(), testToken) {
+		t.Fatalf("API key leaked into error: %v", err)
+	}
+	if strings.Contains(capturedBody, `"arguments":"null"`) {
+		t.Fatalf("nil tool arguments must serialize as '{}', not 'null': %s", capturedBody)
+	}
+	if !strings.Contains(capturedBody, `"arguments":"{}"`) {
+		t.Fatalf("expected empty JSON object arguments in request body, got: %s", capturedBody)
 	}
 }

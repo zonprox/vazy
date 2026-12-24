@@ -120,13 +120,14 @@ type QRSession struct {
 
 // SendTextRequest specifies an outbound Personal Zalo message.
 type SendTextRequest struct {
-	ThreadID   string     `json:"thread_id"`
-	ThreadType string     `json:"thread_type"` // "user" | "group"
-	Text       string     `json:"text"`
-	QuoteMsgID string     `json:"quote_msg_id,omitempty"`
-	Quote      *QuoteSpec `json:"quote,omitempty"`
-	Mentions   []Mention  `json:"mentions,omitempty"`
-	Urgency    string     `json:"urgency,omitempty"` // "" | "important" | "urgent"
+	ThreadID    string     `json:"thread_id"`
+	ThreadType  string     `json:"thread_type"` // "user" | "group"
+	Text        string     `json:"text"`
+	ClientMsgID string     `json:"client_msg_id,omitempty"`
+	QuoteMsgID  string     `json:"quote_msg_id,omitempty"`
+	Quote       *QuoteSpec `json:"quote,omitempty"`
+	Mentions    []Mention  `json:"mentions,omitempty"`
+	Urgency     string     `json:"urgency,omitempty"` // "" | "important" | "urgent"
 }
 
 // ThreadInfo describes a synced Personal Zalo direct or group conversation.

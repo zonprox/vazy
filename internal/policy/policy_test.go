@@ -3,6 +3,7 @@ package policy
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 	"uuid"
@@ -356,5 +357,145 @@ func TestListScopesResolvesNamesAvatarsTypesAndSortsNamedFirst(t *testing.T) {
 	}
 	if persistedName != "" {
 		t.Fatalf("expected empty persisted display_name instead of raw thread_id, got %q", persistedName)
+	}
+}
+
+func TestDetailedReplySettingsCustomPromptAndTakeoverCooldown(t *testing.T) {
+	t.Parallel()
+
+	db, acctID := setupPolicyTestDB(t)
+	now := time.Date(2026, 12, 24, 5, 0, 0, 0, time.UTC)
+	eng, err := NewEngine(db, "Asia/Ho_Chi_Minh", func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Defaults on unknown scope.
+	def, found, err := eng.GetScope(t.Context(), acctID, "g-ops", "group")
+	if err != nil || found {
+		t.Fatalf("default GetScope = (found=%v, err=%v)", found, err)
+	}
+	if def.ReplyTone != ReplyToneNatural || def.ReplyLanguage != ReplyLanguageAuto ||
+		def.ReplyLength != ReplyLengthMedium || !def.QuoteReply ||
+		def.GroupReplyPolicy != GroupReplyAll || def.TakeoverCooldownMinutes != DefaultTakeoverCooldownMinutes ||
+		def.CustomPrompt != "" {
+		t.Fatalf("unexpected default detailed reply settings: %+v", def)
+	}
+
+	// Persist detailed settings with custom prompt (including CRLF + control chars that should be sanitized).
+	mode := ModeAutonomous
+	tt := "group"
+	tone := ReplyToneConcise
+	lang := ReplyLanguageVI
+	length := ReplyLengthShort
+	quote := false
+	gp := GroupReplyMentionsOnly
+	cooldown := 15
+	prompt := "  Nhóm kỹ thuật.\r\nChỉ báo trạng thái deploy.\x00\x07\tGiữ ngắn gọn.  "
+
+	saved, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{
+		ThreadType:              &tt,
+		Mode:                    &mode,
+		CustomPrompt:            &prompt,
+		ReplyTone:               &tone,
+		ReplyLanguage:           &lang,
+		ReplyLength:             &length,
+		QuoteReply:              &quote,
+		GroupReplyPolicy:        &gp,
+		TakeoverCooldownMinutes: &cooldown,
+	})
+	if err != nil {
+		t.Fatalf("UpsertScope detailed: %v", err)
+	}
+	wantPrompt := "Nhóm kỹ thuật.\nChỉ báo trạng thái deploy.\tGiữ ngắn gọn."
+	if saved.CustomPrompt != wantPrompt || saved.ReplyTone != ReplyToneConcise ||
+		saved.ReplyLanguage != ReplyLanguageVI || saved.ReplyLength != ReplyLengthShort ||
+		saved.QuoteReply || saved.GroupReplyPolicy != GroupReplyMentionsOnly ||
+		saved.TakeoverCooldownMinutes != 15 {
+		t.Fatalf("unexpected saved scope: %+v", saved)
+	}
+
+	// Owner manual reply pauses autonomous mode for custom 15m cooldown (not hardcoded 30m).
+	evRes, err := eng.EvaluateIncoming(t.Context(), zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "g-ops", ThreadType: "group",
+		ZaloMsgID: "owner-1", CliMsgID: "cli-owner-1", IsSelf: true, Text: "Để anh xem",
+	})
+	if err != nil || evRes.Action != ActionTakeover || evRes.Reason != "owner_manual_reply_takeover" {
+		t.Fatalf("EvaluateIncoming owner reply = (%+v, %v)", evRes, err)
+	}
+	wantUntil := now.Add(15 * time.Minute).Unix()
+	if evRes.Scope.TakeoverUntil != wantUntil {
+		t.Fatalf("TakeoverUntil = %d, want %d (15m)", evRes.Scope.TakeoverUntil, wantUntil)
+	}
+
+	// Setting takeover_cooldown_minutes = 0 clears active pause immediately and disables future auto-pause.
+	zero := 0
+	saved, err = eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{
+		TakeoverCooldownMinutes: &zero,
+	})
+	if err != nil {
+		t.Fatalf("UpsertScope disable cooldown: %v", err)
+	}
+	if saved.TakeoverCooldownMinutes != 0 || saved.TakeoverUntil != 0 {
+		t.Fatalf("expected cooldown=0 and takeover_until=0, got %+v", saved)
+	}
+	evRes, err = eng.EvaluateIncoming(t.Context(), zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "g-ops", ThreadType: "group",
+		ZaloMsgID: "owner-2", CliMsgID: "cli-owner-2", IsSelf: true, Text: "Ping tiếp",
+	})
+	if err != nil || evRes.Action != ActionTakeover || evRes.Reason != "owner_manual_reply" || evRes.Scope.TakeoverUntil != 0 {
+		t.Fatalf("EvaluateIncoming with cooldown=0 must not pause: (%+v, %v)", evRes, err)
+	}
+	// External message right after owner reply remains autonomous.
+	evRes, err = eng.EvaluateIncoming(t.Context(), zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "g-ops", ThreadType: "group",
+		ZaloMsgID: "ext-1", IsSelf: false, Text: "Cập nhật giúp em",
+	})
+	if err != nil || evRes.Action != ActionAutonomous {
+		t.Fatalf("EvaluateIncoming external with cooldown=0 = (%+v, %v), want autonomous", evRes, err)
+	}
+
+	// Pre-registered cli_msg_id must match anti-loop even before server zalo_msg_id is recorded.
+	cooldown = 30
+	if _, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{TakeoverCooldownMinutes: &cooldown}); err != nil {
+		t.Fatalf("re-enable cooldown: %v", err)
+	}
+	eng.RecordBotSent(acctID, "1798089999123")
+	echoRes, err := eng.EvaluateIncoming(t.Context(), zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "g-ops", ThreadType: "group",
+		ZaloMsgID: "server-new-id-999", CliMsgID: "1798089999123", IsSelf: true, Text: "Bot reply",
+	})
+	if err != nil || echoRes.Action != ActionDropAntiLoop || echoRes.Reason != "bot_sent_echo" {
+		t.Fatalf("WS echo matching pre-registered cli_msg_id = (%+v, %v), want drop_anti_loop", echoRes, err)
+	}
+	afterEcho, _, _ := eng.GetScope(t.Context(), acctID, "g-ops", "group")
+	if afterEcho.TakeoverUntil != 0 {
+		t.Fatalf("bot echo must never trigger takeover, got takeover_until=%d", afterEcho.TakeoverUntil)
+	}
+
+	// Validation errors for invalid enums, bounds, and oversized prompt.
+	badTone := "sarcastic"
+	if _, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{ReplyTone: &badTone}); !errors.Is(err, ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope for bad reply_tone, got %v", err)
+	}
+	badLang := "fr"
+	if _, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{ReplyLanguage: &badLang}); !errors.Is(err, ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope for bad reply_language, got %v", err)
+	}
+	badLen := "novel"
+	if _, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{ReplyLength: &badLen}); !errors.Is(err, ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope for bad reply_length, got %v", err)
+	}
+	badGP := "random"
+	if _, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{GroupReplyPolicy: &badGP}); !errors.Is(err, ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope for bad group_reply_policy, got %v", err)
+	}
+	badCooldown := 2000
+	if _, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{TakeoverCooldownMinutes: &badCooldown}); !errors.Is(err, ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope for out-of-range cooldown, got %v", err)
+	}
+	hugePrompt := strings.Repeat("a", MaxCustomPromptRunes+1)
+	if _, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{CustomPrompt: &hugePrompt}); !errors.Is(err, ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope for oversized custom_prompt, got %v", err)
 	}
 }

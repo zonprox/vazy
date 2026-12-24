@@ -62,8 +62,8 @@ func (a *AnthropicProvider) Triage(ctx context.Context, req TriageRequest) (Tria
 {"intent":"reply_needed|task_request|status_query|fyi|ignore","needs_reply":bool,"has_task":bool,"escalate":bool,"confidence":0.0..1.0,"summary":"short summary"}
 Rules: Use "ignore" ONLY for automated spam/ads. Normal human greetings, short pings (e.g. "hi", "alo", "test"), or questions must be "reply_needed" or "fyi".
 
-Channel=%s ThreadType=%s RelationRole=%s
-%s`, req.Channel, req.ThreadType, req.RelationRole, req.UntrustedInput)
+Channel=%s ThreadType=%s RelationRole=%s%s
+%s`, req.Channel, req.ThreadType, req.RelationRole, formatTriageContextBlock(req), req.UntrustedInput)
 
 	msg, err := a.client.Messages.New(ctx, anthropic.MessageNewParams{
 		Model:     a.triageModel,

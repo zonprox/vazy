@@ -84,8 +84,12 @@ import {
   type MessageAttachmentDTO,
   type MessageDTO,
   type ScopeDTO,
-  type ThreadMode,
 } from "@/lib/api";
+import {
+  ScopeReplyForm,
+  buildScopeUpdatePayload,
+  normalizeScopeForEdit,
+} from "@/features/scopes/scope-reply-form";
 import {
   zaloApi,
   type ZaloBoardItemDTO,
@@ -332,7 +336,23 @@ export function InfoDrawer({
   }, [thread.account_id, thread.thread_id]);
 
   const muted = isThreadMuted(thread.mute_until, nowMs);
-  const effectiveScope = scope ?? buildScopeDefaults(thread);
+  const effectiveScope = React.useMemo(
+    () => normalizeScopeForEdit(scope ?? buildScopeDefaults(thread)),
+    [scope, thread],
+  );
+  const [scopeDraft, setScopeDraft] = React.useState<ScopeDTO>(effectiveScope);
+  const [savingScope, setSavingScope] = React.useState(false);
+
+  React.useEffect(() => {
+    setScopeDraft(effectiveScope);
+  }, [effectiveScope]);
+
+  const scopeDirty = React.useMemo(
+    () =>
+      JSON.stringify(buildScopeUpdatePayload(scopeDraft)) !==
+      JSON.stringify(buildScopeUpdatePayload(effectiveScope)),
+    [scopeDraft, effectiveScope],
+  );
 
   // Extract Shared Media / Files / Links from loaded messages
   const sharedItems = React.useMemo(() => {
@@ -481,17 +501,24 @@ export function InfoDrawer({
     }
   };
 
-  const handleUpdateScope = async (patch: Partial<ScopeDTO>) => {
-    const next: ScopeDTO = { ...effectiveScope, ...patch };
-    onScopeUpdated(next);
+  const handleSaveScopeDraft = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (savingScope) return;
+    setSavingScope(true);
     try {
-      const res = await api.scopes.update(thread.account_id, thread.thread_id, next);
-      onScopeUpdated(res.scope);
+      const payload = buildScopeUpdatePayload(scopeDraft);
+      const res = await api.scopes.update(thread.account_id, thread.thread_id, payload);
+      const normalized = normalizeScopeForEdit(res.scope);
+      setScopeDraft(normalized);
+      onScopeUpdated(normalized);
+      toast.add({ title: t.common.save, type: "success" });
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
+    } finally {
+      setSavingScope(false);
     }
   };
 
@@ -535,33 +562,6 @@ export function InfoDrawer({
         }),
       }));
   }, [friends, members]);
-
-  const modeItems = React.useMemo(
-    () => [
-      { value: "ignore", label: t.scopes.modeIgnore },
-      { value: "observe", label: t.scopes.modeObserve },
-      { value: "copilot", label: t.scopes.modeCopilot },
-      { value: "autonomous", label: t.scopes.modeAutonomous },
-    ],
-    [t.scopes.modeIgnore, t.scopes.modeObserve, t.scopes.modeCopilot, t.scopes.modeAutonomous],
-  );
-
-  const roleItems = React.useMemo(
-    () =>
-      (["boss", "client", "colleague", "vendor", "partner", "personal", "contact"] as const).map(
-        (key) => ({ value: key, label: t.scopes.roles[key] }),
-      ),
-    [t.scopes.roles],
-  );
-
-  const pronounItems = React.useMemo(
-    () =>
-      (["anh_em", "chi_em", "em_anh", "minh_ban", "neutral"] as const).map((key) => ({
-        value: key,
-        label: t.scopes.pronouns[key],
-      })),
-    [t.scopes.pronouns],
-  );
 
   const ttlItems = React.useMemo(
     () =>
@@ -1862,110 +1862,52 @@ export function InfoDrawer({
               <AlertDescription>{t.scopes.optInNotice}</AlertDescription>
             </Alert>
 
-            <FieldGroup className="gap-3">
-              <Field>
-                <FieldLabel>{t.scopes.colMode}</FieldLabel>
-                <Select
-                  items={modeItems}
-                  value={effectiveScope.mode}
-                  onValueChange={(val) => {
-                    if (val) void handleUpdateScope({ mode: val as ThreadMode });
-                  }}
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      {modeItems.map((item) => (
-                        <SelectItem key={item.value} value={item.value}>
-                          {item.label}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-              </Field>
+            <form className="flex flex-col gap-4" onSubmit={(e) => void handleSaveScopeDraft(e)}>
+              <ScopeReplyForm
+                value={scopeDraft}
+                onChange={setScopeDraft}
+                idPrefix="drawer-scope"
+                layout="drawer"
+                showMode
+                disabled={savingScope}
+              />
 
-              {thread.thread_type === "user" ? (
-                <>
-                  <Field>
-                    <FieldLabel>{t.scopes.relationRoleField}</FieldLabel>
-                    <Select
-                      items={roleItems}
-                      value={effectiveScope.relation_role || "contact"}
-                      onValueChange={(val) => {
-                        if (val) void handleUpdateScope({ relation_role: val });
-                      }}
+              <div className="flex flex-col gap-2 pt-1">
+                {scopeDirty ? (
+                  <p className="text-xs text-muted-foreground">{t.scopes.unsavedChangesHint}</p>
+                ) : null}
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="submit"
+                    variant="brand"
+                    size="sm"
+                    className="flex-1"
+                    disabled={savingScope || !scopeDirty}
+                  >
+                    {savingScope ? <Spinner data-icon="inline-start" /> : null}
+                    <span>{t.scopes.saveReplySettingsAction}</span>
+                  </Button>
+                  {scopeDirty ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={savingScope}
+                      onClick={() => setScopeDraft(effectiveScope)}
                     >
-                      <SelectTrigger className="w-full">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectGroup>
-                          {roleItems.map((item) => (
-                            <SelectItem key={item.value} value={item.value}>
-                              {item.label}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                  </Field>
+                      {t.common.cancel}
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+            </form>
 
-                  <Field>
-                    <FieldLabel>{t.scopes.pronounsProfileField}</FieldLabel>
-                    <Select
-                      items={pronounItems}
-                      value={effectiveScope.pronouns_profile || "neutral"}
-                      onValueChange={(val) => {
-                        if (val) void handleUpdateScope({ pronouns_profile: val });
-                      }}
-                    >
-                      <SelectTrigger className="w-full">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectGroup>
-                          {pronounItems.map((item) => (
-                            <SelectItem key={item.value} value={item.value}>
-                              {item.label}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                  </Field>
-                </>
-              ) : null}
-
-              <Field orientation="horizontal">
-                <FieldContent>
-                  <FieldLabel>{t.scopes.allowAutoTask}</FieldLabel>
-                </FieldContent>
-                <Switch
-                  checked={effectiveScope.allow_auto_task}
-                  onCheckedChange={(checked) => void handleUpdateScope({ allow_auto_task: checked })}
-                />
-              </Field>
-
-              <Field orientation="horizontal">
-                <FieldContent>
-                  <FieldLabel>{t.scopes.allowStatusQuery}</FieldLabel>
-                </FieldContent>
-                <Switch
-                  checked={effectiveScope.allow_status_query}
-                  onCheckedChange={(checked) =>
-                    void handleUpdateScope({ allow_status_query: checked })
-                  }
-                />
-              </Field>
-            </FieldGroup>
-
-            <Badge variant="outline" className="self-start">
-              <ShieldCheckIcon data-icon="inline-start" aria-hidden="true" />
-              <span>{t.scopes.aclBadge}</span>
-            </Badge>
+            {effectiveScope.allow_status_query ? (
+              <Badge variant="outline" className="self-start">
+                <ShieldCheckIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.scopes.aclBadge}</span>
+              </Badge>
+            ) : null}
           </TabsContent>
         </Tabs>
       </div>

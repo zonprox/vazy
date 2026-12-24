@@ -4,6 +4,7 @@ import {
   RefreshCwIcon,
   ShieldCheckIcon,
   SlidersHorizontalIcon,
+  SparklesIcon,
   UserCheckIcon,
   UserIcon,
   UsersIcon,
@@ -35,29 +36,8 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
-import {
-  Field,
-  FieldContent,
-  FieldDescription,
-  FieldGroup,
-  FieldLabel,
-  FieldLegend,
-  FieldSet,
-  FieldTitle,
-} from "@/components/ui/field";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
-import { Switch } from "@/components/ui/switch";
 import {
   Table,
   TableBody,
@@ -70,17 +50,21 @@ import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatPercent } from "@/i18n/formatters";
 import { api, type ScopeDTO, type ThreadMode } from "@/lib/api";
 import { getCached, setCached } from "@/lib/swr-cache";
 import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
+import {
+  ScopeReplyForm,
+  buildScopeUpdatePayload,
+  normalizeScopeForEdit,
+} from "./scope-reply-form";
 
 type ScopeFilter = "all" | "checked" | "user" | "group";
 
 export default function ScopesView() {
   const { accounts, activeAccountId, subscribeEvents, startAccountSync } = useWorkspace();
   const syncProgressByAccount = useSyncProgress();
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
 
   const scopesCacheKey = `scopes:${activeAccountId ?? "all"}`;
   const [scopes, setScopes] = React.useState<ScopeDTO[]>(
@@ -98,7 +82,7 @@ export default function ScopesView() {
   const wsReloadTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const openEditPersona = (scope: ScopeDTO) => {
-    setEditing({ ...scope });
+    setEditing(normalizeScopeForEdit(scope));
   };
 
   const loadScopes = React.useCallback(
@@ -237,12 +221,17 @@ export default function ScopesView() {
       ),
     );
     try {
-      const { display_name, avatar_url: _avatarUrl, ...rest } = scope;
-      const payload: Partial<ScopeDTO> = { ...rest, mode: nextMode };
-      if (display_name && display_name !== scope.thread_id) {
-        payload.display_name = display_name;
-      }
-      await api.scopes.update(scope.account_id, scope.thread_id, payload);
+      const res = await api.scopes.update(scope.account_id, scope.thread_id, {
+        mode: nextMode,
+        thread_type: scope.thread_type,
+      });
+      setScopes((prev) =>
+        prev.map((item) =>
+          item.account_id === res.scope.account_id && item.thread_id === res.scope.thread_id
+            ? res.scope
+            : item,
+        ),
+      );
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
@@ -263,20 +252,14 @@ export default function ScopesView() {
   const handleSavePersona = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!editing) return;
-    const clampedConf = Math.min(1, Math.max(0.5, Number(editing.confidence_threshold.toFixed(2))));
-    const updatedScope: ScopeDTO = { ...editing, confidence_threshold: clampedConf };
-    const { display_name, avatar_url: _avatarUrl, ...rest } = updatedScope;
-    const payload: Partial<ScopeDTO> = { ...rest };
-    if (display_name && display_name !== updatedScope.thread_id) {
-      payload.display_name = display_name;
-    }
+    const payload = buildScopeUpdatePayload(editing);
     setSaving(true);
     try {
-      await api.scopes.update(updatedScope.account_id, updatedScope.thread_id, payload);
+      const res = await api.scopes.update(editing.account_id, editing.thread_id, payload);
       setScopes((prev) =>
         prev.map((item) =>
-          item.account_id === updatedScope.account_id && item.thread_id === updatedScope.thread_id
-            ? updatedScope
+          item.account_id === res.scope.account_id && item.thread_id === res.scope.thread_id
+            ? res.scope
             : item,
         ),
       );
@@ -291,23 +274,6 @@ export default function ScopesView() {
       setSaving(false);
     }
   };
-
-  const roleItems = React.useMemo(
-    () =>
-      (["boss", "client", "colleague", "vendor", "partner", "personal", "contact"] as const).map(
-        (key) => ({ value: key, label: t.scopes.roles[key] }),
-      ),
-    [t],
-  );
-
-  const pronounItems = React.useMemo(
-    () =>
-      (["anh_em", "chi_em", "em_anh", "minh_ban", "neutral"] as const).map((key) => ({
-        value: key,
-        label: t.scopes.pronouns[key],
-      })),
-    [t],
-  );
 
   return (
     <div className="flex flex-col gap-6">
@@ -566,6 +532,12 @@ export default function ScopesView() {
                       <div className="flex flex-wrap gap-1.5">
                         <Badge variant="secondary">{roleLabel}</Badge>
                         <Badge variant="outline">{pronounLabel}</Badge>
+                        {scope.custom_prompt && scope.custom_prompt.trim() !== "" ? (
+                          <Badge variant="outline">
+                            <SparklesIcon data-icon="inline-start" aria-hidden="true" />
+                            <span>{t.scopes.customPromptBadge}</span>
+                          </Badge>
+                        ) : null}
                       </div>
                     </TableCell>
                     <TableCell>
@@ -598,7 +570,7 @@ export default function ScopesView() {
       )}
 
       <ResponsiveDialog open={editing !== null} onOpenChange={(open) => !open && setEditing(null)}>
-        <ResponsiveDialogContent closeLabel={t.common.close}>
+        <ResponsiveDialogContent className="sm:max-w-xl" closeLabel={t.common.close}>
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>{t.scopes.personaDialogTitle}</ResponsiveDialogTitle>
             <ResponsiveDialogDescription>
@@ -608,111 +580,14 @@ export default function ScopesView() {
           <ResponsiveDialogBody>
             {editing ? (
               <form id="edit-persona-form" onSubmit={handleSavePersona}>
-                <FieldGroup>
-                  <Field>
-                    <FieldLabel htmlFor="persona-role">{t.scopes.relationRoleField}</FieldLabel>
-                    <Select
-                      items={roleItems}
-                      value={editing.relation_role}
-                      onValueChange={(v) => v && setEditing({ ...editing, relation_role: v })}
-                    >
-                      <SelectTrigger id="persona-role" className="w-full">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectGroup>
-                          {roleItems.map((item) => (
-                            <SelectItem key={item.value} value={item.value}>
-                              {item.label}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                  </Field>
-
-                  <Field>
-                    <FieldLabel htmlFor="persona-pronouns">
-                      {t.scopes.pronounsProfileField}
-                    </FieldLabel>
-                    <Select
-                      items={pronounItems}
-                      value={editing.pronouns_profile}
-                      onValueChange={(v) => v && setEditing({ ...editing, pronouns_profile: v })}
-                    >
-                      <SelectTrigger id="persona-pronouns" className="w-full">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectGroup>
-                          {pronounItems.map((item) => (
-                            <SelectItem key={item.value} value={item.value}>
-                              {item.label}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                  </Field>
-
-                  <Field>
-                    <div className="flex items-center justify-between gap-2">
-                      <FieldTitle id="persona-confidence-label">
-                        {t.scopes.confidenceThresholdField}
-                      </FieldTitle>
-                      <Badge variant="secondary" className="tabular-nums">
-                        {formatPercent(editing.confidence_threshold, locale)}
-                      </Badge>
-                    </div>
-                    <Slider
-                      aria-labelledby="persona-confidence-label"
-                      min={50}
-                      max={100}
-                      step={5}
-                      value={Math.round(editing.confidence_threshold * 100)}
-                      onValueChange={(val) => {
-                        const pct = Array.isArray(val) ? (val[0] ?? 85) : val;
-                        setEditing({ ...editing, confidence_threshold: pct / 100 });
-                      }}
-                    />
-                  </Field>
-
-                  <Separator />
-
-                  <FieldSet>
-                    <FieldLegend variant="label">{t.scopes.colPermissions}</FieldLegend>
-                    <FieldGroup className="gap-3">
-                      <Field orientation="horizontal" className="items-center justify-between">
-                        <FieldLabel htmlFor="persona-auto-task">
-                          {t.scopes.allowAutoTask}
-                        </FieldLabel>
-                        <Switch
-                          id="persona-auto-task"
-                          checked={editing.allow_auto_task}
-                          onCheckedChange={(checked) =>
-                            setEditing({ ...editing, allow_auto_task: checked })
-                          }
-                        />
-                      </Field>
-
-                      <Field orientation="horizontal" className="items-center justify-between">
-                        <FieldContent>
-                          <FieldLabel htmlFor="persona-status-query">
-                            {t.scopes.allowStatusQuery}
-                          </FieldLabel>
-                          <FieldDescription>{t.scopes.allowStatusQueryHint}</FieldDescription>
-                        </FieldContent>
-                        <Switch
-                          id="persona-status-query"
-                          checked={editing.allow_status_query}
-                          onCheckedChange={(checked) =>
-                            setEditing({ ...editing, allow_status_query: checked })
-                          }
-                        />
-                      </Field>
-                    </FieldGroup>
-                  </FieldSet>
-                </FieldGroup>
+                <ScopeReplyForm
+                  value={editing}
+                  onChange={setEditing}
+                  idPrefix="scope-dialog"
+                  layout="dialog"
+                  showMode
+                  disabled={saving}
+                />
               </form>
             ) : null}
           </ResponsiveDialogBody>

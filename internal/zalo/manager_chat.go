@@ -91,13 +91,14 @@ func (m *Manager) SendText(ctx context.Context, accountID string, req SendTextRe
 		quote = m.resolveQuoteSpec(ctx, accountID, req.ThreadID, req.QuoteMsgID)
 	}
 	return cli.SendText(ctx, api.SendMessageInput{
-		ThreadID:   req.ThreadID,
-		ThreadType: req.ThreadType,
-		Text:       req.Text,
-		QuoteMsgID: req.QuoteMsgID,
-		Quote:      quote,
-		Mentions:   toAPIMentions(req.Mentions),
-		Urgency:    req.Urgency,
+		ThreadID:    req.ThreadID,
+		ThreadType:  req.ThreadType,
+		Text:        req.Text,
+		ClientMsgID: req.ClientMsgID,
+		QuoteMsgID:  req.QuoteMsgID,
+		Quote:       quote,
+		Mentions:    toAPIMentions(req.Mentions),
+		Urgency:     req.Urgency,
 	})
 }
 

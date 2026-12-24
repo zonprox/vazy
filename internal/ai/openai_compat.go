@@ -41,7 +41,10 @@ func isUnsupportedToolsError(err error) bool {
 	return strings.Contains(msg, "does not support tools") ||
 		strings.Contains(msg, "tool use is not supported") ||
 		strings.Contains(msg, "function calling is not supported") ||
-		strings.Contains(msg, "tools is not supported")
+		strings.Contains(msg, "tools is not supported") ||
+		strings.Contains(msg, "tools are not supported") ||
+		strings.Contains(msg, "tool_choice") ||
+		(strings.Contains(msg, "tool") && strings.Contains(msg, "not supported"))
 }
 
 // OpenAICompatibleConfig configures a custom OpenAI-compatible Chat Completions / Embeddings endpoint.
@@ -59,6 +62,7 @@ type OpenAICompatibleConfig struct {
 // (e.g., OpenRouter, DeepSeek, Groq, Together, LiteLLM, vLLM, LM Studio, or custom gateways).
 type OpenAICompatibleProvider struct {
 	id             string
+	apiKey         string
 	client         openai.Client
 	triageModel    string
 	reasonerModel  string
@@ -69,8 +73,9 @@ type OpenAICompatibleProvider struct {
 // It always sets WithAPIKey explicitly (even if empty) so ambient OPENAI_API_KEY env vars
 // are never leaked to custom third-party or local endpoints.
 func NewOpenAICompatibleProvider(cfg OpenAICompatibleConfig) *OpenAICompatibleProvider {
+	apiKey := strings.TrimSpace(cfg.APIKey)
 	opts := []option.RequestOption{
-		option.WithAPIKey(strings.TrimSpace(cfg.APIKey)),
+		option.WithAPIKey(apiKey),
 	}
 	if base := normalizeOpenAICompatBaseURL(cfg.BaseURL); base != "" {
 		opts = append(opts, option.WithBaseURL(base))
@@ -86,6 +91,7 @@ func NewOpenAICompatibleProvider(cfg OpenAICompatibleConfig) *OpenAICompatiblePr
 
 	return &OpenAICompatibleProvider{
 		id:             id,
+		apiKey:         apiKey,
 		client:         openai.NewClient(opts...),
 		triageModel:    strings.TrimSpace(cfg.TriageModel),
 		reasonerModel:  strings.TrimSpace(cfg.ReasonerModel),
@@ -100,8 +106,8 @@ func (p *OpenAICompatibleProvider) Triage(ctx context.Context, req TriageRequest
 {"intent":"reply_needed|task_request|status_query|fyi|ignore","needs_reply":bool,"has_task":bool,"escalate":bool,"confidence":0.0..1.0,"summary":"short summary"}
 Rules: Use "ignore" ONLY for automated spam/ads. Normal human greetings, short pings (e.g. "hi", "alo", "test"), or questions must be "reply_needed" or "fyi".
 
-Channel=%s ThreadType=%s RelationRole=%s
-%s`, req.Channel, req.ThreadType, req.RelationRole, req.UntrustedInput)
+Channel=%s ThreadType=%s RelationRole=%s%s
+%s`, req.Channel, req.ThreadType, req.RelationRole, formatTriageContextBlock(req), req.UntrustedInput)
 
 	res, err := p.client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
 		Model: p.triageModel,
@@ -111,7 +117,7 @@ Channel=%s ThreadType=%s RelationRole=%s
 		},
 	})
 	if err != nil {
-		return TriageResult{}, fmt.Errorf("openai-compatible triage completion: %w", err)
+		return TriageResult{}, fmt.Errorf("openai-compatible triage completion (%s): %w", SanitizeProviderError(err, p.apiKey), err)
 	}
 	if len(res.Choices) == 0 {
 		return TriageResult{}, fmt.Errorf("openai-compatible triage returned no choices")
@@ -136,7 +142,11 @@ func (p *OpenAICompatibleProvider) Reason(ctx context.Context, req ReasonRequest
 			if len(msg.ToolCalls) > 0 {
 				tcs := make([]openai.ChatCompletionMessageToolCallUnionParam, len(msg.ToolCalls))
 				for i, tc := range msg.ToolCalls {
-					argsJSON, _ := json.Marshal(tc.Arguments)
+					args := tc.Arguments
+					if args == nil {
+						args = map[string]any{}
+					}
+					argsJSON, _ := json.Marshal(args)
 					tcs[i] = openai.ChatCompletionMessageToolCallUnionParam{
 						OfFunction: &openai.ChatCompletionMessageFunctionToolCallParam{
 							ID: tc.ID,
@@ -193,7 +203,7 @@ func (p *OpenAICompatibleProvider) Reason(ctx context.Context, req ReasonRequest
 		}
 	}
 	if err != nil {
-		return ReasonResponse{}, fmt.Errorf("openai-compatible chat completion: %w", err)
+		return ReasonResponse{}, fmt.Errorf("openai-compatible chat completion (%s): %w", SanitizeProviderError(err, p.apiKey), err)
 	}
 	if len(resp.Choices) == 0 {
 		return ReasonResponse{}, nil

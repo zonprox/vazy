@@ -176,8 +176,16 @@ export function buildScopeDefaults(thread: InboxThreadDTO): ScopeDTO {
     pronouns_profile: "neutral",
     allow_auto_task: false,
     allow_status_query: false,
-    confidence_threshold: 0.78,
+    confidence_threshold: 0.85,
     takeover_until: thread.takeover_until,
+    quiet_hours: null,
+    custom_prompt: "",
+    reply_tone: "natural",
+    reply_language: "auto",
+    reply_length: "medium",
+    quote_reply: true,
+    group_reply_policy: "all",
+    takeover_cooldown_minutes: 30,
   };
 }
 

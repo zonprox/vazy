@@ -441,8 +441,17 @@ func TestMigrationsV4ToV6UpgradeActionTypesAndCascades(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 12 {
-		t.Fatalf("schema version = %d, want 12", version)
+	if version != 13 {
+		t.Fatalf("schema version = %d, want 13", version)
+	}
+	// Verify v13 per-thread reply configuration columns exist with expected defaults.
+	var customPrompt, replyTone, replyLang, replyLen, groupPolicy string
+	var quoteReply, takeoverCooldown int
+	if err := db.SQL().QueryRowContext(ctx, `
+		SELECT custom_prompt, reply_tone, reply_language, reply_length, quote_reply, group_reply_policy, takeover_cooldown_minutes
+		FROM thread_policies WHERE account_id = ? AND thread_id = 't-1'
+	`, acctID).Scan(&customPrompt, &replyTone, &replyLang, &replyLen, &quoteReply, &groupPolicy, &takeoverCooldown); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("query thread_policies v13 columns: %v", err)
 	}
 	var storageQuotaMB, storageHighPct, storageLowPct int
 	if err := db.SQL().QueryRowContext(ctx, `

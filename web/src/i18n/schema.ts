@@ -427,6 +427,61 @@ export interface Messages {
     relationRoleField: string;
     pronounsProfileField: string;
     confidenceThresholdField: string;
+    confidenceThresholdHint: string;
+    replyStyleSection: string;
+    replyToneField: string;
+    replyTones: {
+      natural: string;
+      concise: string;
+      warm: string;
+      professional: string;
+      casual: string;
+    };
+    replyLanguageField: string;
+    replyLanguages: {
+      auto: string;
+      vi: string;
+      en: string;
+    };
+    replyLengthField: string;
+    replyLengths: {
+      short: string;
+      medium: string;
+      detailed: string;
+    };
+    customPromptSection: string;
+    customPromptField: string;
+    customPromptUserPlaceholder: string;
+    customPromptGroupPlaceholder: string;
+    customPromptHint: string;
+    customPromptBadge: string;
+    customPromptCounter: string;
+    replyBehaviorSection: string;
+    groupReplyPolicyField: string;
+    groupReplyPolicies: {
+      all: string;
+      mentions_or_questions: string;
+      mentions_only: string;
+    };
+    groupReplyPolicyHint: string;
+    quoteReplyField: string;
+    quoteReplyHint: string;
+    takeoverCooldownField: string;
+    takeoverCooldownHint: string;
+    takeoverCooldownOptions: {
+      off: string;
+      m5: string;
+      m15: string;
+      m30: string;
+      m60: string;
+      m120: string;
+    };
+    quietHoursField: string;
+    quietHoursHint: string;
+    quietHoursStart: string;
+    quietHoursEnd: string;
+    saveReplySettingsAction: string;
+    unsavedChangesHint: string;
     allowAutoTask: string;
     allowStatusQuery: string;
     allowStatusQueryHint: string;

@@ -98,6 +98,18 @@ export interface ZaloBotDTO {
   enabled: boolean;
 }
 
+export type ReplyTone = "natural" | "concise" | "warm" | "professional" | "casual";
+export type ReplyLanguage = "auto" | "vi" | "en";
+export type ReplyLength = "short" | "medium" | "detailed";
+export type GroupReplyPolicy = "all" | "mentions_or_questions" | "mentions_only";
+
+export interface QuietHoursDTO {
+  enabled: boolean;
+  start?: string;
+  end?: string;
+  timezone?: string;
+}
+
 export interface ScopeDTO {
   account_id: string;
   thread_id: string;
@@ -114,6 +126,14 @@ export interface ScopeDTO {
   allow_status_query: boolean;
   confidence_threshold: number;
   takeover_until: number;
+  quiet_hours?: QuietHoursDTO | null;
+  custom_prompt: string;
+  reply_tone: ReplyTone;
+  reply_language: ReplyLanguage;
+  reply_length: ReplyLength;
+  quote_reply: boolean;
+  group_reply_policy: GroupReplyPolicy;
+  takeover_cooldown_minutes: number;
 }
 
 export interface MessageQuoteDTO {

@@ -829,6 +829,25 @@ CREATE TABLE IF NOT EXISTS storage_cleanup_runs (
 CREATE INDEX IF NOT EXISTS idx_storage_cleanup_runs_time ON storage_cleanup_runs(created_at DESC);
 `,
 	},
+	{
+		version: 13,
+		sql: `
+-- Per-thread detailed AI reply configuration and owner-authored context prompt.
+ALTER TABLE thread_policies ADD COLUMN custom_prompt TEXT NOT NULL DEFAULT '';
+ALTER TABLE thread_policies ADD COLUMN reply_tone TEXT NOT NULL DEFAULT 'natural'
+    CHECK (reply_tone IN ('natural', 'concise', 'warm', 'professional', 'casual'));
+ALTER TABLE thread_policies ADD COLUMN reply_language TEXT NOT NULL DEFAULT 'auto'
+    CHECK (reply_language IN ('auto', 'vi', 'en'));
+ALTER TABLE thread_policies ADD COLUMN reply_length TEXT NOT NULL DEFAULT 'medium'
+    CHECK (reply_length IN ('short', 'medium', 'detailed'));
+ALTER TABLE thread_policies ADD COLUMN quote_reply INTEGER NOT NULL DEFAULT 1
+    CHECK (quote_reply IN (0, 1));
+ALTER TABLE thread_policies ADD COLUMN group_reply_policy TEXT NOT NULL DEFAULT 'all'
+    CHECK (group_reply_policy IN ('all', 'mentions_or_questions', 'mentions_only'));
+ALTER TABLE thread_policies ADD COLUMN takeover_cooldown_minutes INTEGER NOT NULL DEFAULT 30
+    CHECK (takeover_cooldown_minutes BETWEEN 0 AND 1440);
+`,
+	},
 }
 
 func (d *DB) migrate(ctx context.Context) error {

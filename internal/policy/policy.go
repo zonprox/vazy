@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"vazy/internal/storage"
 	"vazy/internal/zalo"
@@ -26,10 +28,31 @@ const (
 	ModeCopilot    Mode = "copilot"
 	ModeAutonomous Mode = "autonomous"
 
-	DefaultTakeoverDuration = 30 * time.Minute
-	DefaultConfidence       = 0.85
-	defaultThreadType       = "user"
-	maxRecentBotSent        = 2048
+	DefaultTakeoverDuration        = 30 * time.Minute
+	DefaultTakeoverCooldownMinutes = 30
+	MaxTakeoverCooldownMinutes     = 1440
+	MaxCustomPromptRunes           = 4000
+	DefaultConfidence              = 0.85
+	defaultThreadType              = "user"
+	maxRecentBotSent               = 2048
+
+	ReplyToneNatural      = "natural"
+	ReplyToneConcise      = "concise"
+	ReplyToneWarm         = "warm"
+	ReplyToneProfessional = "professional"
+	ReplyToneCasual       = "casual"
+
+	ReplyLanguageAuto = "auto"
+	ReplyLanguageVI   = "vi"
+	ReplyLanguageEN   = "en"
+
+	ReplyLengthShort    = "short"
+	ReplyLengthMedium   = "medium"
+	ReplyLengthDetailed = "detailed"
+
+	GroupReplyAll                 = "all"
+	GroupReplyMentionsOrQuestions = "mentions_or_questions"
+	GroupReplyMentionsOnly        = "mentions_only"
 )
 
 var (
@@ -41,6 +64,10 @@ var validModes = []Mode{ModeIgnore, ModeObserve, ModeCopilot, ModeAutonomous}
 var validThreadTypes = []string{defaultThreadType, "group"}
 var validRelationRoles = []string{"boss", "client", "colleague", "vendor", "partner", "personal", "contact"}
 var validPronounProfiles = []string{"anh_em", "chi_em", "em_anh", "minh_ban", "neutral"}
+var validReplyTones = []string{ReplyToneNatural, ReplyToneConcise, ReplyToneWarm, ReplyToneProfessional, ReplyToneCasual}
+var validReplyLanguages = []string{ReplyLanguageAuto, ReplyLanguageVI, ReplyLanguageEN}
+var validReplyLengths = []string{ReplyLengthShort, ReplyLengthMedium, ReplyLengthDetailed}
+var validGroupReplyPolicies = []string{GroupReplyAll, GroupReplyMentionsOrQuestions, GroupReplyMentionsOnly}
 
 // QuietHours configures optional local-time suppression of autonomous/copilot drafts.
 type QuietHours struct {
@@ -52,37 +79,51 @@ type QuietHours struct {
 
 // Scope models a persisted thread_policies row and matches SPEC.md §9.1 ScopeDTO.
 type Scope struct {
-	AccountID           string      `json:"account_id"`
-	ThreadID            string      `json:"thread_id"`
-	ThreadType          string      `json:"thread_type"`
-	DisplayName         string      `json:"display_name"`
-	Alias               string      `json:"alias,omitempty"`
-	OriginalName        string      `json:"original_name,omitempty"`
-	AvatarURL           string      `json:"avatar_url"`
-	Labels              []string    `json:"labels"`
-	Mode                Mode        `json:"mode"`
-	RelationRole        string      `json:"relation_role"`
-	PronounsProfile     string      `json:"pronouns_profile"`
-	AllowAutoTask       bool        `json:"allow_auto_task"`
-	AllowStatusQuery    bool        `json:"allow_status_query"`
-	ConfidenceThreshold float64     `json:"confidence_threshold"`
-	TakeoverUntil       int64       `json:"takeover_until"`
-	QuietHours          *QuietHours `json:"quiet_hours,omitempty"`
+	AccountID               string      `json:"account_id"`
+	ThreadID                string      `json:"thread_id"`
+	ThreadType              string      `json:"thread_type"`
+	DisplayName             string      `json:"display_name"`
+	Alias                   string      `json:"alias,omitempty"`
+	OriginalName            string      `json:"original_name,omitempty"`
+	AvatarURL               string      `json:"avatar_url"`
+	Labels                  []string    `json:"labels"`
+	Mode                    Mode        `json:"mode"`
+	RelationRole            string      `json:"relation_role"`
+	PronounsProfile         string      `json:"pronouns_profile"`
+	AllowAutoTask           bool        `json:"allow_auto_task"`
+	AllowStatusQuery        bool        `json:"allow_status_query"`
+	ConfidenceThreshold     float64     `json:"confidence_threshold"`
+	TakeoverUntil           int64       `json:"takeover_until"`
+	QuietHours              *QuietHours `json:"quiet_hours,omitempty"`
+	CustomPrompt            string      `json:"custom_prompt"`
+	ReplyTone               string      `json:"reply_tone"`
+	ReplyLanguage           string      `json:"reply_language"`
+	ReplyLength             string      `json:"reply_length"`
+	QuoteReply              bool        `json:"quote_reply"`
+	GroupReplyPolicy        string      `json:"group_reply_policy"`
+	TakeoverCooldownMinutes int         `json:"takeover_cooldown_minutes"`
 }
 
 // ScopeUpdate specifies mutable fields for PUT /api/v1/scopes/{account_id}/{thread_id}.
 type ScopeUpdate struct {
-	ThreadType          *string     `json:"thread_type,omitempty"`
-	DisplayName         *string     `json:"display_name,omitempty"`
-	AvatarURL           *string     `json:"avatar_url,omitempty"`
-	Labels              *[]string   `json:"labels,omitempty"`
-	Mode                *Mode       `json:"mode,omitempty"`
-	RelationRole        *string     `json:"relation_role,omitempty"`
-	PronounsProfile     *string     `json:"pronouns_profile,omitempty"`
-	AllowAutoTask       *bool       `json:"allow_auto_task,omitempty"`
-	AllowStatusQuery    *bool       `json:"allow_status_query,omitempty"`
-	ConfidenceThreshold *float64    `json:"confidence_threshold,omitempty"`
-	QuietHours          *QuietHours `json:"quiet_hours,omitempty"`
+	ThreadType              *string     `json:"thread_type,omitempty"`
+	DisplayName             *string     `json:"display_name,omitempty"`
+	AvatarURL               *string     `json:"avatar_url,omitempty"`
+	Labels                  *[]string   `json:"labels,omitempty"`
+	Mode                    *Mode       `json:"mode,omitempty"`
+	RelationRole            *string     `json:"relation_role,omitempty"`
+	PronounsProfile         *string     `json:"pronouns_profile,omitempty"`
+	AllowAutoTask           *bool       `json:"allow_auto_task,omitempty"`
+	AllowStatusQuery        *bool       `json:"allow_status_query,omitempty"`
+	ConfidenceThreshold     *float64    `json:"confidence_threshold,omitempty"`
+	QuietHours              *QuietHours `json:"quiet_hours,omitempty"`
+	CustomPrompt            *string     `json:"custom_prompt,omitempty"`
+	ReplyTone               *string     `json:"reply_tone,omitempty"`
+	ReplyLanguage           *string     `json:"reply_language,omitempty"`
+	ReplyLength             *string     `json:"reply_length,omitempty"`
+	QuoteReply              *bool       `json:"quote_reply,omitempty"`
+	GroupReplyPolicy        *string     `json:"group_reply_policy,omitempty"`
+	TakeoverCooldownMinutes *int        `json:"takeover_cooldown_minutes,omitempty"`
 }
 
 // EvaluationAction indicates what the AI pipeline should do with an incoming event.
@@ -143,17 +184,24 @@ func DefaultScope(accountID, threadID, threadType string) Scope {
 		threadType = defaultThreadType
 	}
 	return Scope{
-		AccountID:           accountID,
-		ThreadID:            threadID,
-		ThreadType:          threadType,
-		Labels:              []string{},
-		Mode:                ModeIgnore,
-		RelationRole:        "contact",
-		PronounsProfile:     "neutral",
-		AllowAutoTask:       false,
-		AllowStatusQuery:    false,
-		ConfidenceThreshold: DefaultConfidence,
-		TakeoverUntil:       0,
+		AccountID:               accountID,
+		ThreadID:                threadID,
+		ThreadType:              threadType,
+		Labels:                  []string{},
+		Mode:                    ModeIgnore,
+		RelationRole:            "contact",
+		PronounsProfile:         "neutral",
+		AllowAutoTask:           false,
+		AllowStatusQuery:        false,
+		ConfidenceThreshold:     DefaultConfidence,
+		TakeoverUntil:           0,
+		CustomPrompt:            "",
+		ReplyTone:               ReplyToneNatural,
+		ReplyLanguage:           ReplyLanguageAuto,
+		ReplyLength:             ReplyLengthMedium,
+		QuoteReply:              true,
+		GroupReplyPolicy:        GroupReplyAll,
+		TakeoverCooldownMinutes: DefaultTakeoverCooldownMinutes,
 	}
 }
 
@@ -202,7 +250,9 @@ const scopeSelectFrom = `
 	       COALESCE(NULLIF(zg.avatar_url, ''), NULLIF(zc.avatar_url, ''), NULLIF(zconv.avatar_url, ''), tp.avatar_url, ''),
 	       tp.labels_json,
 	       tp.mode, tp.relation_role, tp.pronouns_profile, tp.allow_auto_task, tp.allow_status_query,
-	       tp.confidence_threshold, tp.takeover_until, tp.quiet_hours_json
+	       tp.confidence_threshold, tp.takeover_until, tp.quiet_hours_json,
+	       tp.custom_prompt, tp.reply_tone, tp.reply_language, tp.reply_length,
+	       tp.quote_reply, tp.group_reply_policy, tp.takeover_cooldown_minutes
 	FROM thread_policies tp
 	LEFT JOIN zalo_groups zg ON zg.account_id = tp.account_id AND zg.group_id = tp.thread_id
 	LEFT JOIN zalo_conversations zconv ON zconv.account_id = tp.account_id AND zconv.thread_id = tp.thread_id
@@ -232,6 +282,7 @@ func (e *Engine) GetScope(ctx context.Context, accountID, threadID, fallbackType
 		modeStr        string
 		autoTask       int
 		statusQuery    int
+		quoteReply     int
 	)
 	err := e.db.SQL().QueryRowContext(ctx, scopeSelectFrom+`
 		WHERE tp.account_id = ? AND tp.thread_id = ?
@@ -239,6 +290,8 @@ func (e *Engine) GetScope(ctx context.Context, accountID, threadID, fallbackType
 		&s.AccountID, &s.ThreadID, &s.ThreadType, &s.DisplayName, &s.Alias, &s.OriginalName, &s.AvatarURL, &labelsJSON,
 		&modeStr, &s.RelationRole, &s.PronounsProfile, &autoTask, &statusQuery,
 		&s.ConfidenceThreshold, &s.TakeoverUntil, &quietHoursJSON,
+		&s.CustomPrompt, &s.ReplyTone, &s.ReplyLanguage, &s.ReplyLength,
+		&quoteReply, &s.GroupReplyPolicy, &s.TakeoverCooldownMinutes,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DefaultScope(accountID, threadID, fallbackType), false, nil
@@ -249,6 +302,7 @@ func (e *Engine) GetScope(ctx context.Context, accountID, threadID, fallbackType
 	s.Mode = Mode(modeStr)
 	s.AllowAutoTask = autoTask == 1
 	s.AllowStatusQuery = statusQuery == 1
+	s.QuoteReply = quoteReply == 1
 	s.Labels = decodeStringSlice(labelsJSON)
 	s.QuietHours = decodeQuietHours(quietHoursJSON)
 	return s, true, nil
@@ -285,17 +339,21 @@ func (e *Engine) ListScopes(ctx context.Context, accountID string) ([]Scope, err
 			modeStr        string
 			autoTask       int
 			statusQuery    int
+			quoteReply     int
 		)
 		if err := rows.Scan(
 			&s.AccountID, &s.ThreadID, &s.ThreadType, &s.DisplayName, &s.Alias, &s.OriginalName, &s.AvatarURL, &labelsJSON,
 			&modeStr, &s.RelationRole, &s.PronounsProfile, &autoTask, &statusQuery,
 			&s.ConfidenceThreshold, &s.TakeoverUntil, &quietHoursJSON,
+			&s.CustomPrompt, &s.ReplyTone, &s.ReplyLanguage, &s.ReplyLength,
+			&quoteReply, &s.GroupReplyPolicy, &s.TakeoverCooldownMinutes,
 		); err != nil {
 			return nil, fmt.Errorf("scan thread_policy: %w", err)
 		}
 		s.Mode = Mode(modeStr)
 		s.AllowAutoTask = autoTask == 1
 		s.AllowStatusQuery = statusQuery == 1
+		s.QuoteReply = quoteReply == 1
 		s.Labels = decodeStringSlice(labelsJSON)
 		s.QuietHours = decodeQuietHours(quietHoursJSON)
 		out = append(out, s)
@@ -381,6 +439,55 @@ func (e *Engine) UpsertScope(ctx context.Context, accountID, threadID string, up
 			return Scope{}, err
 		}
 		cur.QuietHours = upd.QuietHours
+	}
+	if upd.CustomPrompt != nil {
+		cleaned, err := sanitizeCustomPrompt(*upd.CustomPrompt)
+		if err != nil {
+			return Scope{}, err
+		}
+		cur.CustomPrompt = cleaned
+	}
+	if upd.ReplyTone != nil {
+		tone := strings.TrimSpace(*upd.ReplyTone)
+		if !slices.Contains(validReplyTones, tone) {
+			return Scope{}, fmt.Errorf("%w: invalid reply_tone %q", ErrInvalidScope, tone)
+		}
+		cur.ReplyTone = tone
+	}
+	if upd.ReplyLanguage != nil {
+		lang := strings.TrimSpace(*upd.ReplyLanguage)
+		if !slices.Contains(validReplyLanguages, lang) {
+			return Scope{}, fmt.Errorf("%w: invalid reply_language %q", ErrInvalidScope, lang)
+		}
+		cur.ReplyLanguage = lang
+	}
+	if upd.ReplyLength != nil {
+		length := strings.TrimSpace(*upd.ReplyLength)
+		if !slices.Contains(validReplyLengths, length) {
+			return Scope{}, fmt.Errorf("%w: invalid reply_length %q", ErrInvalidScope, length)
+		}
+		cur.ReplyLength = length
+	}
+	if upd.QuoteReply != nil {
+		cur.QuoteReply = *upd.QuoteReply
+	}
+	if upd.GroupReplyPolicy != nil {
+		gp := strings.TrimSpace(*upd.GroupReplyPolicy)
+		if !slices.Contains(validGroupReplyPolicies, gp) {
+			return Scope{}, fmt.Errorf("%w: invalid group_reply_policy %q", ErrInvalidScope, gp)
+		}
+		cur.GroupReplyPolicy = gp
+	}
+	if upd.TakeoverCooldownMinutes != nil {
+		mins := *upd.TakeoverCooldownMinutes
+		if mins < 0 || mins > MaxTakeoverCooldownMinutes {
+			return Scope{}, fmt.Errorf("%w: takeover_cooldown_minutes must be between 0 and %d", ErrInvalidScope, MaxTakeoverCooldownMinutes)
+		}
+		cur.TakeoverCooldownMinutes = mins
+		if mins == 0 {
+			// Disabling automatic takeover cooldown immediately clears any active pause.
+			cur.TakeoverUntil = 0
+		}
 	}
 
 	if err := e.saveScope(ctx, cur); err != nil {
@@ -508,31 +615,58 @@ func (e *Engine) RecordBotSent(accountID, zaloMsgID string) {
 
 // IsBotSent checks both the recent in-memory sent cache and persisted messages.is_bot_sent = 1.
 func (e *Engine) IsBotSent(ctx context.Context, accountID, zaloMsgID string) (bool, error) {
+	return e.IsBotSentMessage(ctx, accountID, zaloMsgID, "")
+}
+
+// IsBotSentMessage checks whether either zaloMsgID or cliMsgID belongs to a recent bot-sent message
+// (in-memory anti-loop cache or persisted messages.is_bot_sent = 1). Checking cliMsgID closes the
+// race window where Zalo delivers the WebSocket echo before the outbound HTTP SendText response returns.
+func (e *Engine) IsBotSentMessage(ctx context.Context, accountID, zaloMsgID, cliMsgID string) (bool, error) {
 	accountID = strings.TrimSpace(accountID)
 	zaloMsgID = strings.TrimSpace(zaloMsgID)
-	if accountID == "" || zaloMsgID == "" {
+	cliMsgID = strings.TrimSpace(cliMsgID)
+	if accountID == "" || (zaloMsgID == "" && cliMsgID == "") {
 		return false, nil
 	}
-	key := accountID + "|" + zaloMsgID
 
 	e.mu.Lock()
-	_, cached := e.recentSent[key]
+	cached := false
+	if zaloMsgID != "" {
+		_, cached = e.recentSent[accountID+"|"+zaloMsgID]
+	}
+	if !cached && cliMsgID != "" {
+		_, cached = e.recentSent[accountID+"|"+cliMsgID]
+	}
 	e.mu.Unlock()
 	if cached {
 		return true, nil
 	}
 
-	var isBot int
-	err := e.db.SQL().QueryRowContext(ctx, `
-		SELECT is_bot_sent FROM messages WHERE account_id = ? AND zalo_msg_id = ?
-	`, accountID, zaloMsgID).Scan(&isBot)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+	if zaloMsgID != "" {
+		var isBot int
+		err := e.db.SQL().QueryRowContext(ctx, `
+			SELECT is_bot_sent FROM messages WHERE account_id = ? AND zalo_msg_id = ?
+		`, accountID, zaloMsgID).Scan(&isBot)
+		if err == nil && isBot == 1 {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("check is_bot_sent: %w", err)
+		}
 	}
-	if err != nil {
-		return false, fmt.Errorf("check is_bot_sent: %w", err)
+	if cliMsgID != "" {
+		var isBot int
+		err := e.db.SQL().QueryRowContext(ctx, `
+			SELECT is_bot_sent FROM messages WHERE account_id = ? AND cli_msg_id = ? LIMIT 1
+		`, accountID, cliMsgID).Scan(&isBot)
+		if err == nil && isBot == 1 {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("check is_bot_sent by cli_msg_id: %w", err)
+		}
 	}
-	return isBot == 1, nil
+	return false, nil
 }
 
 // EvaluateIncoming applies policy mode, anti-loop suppression, human takeover cooldown,
@@ -543,8 +677,8 @@ func (e *Engine) EvaluateIncoming(ctx context.Context, ev zalo.IncomingEvent) (E
 		return EvaluationResult{}, err
 	}
 
-	// 1. Anti-loop check for bot-sent echo events.
-	botSent, err := e.IsBotSent(ctx, ev.AccountID, ev.ZaloMsgID)
+	// 1. Anti-loop check for bot-sent echo events (matching either server msg_id or pre-registered cli_msg_id).
+	botSent, err := e.IsBotSentMessage(ctx, ev.AccountID, ev.ZaloMsgID, ev.CliMsgID)
 	if err != nil {
 		return EvaluationResult{}, err
 	}
@@ -566,12 +700,14 @@ func (e *Engine) EvaluateIncoming(ctx context.Context, ev zalo.IncomingEvent) (E
 	}
 
 	// 3. Human takeover: when the owner sends a manual reply from phone/desktop Zalo,
-	// pause autonomous auto-replies on this thread for DefaultTakeoverDuration (30m).
+	// pause autonomous auto-replies on this thread for scope.TakeoverCooldownMinutes (default 30m).
+	// When TakeoverCooldownMinutes == 0, automatic cooldown pause is disabled for this thread.
 	// Copilot mode only prepares pending drafts for owner approval (never auto-sends),
 	// so owner replies do NOT auto-pause Copilot drafting.
 	if ev.IsSelf {
-		if scope.Mode == ModeAutonomous {
-			until, err := e.TriggerTakeover(ctx, ev.AccountID, ev.ThreadID, ev.ThreadType, DefaultTakeoverDuration)
+		if scope.Mode == ModeAutonomous && scope.TakeoverCooldownMinutes > 0 {
+			dur := time.Duration(scope.TakeoverCooldownMinutes) * time.Minute
+			until, err := e.TriggerTakeover(ctx, ev.AccountID, ev.ThreadID, ev.ThreadType, dur)
 			if err != nil {
 				return EvaluationResult{}, err
 			}
@@ -642,8 +778,10 @@ func (e *Engine) saveScope(ctx context.Context, s Scope) error {
 		INSERT INTO thread_policies (
 			account_id, thread_id, thread_type, display_name, avatar_url, labels_json,
 			mode, relation_role, pronouns_profile, allow_auto_task, allow_status_query,
-			confidence_threshold, takeover_until, quiet_hours_json, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			confidence_threshold, takeover_until, quiet_hours_json,
+			custom_prompt, reply_tone, reply_language, reply_length,
+			quote_reply, group_reply_policy, takeover_cooldown_minutes, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, thread_id) DO UPDATE SET
 			thread_type = excluded.thread_type,
 			display_name = CASE
@@ -661,11 +799,20 @@ func (e *Engine) saveScope(ctx context.Context, s Scope) error {
 			confidence_threshold = excluded.confidence_threshold,
 			takeover_until = excluded.takeover_until,
 			quiet_hours_json = excluded.quiet_hours_json,
+			custom_prompt = excluded.custom_prompt,
+			reply_tone = excluded.reply_tone,
+			reply_language = excluded.reply_language,
+			reply_length = excluded.reply_length,
+			quote_reply = excluded.quote_reply,
+			group_reply_policy = excluded.group_reply_policy,
+			takeover_cooldown_minutes = excluded.takeover_cooldown_minutes,
 			updated_at = excluded.updated_at
 	`,
 		s.AccountID, s.ThreadID, s.ThreadType, cleanName, s.AvatarURL, string(labelsJSON),
 		string(s.Mode), s.RelationRole, s.PronounsProfile, boolToInt(s.AllowAutoTask), boolToInt(s.AllowStatusQuery),
-		s.ConfidenceThreshold, s.TakeoverUntil, string(quietJSON), now,
+		s.ConfidenceThreshold, s.TakeoverUntil, string(quietJSON),
+		s.CustomPrompt, s.ReplyTone, s.ReplyLanguage, s.ReplyLength,
+		boolToInt(s.QuoteReply), s.GroupReplyPolicy, s.TakeoverCooldownMinutes, now,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert thread_policy: %w", err)
@@ -792,4 +939,21 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func sanitizeCustomPrompt(raw string) (string, error) {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	var b strings.Builder
+	b.Grow(len(normalized))
+	for _, r := range normalized {
+		if r == '\n' || r == '\t' || !unicode.IsControl(r) {
+			b.WriteRune(r)
+		}
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if utf8.RuneCountInString(cleaned) > MaxCustomPromptRunes {
+		return "", fmt.Errorf("%w: custom_prompt exceeds maximum length of %d characters", ErrInvalidScope, MaxCustomPromptRunes)
+	}
+	return cleaned, nil
 }

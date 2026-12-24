@@ -123,6 +123,7 @@ type SendMessageInput struct {
 	ThreadID    string
 	ThreadType  string // "user" | "group"
 	Text        string
+	ClientMsgID string
 	Styles      []TextStyleSpec
 	QuoteMsgID  string
 	Quote       *QuoteSpec
@@ -280,7 +281,10 @@ func (c *Client) SendMessage(ctx context.Context, in SendMessageInput) (SendMess
 }
 
 func (c *Client) sendTextPayload(ctx context.Context, in SendMessageInput) (string, error) {
-	cliID := newClientID()
+	cliID := strings.TrimSpace(in.ClientMsgID)
+	if cliID == "" {
+		cliID = newClientID()
+	}
 	isGroup := in.ThreadType == threadTypeGroup
 
 	params := map[string]any{

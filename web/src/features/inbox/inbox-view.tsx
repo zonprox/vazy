@@ -978,21 +978,40 @@ export default function InboxView() {
           if (event.type === "zalo.scopes_updated") {
             const evMode =
               typeof event.payload.mode === "string" ? (event.payload.mode as ThreadMode) : null;
-            if (
-              evAid &&
-              evTid &&
-              (evMode === "ignore" ||
-                evMode === "observe" ||
-                evMode === "copilot" ||
-                evMode === "autonomous")
-            ) {
+            const hasValidMode =
+              evMode === "ignore" ||
+              evMode === "observe" ||
+              evMode === "copilot" ||
+              evMode === "autonomous";
+            const evTakeoverUntil =
+              typeof event.payload.takeover_until === "number"
+                ? event.payload.takeover_until
+                : null;
+            if (evAid && evTid && (hasValidMode || evTakeoverUntil !== null)) {
               setThreads((prev) =>
                 prev.map((th) =>
-                  th.account_id === evAid && th.thread_id === evTid ? { ...th, mode: evMode } : th,
+                  th.account_id === evAid && th.thread_id === evTid
+                    ? {
+                        ...th,
+                        ...(hasValidMode ? { mode: evMode } : {}),
+                        ...(evTakeoverUntil !== null ? { takeover_until: evTakeoverUntil } : {}),
+                      }
+                    : th,
                 ),
               );
               if (evAid === selectedAccountId && evTid === selectedThreadId) {
-                setActiveScope((prev) => (prev ? { ...prev, mode: evMode } : prev));
+                setActiveScope((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        ...(hasValidMode ? { mode: evMode } : {}),
+                        ...(evTakeoverUntil !== null ? { takeover_until: evTakeoverUntil } : {}),
+                      }
+                    : prev,
+                );
+              }
+              if (evTakeoverUntil !== null && evTakeoverUntil > 0) {
+                setNowMs(Date.now());
               }
             }
             scheduleLoadThreads();
@@ -1722,7 +1741,7 @@ export default function InboxView() {
     setThreads((prev) =>
       prev.map((th) =>
         th.account_id === nextScope.account_id && th.thread_id === nextScope.thread_id
-          ? { ...th, mode: nextScope.mode }
+          ? { ...th, mode: nextScope.mode, takeover_until: nextScope.takeover_until }
           : th,
       ),
     );
@@ -1738,11 +1757,10 @@ export default function InboxView() {
     setSavingScopeMode(true);
     handleScopeSynced(optimistic);
     try {
-      const res = await api.scopes.update(
-        selectedThread.account_id,
-        selectedThread.thread_id,
-        optimistic,
-      );
+      const res = await api.scopes.update(selectedThread.account_id, selectedThread.thread_id, {
+        mode: nextMode,
+        thread_type: selectedThread.thread_type,
+      });
       handleScopeSynced(res.scope);
       toast.add({
         title: interpolate(t.inbox.aiModeUpdatedToast, { mode: modeLabel(res.scope.mode) }),

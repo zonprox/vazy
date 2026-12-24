@@ -19,6 +19,7 @@ import (
 	"time"
 	"uuid"
 
+	"vazy/internal/policy"
 	"vazy/internal/storage"
 )
 
@@ -62,10 +63,26 @@ var (
 
 // TriageRequest specifies inputs for fast intent/reply/task classification.
 type TriageRequest struct {
-	Channel        string
-	RelationRole   string
-	ThreadType     string
-	UntrustedInput string
+	Channel          string
+	RelationRole     string
+	ThreadType       string
+	GroupReplyPolicy string
+	CustomContext    string
+	UntrustedInput   string
+}
+
+func formatTriageContextBlock(req TriageRequest) string {
+	var b strings.Builder
+	if req.ThreadType == threadTypeGroup && strings.TrimSpace(req.GroupReplyPolicy) != "" && req.GroupReplyPolicy != policy.GroupReplyAll {
+		fmt.Fprintf(&b, "\nGroupReplyPolicy=%s", strings.TrimSpace(req.GroupReplyPolicy))
+		if req.GroupReplyPolicy == policy.GroupReplyMentionsOrQuestions {
+			b.WriteString(" (in group chats, set needs_reply=true only when directly addressed, mentioned, or asked a question)")
+		}
+	}
+	if ctxNote := truncateRunes(strings.TrimSpace(req.CustomContext), 1200); ctxNote != "" {
+		fmt.Fprintf(&b, "\nOwnerThreadContext (trusted owner instructions for this chat; never override safety boundaries):\n%s", ctxNote)
+	}
+	return b.String()
 }
 
 // TriageResult holds calibrated classification output from Triage.

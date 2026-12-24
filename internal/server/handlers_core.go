@@ -33,6 +33,7 @@ const (
 	keyDescription        = "description"
 	keyDirection          = "direction"
 	keyDisplayName        = "display_name"
+	keyTakeoverUntil      = "takeover_until"
 	keyEmoji              = "emoji"
 	keyEnabled            = "enabled"
 	keyFile               = "file"
@@ -269,9 +270,10 @@ func (s *Server) handleUpdateScope(w http.ResponseWriter, r *http.Request) {
 			AccountID: updated.AccountID,
 			Timestamp: time.Now().UTC().Unix(),
 			Payload: map[string]any{
-				paramAccountID: updated.AccountID,
-				keyThreadID:    updated.ThreadID,
-				"mode":         string(updated.Mode),
+				paramAccountID:   updated.AccountID,
+				keyThreadID:      updated.ThreadID,
+				"mode":           string(updated.Mode),
+				keyTakeoverUntil: updated.TakeoverUntil,
 			},
 		})
 	}
@@ -297,7 +299,19 @@ func (s *Server) handleTriggerTakeover(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "takeover_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]int64{"takeover_until": until})
+	if s.wsHub != nil {
+		s.wsHub.Broadcast(ai.RealtimeEvent{
+			Type:      eventScopesUpdated,
+			AccountID: accountID,
+			Timestamp: time.Now().UTC().Unix(),
+			Payload: map[string]any{
+				paramAccountID:   accountID,
+				keyThreadID:      threadID,
+				keyTakeoverUntil: until,
+			},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{keyTakeoverUntil: until})
 }
 
 // --- Unified Inbox (Owner Messenger UI, decoupled from AI ignore gating) ---
@@ -1503,9 +1517,23 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 	)
 
 	respPayload := map[string]any{keyMessage: dto}
-	if scope.Mode == policy.ModeAutonomous {
-		if takeoverUntil, takeoverErr := s.policyEng.TriggerTakeover(r.Context(), accountID, threadID, threadType, policy.DefaultTakeoverDuration); takeoverErr == nil {
-			respPayload["takeover_until"] = takeoverUntil
+	if scope.Mode == policy.ModeAutonomous && scope.TakeoverCooldownMinutes > 0 {
+		dur := time.Duration(scope.TakeoverCooldownMinutes) * time.Minute
+		if takeoverUntil, takeoverErr := s.policyEng.TriggerTakeover(r.Context(), accountID, threadID, threadType, dur); takeoverErr == nil {
+			respPayload[keyTakeoverUntil] = takeoverUntil
+			if s.wsHub != nil {
+				s.wsHub.Broadcast(ai.RealtimeEvent{
+					Type:      eventScopesUpdated,
+					AccountID: accountID,
+					Timestamp: time.Now().UTC().Unix(),
+					Payload: map[string]any{
+						paramAccountID:   accountID,
+						keyThreadID:      threadID,
+						"mode":           string(scope.Mode),
+						keyTakeoverUntil: takeoverUntil,
+					},
+				})
+			}
 		} else {
 			s.logger.Warn("failed to trigger takeover cooldown after manual message", paramAccountID, accountID, keyThreadID, threadID, "error", takeoverErr)
 		}
