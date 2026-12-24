@@ -108,6 +108,13 @@ CREATE TABLE IF NOT EXISTS thread_policies (
     confidence_threshold REAL NOT NULL DEFAULT 0.85,
     takeover_until INTEGER NOT NULL DEFAULT 0,
     quiet_hours_json TEXT NOT NULL DEFAULT '{}',
+    custom_prompt TEXT NOT NULL DEFAULT '',
+    reply_tone TEXT NOT NULL DEFAULT 'natural' CHECK (reply_tone IN ('natural', 'concise', 'warm', 'professional', 'casual')),
+    reply_language TEXT NOT NULL DEFAULT 'auto' CHECK (reply_language IN ('auto', 'vi', 'en')),
+    reply_length TEXT NOT NULL DEFAULT 'medium' CHECK (reply_length IN ('short', 'medium', 'detailed')),
+    quote_reply INTEGER NOT NULL DEFAULT 1 CHECK (quote_reply IN (0, 1)),
+    group_reply_policy TEXT NOT NULL DEFAULT 'all' CHECK (group_reply_policy IN ('all', 'mentions_or_questions', 'mentions_only')),
+    takeover_cooldown_minutes INTEGER NOT NULL DEFAULT 30 CHECK (takeover_cooldown_minutes BETWEEN 0 AND 1440),
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (account_id, thread_id)
 );
@@ -129,9 +136,36 @@ CREATE TABLE IF NOT EXISTS messages (
     is_bot_sent INTEGER NOT NULL DEFAULT 0 CHECK (is_bot_sent IN (0, 1)),
     sent_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
+    reply_to_msg_id TEXT NOT NULL DEFAULT '',
+    reply_quote_json TEXT NOT NULL DEFAULT '{}',
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    styles_json TEXT NOT NULL DEFAULT '[]',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    reactions_json TEXT NOT NULL DEFAULT '[]',
+    is_recalled INTEGER NOT NULL DEFAULT 0 CHECK (is_recalled IN (0, 1)),
+    is_deleted_local INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted_local IN (0, 1)),
+    delivery_status TEXT NOT NULL DEFAULT 'sent' CHECK (delivery_status IN ('sending', 'sent', 'delivered', 'seen', 'failed')),
+    seen_by_json TEXT NOT NULL DEFAULT '[]',
+    ttl_ms INTEGER NOT NULL DEFAULT 0,
+    urgency INTEGER NOT NULL DEFAULT 0,
+    real_msg_id TEXT NOT NULL DEFAULT '',
+    zalo_cmd INTEGER NOT NULL DEFAULT 0,
+    zalo_st INTEGER NOT NULL DEFAULT 0,
+    zalo_at INTEGER NOT NULL DEFAULT 0,
+    is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
+    recalled_at INTEGER NOT NULL DEFAULT 0,
+    recalled_by TEXT NOT NULL DEFAULT '',
+    recall_preserved INTEGER NOT NULL DEFAULT 0 CHECK (recall_preserved IN (0, 1)),
     UNIQUE (account_id, zalo_msg_id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_thread_time ON messages(account_id, thread_id, sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_zalo_msg_id ON messages(account_id, zalo_msg_id) WHERE zalo_msg_id != '';
+CREATE INDEX IF NOT EXISTS idx_messages_cli_msg_id ON messages(account_id, cli_msg_id) WHERE cli_msg_id != '';
+CREATE INDEX IF NOT EXISTS idx_messages_thread_visible ON messages(account_id, thread_id, is_deleted_local, sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_thread_sender ON messages(account_id, thread_id, sender_uid, is_self, sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages(account_id, thread_id, is_pinned) WHERE is_pinned = 1;
+CREATE INDEX IF NOT EXISTS idx_messages_real_msg_id ON messages(account_id, real_msg_id) WHERE real_msg_id != '';
+CREATE INDEX IF NOT EXISTS idx_messages_recalled ON messages(account_id, thread_id, is_recalled, recalled_at DESC) WHERE is_recalled = 1;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
     msg_id UNINDEXED,
@@ -195,6 +229,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_acl ON tasks(account_id, status, requester_uid, source_thread_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_due_active ON tasks(due_at) WHERE due_at > 0 AND status IN ('new', 'in_progress', 'waiting');
+CREATE INDEX IF NOT EXISTS idx_tasks_reminder ON tasks(account_id, zalo_reminder_id) WHERE zalo_reminder_id != '';
+CREATE INDEX IF NOT EXISTS idx_tasks_thread ON tasks(account_id, source_thread_id, updated_at DESC) WHERE source_thread_id != '';
 
 CREATE TABLE IF NOT EXISTS task_updates (
     id TEXT PRIMARY KEY,
@@ -211,7 +248,7 @@ CREATE TABLE IF NOT EXISTS approval_queue (
     short_code TEXT NOT NULL UNIQUE,
     account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
     thread_id TEXT NOT NULL,
-    action_type TEXT NOT NULL CHECK (action_type IN ('send_reply', 'create_task', 'update_task', 'create_reminder')),
+    action_type TEXT NOT NULL CHECK (action_type IN ('send_reply', 'quote_reply', 'add_reaction', 'create_task', 'update_task', 'create_reminder', 'create_poll', 'create_note', 'send_link')),
     canonical_payload_json TEXT NOT NULL,
     action_digest TEXT NOT NULL,
     policy_version INTEGER NOT NULL DEFAULT 1,
@@ -225,6 +262,7 @@ CREATE TABLE IF NOT EXISTS approval_queue (
     resolved_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_pending ON approval_queue(account_id, status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_approvals_status_thread ON approval_queue(status, account_id, thread_id);
 
 CREATE TABLE IF NOT EXISTS style_memory (
     id TEXT PRIMARY KEY,
@@ -246,81 +284,10 @@ CREATE TABLE IF NOT EXISTS ai_providers (
     embedding_model TEXT NOT NULL DEFAULT '',
     is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
     enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
-    updated_at INTEGER NOT NULL
-);
-`,
-	},
-	{
-		version: 2,
-		sql: `
-CREATE TABLE thread_policies_v2 (
-    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
-    thread_id TEXT NOT NULL,
-    thread_type TEXT NOT NULL CHECK (thread_type IN ('user', 'group')),
-    display_name TEXT NOT NULL DEFAULT '',
-    avatar_url TEXT NOT NULL DEFAULT '',
-    labels_json TEXT NOT NULL DEFAULT '[]',
-    mode TEXT NOT NULL DEFAULT 'ignore' CHECK (mode IN ('ignore', 'observe', 'copilot', 'autonomous')),
-    relation_role TEXT NOT NULL DEFAULT 'contact',
-    pronouns_profile TEXT NOT NULL DEFAULT 'neutral',
-    allow_auto_task INTEGER NOT NULL DEFAULT 0 CHECK (allow_auto_task IN (0, 1)),
-    allow_status_query INTEGER NOT NULL DEFAULT 0 CHECK (allow_status_query IN (0, 1)),
-    confidence_threshold REAL NOT NULL DEFAULT 0.85,
-    takeover_until INTEGER NOT NULL DEFAULT 0,
-    quiet_hours_json TEXT NOT NULL DEFAULT '{}',
     updated_at INTEGER NOT NULL,
-    PRIMARY KEY (account_id, thread_id)
+    provider_type TEXT NOT NULL DEFAULT 'openai_compatible' CHECK (provider_type IN ('gemini', 'openai', 'anthropic', 'ollama', 'openai_compatible')),
+    is_builtin INTEGER NOT NULL DEFAULT 0 CHECK (is_builtin IN (0, 1))
 );
-
-INSERT INTO thread_policies_v2 (
-    account_id, thread_id, thread_type, display_name, avatar_url, labels_json,
-    mode, relation_role, pronouns_profile, allow_auto_task, allow_status_query,
-    confidence_threshold, takeover_until, quiet_hours_json, updated_at
-)
-SELECT
-    account_id, thread_id, thread_type, display_name, avatar_url, labels_json,
-    mode, relation_role, pronouns_profile, allow_auto_task, allow_status_query,
-    confidence_threshold, takeover_until, quiet_hours_json, updated_at
-FROM thread_policies;
-
-DROP TABLE thread_policies;
-ALTER TABLE thread_policies_v2 RENAME TO thread_policies;
-CREATE INDEX IF NOT EXISTS idx_thread_policies_mode ON thread_policies(account_id, mode);
-`,
-	},
-	{
-		version: 3,
-		sql: `
-ALTER TABLE ai_providers ADD COLUMN provider_type TEXT NOT NULL DEFAULT 'openai_compatible'
-    CHECK (provider_type IN ('gemini', 'openai', 'anthropic', 'ollama', 'openai_compatible'));
-ALTER TABLE ai_providers ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0
-    CHECK (is_builtin IN (0, 1));
-
-UPDATE ai_providers SET provider_type = 'gemini', is_builtin = 1 WHERE id = 'gemini';
-UPDATE ai_providers SET provider_type = 'openai', is_builtin = 1 WHERE id = 'openai';
-UPDATE ai_providers SET provider_type = 'anthropic', is_builtin = 1 WHERE id = 'anthropic';
-UPDATE ai_providers SET provider_type = 'ollama', is_builtin = 1 WHERE id = 'ollama';
-`,
-	},
-	{
-		version: 4,
-		sql: `
-ALTER TABLE messages ADD COLUMN reply_to_msg_id TEXT NOT NULL DEFAULT '';
-ALTER TABLE messages ADD COLUMN reply_quote_json TEXT NOT NULL DEFAULT '{}';
-ALTER TABLE messages ADD COLUMN mentions_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE messages ADD COLUMN styles_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE messages ADD COLUMN reactions_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE messages ADD COLUMN is_recalled INTEGER NOT NULL DEFAULT 0 CHECK (is_recalled IN (0, 1));
-ALTER TABLE messages ADD COLUMN is_deleted_local INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted_local IN (0, 1));
-ALTER TABLE messages ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'sent' CHECK (delivery_status IN ('sending', 'sent', 'delivered', 'seen', 'failed'));
-ALTER TABLE messages ADD COLUMN seen_by_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE messages ADD COLUMN ttl_ms INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE messages ADD COLUMN urgency INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE messages ADD COLUMN real_msg_id TEXT NOT NULL DEFAULT '';
-ALTER TABLE messages ADD COLUMN zalo_cmd INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE messages ADD COLUMN zalo_st INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE messages ADD COLUMN zalo_at INTEGER NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS zalo_conversations (
     account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
@@ -343,9 +310,12 @@ CREATE TABLE IF NOT EXISTS zalo_conversations (
     last_msg_preview TEXT NOT NULL DEFAULT '',
     last_msg_at INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
+    priority_bucket TEXT NOT NULL DEFAULT '' CHECK (priority_bucket IN ('', 'priority', 'other')),
+    last_message_recalled INTEGER NOT NULL DEFAULT 0 CHECK (last_message_recalled IN (0, 1)),
     PRIMARY KEY (account_id, thread_id)
 );
 CREATE INDEX IF NOT EXISTS idx_zalo_conv_sort ON zalo_conversations(account_id, is_pinned DESC, last_msg_at DESC);
+CREATE INDEX IF NOT EXISTS idx_zalo_conversations_inbox ON zalo_conversations(account_id, is_hidden, is_my_cloud DESC, is_pinned DESC, pin_order ASC, last_msg_at DESC);
 
 CREATE TABLE IF NOT EXISTS zalo_labels (
     account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
@@ -360,11 +330,7 @@ CREATE TABLE IF NOT EXISTS zalo_labels (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (account_id, label_id)
 );
-`,
-	},
-	{
-		version: 5,
-		sql: `
+
 CREATE TABLE IF NOT EXISTS zalo_contacts (
     account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
     user_id TEXT NOT NULL,
@@ -391,6 +357,7 @@ CREATE TABLE IF NOT EXISTS zalo_contacts (
     PRIMARY KEY (account_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS idx_zalo_contacts_friend ON zalo_contacts(account_id, is_friend, is_online, display_name);
+CREATE INDEX IF NOT EXISTS idx_zalo_contacts_friends ON zalo_contacts(account_id, is_friend, user_id);
 
 CREATE TABLE IF NOT EXISTS zalo_friend_requests (
     account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
@@ -405,6 +372,7 @@ CREATE TABLE IF NOT EXISTS zalo_friend_requests (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (account_id, user_id, direction)
 );
+CREATE INDEX IF NOT EXISTS idx_zalo_friend_requests_dir ON zalo_friend_requests(account_id, direction, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS zalo_groups (
     account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
@@ -425,6 +393,7 @@ CREATE TABLE IF NOT EXISTS zalo_groups (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (account_id, group_id)
 );
+CREATE INDEX IF NOT EXISTS idx_zalo_groups_account ON zalo_groups(account_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS zalo_group_members (
     account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
@@ -467,11 +436,7 @@ CREATE TABLE IF NOT EXISTS zalo_boards (
     PRIMARY KEY (account_id, thread_id, board_id)
 );
 CREATE INDEX IF NOT EXISTS idx_zalo_boards_thread ON zalo_boards(account_id, thread_id, board_type, updated_at DESC);
-`,
-	},
-	{
-		version: 6,
-		sql: `
+
 CREATE TABLE IF NOT EXISTS zalo_quick_messages (
     account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
     qm_id TEXT NOT NULL,
@@ -506,163 +471,6 @@ CREATE TABLE IF NOT EXISTS zalo_account_state (
     updated_at INTEGER NOT NULL
 );
 
-CREATE TABLE approval_queue_v6 (
-    id TEXT PRIMARY KEY,
-    short_code TEXT NOT NULL UNIQUE,
-    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
-    thread_id TEXT NOT NULL,
-    action_type TEXT NOT NULL CHECK (action_type IN ('send_reply', 'quote_reply', 'add_reaction', 'create_task', 'update_task', 'create_reminder', 'create_poll', 'create_note', 'send_link')),
-    canonical_payload_json TEXT NOT NULL,
-    action_digest TEXT NOT NULL,
-    policy_version INTEGER NOT NULL DEFAULT 1,
-    confidence REAL NOT NULL DEFAULT 0.0,
-    source_quote TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'edited_approved', 'rejected', 'expired', 'failed')),
-    idempotency_key TEXT NOT NULL UNIQUE,
-    resolved_by TEXT NOT NULL DEFAULT '',
-    expires_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
-    resolved_at INTEGER NOT NULL DEFAULT 0
-);
-
-INSERT INTO approval_queue_v6 (
-    id, short_code, account_id, thread_id, action_type, canonical_payload_json,
-    action_digest, policy_version, confidence, source_quote, status, idempotency_key,
-    resolved_by, expires_at, created_at, resolved_at
-)
-SELECT
-    id, short_code, account_id, thread_id, action_type, canonical_payload_json,
-    action_digest, policy_version, confidence, source_quote, status, idempotency_key,
-    resolved_by, expires_at, created_at, resolved_at
-FROM approval_queue;
-
-DROP TABLE approval_queue;
-ALTER TABLE approval_queue_v6 RENAME TO approval_queue;
-CREATE INDEX IF NOT EXISTS idx_approvals_pending ON approval_queue(account_id, status, expires_at);
-`,
-	},
-	{
-		version: 7,
-		sql: `
--- Performance indexes eliminating full-table scans on hot message, task, approval, and friend-request paths.
-CREATE INDEX IF NOT EXISTS idx_messages_zalo_msg_id
-    ON messages(account_id, zalo_msg_id) WHERE zalo_msg_id != '';
-
-CREATE INDEX IF NOT EXISTS idx_messages_cli_msg_id
-    ON messages(account_id, cli_msg_id) WHERE cli_msg_id != '';
-
-CREATE INDEX IF NOT EXISTS idx_tasks_due_active
-    ON tasks(due_at) WHERE due_at > 0 AND status IN ('new', 'in_progress', 'waiting');
-
-CREATE INDEX IF NOT EXISTS idx_tasks_reminder
-    ON tasks(account_id, zalo_reminder_id) WHERE zalo_reminder_id != '';
-
-CREATE INDEX IF NOT EXISTS idx_tasks_thread
-    ON tasks(account_id, source_thread_id, updated_at DESC) WHERE source_thread_id != '';
-
-CREATE INDEX IF NOT EXISTS idx_approvals_status_thread
-    ON approval_queue(status, account_id, thread_id);
-
-CREATE INDEX IF NOT EXISTS idx_zalo_friend_requests_dir
-    ON zalo_friend_requests(account_id, direction, updated_at DESC);
-`,
-	},
-	{
-		version: 8,
-		sql: `
-ALTER TABLE zalo_conversations ADD COLUMN priority_bucket TEXT NOT NULL DEFAULT ''
-    CHECK (priority_bucket IN ('', 'priority', 'other'));
-`,
-	},
-	{
-		version: 9,
-		sql: `
--- Purge legacy stored Zalo control packets (chat.delete, chat.undo, chat.reaction)
--- from messages and message_fts, and repair polluted conversation previews.
-DELETE FROM message_fts
-WHERE msg_id IN (
-    SELECT id FROM messages
-    WHERE LOWER(TRIM(msg_type)) IN ('chat.delete', 'chat.del', 'chat.undo', 'chat.reaction')
-       OR ((TRIM(content_text) LIKE '[%' OR TRIM(content_text) LIKE '"[%')
-           AND (content_text LIKE '%"clientDelMsgId%' OR content_text LIKE '%"globalDelMsgId%'))
-       OR ((TRIM(content_text) LIKE '{%' OR TRIM(content_text) LIKE '"{%')
-           AND (content_text LIKE '%"clientDelMsgId%'
-                OR content_text LIKE '%"globalDelMsgId%'
-                OR (content_text LIKE '%"deleteMsg%' AND (content_text LIKE '%"globalMsgId%' OR content_text LIKE '%"cliMsgId%'))
-                OR (content_text LIKE '%"rMsg%' AND (content_text LIKE '%"rIcon%' OR content_text LIKE '%"rType%'))))
-);
-
-DELETE FROM messages
-WHERE LOWER(TRIM(msg_type)) IN ('chat.delete', 'chat.del', 'chat.undo', 'chat.reaction')
-   OR ((TRIM(content_text) LIKE '[%' OR TRIM(content_text) LIKE '"[%')
-       AND (content_text LIKE '%"clientDelMsgId%' OR content_text LIKE '%"globalDelMsgId%'))
-   OR ((TRIM(content_text) LIKE '{%' OR TRIM(content_text) LIKE '"{%')
-       AND (content_text LIKE '%"clientDelMsgId%'
-            OR content_text LIKE '%"globalDelMsgId%'
-            OR (content_text LIKE '%"deleteMsg%' AND (content_text LIKE '%"globalMsgId%' OR content_text LIKE '%"cliMsgId%'))
-            OR (content_text LIKE '%"rMsg%' AND (content_text LIKE '%"rIcon%' OR content_text LIKE '%"rType%'))));
-
-UPDATE zalo_conversations
-SET last_msg_preview = COALESCE((
-        SELECT m.content_text FROM messages m
-        WHERE m.account_id = zalo_conversations.account_id
-          AND m.thread_id = zalo_conversations.thread_id
-          AND m.is_deleted_local = 0
-        ORDER BY m.sent_at DESC LIMIT 1
-    ), ''),
-    last_msg_id = COALESCE((
-        SELECT m.zalo_msg_id FROM messages m
-        WHERE m.account_id = zalo_conversations.account_id
-          AND m.thread_id = zalo_conversations.thread_id
-          AND m.is_deleted_local = 0
-        ORDER BY m.sent_at DESC LIMIT 1
-    ), '')
-WHERE (TRIM(last_msg_preview) LIKE '[%' OR TRIM(last_msg_preview) LIKE '"[%'
-       OR TRIM(last_msg_preview) LIKE '{%' OR TRIM(last_msg_preview) LIKE '"{%')
-  AND (last_msg_preview LIKE '%"clientDelMsgId%'
-       OR last_msg_preview LIKE '%"globalDelMsgId%'
-       OR (last_msg_preview LIKE '%"deleteMsg%' AND (last_msg_preview LIKE '%"globalMsgId%' OR last_msg_preview LIKE '%"cliMsgId%'))
-       OR (last_msg_preview LIKE '%"rMsg%' AND (last_msg_preview LIKE '%"rIcon%' OR last_msg_preview LIKE '%"rType%')));
-`,
-	},
-	{
-		version: 10,
-		sql: `
--- Performance covering indexes for hot inbox, message, scope, friend, and group queries,
--- plus cleanup of poisoned display_name = thread_id placeholders.
-CREATE INDEX IF NOT EXISTS idx_messages_thread_visible
-    ON messages(account_id, thread_id, is_deleted_local, sent_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_messages_thread_sender
-    ON messages(account_id, thread_id, sender_uid, is_self, sent_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_zalo_conversations_inbox
-    ON zalo_conversations(account_id, is_hidden, is_my_cloud DESC, is_pinned DESC, pin_order ASC, last_msg_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_zalo_contacts_friends
-    ON zalo_contacts(account_id, is_friend, user_id);
-
-CREATE INDEX IF NOT EXISTS idx_zalo_groups_account
-    ON zalo_groups(account_id, updated_at DESC);
-
-UPDATE thread_policies
-SET display_name = ''
-WHERE display_name = thread_id;
-
-UPDATE zalo_conversations
-SET display_name = ''
-WHERE display_name = thread_id;
-`,
-	},
-	{
-		version: 11,
-		sql: `
--- Chat privacy/behavior settings, pinned message flag, and legacy sendBubbleMessage call preview cleanup.
-ALTER TABLE messages ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1));
-
-CREATE INDEX IF NOT EXISTS idx_messages_pinned
-    ON messages(account_id, thread_id, is_pinned) WHERE is_pinned = 1;
-
 CREATE TABLE IF NOT EXISTS chat_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     block_seen INTEGER NOT NULL DEFAULT 0 CHECK (block_seen IN (0, 1)),
@@ -673,36 +481,13 @@ CREATE TABLE IF NOT EXISTS chat_settings (
     show_link_previews INTEGER NOT NULL DEFAULT 1 CHECK (show_link_previews IN (0, 1)),
     updated_at INTEGER NOT NULL DEFAULT 0
 );
-
 INSERT OR IGNORE INTO chat_settings (id, updated_at) VALUES (1, 0);
 
-UPDATE zalo_conversations
-SET last_msg_preview = '[Call]'
-WHERE LOWER(TRIM(last_msg_preview)) = 'sendbubblemessage';
-`,
-	},
-	{
-		version: 12,
-		sql: `
--- 1. Extended recall metadata on messages
-ALTER TABLE messages ADD COLUMN recalled_at INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE messages ADD COLUMN recalled_by TEXT NOT NULL DEFAULT '';
-ALTER TABLE messages ADD COLUMN recall_preserved INTEGER NOT NULL DEFAULT 0 CHECK (recall_preserved IN (0, 1));
-
-CREATE INDEX IF NOT EXISTS idx_messages_real_msg_id
-    ON messages(account_id, real_msg_id) WHERE real_msg_id != '';
-CREATE INDEX IF NOT EXISTS idx_messages_recalled
-    ON messages(account_id, thread_id, is_recalled, recalled_at DESC) WHERE is_recalled = 1;
-
--- Track recalled state on conversation preview
-ALTER TABLE zalo_conversations ADD COLUMN last_message_recalled INTEGER NOT NULL DEFAULT 0 CHECK (last_message_recalled IN (0, 1));
-
--- 2. Content-addressed encrypted media blob index (binary payloads stored in /data/media & R2 /blobs/)
 CREATE TABLE IF NOT EXISTS media_blobs (
     id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL, -- '' for global sticker cache, otherwise zalo_accounts.id
+    account_id TEXT NOT NULL,
     sha256 TEXT NOT NULL DEFAULT '',
-    origin_url_hash TEXT NOT NULL, -- lowercase hex SHA-256 of canonicalized HTTPS URL (no signed params leaked in index)
+    origin_url_hash TEXT NOT NULL,
     origin_url TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('image', 'video', 'audio', 'sticker', 'sticker_static', 'gif', 'file', 'thumb')),
     mime_type TEXT NOT NULL DEFAULT '',
@@ -718,17 +503,13 @@ CREATE TABLE IF NOT EXISTS media_blobs (
     pinned_recall INTEGER NOT NULL DEFAULT 0 CHECK (pinned_recall IN (0, 1)),
     created_at INTEGER NOT NULL,
     last_accessed_at INTEGER NOT NULL DEFAULT 0,
-    expires_at INTEGER NOT NULL DEFAULT 0, -- 0 = no time expiry (e.g. pinned_recall or retention=0)
+    expires_at INTEGER NOT NULL DEFAULT 0,
     UNIQUE (account_id, origin_url_hash, kind)
 );
-CREATE INDEX IF NOT EXISTS idx_media_blobs_gc
-    ON media_blobs(pinned_recall, status, expires_at) WHERE pinned_recall = 0;
-CREATE INDEX IF NOT EXISTS idx_media_blobs_sha
-    ON media_blobs(account_id, sha256) WHERE sha256 != '';
-CREATE INDEX IF NOT EXISTS idx_media_blobs_kind_access
-    ON media_blobs(kind, status, pinned_recall, last_accessed_at ASC, byte_size DESC);
+CREATE INDEX IF NOT EXISTS idx_media_blobs_gc ON media_blobs(pinned_recall, status, expires_at) WHERE pinned_recall = 0;
+CREATE INDEX IF NOT EXISTS idx_media_blobs_sha ON media_blobs(account_id, sha256) WHERE sha256 != '';
+CREATE INDEX IF NOT EXISTS idx_media_blobs_kind_access ON media_blobs(kind, status, pinned_recall, last_accessed_at ASC, byte_size DESC);
 
--- 3. N:N link between messages and media_blobs
 CREATE TABLE IF NOT EXISTS message_media (
     message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     account_id TEXT NOT NULL,
@@ -739,7 +520,6 @@ CREATE TABLE IF NOT EXISTS message_media (
 );
 CREATE INDEX IF NOT EXISTS idx_message_media_blob ON message_media(blob_id);
 
--- 4. Tombstone buffer for out-of-order / race-condition recalls (TTL 24h)
 CREATE TABLE IF NOT EXISTS pending_recalls (
     account_id TEXT NOT NULL,
     zalo_msg_id TEXT NOT NULL DEFAULT '',
@@ -752,7 +532,6 @@ CREATE TABLE IF NOT EXISTS pending_recalls (
 );
 CREATE INDEX IF NOT EXISTS idx_pending_recalls_created ON pending_recalls(created_at);
 
--- 5. Anti-recall per-account toggles & bot alert policy ('*' = global default)
 CREATE TABLE IF NOT EXISTS anti_recall_settings (
     account_id TEXT PRIMARY KEY,
     enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
@@ -763,33 +542,23 @@ CREATE TABLE IF NOT EXISTS anti_recall_settings (
 INSERT OR IGNORE INTO anti_recall_settings (account_id, enabled, archive_media, notify_via_bot, updated_at)
 VALUES ('*', 1, 1, 0, 0);
 
--- 6. Unified Storage, Cache, Quota & Retention Governance (singleton id = 1)
 CREATE TABLE IF NOT EXISTS storage_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-
-    -- RAM Media Proxy Cache
     ram_cache_enabled INTEGER NOT NULL DEFAULT 1 CHECK (ram_cache_enabled IN (0, 1)),
     ram_cache_max_mb INTEGER NOT NULL DEFAULT 48 CHECK (ram_cache_max_mb BETWEEN 8 AND 512),
     ram_cache_max_object_mb INTEGER NOT NULL DEFAULT 2 CHECK (ram_cache_max_object_mb BETWEEN 1 AND 16),
     ram_cache_ttl_minutes INTEGER NOT NULL DEFAULT 15 CHECK (ram_cache_ttl_minutes BETWEEN 1 AND 1440),
-
-    -- Persistent MediaVault Archive (Disk / R2)
     media_archive_enabled INTEGER NOT NULL DEFAULT 1 CHECK (media_archive_enabled IN (0, 1)),
-    media_archive_mode TEXT NOT NULL DEFAULT 'recall_window'
-        CHECK (media_archive_mode IN ('recall_window', 'archive_all')),
+    media_archive_mode TEXT NOT NULL DEFAULT 'recall_window' CHECK (media_archive_mode IN ('recall_window', 'archive_all')),
     rolling_window_hours INTEGER NOT NULL DEFAULT 48 CHECK (rolling_window_hours BETWEEN 24 AND 720),
     media_quota_mb INTEGER NOT NULL DEFAULT 2048 CHECK (media_quota_mb BETWEEN 128 AND 102400),
     local_hot_cache_mb INTEGER NOT NULL DEFAULT 512 CHECK (local_hot_cache_mb BETWEEN 64 AND 16384),
     evict_high_watermark_pct INTEGER NOT NULL DEFAULT 85 CHECK (evict_high_watermark_pct BETWEEN 50 AND 98),
     evict_low_watermark_pct INTEGER NOT NULL DEFAULT 70 CHECK (evict_low_watermark_pct BETWEEN 30 AND 90),
-
-    -- Per-Category Download Size Caps (MiB)
     max_image_mb INTEGER NOT NULL DEFAULT 15 CHECK (max_image_mb BETWEEN 1 AND 100),
     max_voice_mb INTEGER NOT NULL DEFAULT 16 CHECK (max_voice_mb BETWEEN 1 AND 100),
     max_video_mb INTEGER NOT NULL DEFAULT 50 CHECK (max_video_mb BETWEEN 5 AND 500),
     max_file_mb INTEGER NOT NULL DEFAULT 25 CHECK (max_file_mb BETWEEN 1 AND 500),
-
-    -- Per-Category Media Retention (days; 0 = permanent)
     image_retention_days INTEGER NOT NULL DEFAULT 30 CHECK (image_retention_days >= 0),
     video_retention_days INTEGER NOT NULL DEFAULT 7 CHECK (video_retention_days >= 0),
     voice_retention_days INTEGER NOT NULL DEFAULT 30 CHECK (voice_retention_days >= 0),
@@ -798,14 +567,10 @@ CREATE TABLE IF NOT EXISTS storage_settings (
     recalled_media_retention_days INTEGER NOT NULL DEFAULT 0 CHECK (recalled_media_retention_days >= 0),
     protect_pinned_media INTEGER NOT NULL DEFAULT 1 CHECK (protect_pinned_media IN (0, 1)),
     protect_recalled_media INTEGER NOT NULL DEFAULT 1 CHECK (protect_recalled_media IN (0, 1)),
-
-    -- SQLite System Data Retention (days; 0 = permanent for messages/deleted)
     message_retention_days INTEGER NOT NULL DEFAULT 0 CHECK (message_retention_days >= 0),
     deleted_message_purge_days INTEGER NOT NULL DEFAULT 7 CHECK (deleted_message_purge_days >= 0),
     approval_history_retention_days INTEGER NOT NULL DEFAULT 30 CHECK (approval_history_retention_days >= 1),
     audit_log_retention_days INTEGER NOT NULL DEFAULT 90 CHECK (audit_log_retention_days >= 7),
-
-    -- Scheduled Auto-Cleanup
     auto_cleanup_enabled INTEGER NOT NULL DEFAULT 1 CHECK (auto_cleanup_enabled IN (0, 1)),
     auto_cleanup_interval_hours INTEGER NOT NULL DEFAULT 6 CHECK (auto_cleanup_interval_hours BETWEEN 1 AND 168),
     last_cleanup_at INTEGER NOT NULL DEFAULT 0,
@@ -814,7 +579,6 @@ CREATE TABLE IF NOT EXISTS storage_settings (
 );
 INSERT OR IGNORE INTO storage_settings (id, updated_at) VALUES (1, 0);
 
--- 7. Audit history of storage cleanup runs
 CREATE TABLE IF NOT EXISTS storage_cleanup_runs (
     id TEXT PRIMARY KEY,
     trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'quota_watermark', 'manual_ui', 'bot_command')),
@@ -827,25 +591,6 @@ CREATE TABLE IF NOT EXISTS storage_cleanup_runs (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_storage_cleanup_runs_time ON storage_cleanup_runs(created_at DESC);
-`,
-	},
-	{
-		version: 13,
-		sql: `
--- Per-thread detailed AI reply configuration and owner-authored context prompt.
-ALTER TABLE thread_policies ADD COLUMN custom_prompt TEXT NOT NULL DEFAULT '';
-ALTER TABLE thread_policies ADD COLUMN reply_tone TEXT NOT NULL DEFAULT 'natural'
-    CHECK (reply_tone IN ('natural', 'concise', 'warm', 'professional', 'casual'));
-ALTER TABLE thread_policies ADD COLUMN reply_language TEXT NOT NULL DEFAULT 'auto'
-    CHECK (reply_language IN ('auto', 'vi', 'en'));
-ALTER TABLE thread_policies ADD COLUMN reply_length TEXT NOT NULL DEFAULT 'medium'
-    CHECK (reply_length IN ('short', 'medium', 'detailed'));
-ALTER TABLE thread_policies ADD COLUMN quote_reply INTEGER NOT NULL DEFAULT 1
-    CHECK (quote_reply IN (0, 1));
-ALTER TABLE thread_policies ADD COLUMN group_reply_policy TEXT NOT NULL DEFAULT 'all'
-    CHECK (group_reply_policy IN ('all', 'mentions_or_questions', 'mentions_only'));
-ALTER TABLE thread_policies ADD COLUMN takeover_cooldown_minutes INTEGER NOT NULL DEFAULT 30
-    CHECK (takeover_cooldown_minutes BETWEEN 0 AND 1440);
 `,
 	},
 }

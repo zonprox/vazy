@@ -254,7 +254,23 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     }
   }, [authenticated, refreshPendingCount]);
 
-  const { connected: wsConnected } = useWsEvents(authenticated, (event) => {
+  const verifySessionOnWsFailure = React.useCallback(async (): Promise<boolean> => {
+    try {
+      const status = await api.auth.status();
+      if (!status.authenticated) {
+        setAuthStatus(status);
+        return false;
+      }
+      return true;
+    } catch {
+      // Network/TLS error: preserve current UI state and let WS backoff handle recovery.
+      return true;
+    }
+  }, []);
+
+  const { connected: wsConnected } = useWsEvents(
+    authenticated,
+    (event) => {
     for (const listener of eventListenersRef.current) {
       listener(event);
     }
@@ -358,7 +374,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       case "bot.status":
         break;
     }
-  });
+  },
+  { onHandshakeFailure: verifySessionOnWsFailure });
 
   const startAccountSync = React.useCallback(
     async (accountIds: string[], mode: "sync" | "history") => {

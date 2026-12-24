@@ -3,7 +3,6 @@ package storage
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -17,11 +16,6 @@ import (
 	"testing"
 	"time"
 	"uuid"
-
-	"github.com/ncruces/go-sqlite3"
-	"github.com/ncruces/go-sqlite3/driver"
-	"github.com/ncruces/go-sqlite3/ext/fts5"
-	"github.com/ncruces/go-sqlite3/ext/vec1"
 )
 
 func testMasterKey() []byte {
@@ -367,92 +361,58 @@ func TestNoopR2Syncer(t *testing.T) {
 	}
 }
 
-func TestMigrationsV4ToV6UpgradeActionTypesAndCascades(t *testing.T) {
+func TestSchemaV1DefaultsConstraintsIndexesAndCascades(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "upgrade_v3_to_v6.db")
+	dbPath := filepath.Join(t.TempDir(), "schema_v1.db")
 
-	// 1. Seed a v3 database before v4-v6 migrations run.
-	rawDB, err := driver.Open(buildDSN(dbPath), func(conn *sqlite3.Conn) error {
-		return errors.Join(fts5.Register(conn), vec1.Register(conn))
-	})
-	if err != nil {
-		t.Fatalf("driver.Open v3: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-		PRAGMA foreign_keys = ON;
-		CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
-	`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
-	now := time.Now().Unix()
-	for _, m := range migrations {
-		if m.version > 3 {
-			continue
-		}
-		if _, err := rawDB.ExecContext(ctx, m.sql); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("apply v%d: %v", m.version, err)
-		}
-		if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, now); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("record v%d: %v", m.version, err)
-		}
-	}
-
-	acctID := uuid.NewV7().String()
-	msgID := uuid.NewV7().String()
-	appID := uuid.NewV7().String()
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
-		VALUES (?, 'LegacyAcct', 'imei-v3', 'ua-v3', ?, ?)
-	`, acctID, now, now); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("insert v3 account: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, content_text, sent_at, created_at)
-		VALUES (?, ?, 't-v3', 'zm-v3', 'u-1', 'Tin nhắn cũ', ?, ?)
-	`, msgID, acctID, now, now); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("insert v3 message: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO approval_queue (id, short_code, account_id, thread_id, action_type, canonical_payload_json, action_digest, idempotency_key, expires_at, created_at)
-		VALUES (?, 'SC001', ?, 't-v3', 'send_reply', '{"text":"ok"}', 'digest-1', 'idem-1', ?, ?)
-	`, appID, acctID, now+3600, now); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("insert v3 approval: %v", err)
-	}
-	if err := rawDB.Close(); err != nil {
-		t.Fatalf("close v3 db: %v", err)
-	}
-
-	// 2. Re-open with storage.Open to run v4..v6 inside BeginImmediate.
 	db, err := Open(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("Open upgrade v3->v6: %v", err)
+		t.Fatalf("Open clean v1: %v", err)
 	}
-	defer func() { _ = db.Close() }()
 
 	var version int
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 13 {
-		t.Fatalf("schema version = %d, want 13", version)
+	if version != 1 {
+		t.Fatalf("schema version = %d, want 1", version)
 	}
-	// Verify v13 per-thread reply configuration columns exist with expected defaults.
+
+	now := time.Now().Unix()
+	acctID := uuid.NewV7().String()
+	msgID := uuid.NewV7().String()
+	appID := uuid.NewV7().String()
+
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
+		VALUES (?, 'PrimaryAcct', 'imei-v1', 'ua-v1', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO thread_policies (account_id, thread_id, thread_type, updated_at)
+		VALUES (?, 't-1', 'user', ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("insert thread_policy: %v", err)
+	}
+
+	// Verify per-thread reply configuration defaults.
 	var customPrompt, replyTone, replyLang, replyLen, groupPolicy string
 	var quoteReply, takeoverCooldown int
 	if err := db.SQL().QueryRowContext(ctx, `
 		SELECT custom_prompt, reply_tone, reply_language, reply_length, quote_reply, group_reply_policy, takeover_cooldown_minutes
 		FROM thread_policies WHERE account_id = ? AND thread_id = 't-1'
-	`, acctID).Scan(&customPrompt, &replyTone, &replyLang, &replyLen, &quoteReply, &groupPolicy, &takeoverCooldown); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("query thread_policies v13 columns: %v", err)
+	`, acctID).Scan(&customPrompt, &replyTone, &replyLang, &replyLen, &quoteReply, &groupPolicy, &takeoverCooldown); err != nil {
+		t.Fatalf("query thread_policies defaults: %v", err)
 	}
+	if customPrompt != "" || replyTone != "natural" || replyLang != "auto" || replyLen != "medium" || quoteReply != 1 || groupPolicy != "all" || takeoverCooldown != 30 {
+		t.Fatalf("unexpected thread_policies defaults: %q/%q/%q/%q/%d/%q/%d",
+			customPrompt, replyTone, replyLang, replyLen, quoteReply, groupPolicy, takeoverCooldown)
+	}
+
+	// Verify singleton governance & privacy defaults.
 	var storageQuotaMB, storageHighPct, storageLowPct int
 	if err := db.SQL().QueryRowContext(ctx, `
 		SELECT media_quota_mb, evict_high_watermark_pct, evict_low_watermark_pct
@@ -463,6 +423,7 @@ func TestMigrationsV4ToV6UpgradeActionTypesAndCascades(t *testing.T) {
 	if storageQuotaMB != 2048 || storageHighPct != 85 || storageLowPct != 70 {
 		t.Fatalf("unexpected storage_settings defaults: quota=%d high=%d low=%d", storageQuotaMB, storageHighPct, storageLowPct)
 	}
+
 	var antiRecallEnabled, antiRecallArchive, antiRecallBot int
 	if err := db.SQL().QueryRowContext(ctx, `
 		SELECT enabled, archive_media, notify_via_bot FROM anti_recall_settings WHERE account_id = '*'
@@ -472,7 +433,16 @@ func TestMigrationsV4ToV6UpgradeActionTypesAndCascades(t *testing.T) {
 	if antiRecallEnabled != 1 || antiRecallArchive != 1 || antiRecallBot != 0 {
 		t.Fatalf("unexpected anti_recall_settings defaults: %d/%d/%d", antiRecallEnabled, antiRecallArchive, antiRecallBot)
 	}
-	// Verify v12 CHECK constraint rejects invalid media_blobs kind and watermark ordering.
+
+	var blockSeen, preserveRecalled, enterToSend int
+	if err := db.SQL().QueryRowContext(ctx, `SELECT block_seen, preserve_recalled, enter_to_send FROM chat_settings WHERE id = 1`).Scan(&blockSeen, &preserveRecalled, &enterToSend); err != nil {
+		t.Fatalf("query chat_settings defaults: %v", err)
+	}
+	if blockSeen != 0 || preserveRecalled != 1 || enterToSend != 1 {
+		t.Fatalf("unexpected chat_settings defaults: block_seen=%d preserve_recalled=%d enter_to_send=%d", blockSeen, preserveRecalled, enterToSend)
+	}
+
+	// Verify CHECK constraints reject invalid values.
 	if _, err := db.SQL().ExecContext(ctx, `
 		INSERT INTO media_blobs (id, account_id, origin_url_hash, origin_url, kind, created_at)
 		VALUES ('b-bad', '', 'h1', 'https://example.com/1', 'invalid_kind', ?)
@@ -484,57 +454,67 @@ func TestMigrationsV4ToV6UpgradeActionTypesAndCascades(t *testing.T) {
 	`); err == nil {
 		t.Fatal("expected CHECK constraint error when low watermark >= high watermark")
 	}
-	var blockSeen, preserveRecalled, enterToSend int
-	if err := db.SQL().QueryRowContext(ctx, `SELECT block_seen, preserve_recalled, enter_to_send FROM chat_settings WHERE id = 1`).Scan(&blockSeen, &preserveRecalled, &enterToSend); err != nil {
-		t.Fatalf("query chat_settings defaults: %v", err)
-	}
-	if blockSeen != 0 || preserveRecalled != 1 || enterToSend != 1 {
-		t.Fatalf("unexpected chat_settings defaults: block_seen=%d preserve_recalled=%d enter_to_send=%d", blockSeen, preserveRecalled, enterToSend)
-	}
-	var priorityBucket string
-	if err := db.SQL().QueryRowContext(ctx, `SELECT priority_bucket FROM zalo_conversations WHERE account_id = ? AND thread_id = ?`, acctID, "t-v3").Scan(&priorityBucket); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("query priority_bucket column: %v", err)
-	}
-	// Verify CHECK constraint on priority_bucket rejects invalid values.
 	if _, err := db.SQL().ExecContext(ctx, `
 		INSERT INTO zalo_conversations (account_id, thread_id, thread_type, priority_bucket, updated_at)
-		VALUES (?, 't-v8-bad', 'user', 'invalid_bucket', ?)
+		VALUES (?, 't-bad-bucket', 'user', 'invalid_bucket', ?)
 	`, acctID, now); err == nil {
 		t.Fatal("expected CHECK constraint error for invalid priority_bucket")
 	}
+
+	// Verify hot-path indexes exist.
 	var perfIdxCount int
 	if err := db.SQL().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM sqlite_master
 		WHERE type = 'index' AND name IN (
 			'idx_messages_zalo_msg_id',
 			'idx_messages_cli_msg_id',
+			'idx_messages_thread_visible',
+			'idx_messages_thread_sender',
+			'idx_messages_pinned',
+			'idx_messages_real_msg_id',
+			'idx_messages_recalled',
 			'idx_tasks_due_active',
 			'idx_tasks_reminder',
 			'idx_tasks_thread',
+			'idx_approvals_pending',
 			'idx_approvals_status_thread',
-			'idx_zalo_friend_requests_dir'
+			'idx_zalo_conversations_inbox',
+			'idx_zalo_contacts_friends',
+			'idx_zalo_groups_account',
+			'idx_zalo_friend_requests_dir',
+			'idx_media_blobs_gc',
+			'idx_media_blobs_sha',
+			'idx_media_blobs_kind_access',
+			'idx_message_media_blob',
+			'idx_pending_recalls_created',
+			'idx_storage_cleanup_runs_time'
 		)
 	`).Scan(&perfIdxCount); err != nil {
-		t.Fatalf("query v7 indexes: %v", err)
+		t.Fatalf("query indexes: %v", err)
 	}
-	if perfIdxCount != 7 {
-		t.Fatalf("v7 performance index count = %d, want 7", perfIdxCount)
+	if perfIdxCount != 22 {
+		t.Fatalf("performance index count = %d, want 22", perfIdxCount)
 	}
 
-	// Existing message row preserved with v4 & v12 defaults.
+	// Verify message defaults, media_blobs, message_media, pending_recalls.
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, content_text, sent_at, created_at)
+		VALUES (?, ?, 't-1', 'zm-1', 'u-1', 'Xin chào', ?, ?)
+	`, msgID, acctID, now, now); err != nil {
+		t.Fatalf("insert message: %v", err)
+	}
 	var deliveryStatus, realMsgID, recalledBy string
 	var isRecalled, recalledAt, recallPreserved int
 	if err := db.SQL().QueryRowContext(ctx, `
 		SELECT delivery_status, real_msg_id, is_recalled, recalled_at, recalled_by, recall_preserved FROM messages WHERE id = ?
 	`, msgID).Scan(&deliveryStatus, &realMsgID, &isRecalled, &recalledAt, &recalledBy, &recallPreserved); err != nil {
-		t.Fatalf("query upgraded message: %v", err)
+		t.Fatalf("query message defaults: %v", err)
 	}
 	if deliveryStatus != "sent" || realMsgID != "" || isRecalled != 0 || recalledAt != 0 || recalledBy != "" || recallPreserved != 0 {
-		t.Fatalf("unexpected upgraded message defaults: status=%q realMsgID=%q isRecalled=%d recalledAt=%d recalledBy=%q recallPreserved=%d",
+		t.Fatalf("unexpected message defaults: status=%q realMsgID=%q isRecalled=%d recalledAt=%d recalledBy=%q recallPreserved=%d",
 			deliveryStatus, realMsgID, isRecalled, recalledAt, recalledBy, recallPreserved)
 	}
 
-	// Verify v12 media_blobs + message_media + pending_recalls + cascade delete.
 	blobID := uuid.NewV7().String()
 	if _, err := db.SQL().ExecContext(ctx, `
 		INSERT INTO media_blobs (id, account_id, sha256, origin_url_hash, origin_url, kind, mime_type, byte_size, storage_backend, storage_key, status, created_at)
@@ -555,53 +535,39 @@ func TestMigrationsV4ToV6UpgradeActionTypesAndCascades(t *testing.T) {
 		t.Fatalf("insert pending_recalls: %v", err)
 	}
 
-	// Existing approval_queue row preserved & index recreated.
-	var shortCode, actionType string
-	if err := db.SQL().QueryRowContext(ctx, `
-		SELECT short_code, action_type FROM approval_queue WHERE id = ?
-	`, appID).Scan(&shortCode, &actionType); err != nil {
-		t.Fatalf("query preserved approval: %v", err)
-	}
-	if shortCode != "SC001" || actionType != "send_reply" {
-		t.Fatalf("unexpected preserved approval: %q / %q", shortCode, actionType)
-	}
-	var idxCount int
-	if err := db.SQL().QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_approvals_pending'
-	`).Scan(&idxCount); err != nil || idxCount != 1 {
-		t.Fatalf("expected idx_approvals_pending index, count=%d err=%v", idxCount, err)
-	}
-
-	// 3. Verify approval_queue accepts all 9 action types and rejects invalid ones.
+	// Verify approval_queue accepts all 9 action types and rejects unknown ones.
 	allActionTypes := []string{
 		"send_reply", "quote_reply", "add_reaction",
 		"create_task", "update_task", "create_reminder",
 		"create_poll", "create_note", "send_link",
 	}
 	for i, at := range allActionTypes {
-		id := uuid.NewV7().String()
+		id := appID
+		if i > 0 {
+			id = uuid.NewV7().String()
+		}
 		sc := "NEW-" + at
 		idem := "idem-new-" + at + "-" + string(rune('a'+i))
 		if _, err := db.SQL().ExecContext(ctx, `
 			INSERT INTO approval_queue (id, short_code, account_id, thread_id, action_type, canonical_payload_json, action_digest, idempotency_key, expires_at, created_at)
-			VALUES (?, ?, ?, 't-v3', ?, '{}', 'dig', ?, ?, ?)
+			VALUES (?, ?, ?, 't-1', ?, '{}', 'dig', ?, ?, ?)
 		`, id, sc, acctID, at, idem, now+3600, now); err != nil {
 			t.Fatalf("approval_queue rejected valid action_type %q: %v", at, err)
 		}
 	}
 	if _, err := db.SQL().ExecContext(ctx, `
 		INSERT INTO approval_queue (id, short_code, account_id, thread_id, action_type, canonical_payload_json, action_digest, idempotency_key, expires_at, created_at)
-		VALUES (?, 'BAD-1', ?, 't-v3', 'unknown_action', '{}', 'dig', 'idem-bad', ?, ?)
+		VALUES (?, 'BAD-1', ?, 't-1', 'unknown_action', '{}', 'dig', 'idem-bad', ?, ?)
 	`, uuid.NewV7().String(), acctID, now+3600, now); err == nil {
 		t.Fatal("expected CHECK constraint failure for unknown_action")
 	}
 
-	// 4. Populate all new v4-v6 tables and verify zero binary/PIN columns and ON DELETE CASCADE.
+	// Populate Zalo tables and verify zero forbidden columns and ON DELETE CASCADE.
 	stmts := []string{
 		`INSERT INTO zalo_conversations (account_id, thread_id, thread_type, display_name, updated_at) VALUES (?, 't1', 'user', 'Minh', ?)`,
 		`INSERT INTO zalo_labels (account_id, label_id, text, updated_at) VALUES (?, 'lbl-1', 'VIP', ?)`,
 		`INSERT INTO zalo_contacts (account_id, user_id, display_name, is_friend, updated_at) VALUES (?, 'u-1', 'Minh', 1, ?)`,
-		`INSERT INTO zalo_friend_requests (account_id, user_id, direction, display_name, created_at, updated_at) VALUES (?, 'u-2', 'received', 'Lan', ` + "1" + `, ?)`,
+		`INSERT INTO zalo_friend_requests (account_id, user_id, direction, display_name, created_at, updated_at) VALUES (?, 'u-2', 'received', 'Lan', 1, ?)`,
 		`INSERT INTO zalo_groups (account_id, group_id, name, updated_at) VALUES (?, 'g-1', 'Dev Team', ?)`,
 		`INSERT INTO zalo_group_members (account_id, group_id, user_id, role, status, updated_at) VALUES (?, 'g-1', 'u-1', 'owner', 'active', ?)`,
 		`INSERT INTO zalo_group_invites (account_id, group_id, group_name, updated_at) VALUES (?, 'g-inv-1', 'New Group', ?)`,
@@ -612,25 +578,35 @@ func TestMigrationsV4ToV6UpgradeActionTypesAndCascades(t *testing.T) {
 	}
 	for _, s := range stmts {
 		if _, err := db.SQL().ExecContext(ctx, s, acctID, now); err != nil {
-			t.Fatalf("insert new table row (%s): %v", s, err)
+			t.Fatalf("insert table row (%s): %v", s, err)
 		}
 	}
 
-	newTables := []string{
+	zaloTables := []string{
 		"zalo_conversations", "zalo_labels", "zalo_contacts",
 		"zalo_friend_requests", "zalo_groups", "zalo_group_members",
 		"zalo_group_invites", "zalo_boards", "zalo_quick_messages",
 		"zalo_bank_accounts", "zalo_account_state",
 	}
-	for _, tbl := range newTables {
+	for _, tbl := range zaloTables {
 		assertNoForbiddenColumns(ctx, t, db, tbl)
 	}
+
+	// Verify idempotent re-open preserves all existing rows.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	db, err = Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("re-open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
 
 	// Delete parent account -> all child rows must cascade delete.
 	if _, err := db.SQL().ExecContext(ctx, `DELETE FROM zalo_accounts WHERE id = ?`, acctID); err != nil {
 		t.Fatalf("delete zalo_account: %v", err)
 	}
-	for _, tbl := range append(newTables, "messages", "approval_queue", "message_media") {
+	for _, tbl := range append(zaloTables, "thread_policies", "messages", "approval_queue", "message_media") {
 		var cnt int
 		if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM `+tbl+` WHERE account_id = ?`, acctID).Scan(&cnt); err != nil {
 			t.Fatalf("count %s after cascade: %v", tbl, err)
@@ -660,104 +636,5 @@ func assertNoForbiddenColumns(ctx context.Context, t *testing.T, db *DB, tbl str
 		if strings.EqualFold(ctype, "BLOB") {
 			t.Fatalf("forbidden binary BLOB column %q found in %s", cname, tbl)
 		}
-	}
-}
-
-func TestMigrationV9PurgesLegacyControlMessagesAndRepairsPreviews(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "v8-to-v9.sqlite")
-
-	rawDB, err := driver.Open(buildDSN(dbPath), func(conn *sqlite3.Conn) error {
-		return errors.Join(fts5.Register(conn), vec1.Register(conn))
-	})
-	if err != nil {
-		t.Fatalf("driver.Open raw: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-		PRAGMA foreign_keys = ON;
-		CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
-	`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
-	now := time.Now().Unix()
-	for _, m := range migrations {
-		if m.version > 8 {
-			continue
-		}
-		if _, err := rawDB.ExecContext(ctx, m.sql); err != nil {
-			t.Fatalf("apply v%d: %v", m.version, err)
-		}
-		if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, now); err != nil {
-			t.Fatalf("record v%d: %v", m.version, err)
-		}
-	}
-
-	const prodDelete = `[{"type":1,"uidFrom":2058717719056980795,"uidTo":7554929055311308145,"clientDelMsgId":1797836404366,"globalDelMsgId":8622203184302}]`
-	const humanArray = `[{"id":1,"name":"report"}]`
-
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
-		VALUES ('acct-1', 'Work', 'imei-1', 'ua', ?, ?)
-	`, now, now); err != nil {
-		t.Fatalf("seed account: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO zalo_conversations (account_id, thread_id, thread_type, display_name, last_msg_id, last_msg_preview, last_msg_at, updated_at)
-		VALUES ('acct-1', 't-1', 'user', 'Alice', 'zm-del', ?, 1700000003000, ?)
-	`, prodDelete, now); err != nil {
-		t.Fatalf("seed conversation: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, msg_type, content_text, sent_at, created_at)
-		VALUES
-			('m-real', 'acct-1', 't-1', 'zm-real', 'u-1', 'webchat', 'Chào anh', 1700000001000, ?),
-			('m-json', 'acct-1', 't-1', 'zm-json', 'u-1', 'webchat', ?, 1700000002000, ?),
-			('m-del', 'acct-1', 't-1', 'zm-del', 'u-1', 'chat.delete', ?, 1700000003000, ?),
-			('m-del-text', 'acct-1', 't-1', 'zm-del2', 'u-1', 'text', ?, 1700000004000, ?),
-			('m-undo', 'acct-1', 't-1', 'zm-undo', 'u-1', 'webchat', '{"deleteMsg":0,"globalMsgId":"111","cliMsgId":"222"}', 1700000005000, ?),
-			('m-react', 'acct-1', 't-1', 'zm-react', 'u-1', 'webchat', '{"rMsg":[{"gMsgID":"111","cMsgID":"222"}],"rIcon":"/-heart","rType":5}', 1700000006000, ?)
-	`, now, humanArray, now, prodDelete, now, prodDelete, now, now, now); err != nil {
-		t.Fatalf("seed messages: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
-		VALUES ('m-real', 'acct-1', 't-1', 'Chào anh', ''), ('m-del', 'acct-1', 't-1', ?, '')
-	`, prodDelete); err != nil {
-		t.Fatalf("seed fts: %v", err)
-	}
-	if err := rawDB.Close(); err != nil {
-		t.Fatalf("close v8 db: %v", err)
-	}
-
-	db, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open v8->v9: %v", err)
-	}
-	defer func() { _ = db.Close() }()
-
-	var msgCount int
-	if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE account_id = 'acct-1'`).Scan(&msgCount); err != nil {
-		t.Fatalf("count messages: %v", err)
-	}
-	if msgCount != 2 {
-		t.Fatalf("remaining messages = %d, want 2 (real text + human JSON array)", msgCount)
-	}
-
-	var ftsDelCount int
-	if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM message_fts WHERE msg_id = 'm-del'`).Scan(&ftsDelCount); err != nil {
-		t.Fatalf("count deleted fts: %v", err)
-	}
-	if ftsDelCount != 0 {
-		t.Fatalf("expected polluted FTS entry removed, got %d", ftsDelCount)
-	}
-
-	var preview, lastID string
-	if err := db.SQL().QueryRowContext(ctx, `SELECT last_msg_preview, last_msg_id FROM zalo_conversations WHERE account_id = 'acct-1' AND thread_id = 't-1'`).Scan(&preview, &lastID); err != nil {
-		t.Fatalf("query repaired preview: %v", err)
-	}
-	if preview != humanArray || lastID != "zm-json" {
-		t.Fatalf("repaired preview = (%q, %q), want (%q, %q)", preview, lastID, humanArray, "zm-json")
 	}
 }

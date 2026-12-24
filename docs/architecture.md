@@ -45,7 +45,7 @@ flowchart LR
 | `cmd/vazy` | Composition root (`serve` and `healthcheck` subcommands) and graceful shutdown/R2 flush |
 | `internal/config` | Strict environment and secret file validation (`VAZY_*`, `TURNSTILE_*`, `VAZY_ALLOW_MIC_RECORDING`) |
 | `internal/logging` | Structured `log/slog` handler with automatic secret redaction and control-char sanitization |
-| `internal/storage` | Pure-Go SQLite (`go-sqlite3` WASM via `wazero`, migrations `v1`–`v7`) with `WAL`, `FTS5`, `vec1` vector search, `Vault` (HKDF-SHA256 + AES-256-GCM AAD), and `R2Syncer` |
+| `internal/storage` | Pure-Go SQLite (`go-sqlite3` WASM via `wazero`, consolidated schema `v1`) with `WAL`, `FTS5`, `vec1` vector search, `Vault` (HKDF-SHA256 + AES-256-GCM AAD), and `R2Syncer` |
 | `internal/auth` | Atomic single-admin Argon2id bootstrap, setup-code & login rate limiters, operator sessions, and Cloudflare Turnstile Siteverify |
 | `internal/netguard` | SSRF-hardened HTTPS media fetcher validating resolved binary IPs in `DialContext`, streaming range bounds, byte caps, and magic-byte MIME checks |
 | `internal/zalo` | Multi-account `AccountManager` and isolated `AccountRuntime` supervision across 169 clean-room Personal Zalo APIs & 17 WebSocket events (`auth`, `crypto`, `wire`, `ws`, `api`, `syncv2`, `antiban`) |

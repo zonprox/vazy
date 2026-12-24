@@ -1096,6 +1096,7 @@ export default function InboxView() {
   React.useEffect(() => {
     if (wsConnected) return;
     const poll = setInterval(() => {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       void loadThreads(undefined, undefined, true);
       if (selectedAccountId && selectedThreadId) {

@@ -1,16 +1,37 @@
 import * as React from "react";
 import type { WSEventEnvelope } from "@/lib/api";
+import {
+  WS_AUTH_PROBE_THRESHOLD,
+  WS_MAX_CONSECUTIVE_HANDSHAKE_FAILURES,
+  canAttemptWsConnect,
+  computeWsReconnectDelayMs,
+} from "@/lib/ws-reconnect";
 
 const HEARTBEAT_INTERVAL_MS = 25_000;
 const HEARTBEAT_TIMEOUT_MS = 12_000;
-const MAX_RECONNECT_DELAY_MS = 15_000;
+
+export interface UseWsEventsOptions {
+  /**
+   * Called after repeated handshake failures (closing before `open`) to verify
+   * whether the operator session is still active. Returning `false` pauses
+   * retries until authentication state changes.
+   */
+  onHandshakeFailure?: () => Promise<boolean> | boolean;
+}
 
 export function useWsEvents(
   enabled: boolean,
   onEvent: (event: WSEventEnvelope) => void,
+  options?: UseWsEventsOptions,
 ): { connected: boolean } {
   const [connected, setConnected] = React.useState(false);
   const handleEvent = React.useEffectEvent(onEvent);
+  const handleHandshakeFailure = React.useEffectEvent(
+    async (): Promise<boolean> => {
+      if (!options?.onHandshakeFailure) return true;
+      return options.onHandshakeFailure();
+    },
+  );
 
   React.useEffect(() => {
     if (!enabled || typeof window === "undefined") {
@@ -24,19 +45,14 @@ export function useWsEvents(
     let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
     let pongTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
+    let consecutiveHandshakeFailures = 0;
+    let authProbedInStreak = false;
+    let pausedForFailures = false;
 
-    const clearTimers = () => {
+    const clearReconnectTimer = () => {
       if (reconnectTimer !== undefined) {
         clearTimeout(reconnectTimer);
         reconnectTimer = undefined;
-      }
-      if (heartbeatTimer !== undefined) {
-        clearInterval(heartbeatTimer);
-        heartbeatTimer = undefined;
-      }
-      if (pongTimeoutTimer !== undefined) {
-        clearTimeout(pongTimeoutTimer);
-        pongTimeoutTimer = undefined;
       }
     };
 
@@ -45,6 +61,19 @@ export function useWsEvents(
         clearTimeout(pongTimeoutTimer);
         pongTimeoutTimer = undefined;
       }
+    };
+
+    const clearHeartbeatTimers = () => {
+      clearPongTimeout();
+      if (heartbeatTimer !== undefined) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = undefined;
+      }
+    };
+
+    const clearTimers = () => {
+      clearReconnectTimer();
+      clearHeartbeatTimers();
     };
 
     const startHeartbeat = (socket: WebSocket) => {
@@ -69,25 +98,22 @@ export function useWsEvents(
     };
 
     const scheduleReconnect = () => {
-      if (closed || reconnectTimer !== undefined) return;
-      const baseDelay = Math.min(MAX_RECONNECT_DELAY_MS, 1000 * 2 ** Math.min(attempt, 4));
-      const jitter = Math.floor(Math.random() * 400);
+      if (closed || pausedForFailures || reconnectTimer !== undefined) return;
+      if (!canAttemptWsConnect()) return;
+      const delay = computeWsReconnectDelayMs(attempt);
       attempt += 1;
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;
         connect();
-      }, baseDelay + jitter);
+      }, delay);
     };
 
     const connect = () => {
-      if (closed) return;
+      if (closed || pausedForFailures || !canAttemptWsConnect()) return;
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         return;
       }
-      if (reconnectTimer !== undefined) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = undefined;
-      }
+      clearReconnectTimer();
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const url = `${protocol}//${window.location.host}/api/v1/events`;
@@ -95,14 +121,24 @@ export function useWsEvents(
       try {
         socket = new WebSocket(url);
       } catch {
+        consecutiveHandshakeFailures += 1;
+        if (consecutiveHandshakeFailures >= WS_MAX_CONSECUTIVE_HANDSHAKE_FAILURES) {
+          pausedForFailures = true;
+          return;
+        }
         scheduleReconnect();
         return;
       }
       ws = socket;
+      let opened = false;
 
       socket.addEventListener("open", () => {
         if (closed || ws !== socket) return;
+        opened = true;
         attempt = 0;
+        consecutiveHandshakeFailures = 0;
+        authProbedInStreak = false;
+        pausedForFailures = false;
         setConnected(true);
         startHeartbeat(socket);
       });
@@ -128,13 +164,39 @@ export function useWsEvents(
         if (ws === socket) {
           ws = null;
         }
-        clearPongTimeout();
-        if (heartbeatTimer !== undefined) {
-          clearInterval(heartbeatTimer);
-          heartbeatTimer = undefined;
-        }
+        clearHeartbeatTimers();
         if (closed) return;
         setConnected(false);
+
+        if (opened) {
+          consecutiveHandshakeFailures = 0;
+          authProbedInStreak = false;
+          scheduleReconnect();
+          return;
+        }
+
+        consecutiveHandshakeFailures += 1;
+        if (consecutiveHandshakeFailures >= WS_MAX_CONSECUTIVE_HANDSHAKE_FAILURES) {
+          pausedForFailures = true;
+          return;
+        }
+
+        if (consecutiveHandshakeFailures === WS_AUTH_PROBE_THRESHOLD && !authProbedInStreak) {
+          authProbedInStreak = true;
+          void handleHandshakeFailure().then((shouldContinue) => {
+            if (closed) return;
+            if (!shouldContinue) {
+              pausedForFailures = true;
+              clearTimers();
+              return;
+            }
+            if (!ws) {
+              scheduleReconnect();
+            }
+          });
+          return;
+        }
+
         scheduleReconnect();
       });
 
@@ -148,38 +210,75 @@ export function useWsEvents(
       });
     };
 
-    const handleWakeup = () => {
-      if (closed) return;
-      if (document.visibilityState === "hidden") return;
+    const resumeConnection = (pingIfOpen: boolean) => {
+      if (closed || !canAttemptWsConnect()) return;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        // Verify socket liveness immediately upon tab wake / network resume.
-        try {
-          ws.send('{"type":"ping"}');
-          clearPongTimeout();
-          const current = ws;
-          pongTimeoutTimer = setTimeout(() => {
-            if (!closed && current.readyState === WebSocket.OPEN) {
-              current.close();
-            }
-          }, HEARTBEAT_TIMEOUT_MS);
-        } catch {
-          ws.close();
+        if (pingIfOpen) {
+          // Verify socket liveness immediately upon tab wake / network resume.
+          try {
+            ws.send('{"type":"ping"}');
+            clearPongTimeout();
+            const current = ws;
+            pongTimeoutTimer = setTimeout(() => {
+              if (!closed && current.readyState === WebSocket.OPEN) {
+                current.close();
+              }
+            }, HEARTBEAT_TIMEOUT_MS);
+          } catch {
+            ws.close();
+          }
         }
         return;
       }
+      if (ws && ws.readyState === WebSocket.CONNECTING) {
+        return;
+      }
       attempt = 0;
+      consecutiveHandshakeFailures = 0;
+      authProbedInStreak = false;
+      pausedForFailures = false;
       connect();
     };
 
-    window.addEventListener("online", handleWakeup);
-    document.addEventListener("visibilitychange", handleWakeup);
+    const handleOnline = () => {
+      resumeConnection(true);
+    };
+
+    const handleOffline = () => {
+      clearTimers();
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
+      setConnected(false);
+    };
+
+    const handleVisibilityChange = () => {
+      if (closed) return;
+      if (document.visibilityState === "hidden") {
+        // Stop background reconnect churn while disconnected; keep healthy OPEN sockets live.
+        clearReconnectTimer();
+        return;
+      }
+      resumeConnection(true);
+    };
+
+    const handleFocus = () => {
+      resumeConnection(false);
+    };
+
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     connect();
 
     return () => {
       closed = true;
       setConnected(false);
-      window.removeEventListener("online", handleWakeup);
-      document.removeEventListener("visibilitychange", handleWakeup);
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       clearTimers();
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         ws.close();
