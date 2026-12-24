@@ -248,6 +248,18 @@ export interface MessageDTO {
   urgency?: number;
 }
 
+export interface ReplySuggestionDTO {
+  id: string;
+  label: string;
+  text: string;
+}
+
+export interface DraftThreadRepliesResponse {
+  suggestions: ReplySuggestionDTO[];
+  target_msg_id?: string;
+  provider_id: string;
+}
+
 export interface ApprovalDTO {
   id: string;
   short_code: string;
@@ -835,6 +847,20 @@ export const api = {
             text,
             ...(quoteMsgId ? { quote_msg_id: quoteMsgId } : {}),
           }),
+        },
+      ),
+    draftReplies: (
+      accountId: string,
+      threadId: string,
+      payload?: { target_msg_id?: string; instruction?: string; count?: number },
+      options?: { signal?: AbortSignal },
+    ) =>
+      requestJSON<DraftThreadRepliesResponse>(
+        `/api/v1/inbox/threads/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}/ai-draft`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload ?? {}),
+          ...(options?.signal ? { signal: options.signal } : {}),
         },
       ),
     getRecalledMessages: async (params?: {

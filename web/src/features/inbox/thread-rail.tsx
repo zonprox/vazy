@@ -5,6 +5,7 @@ import {
   ArchiveRestoreIcon,
   BellIcon,
   BellOffIcon,
+  BotIcon,
   CheckIcon,
   CloudIcon,
   EyeIcon,
@@ -19,6 +20,7 @@ import {
   PinIcon,
   PinOffIcon,
   SearchIcon,
+  SparklesIcon,
   TagIcon,
   TimerIcon,
   Trash2Icon,
@@ -607,6 +609,17 @@ const ThreadRow = React.memo(function ThreadRow({
               <Badge variant="outline" className="text-xs">
                 {thread.account_label}
               </Badge>
+              {thread.mode === "autonomous" ? (
+                <Badge variant="secondary" className="gap-1">
+                  <BotIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.scopes.modeAutonomous}</span>
+                </Badge>
+              ) : thread.mode === "copilot" ? (
+                <Badge variant="secondary" className="gap-1">
+                  <SparklesIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.scopes.modeCopilot}</span>
+                </Badge>
+              ) : null}
               {thread.pending_approvals > 0 ? (
                 <Badge
                   variant="secondary"

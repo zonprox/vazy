@@ -35,6 +35,7 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
 
     let initialized = false;
     let authenticated = false;
+    const scopeModes = new Map<string, string>();
 
     const accountsState = [
       {
@@ -304,7 +305,7 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
               display_name: threadId === "g-2" ? "Product Squad" : "Lan Client",
               avatar_url: "",
               labels: [],
-              mode: "copilot",
+              mode: scopeModes.get(`${accountId}:${threadId}`) ?? "copilot",
               relation_role: "client",
               pronouns_profile: "chi_em",
               allow_auto_task: true,
@@ -331,7 +332,13 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
       }
 
       if (path.startsWith("/api/v1/scopes/") && req.method() === "PUT") {
+        const parts = path.split("/");
+        const accountId = parts[4] ?? "acc-1";
+        const threadId = parts[5] ?? "t-1";
         const body = req.postDataJSON() as Record<string, unknown>;
+        if (typeof body.mode === "string") {
+          scopeModes.set(`${accountId}:${threadId}`, body.mode);
+        }
         await route.fulfill({
           status: 200,
           contentType: "application/json",
@@ -394,6 +401,20 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
           body: JSON.stringify({
             messages: [
               {
+                id: "m-short",
+                account_id: "acc-1",
+                thread_id: "t-1",
+                zalo_msg_id: "zm-short",
+                sender_uid: "u-lan",
+                sender_name: "Lan Client",
+                msg_type: "text",
+                content_text: "Chào em",
+                media_extract: "",
+                is_self: false,
+                is_bot_sent: false,
+                sent_at: Math.floor(Date.now() / 1000) - 60,
+              },
+              {
                 id: "m-1",
                 account_id: "acc-1",
                 thread_id: "t-1",
@@ -406,6 +427,54 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
                 is_self: false,
                 is_bot_sent: false,
                 sent_at: Math.floor(Date.now() / 1000) - 30,
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path.endsWith("/messages") && req.method() === "POST") {
+        const body = req.postDataJSON() as { text?: string };
+        await route.fulfill({
+          status: 201,
+          contentType: "application/json",
+          body: JSON.stringify({
+            message: {
+              id: `m-sent-${Date.now()}`,
+              account_id: "acc-1",
+              thread_id: "t-1",
+              zalo_msg_id: `zm-sent-${Date.now()}`,
+              sender_uid: "u-self",
+              sender_name: "You",
+              msg_type: "text",
+              content_text: body.text ?? "",
+              media_extract: "",
+              is_self: true,
+              is_bot_sent: false,
+              sent_at: Math.floor(Date.now() / 1000),
+            },
+          }),
+        });
+        return;
+      }
+
+      if (path.endsWith("/ai-draft") && req.method() === "POST") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            provider_id: "gemini",
+            suggestions: [
+              {
+                id: "s1",
+                label: "Concise",
+                text: "Dạ 3h chiều em gửi chị ngay nhé ạ.",
+              },
+              {
+                id: "s2",
+                label: "Detailed",
+                text: "Dạ em đang kiểm tra lại bản cuối, khoảng 3h chiều em gửi chị ạ.",
               },
             ],
           }),
@@ -960,6 +1029,58 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     await expect(page.getByText("Khi nào xong báo chị nhé em").first()).toBeVisible();
     await expect(
       page.locator('footer[data-slot="app-shell-footer-credit"] a[href="https://muoi.net"]'),
+    ).toBeVisible();
+
+    // Verify natural message bubble wrapping: short Vietnamese bubble stays on 1 single line on all viewports
+    const shortBubbleBox = await page
+      .locator('[data-slot="bubble-content"]', { hasText: "Chào em" })
+      .first()
+      .boundingBox();
+    expect(shortBubbleBox).not.toBeNull();
+    expect(shortBubbleBox!.height).toBeLessThan(52);
+
+    const mediumBubbleBox = await page
+      .locator('[data-slot="bubble-content"]', { hasText: "Khi nào xong báo chị nhé em" })
+      .first()
+      .boundingBox();
+    expect(mediumBubbleBox).not.toBeNull();
+    if ((page.viewportSize()?.width ?? 1280) >= 1024) {
+      expect(mediumBubbleBox!.height).toBeLessThan(52);
+    }
+
+    // Direct AI mode switcher in Inbox header (Copilot -> Autonomous -> Copilot)
+    const aiModeSelect = page.getByRole("combobox", { name: "AI mode" });
+    await expect(aiModeSelect).toBeVisible();
+    await aiModeSelect.click();
+    await page.getByRole("option", { name: "Autonomous" }).click();
+    await expect(aiModeSelect).toContainText("Autonomous");
+    await aiModeSelect.click();
+    await page.getByRole("option", { name: "Copilot" }).click();
+    await expect(aiModeSelect).toContainText("Copilot");
+
+    // On-demand AI Copilot reply suggestions directly inside Inbox
+    await page.getByRole("button", { name: "AI reply suggestions" }).last().click();
+    await expect(page.getByText("Dạ 3h chiều em gửi chị ngay nhé ạ.")).toBeVisible();
+    await expect(
+      page.getByText("Dạ em đang kiểm tra lại bản cuối, khoảng 3h chiều em gửi chị ạ."),
+    ).toBeVisible();
+
+    // WCAG 2.2 AA Axe scan while Copilot suggestions dock is open
+    const axeCopilotResults = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(axeCopilotResults.violations).toEqual([]);
+
+    // Pick a suggestion into composer, then send the other suggestion directly with 1 click
+    await page.getByRole("button", { name: "Use", exact: true }).first().click();
+    const composerBox = page.getByRole("textbox", { name: "Write a message…" });
+    await expect(composerBox).toHaveValue("Dạ 3h chiều em gửi chị ngay nhé ạ.");
+    await composerBox.fill("");
+    await page.getByRole("button", { name: "Send now", exact: true }).nth(1).click();
+    await expect(
+      page.locator('[data-slot="bubble-content"]', {
+        hasText: "Dạ em đang kiểm tra lại bản cuối, khoảng 3h chiều em gửi chị ạ.",
+      }),
     ).toBeVisible();
 
     // Mic recording is disabled by default when allow_mic_recording === false

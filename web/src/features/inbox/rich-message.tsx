@@ -1070,7 +1070,12 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         if (!showLinkPreviews) {
           const href = att.href || att.url || "";
           return href ? (
-            <Bubble key={key} variant={effectiveIsSelf ? "default" : "secondary"} align={align}>
+            <Bubble
+              key={key}
+              variant={effectiveIsSelf ? "default" : "secondary"}
+              align={align}
+              className="max-w-full"
+            >
               <BubbleContent className="flex items-center gap-1.5 text-sm">
                 <Link2Icon className="size-4 shrink-0" aria-hidden="true" />
                 <a
@@ -1320,7 +1325,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                 </ContextMenuItem>
                 <ContextMenuItem onClick={() => onAiDraftReply(message)}>
                   <SparklesIcon aria-hidden="true" />
-                  <span>{t.inbox.aiSettingsTab}</span>
+                  <span>{t.inbox.aiDraftReplyAction}</span>
                 </ContextMenuItem>
               </ContextMenuGroup>
             </>
@@ -1394,7 +1399,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               </DropdownMenuItem>
               <DropdownMenuItem onClick={() => onAiDraftReply(message)}>
                 <SparklesIcon aria-hidden="true" />
-                <span>{t.inbox.aiSettingsTab}</span>
+                <span>{t.inbox.aiDraftReplyAction}</span>
               </DropdownMenuItem>
             </DropdownMenuGroup>
           </>
@@ -1557,7 +1562,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
       <ContextMenuTrigger
         id={`msg-${message.zalo_msg_id || message.id}`}
         className={cn(
-          "rounded-2xl transition-colors duration-300",
+          "block w-full min-w-0 rounded-2xl transition-colors duration-300",
           highlighted && "bg-brand/10 p-1",
         )}
       >
@@ -1648,13 +1653,13 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
             {/* Recalled (without preserved content), Locally Deleted, or End-to-End Encrypted state */}
             {message.is_deleted_local || (message.is_recalled && !showPreservedRecall) ? (
-              <Bubble variant="muted" align={align}>
+              <Bubble variant="muted" align={align} className="max-w-[min(80%,42rem)]">
                 <BubbleContent className="text-muted-foreground italic">
                   {message.is_recalled ? t.inbox.recalledNotice : t.inbox.deletedNotice}
                 </BubbleContent>
               </Bubble>
             ) : isEncrypted ? (
-              <Bubble variant="muted" align={align}>
+              <Bubble variant="muted" align={align} className="max-w-[min(80%,42rem)]">
                 <BubbleContent className="flex items-start gap-2.5 text-muted-foreground">
                   <LockIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
                   <div className="flex min-w-0 flex-col gap-0.5">
@@ -1668,13 +1673,14 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             ) : (
               <div
                 className={cn(
-                  "flex items-end gap-1.5",
+                  "flex w-full min-w-0 items-end gap-1.5",
                   effectiveIsSelf ? "flex-row-reverse" : "flex-row",
                 )}
               >
                 <div
                   className={cn(
-                    "flex min-w-0 max-w-full flex-col gap-1.5",
+                    "flex min-w-0 max-w-[min(80%,42rem)] flex-col gap-1.5",
+                    effectiveIsSelf ? "items-end" : "items-start",
                     hasReactions && "mb-4",
                     showPreservedRecall &&
                       "rounded-2xl border border-dashed border-border bg-muted/35 p-1.5",
@@ -1693,7 +1699,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                           onClick={() => onJumpToMessage(message.reply_quote!.msg_id)}
                           className={cn(
                             "max-w-xs cursor-pointer text-start hover:bg-muted",
-                            message.is_self && "self-end",
+                            effectiveIsSelf && "self-end",
                           )}
                         />
                       }
@@ -1731,9 +1737,13 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                     <Bubble
                       variant={effectiveIsSelf ? "default" : "secondary"}
                       align={align}
-                      className={cn(effectivePinned && "*:data-[slot=bubble-content]:ring-1 *:data-[slot=bubble-content]:ring-brand/40")}
+                      className={cn(
+                        "max-w-full",
+                        effectivePinned &&
+                          "*:data-[slot=bubble-content]:ring-1 *:data-[slot=bubble-content]:ring-brand/40",
+                      )}
                     >
-                      <BubbleContent className="whitespace-pre-wrap">
+                      <BubbleContent className="select-text whitespace-pre-wrap break-normal">
                         {renderStyledSegments(
                           message.content_text,
                           message.styles,
@@ -1819,7 +1829,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
                   {/* Other Attachments (Video, Audio, File, Sticker, GIF, Link, Cards, Boards) */}
                   {otherAttachments.length > 0 ? (
-                    <div className="flex flex-col gap-1.5">
+                    <div className="flex max-w-full flex-col gap-1.5">
                       {otherAttachments.map((att, idx) => renderAttachmentItem(att, idx))}
                     </div>
                   ) : null}
@@ -1839,7 +1849,11 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
                   {/* Empty fallback */}
                   {!message.content_text && attachments.length === 0 && !message.media_extract ? (
-                    <Bubble variant={message.is_self ? "default" : "secondary"} align={align}>
+                    <Bubble
+                      variant={effectiveIsSelf ? "default" : "secondary"}
+                      align={align}
+                      className="max-w-full"
+                    >
                       <BubbleContent>—</BubbleContent>
                     </Bubble>
                   ) : null}
@@ -1966,6 +1980,26 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                         </ScrollArea>
                       </PopoverContent>
                     </Popover>
+                  ) : null}
+
+                  {!message.is_recalled && !isEncrypted && message.content_text.trim().length > 0 ? (
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            className="hidden sm:inline-flex"
+                            aria-label={t.inbox.aiDraftReplyAction}
+                            onClick={() => onAiDraftReply(message)}
+                          />
+                        }
+                      >
+                        <SparklesIcon aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent>{t.inbox.aiDraftReplyAction}</TooltipContent>
+                    </Tooltip>
                   ) : null}
 
                   <Button

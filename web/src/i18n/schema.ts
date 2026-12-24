@@ -474,6 +474,7 @@ export interface Messages {
     aiPausedBanner: string;
     composerPlaceholder: string;
     composerHint: string;
+    composerCtrlEnterHint: string;
     sendAction: string;
     noThreadSelectedTitle: string;
     noThreadSelectedDescription: string;
@@ -491,7 +492,6 @@ export interface Messages {
     filterUnread: string;
     filterGroups: string;
     filterLabels: string;
-    filterArchived: string;
     filterHidden: string;
     tabPriority: string;
     tabOther: string;
@@ -510,8 +510,6 @@ export interface Messages {
     membersCount: string;
     unreadCount: string;
     mutedBadge: string;
-    archivedBadge: string;
-    hiddenBadge: string;
     autoDeleteBadge: string;
     recalledNotice: string;
     recalledBadge: string;
@@ -542,6 +540,22 @@ export interface Messages {
     pendingDraftsTitle: string;
     pendingDraftsCount: string;
     draftEditInComposer: string;
+    aiModeLabel: string;
+    aiModeUpdatedToast: string;
+    aiDraftReplyAction: string;
+    aiDraftingNotice: string;
+    aiSuggestionsTitle: string;
+    aiSuggestionsCount: string;
+    aiSuggestionsEmpty: string;
+    aiRefinePlaceholder: string;
+    aiRegenerateAction: string;
+    aiUseSuggestionAction: string;
+    aiSendSuggestionAction: string;
+    aiUseInComposerAction: string;
+    aiEditingDraftNotice: string;
+    aiCancelLinkedDraft: string;
+    aiDraftForMessageLabel: string;
+    aiDismissSuggestions: string;
     composerCtrlEnterPlaceholder: string;
     muteAction: string;
     unmuteAction: string;
@@ -551,8 +565,6 @@ export interface Messages {
     muteForever: string;
     markUnreadAction: string;
     markReadAction: string;
-    archiveAction: string;
-    unarchiveAction: string;
     hideAction: string;
     unhideAction: string;
     labelsAction: string;
@@ -597,7 +609,6 @@ export interface Messages {
     resignMediaAction: string;
     imageAlt: string;
     videoLabel: string;
-    audioLabel: string;
     voiceLabel: string;
     fileLabel: string;
     downloadAction: string;
@@ -620,7 +631,6 @@ export interface Messages {
     reminderLabel: string;
     pinnedNoticeTitle: string;
     pinnedCount: string;
-    voteAction: string;
     addOptionAction: string;
     addOptionPlaceholder: string;
     lockPollAction: string;
@@ -647,7 +657,6 @@ export interface Messages {
     searchStickers: string;
     searchGiphy: string;
     trendingGiphy: string;
-    suggestedStickers: string;
     sendCardAction: string;
     sendBankCardAction: string;
     bankSelectLabel: string;

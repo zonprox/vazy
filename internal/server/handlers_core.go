@@ -263,6 +263,18 @@ func (s *Server) handleUpdateScope(w http.ResponseWriter, r *http.Request) {
 	if updated.AvatarURL != "" {
 		updated.AvatarURL = s.signMediaURL(updated.AccountID, updated.AvatarURL, false)
 	}
+	if s.wsHub != nil {
+		s.wsHub.Broadcast(ai.RealtimeEvent{
+			Type:      eventScopesUpdated,
+			AccountID: updated.AccountID,
+			Timestamp: time.Now().UTC().Unix(),
+			Payload: map[string]any{
+				paramAccountID: updated.AccountID,
+				keyThreadID:    updated.ThreadID,
+				"mode":         string(updated.Mode),
+			},
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{keyScope: updated})
 }
 
@@ -1967,4 +1979,61 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 		"reply":       reply,
 		"tool_traces": traces,
 	})
+}
+
+func (s *Server) handleDraftThreadReplies(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.PathValue(paramAccountID))
+	threadID := strings.TrimSpace(r.PathValue(keyThreadID))
+	if accountID == "" || threadID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_thread", "account_id and thread_id are required")
+		return
+	}
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+
+	var req struct {
+		TargetMsgID string `json:"target_msg_id"`
+		Instruction string `json:"instruction"`
+		Count       int    `json:"count"`
+	}
+	if body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	} else if int64(len(body)) > maxJSONBodyBytes {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body too large")
+		return
+	} else if len(strings.TrimSpace(string(body))) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+	}
+
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	res, err := s.agent.DraftThreadReplies(r.Context(), ai.DraftThreadRepliesInput{
+		AccountID:   accountID,
+		ThreadID:    threadID,
+		ThreadType:  threadType,
+		TargetMsgID: req.TargetMsgID,
+		Instruction: req.Instruction,
+		Count:       req.Count,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, ai.ErrEmptyThreadContext):
+			writeError(w, http.StatusBadRequest, "empty_thread_context", "No readable messages in this conversation to draft a reply.")
+		case errors.Is(err, ai.ErrNoProviderConfigured):
+			writeError(w, http.StatusServiceUnavailable, "ai_not_configured", "Configure and enable an AI provider in Settings first.")
+		case errors.Is(err, ai.ErrEmptyDraft):
+			writeError(w, http.StatusBadGateway, "ai_empty_draft", "AI provider returned no reply suggestions.")
+		default:
+			cleanMsg := ai.SanitizeProviderError(err, "")
+			s.logger.Warn("inbox ai draft failed", paramAccountID, accountID, keyThreadID, threadID, "error", cleanMsg)
+			writeError(w, http.StatusBadGateway, "assistant_provider_failed", cleanMsg)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }

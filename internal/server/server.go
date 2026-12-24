@@ -494,6 +494,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/inbox/recalled", s.authedAPI(s.handleListRecalledMessages))
 	s.mux.HandleFunc("GET /api/v1/inbox/threads/{account_id}/{thread_id}/messages", s.authedAPI(s.handleListThreadMessages))
 	s.mux.HandleFunc("POST /api/v1/inbox/threads/{account_id}/{thread_id}/messages", s.authedMutationAPI(s.handleSendThreadMessage))
+	s.mux.HandleFunc("POST /api/v1/inbox/threads/{account_id}/{thread_id}/ai-draft", s.authedMutationAPI(s.handleDraftThreadReplies))
 
 	// Approval Queue
 	s.mux.HandleFunc("GET /api/v1/approvals", s.authedAPI(s.handleListApprovals))

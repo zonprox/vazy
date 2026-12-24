@@ -1077,4 +1077,18 @@ func TestSendThreadMessageMultipleAttachmentsTTLUploadConcurrencyAndDeleteProduc
 	if statuses[0] != http.StatusCreated || statuses[1] != http.StatusCreated {
 		t.Fatalf("expected 2 concurrent uploads to succeed (201), got %v", statuses)
 	}
+
+	// 5. POST /api/v1/inbox/threads/{account_id}/{thread_id}/ai-draft validates account, JSON, and provider readiness.
+	st, _ = doReq(http.MethodPost, "/api/v1/inbox/threads/nonexistent-acc/t-1/ai-draft", `{}`)
+	if st != http.StatusNotFound {
+		t.Fatalf("ai-draft unknown account status=%d, want 404", st)
+	}
+	st, _ = doReq(http.MethodPost, "/api/v1/inbox/threads/"+acctID+"/t-1/ai-draft", `{bad-json`)
+	if st != http.StatusBadRequest {
+		t.Fatalf("ai-draft invalid json status=%d, want 400", st)
+	}
+	st, _ = doReq(http.MethodPost, "/api/v1/inbox/threads/"+acctID+"/t-1/ai-draft", `{"instruction":"Reply politely"}`)
+	if st != http.StatusServiceUnavailable {
+		t.Fatalf("ai-draft without configured AI provider status=%d, want 503", st)
+	}
 }

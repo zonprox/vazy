@@ -2,21 +2,21 @@ import * as React from "react";
 import { cn } from "cn";
 import {
   ArrowLeftIcon,
-  CheckIcon,
+  BotIcon,
+  BotOffIcon,
   CirclePauseIcon,
   CirclePlayIcon,
   CloudIcon,
+  EyeIcon,
   EyeOffIcon,
   HistoryIcon,
   MessageSquareIcon,
   MessagesSquareIcon,
   PanelRightIcon,
-  PencilIcon,
   PinIcon,
   RefreshCwIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
-  XIcon,
 } from "lucide-react";
 import { ContactName } from "@/components/contact-name";
 import { LoadErrorAlert } from "@/components/load-error-alert";
@@ -66,6 +66,14 @@ import {
   MessageScrollerViewport,
 } from "@/components/ui/message-scroller";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import {
   Sheet,
@@ -77,7 +85,6 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
@@ -95,7 +102,9 @@ import {
   type InboxThreadDTO,
   type MessageAttachmentDTO,
   type MessageDTO,
+  type ReplySuggestionDTO,
   type ScopeDTO,
+  type ThreadMode,
 } from "@/lib/api";
 import {
   zaloApi,
@@ -110,6 +119,7 @@ import {
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 import { ChatComposer } from "./chat-composer";
+import { CopilotDock, extractApprovalDraftText } from "./copilot-dock";
 import { RichMessageRow } from "./rich-message";
 import { ThreadRail } from "./thread-rail";
 
@@ -136,6 +146,7 @@ const ConfirmActionDialog = React.lazy(() =>
 );
 import {
   buildMessageStylesForText,
+  buildScopeDefaults,
   computeMuteUntilEpochMs,
   DEFAULT_DRAFT_STYLE_STATE,
   inferAttachmentKind,
@@ -266,10 +277,21 @@ export default function InboxView() {
   const [pendingMembers, setPendingMembers] = React.useState<ZaloGroupMemberDTO[]>([]);
   const [blockedMembers, setBlockedMembers] = React.useState<ZaloGroupMemberDTO[]>([]);
   const [activeScope, setActiveScope] = React.useState<ScopeDTO | null>(null);
+  const scopeVersionRef = React.useRef(0);
+  const [savingScopeMode, setSavingScopeMode] = React.useState(false);
   const [threadApprovals, setThreadApprovals] = React.useState<ApprovalDTO[]>([]);
   const [busyApprovalId, setBusyApprovalId] = React.useState<string | null>(null);
   const [editingApprovalId, setEditingApprovalId] = React.useState<string | null>(null);
   const [editingApprovalText, setEditingApprovalText] = React.useState("");
+  const [linkedApproval, setLinkedApproval] = React.useState<ApprovalDTO | null>(null);
+  const [aiSuggestions, setAiSuggestions] = React.useState<ReplySuggestionDTO[]>([]);
+  const [aiDrafting, setAiDrafting] = React.useState(false);
+  const [aiDraftTarget, setAiDraftTarget] = React.useState<MessageDTO | null>(null);
+  const [aiInstruction, setAiInstruction] = React.useState("");
+  const [sendingSuggestionId, setSendingSuggestionId] = React.useState<string | null>(null);
+  const [composerFocusNonce, setComposerFocusNonce] = React.useState(0);
+  const aiDraftAbortRef = React.useRef<AbortController | null>(null);
+  React.useEffect(() => () => aiDraftAbortRef.current?.abort(), []);
 
   // Global Chat Privacy & Behavior Settings
   const [chatSettings, setChatSettings] = React.useState<ChatSettingsDTO>({
@@ -577,10 +599,12 @@ export default function InboxView() {
 
   // Load Pane 3 Thread Details lazily ONLY when the drawer/panel is visible, with single-scope API + 60s SWR cache.
   const isDetailsPaneVisible = isDesktopThreePane || infoDrawerOpen;
+  const selectedThreadType = selectedThread?.thread_type ?? "user";
+  const selectedIsMyCloud = Boolean(selectedThread?.is_my_cloud);
   const loadThreadDetails = React.useCallback(
     async (force = false) => {
-      if (!selectedThread || !isDetailsPaneVisible) {
-        if (!selectedThread) {
+      if (!selectedAccountId || !selectedThreadId || !isDetailsPaneVisible) {
+        if (!selectedAccountId || !selectedThreadId) {
           setBoards([]);
           setContactDetail(null);
           setMutualGroups([]);
@@ -591,12 +615,11 @@ export default function InboxView() {
         }
         return;
       }
-      const {
-        account_id: aid,
-        thread_id: tid,
-        thread_type: ttype,
-        is_my_cloud: isCloud,
-      } = selectedThread;
+      const aid = selectedAccountId;
+      const tid = selectedThreadId;
+      const ttype = selectedThreadType;
+      const isCloud = selectedIsMyCloud;
+      const startedScopeVersion = scopeVersionRef.current;
       type CachedDetails = {
         boards: ZaloBoardItemDTO[];
         activeScope: ScopeDTO | null;
@@ -610,7 +633,9 @@ export default function InboxView() {
       const cached = !force ? getCached<CachedDetails>(detailsKey) : null;
       if (cached) {
         setBoards(cached.data.boards);
-        setActiveScope(cached.data.activeScope);
+        if (scopeVersionRef.current === startedScopeVersion) {
+          setActiveScope(cached.data.activeScope);
+        }
         setContactDetail(cached.data.contactDetail);
         setMutualGroups(cached.data.mutualGroups);
         setGroupDetail(cached.data.groupDetail);
@@ -637,7 +662,9 @@ export default function InboxView() {
         const nextBoards = boardsRes.status === "fulfilled" ? boardsRes.value : [];
         const nextScope = scopeRes.status === "fulfilled" ? scopeRes.value.scope : null;
         setBoards(nextBoards);
-        setActiveScope(nextScope);
+        if (scopeVersionRef.current === startedScopeVersion) {
+          setActiveScope(nextScope);
+        }
 
         let nextContact: ZaloContactDTO | null = null;
         let nextMutual: ZaloGroupDTO[] = [];
@@ -703,7 +730,7 @@ export default function InboxView() {
           setGroupDetail(null);
         }
 
-        if (!ctrl.signal.aborted) {
+        if (!ctrl.signal.aborted && scopeVersionRef.current === startedScopeVersion) {
           setCached<CachedDetails>(
             detailsKey,
             {
@@ -724,7 +751,14 @@ export default function InboxView() {
         }
       }
     },
-    [selectedThread, accounts, isDetailsPaneVisible],
+    [
+      selectedAccountId,
+      selectedThreadId,
+      selectedThreadType,
+      selectedIsMyCloud,
+      accounts,
+      isDetailsPaneVisible,
+    ],
   );
 
   React.useEffect(() => {
@@ -754,18 +788,29 @@ export default function InboxView() {
     try {
       const list = await api.approvals.list(aid, "pending", { threadId: tid });
       setThreadApprovals(list);
+      setLinkedApproval((prev) => (prev && list.some((it) => it.id === prev.id) ? prev : null));
     } catch {
       // Keep existing pending list on transient failure
     }
   }, []);
 
   React.useEffect(() => {
+    aiDraftAbortRef.current?.abort();
+    aiDraftAbortRef.current = null;
+    scopeVersionRef.current += 1;
+    setActiveScope(null);
+    setAiDrafting(false);
+    setAiSuggestions([]);
+    setAiDraftTarget(null);
+    setAiInstruction("");
+    setSendingSuggestionId(null);
+    setLinkedApproval(null);
+    setEditingApprovalId(null);
+    setEditingApprovalText("");
     if (!selectedAccountId || !selectedThreadId) {
       setThreadApprovals([]);
-      setEditingApprovalId(null);
       return;
     }
-    setEditingApprovalId(null);
     void loadThreadApprovals(selectedAccountId, selectedThreadId);
   }, [selectedAccountId, selectedThreadId, loadThreadApprovals]);
 
@@ -776,6 +821,9 @@ export default function InboxView() {
       toast.add({ title: t.approvals.approvedToast, type: "success" });
       setEditingApprovalId(null);
       setEditingApprovalText("");
+      if (linkedApproval?.id === item.id) {
+        setLinkedApproval(null);
+      }
       if (selectedAccountId && selectedThreadId) {
         void loadThreadApprovals(selectedAccountId, selectedThreadId);
         void loadMessages(selectedAccountId, selectedThreadId, true);
@@ -796,6 +844,9 @@ export default function InboxView() {
       if (editingApprovalId === item.id) {
         setEditingApprovalId(null);
       }
+      if (linkedApproval?.id === item.id) {
+        setLinkedApproval(null);
+      }
       if (selectedAccountId && selectedThreadId) {
         void loadThreadApprovals(selectedAccountId, selectedThreadId);
       }
@@ -805,6 +856,15 @@ export default function InboxView() {
     } finally {
       setBusyApprovalId(null);
     }
+  };
+
+  const handleLoadApprovalToComposer = (item: ApprovalDTO) => {
+    const draftText = extractApprovalDraftText(item);
+    setDraft(draftText);
+    setLinkedApproval(item);
+    setEditingApprovalId(null);
+    setEditingApprovalText("");
+    setComposerFocusNonce((n) => n + 1);
   };
 
   // Realtime WS Events Subscription (coalesced to prevent redundant refetch bursts)
@@ -913,6 +973,28 @@ export default function InboxView() {
         case "zalo.friend_event":
         case "zalo.scopes_updated":
           if (event.type === "zalo.friend_event") {
+            scheduleLoadThreads();
+          }
+          if (event.type === "zalo.scopes_updated") {
+            const evMode =
+              typeof event.payload.mode === "string" ? (event.payload.mode as ThreadMode) : null;
+            if (
+              evAid &&
+              evTid &&
+              (evMode === "ignore" ||
+                evMode === "observe" ||
+                evMode === "copilot" ||
+                evMode === "autonomous")
+            ) {
+              setThreads((prev) =>
+                prev.map((th) =>
+                  th.account_id === evAid && th.thread_id === evTid ? { ...th, mode: evMode } : th,
+                ),
+              );
+              if (evAid === selectedAccountId && evTid === selectedThreadId) {
+                setActiveScope((prev) => (prev ? { ...prev, mode: evMode } : prev));
+              }
+            }
             scheduleLoadThreads();
           }
           if (selectedAccountId && evAid === selectedAccountId) {
@@ -1306,6 +1388,18 @@ export default function InboxView() {
 
     setSending(true);
     try {
+      if (linkedApproval && readyAtts.length === 0 && !replyTo && trimmed) {
+        await api.approvals.approve(linkedApproval.id, trimmed);
+        toast.add({ title: t.approvals.approvedToast, type: "success" });
+        setDraft("");
+        setLinkedApproval(null);
+        setMentionSelections([]);
+        setStyleState(DEFAULT_DRAFT_STYLE_STATE);
+        void loadThreadApprovals(aid, tid);
+        void loadMessages(aid, tid, true);
+        scheduleLoadThreads();
+        return;
+      }
       const styles = buildMessageStylesForText(trimmed, styleState);
       const mentions = resolveMentionPayload(trimmed, mentionSelections);
       const res = await zaloApi.inbox.sendRichMessage(aid, tid, {
@@ -1319,6 +1413,7 @@ export default function InboxView() {
       });
       setDraft("");
       setReplyTo(null);
+      setLinkedApproval(null);
       setQueuedAttachments([]);
       setMentionSelections([]);
       setStyleState(DEFAULT_DRAFT_STYLE_STATE);
@@ -1526,20 +1621,138 @@ export default function InboxView() {
     }
   };
 
-  const handleAiDraftReply = async (msg: MessageDTO) => {
+  const handleRequestAiDraft = async (opts?: {
+    targetMsg?: MessageDTO | null;
+    instruction?: string;
+  }) => {
+    if (!selectedThread) return;
+    const { account_id: aid, thread_id: tid } = selectedThread;
+    const nextTarget = opts && "targetMsg" in opts ? (opts.targetMsg ?? null) : aiDraftTarget;
+    const nextInstruction =
+      opts && "instruction" in opts ? (opts.instruction ?? "") : aiInstruction;
+
+    aiDraftAbortRef.current?.abort();
+    const ac = new AbortController();
+    aiDraftAbortRef.current = ac;
+
+    setAiDraftTarget(nextTarget);
+    setAiDrafting(true);
+    try {
+      const payload: { target_msg_id?: string; instruction?: string; count?: number } = {
+        count: 3,
+      };
+      const targetId = nextTarget ? nextTarget.zalo_msg_id || nextTarget.id : "";
+      if (targetId) payload.target_msg_id = targetId;
+      if (nextInstruction.trim()) payload.instruction = nextInstruction.trim();
+
+      const res = await api.inbox.draftReplies(aid, tid, payload, { signal: ac.signal });
+      if (ac.signal.aborted) return;
+      setAiSuggestions(res.suggestions);
+      if (res.suggestions.length === 0) {
+        toast.add({ title: t.inbox.aiSuggestionsEmpty, type: "info" });
+      }
+    } catch (err) {
+      if (ac.signal.aborted) return;
+      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
+    } finally {
+      if (aiDraftAbortRef.current === ac) {
+        aiDraftAbortRef.current = null;
+        setAiDrafting(false);
+      }
+    }
+  };
+
+  const handleAiDraftReply = (msg: MessageDTO) => {
     if (!selectedThread || msg.is_encrypted || msg.msg_type === "e2ee" || !msg.content_text.trim()) {
       return;
     }
+    setAiInstruction("");
+    void handleRequestAiDraft({ targetMsg: msg, instruction: "" });
+  };
+
+  const handleUseAiSuggestion = (suggestion: ReplySuggestionDTO) => {
+    setDraft(suggestion.text);
+    setLinkedApproval(null);
+    if (aiDraftTarget) {
+      setReplyTo(aiDraftTarget);
+    }
+    setComposerFocusNonce((n) => n + 1);
+  };
+
+  const handleSendAiSuggestion = async (suggestion: ReplySuggestionDTO) => {
+    if (!selectedThread || sendingSuggestionId) return;
+    const { account_id: aid, thread_id: tid } = selectedThread;
+    const trimmed = suggestion.text.trim();
+    if (!trimmed) return;
+
+    setSendingSuggestionId(suggestion.id);
     try {
-      const res = await api.assistant.chat({
-        account_id: selectedThread.account_id,
-        prompt: `Draft a concise, natural reply to this message in ${selectedThread.display_name || selectedThread.thread_id}: "${msg.content_text}"`,
+      const quoteId = aiDraftTarget ? aiDraftTarget.zalo_msg_id || aiDraftTarget.id : "";
+      const res = await zaloApi.inbox.sendRichMessage(aid, tid, {
+        text: trimmed,
+        ...(quoteId ? { quote_msg_id: quoteId } : {}),
       });
-      if (res.reply) {
-        setDraft(res.reply);
+      setMessages((prev) =>
+        prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
+      );
+      if (typeof res.takeover_until === "number") {
+        setNowMs(Date.now());
+        setThreads((prev) =>
+          prev.map((th) =>
+            th.account_id === aid && th.thread_id === tid
+              ? { ...th, takeover_until: res.takeover_until! }
+              : th,
+          ),
+        );
       }
+      setAiSuggestions([]);
+      setAiDraftTarget(null);
+      setAiInstruction("");
+      scheduleLoadThreads();
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
+    } finally {
+      setSendingSuggestionId(null);
+    }
+  };
+
+  const handleScopeSynced = React.useCallback((nextScope: ScopeDTO) => {
+    scopeVersionRef.current += 1;
+    setActiveScope(nextScope);
+    setThreads((prev) =>
+      prev.map((th) =>
+        th.account_id === nextScope.account_id && th.thread_id === nextScope.thread_id
+          ? { ...th, mode: nextScope.mode }
+          : th,
+      ),
+    );
+    invalidateCache(`inbox:details:${nextScope.account_id}:${nextScope.thread_id}`);
+  }, []);
+
+  const handleChangeThreadMode = async (nextMode: ThreadMode) => {
+    if (!selectedThread || savingScopeMode) return;
+    const currentMode = activeScope?.mode ?? selectedThread.mode;
+    if (nextMode === currentMode) return;
+    const baseScope = activeScope ?? buildScopeDefaults(selectedThread);
+    const optimistic: ScopeDTO = { ...baseScope, mode: nextMode };
+    setSavingScopeMode(true);
+    handleScopeSynced(optimistic);
+    try {
+      const res = await api.scopes.update(
+        selectedThread.account_id,
+        selectedThread.thread_id,
+        optimistic,
+      );
+      handleScopeSynced(res.scope);
+      toast.add({
+        title: interpolate(t.inbox.aiModeUpdatedToast, { mode: modeLabel(res.scope.mode) }),
+        type: "success",
+      });
+    } catch (err) {
+      handleScopeSynced(baseScope);
+      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
+    } finally {
+      setSavingScopeMode(false);
     }
   };
 
@@ -1649,6 +1862,20 @@ export default function InboxView() {
         return t.scopes.modeAutonomous;
     }
   };
+
+  const aiModeItems = React.useMemo(
+    () => [
+      { value: "ignore", label: t.scopes.modeIgnore },
+      { value: "observe", label: t.scopes.modeObserve },
+      { value: "copilot", label: t.scopes.modeCopilot },
+      { value: "autonomous", label: t.scopes.modeAutonomous },
+    ],
+    [t.scopes.modeIgnore, t.scopes.modeObserve, t.scopes.modeCopilot, t.scopes.modeAutonomous],
+  );
+
+  const currentThreadMode: ThreadMode = activeScope?.mode ?? selectedThread?.mode ?? "ignore";
+  const showPauseAiControl =
+    currentThreadMode === "copilot" || currentThreadMode === "autonomous" || takeoverActive;
 
   const activeTyping =
     selectedKey && typingByThreadKey[selectedKey] && typingByThreadKey[selectedKey]!.expiresAt > nowMs
@@ -1791,7 +2018,7 @@ export default function InboxView() {
           onAutoDeleteChange={(th, ttl) => void handleAutoDeleteChange(th, ttl)}
           onOpenConfirm={setConfirmAction}
           onOpenComposerModal={setComposerModal}
-          onScopeUpdated={setActiveScope}
+          onScopeUpdated={handleScopeSynced}
           onGroupUpdated={setGroupDetail}
           onContactUpdated={setContactDetail}
         />
@@ -2096,22 +2323,68 @@ export default function InboxView() {
                         </div>
                       </PopoverContent>
                     </Popover>
-                    <Button
-                      type="button"
-                      variant={takeoverActive ? "secondary" : "outline"}
-                      size="sm"
-                      disabled={isTogglingCurrentPause}
-                      onClick={() => void handleToggleAiPause()}
+                    {/* Direct AI Auto-Chat / Copilot Mode Switcher */}
+                    <Select
+                      items={aiModeItems}
+                      value={currentThreadMode}
+                      disabled={savingScopeMode}
+                      onValueChange={(val) => {
+                        if (
+                          val === "ignore" ||
+                          val === "observe" ||
+                          val === "copilot" ||
+                          val === "autonomous"
+                        ) {
+                          void handleChangeThreadMode(val);
+                        }
+                      }}
                     >
-                      {isTogglingCurrentPause ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : takeoverActive ? (
-                        <CirclePlayIcon data-icon="inline-start" aria-hidden="true" />
-                      ) : (
-                        <CirclePauseIcon data-icon="inline-start" aria-hidden="true" />
-                      )}
-                      <span>{takeoverActive ? t.inbox.resumeAiAction : t.inbox.pauseAiAction}</span>
-                    </Button>
+                      <SelectTrigger
+                        size="sm"
+                        aria-label={t.inbox.aiModeLabel}
+                      >
+                        {savingScopeMode ? (
+                          <Spinner />
+                        ) : currentThreadMode === "autonomous" ? (
+                          <BotIcon aria-hidden="true" className="text-brand" />
+                        ) : currentThreadMode === "copilot" ? (
+                          <SparklesIcon aria-hidden="true" className="text-brand" />
+                        ) : currentThreadMode === "observe" ? (
+                          <EyeIcon aria-hidden="true" className="text-muted-foreground" />
+                        ) : (
+                          <BotOffIcon aria-hidden="true" className="text-muted-foreground" />
+                        )}
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent align="end" alignItemWithTrigger={false}>
+                        <SelectGroup>
+                          {aiModeItems.map((item) => (
+                            <SelectItem key={item.value} value={item.value}>
+                              {item.label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+
+                    {showPauseAiControl ? (
+                      <Button
+                        type="button"
+                        variant={takeoverActive ? "secondary" : "outline"}
+                        size="sm"
+                        disabled={isTogglingCurrentPause}
+                        onClick={() => void handleToggleAiPause()}
+                      >
+                        {isTogglingCurrentPause ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : takeoverActive ? (
+                          <CirclePlayIcon data-icon="inline-start" aria-hidden="true" />
+                        ) : (
+                          <CirclePauseIcon data-icon="inline-start" aria-hidden="true" />
+                        )}
+                        <span>{takeoverActive ? t.inbox.resumeAiAction : t.inbox.pauseAiAction}</span>
+                      </Button>
+                    ) : null}
                     <Tooltip>
                       <TooltipTrigger
                         render={
@@ -2201,7 +2474,7 @@ export default function InboxView() {
                 ) : null}
 
                 {/* Message Canvas */}
-                <CardContent className="flex min-h-0 flex-1 flex-col py-3">
+                <CardContent className="flex min-h-0 flex-1 flex-col overflow-hidden py-3">
                   {messagesError ? (
                     <LoadErrorAlert
                       message={messagesError}
@@ -2246,7 +2519,7 @@ export default function InboxView() {
                     </Empty>
                   ) : (
                     <MessageScrollerProvider key={selectedKey ?? "none"} autoScroll>
-                      <MessageScroller className="min-h-[22rem] max-h-[58dvh] flex-1 lg:max-h-none">
+                      <MessageScroller className="min-h-[22rem] max-h-[58dvh] flex-1 lg:min-h-0 lg:max-h-none">
                         <MessageScrollerViewport>
                           <MessageScrollerContent className="gap-4 px-1">
                             {/* Load Older / Cloud History Controls */}
@@ -2426,148 +2699,39 @@ export default function InboxView() {
 
                 <Separator />
 
-                {/* Inline Copilot Pending Approval Drafts */}
-                {threadApprovals.length > 0 ? (
-                  <>
-                    <div className="flex max-h-56 flex-col gap-2 overflow-y-auto bg-surface px-4 py-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                          <SparklesIcon className="size-3.5 text-brand" aria-hidden="true" />
-                          <span>{t.inbox.pendingDraftsTitle}</span>
-                        </div>
-                        <Badge variant="secondary" className="tabular-nums">
-                          {interpolate(t.inbox.pendingDraftsCount, {
-                            count: formatNumber(threadApprovals.length, locale),
-                          })}
-                        </Badge>
-                      </div>
-                      {threadApprovals.map((item) => {
-                        const draftText =
-                          typeof item.payload.text === "string"
-                            ? item.payload.text
-                            : typeof item.payload.title === "string"
-                              ? item.payload.title
-                              : item.source_quote || item.action_type;
-                        const canEdit =
-                          item.action_type === "send_reply" || item.action_type === "quote_reply";
-                        const isEditing = editingApprovalId === item.id;
-                        const isBusy = busyApprovalId === item.id;
-                        return (
-                          <div
-                            key={item.id}
-                            className="flex flex-col gap-2 rounded-2xl border border-border bg-card p-3 text-sm"
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-1.5">
-                              <div className="flex items-center gap-1.5">
-                                <Badge variant="outline" className="font-mono text-xs">
-                                  {item.short_code}
-                                </Badge>
-                                <Badge variant="secondary">
-                                  {t.approvals.actionTypes[item.action_type]}
-                                </Badge>
-                              </div>
-                              <span className="text-xs text-muted-foreground tabular-nums">
-                                {Math.round(item.confidence * 100)}%
-                              </span>
-                            </div>
-
-                            {isEditing ? (
-                              <Textarea
-                                rows={2}
-                                value={editingApprovalText}
-                                onChange={(e) => setEditingApprovalText(e.target.value)}
-                                aria-label={t.approvals.editDraftLabel}
-                              />
-                            ) : (
-                              <p className="whitespace-pre-wrap text-sm text-foreground">
-                                {draftText}
-                              </p>
-                            )}
-
-                            <div className="flex flex-wrap items-center justify-end gap-1.5">
-                              {isEditing ? (
-                                <>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="xs"
-                                    disabled={isBusy}
-                                    onClick={() => {
-                                      setEditingApprovalId(null);
-                                      setEditingApprovalText("");
-                                    }}
-                                  >
-                                    {t.common.cancel}
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    size="xs"
-                                    disabled={isBusy || !editingApprovalText.trim()}
-                                    onClick={() =>
-                                      void handleApproveInlineDraft(
-                                        item,
-                                        editingApprovalText.trim(),
-                                      )
-                                    }
-                                  >
-                                    {isBusy ? (
-                                      <Spinner data-icon="inline-start" />
-                                    ) : (
-                                      <CheckIcon data-icon="inline-start" aria-hidden="true" />
-                                    )}
-                                    <span>{t.approvals.approveSend}</span>
-                                  </Button>
-                                </>
-                              ) : (
-                                <>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="xs"
-                                    disabled={isBusy}
-                                    onClick={() => void handleRejectInlineDraft(item)}
-                                  >
-                                    <XIcon data-icon="inline-start" aria-hidden="true" />
-                                    <span>{t.approvals.reject}</span>
-                                  </Button>
-                                  {canEdit ? (
-                                    <Button
-                                      type="button"
-                                      variant="outline"
-                                      size="xs"
-                                      disabled={isBusy}
-                                      onClick={() => {
-                                        setEditingApprovalId(item.id);
-                                        setEditingApprovalText(draftText);
-                                      }}
-                                    >
-                                      <PencilIcon data-icon="inline-start" aria-hidden="true" />
-                                      <span>{t.inbox.draftEditInComposer}</span>
-                                    </Button>
-                                  ) : null}
-                                  <Button
-                                    type="button"
-                                    size="xs"
-                                    disabled={isBusy}
-                                    onClick={() => void handleApproveInlineDraft(item)}
-                                  >
-                                    {isBusy ? (
-                                      <Spinner data-icon="inline-start" />
-                                    ) : (
-                                      <CheckIcon data-icon="inline-start" aria-hidden="true" />
-                                    )}
-                                    <span>{t.approvals.approveSend}</span>
-                                  </Button>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                    <Separator />
-                  </>
-                ) : null}
+                {/* Inline AI Copilot Dock (Pending Approvals + Selectable AI Reply Suggestions) */}
+                <CopilotDock
+                  approvals={threadApprovals}
+                  busyApprovalId={busyApprovalId}
+                  editingApprovalId={editingApprovalId}
+                  editingApprovalText={editingApprovalText}
+                  onEditingApprovalChange={(id, text) => {
+                    setEditingApprovalId(id);
+                    setEditingApprovalText(text);
+                  }}
+                  onApproveDraft={(item, editedText) =>
+                    void handleApproveInlineDraft(item, editedText)
+                  }
+                  onRejectDraft={(item) => void handleRejectInlineDraft(item)}
+                  onLoadApprovalToComposer={handleLoadApprovalToComposer}
+                  suggestions={aiSuggestions}
+                  drafting={aiDrafting}
+                  draftTarget={aiDraftTarget}
+                  instruction={aiInstruction}
+                  onInstructionChange={setAiInstruction}
+                  sendingSuggestionId={sendingSuggestionId}
+                  onRegenerateSuggestions={() => void handleRequestAiDraft()}
+                  onDismissSuggestions={() => {
+                    aiDraftAbortRef.current?.abort();
+                    aiDraftAbortRef.current = null;
+                    setAiDrafting(false);
+                    setAiSuggestions([]);
+                    setAiDraftTarget(null);
+                    setAiInstruction("");
+                  }}
+                  onUseSuggestion={handleUseAiSuggestion}
+                  onSendSuggestion={(s) => void handleSendAiSuggestion(s)}
+                />
 
                 {/* Rich Composer */}
                 <CardFooter className="py-3">
@@ -2578,6 +2742,14 @@ export default function InboxView() {
                     onDraftChange={setDraft}
                     replyTo={replyTo}
                     onCancelReply={() => setReplyTo(null)}
+                    linkedApproval={linkedApproval}
+                    onCancelLinkedApproval={() => setLinkedApproval(null)}
+                    aiDrafting={aiDrafting}
+                    aiSuggestionsOpen={aiDrafting || aiSuggestions.length > 0}
+                    onRequestAiDraft={() =>
+                      void handleRequestAiDraft({ targetMsg: replyTo ?? null })
+                    }
+                    focusNonce={composerFocusNonce}
                     queuedAttachments={queuedAttachments}
                     onUploadFiles={(files) => void handleUploadFiles(files)}
                     onRemoveQueuedAttachment={(localId) =>

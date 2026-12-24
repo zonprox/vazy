@@ -19,6 +19,7 @@ import {
   SearchIcon,
   SendIcon,
   SmileIcon,
+  SparklesIcon,
   SquareIcon,
   StickyNoteIcon,
   StrikethroughIcon,
@@ -53,11 +54,9 @@ import {
 import {
   InputGroup,
   InputGroupAddon,
-  InputGroupText,
   InputGroupTextarea,
 } from "@/components/ui/input-group";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
-import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -81,7 +80,7 @@ import {
 } from "@/hooks/use-prefers-reduced-motion";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatFileSize, formatMediaDuration } from "@/i18n/formatters";
-import type { InboxThreadDTO, MessageDTO } from "@/lib/api";
+import type { ApprovalDTO, InboxThreadDTO, MessageDTO } from "@/lib/api";
 import {
   zaloApi,
   type GiphyGifDTO,
@@ -114,6 +113,12 @@ interface ChatComposerProps {
   onDraftChange: (next: string) => void;
   replyTo: MessageDTO | null;
   onCancelReply: () => void;
+  linkedApproval?: ApprovalDTO | null;
+  onCancelLinkedApproval?: () => void;
+  aiDrafting?: boolean;
+  aiSuggestionsOpen?: boolean;
+  onRequestAiDraft?: () => void;
+  focusNonce?: number;
   queuedAttachments: QueuedAttachment[];
   onUploadFiles: (files: FileList | File[]) => void;
   onRemoveQueuedAttachment: (localId: string) => void;
@@ -143,6 +148,12 @@ export function ChatComposer({
   onDraftChange,
   replyTo,
   onCancelReply,
+  linkedApproval = null,
+  onCancelLinkedApproval,
+  aiDrafting = false,
+  aiSuggestionsOpen = false,
+  onRequestAiDraft,
+  focusNonce = 0,
   queuedAttachments,
   onUploadFiles,
   onRemoveQueuedAttachment,
@@ -169,6 +180,12 @@ export function ChatComposer({
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const audioInputRef = React.useRef<HTMLInputElement | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+
+  React.useEffect(() => {
+    if (focusNonce > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [focusNonce]);
 
   const [dragging, setDragging] = React.useState(false);
   const [formattingOpen, setFormattingOpen] = React.useState(false);
@@ -751,6 +768,40 @@ export function ChatComposer({
         </div>
       ) : null}
 
+      {/* Linked Pending AI Approval Banner */}
+      {linkedApproval ? (
+        <Item variant="muted" size="xs">
+          <ItemMedia variant="icon" className="text-brand">
+            <SparklesIcon aria-hidden="true" />
+          </ItemMedia>
+          <ItemContent className="min-w-0">
+            <ItemTitle className="truncate text-xs">
+              {interpolate(t.inbox.aiEditingDraftNotice, {
+                code: linkedApproval.short_code,
+              })}
+            </ItemTitle>
+            {linkedApproval.source_quote ? (
+              <ItemDescription className="line-clamp-1 text-xs">
+                {linkedApproval.source_quote}
+              </ItemDescription>
+            ) : null}
+          </ItemContent>
+          {onCancelLinkedApproval ? (
+            <ItemActions>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={t.inbox.aiCancelLinkedDraft}
+                onClick={onCancelLinkedApproval}
+              >
+                <XIcon aria-hidden="true" />
+              </Button>
+            </ItemActions>
+          ) : null}
+        </Item>
+      ) : null}
+
       {/* Reply Preview Bar */}
       {replyTo ? (
         <Item variant="muted" size="xs">
@@ -986,6 +1037,33 @@ export function ChatComposer({
         />
         <InputGroupAddon align="block-end" className="flex-wrap justify-between gap-1.5 pt-0">
           <div className="flex flex-wrap items-center gap-1">
+            {/* AI Copilot Reply Suggestions Trigger */}
+            {onRequestAiDraft ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant={aiSuggestionsOpen ? "secondary" : "ghost"}
+                      size="sm"
+                      aria-label={t.inbox.aiDraftReplyAction}
+                      aria-pressed={aiSuggestionsOpen}
+                      disabled={aiDrafting}
+                      onClick={onRequestAiDraft}
+                    />
+                  }
+                >
+                  {aiDrafting ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <SparklesIcon data-icon="inline-start" aria-hidden="true" />
+                  )}
+                  <span className="hidden sm:inline">{t.inbox.botTag}</span>
+                </TooltipTrigger>
+                <TooltipContent side="top">{t.inbox.aiDraftReplyAction}</TooltipContent>
+              </Tooltip>
+            ) : null}
+
             {/* Attach File */}
             <Tooltip>
               <TooltipTrigger
@@ -1406,24 +1484,27 @@ export function ChatComposer({
                 {t.inbox.formattingAction}
               </Badge>
             ) : null}
-            <InputGroupText className="hidden text-xs xl:inline-flex">
-              <Kbd>Enter</Kbd>
-              <span>{t.inbox.composerHint}</span>
-            </InputGroupText>
-            <Button
-              type="button"
-              variant="brand"
-              size="sm"
-              disabled={!canSend}
-              onClick={onSend}
-            >
-              {sending ? (
-                <Spinner data-icon="inline-start" />
-              ) : (
-                <SendIcon data-icon="inline-start" aria-hidden="true" />
-              )}
-              <span>{t.inbox.sendAction}</span>
-            </Button>
+            <Tooltip>
+              <TooltipTrigger render={<span className="inline-flex" />}>
+                <Button
+                  type="button"
+                  variant="brand"
+                  size="sm"
+                  disabled={!canSend}
+                  onClick={onSend}
+                >
+                  {sending ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <SendIcon data-icon="inline-start" aria-hidden="true" />
+                  )}
+                  <span>{t.inbox.sendAction}</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="top">
+                {enterToSend ? t.inbox.composerHint : t.inbox.composerCtrlEnterHint}
+              </TooltipContent>
+            </Tooltip>
           </div>
         </InputGroupAddon>
       </InputGroup>

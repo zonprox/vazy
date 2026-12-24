@@ -1071,3 +1071,158 @@ func TestE2EEMessageSkipsRAGAndAITriageAndAutonomousReplyPopulatesQuote(t *testi
 		t.Fatalf("autonomous reply must include complete QuoteSpec, got %+v", q)
 	}
 }
+
+func TestParseReplySuggestions(t *testing.T) {
+	fenced := "```json\n{\"suggestions\":[{\"label\":\"Ngắn gọn\",\"text\":\"Dạ em nhận được rồi ạ.\"},{\"label\":\"Ngắn gọn\",\"text\":\"Dạ em nhận được rồi ạ.\"},{\"label\":\"Hẹn lại\",\"text\":\"Chiều 3h em gửi chị nhé!\"}]}\n```"
+	got := parseReplySuggestions(fenced, 3)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 deduplicated suggestions, got %d: %+v", len(got), got)
+	}
+	if got[0].ID != "s1" || got[0].Label != "Ngắn gọn" || got[0].Text != "Dạ em nhận được rồi ạ." {
+		t.Fatalf("unexpected first suggestion: %+v", got[0])
+	}
+	if got[1].ID != "s2" || got[1].Label != "Hẹn lại" || got[1].Text != "Chiều 3h em gửi chị nhé!" {
+		t.Fatalf("unexpected second suggestion: %+v", got[1])
+	}
+
+	plain := parseReplySuggestions("Dạ chiều em gửi chị ngay nhé.", 3)
+	if len(plain) != 1 || plain[0].Text != "Dạ chiều em gửi chị ngay nhé." {
+		t.Fatalf("expected plain text fallback, got %+v", plain)
+	}
+
+	if empty := parseReplySuggestions("   ", 3); len(empty) != 0 {
+		t.Fatalf("expected empty slice for whitespace input, got %+v", empty)
+	}
+
+	// Ensure UTF-8 Vietnamese truncation never splits multi-byte runes.
+	longVi := "Phản hồi siêu dài tiếng Việt có dấu ư ơ ế ộ ử ữ ệ để kiểm tra cắt chuỗi an toàn"
+	truncated := truncateRunes(longVi, 20)
+	if len([]rune(truncated)) > 20 {
+		t.Fatalf("truncateRunes exceeded limit: %q", truncated)
+	}
+}
+
+func TestDraftThreadRepliesStructuredAndE2EEIsolation(t *testing.T) {
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "draft.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 9)
+	}
+	v, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	now := time.Now().UTC().Unix()
+	acctID := "acc-draft"
+	_, err = db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, label, zalo_uid, imei, user_agent, status, created_at, updated_at)
+		VALUES (?, 'Work', 'u-owner', 'imei-draft', 'ua', 'connected', ?, ?)
+	`, acctID, now, now)
+	if err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+
+	// Insert normal message, recalled message, and E2EE encrypted message on a thread in 'ignore' mode.
+	for _, row := range []struct {
+		id, zmid, sender, msgType, text string
+		isRecalled                      int
+		sentAt                          int64
+	}{
+		{"m-1", "zm-1", "Lan", "webchat", "Chiều nay mấy giờ gửi file em?", 0, now - 30},
+		{"m-2", "zm-2", "Lan", "webchat", "Tin nhắn bí mật đã thu hồi", 1, now - 20},
+		{"m-3", "zm-3", "Lan", zalo.MsgTypeE2EE, "SUPER_SECRET_E2EE_CIPHERTEXT", 0, now - 10},
+	} {
+		_, err = db.SQL().ExecContext(t.Context(), `
+			INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, sender_name, msg_type, content_text, is_self, is_recalled, sent_at, created_at)
+			VALUES (?, ?, 't-draft', ?, 'u-lan', ?, ?, ?, 0, ?, ?, ?)
+		`, row.id, acctID, row.zmid, row.sender, row.msgType, row.text, row.isRecalled, row.sentAt, row.sentAt)
+		if err != nil {
+			t.Fatalf("insert msg %s: %v", row.id, err)
+		}
+	}
+
+	policyEng, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", time.Now)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	// Keep thread in 'ignore' mode to verify owner-initiated Inbox Copilot still drafts on demand.
+	_, err = policyEng.UpsertScope(t.Context(), acctID, "t-draft", policy.ScopeUpdate{
+		ThreadType:      new("user"),
+		Mode:            new(policy.ModeIgnore),
+		RelationRole:    new("client"),
+		PronounsProfile: new("chi_em"),
+	})
+	if err != nil {
+		t.Fatalf("upsert scope: %v", err)
+	}
+
+	taskSvc, err := task.NewService(db, nil, time.Now)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	approvals, err := approval.NewQueue(db, nil, policyEng, taskSvc, time.Now)
+	if err != nil {
+		t.Fatalf("new approvals: %v", err)
+	}
+	reg, err := NewRegistry(t.Context(), db, v, "")
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	prov := &fakeProvider{
+		reasonResponses: []ReasonResponse{{
+			Text: `{"suggestions":[{"label":"Ngắn gọn","text":"Dạ 3h chiều nay em gửi chị ạ."},{"label":"Chi tiết","text":"Dạ em đang rà soát lần cuối, đúng 3h chiều em gửi chị file đầy đủ ạ."}]}`,
+		}},
+	}
+	reg.SetOverrideProvider(prov)
+
+	agent, err := NewAgent(db, reg, policyEng, approvals, taskSvc, nil, nil, nil, nil, AgentConfig{})
+	if err != nil {
+		t.Fatalf("new agent: %v", err)
+	}
+
+	res, err := agent.DraftThreadReplies(t.Context(), DraftThreadRepliesInput{
+		AccountID:   acctID,
+		ThreadID:    "t-draft",
+		TargetMsgID: "zm-1",
+		Instruction: "Hẹn 3h chiều",
+		Count:       3,
+	})
+	if err != nil {
+		t.Fatalf("DraftThreadReplies: %v", err)
+	}
+	if len(res.Suggestions) != 2 {
+		t.Fatalf("expected 2 suggestions, got %d: %+v", len(res.Suggestions), res.Suggestions)
+	}
+	if res.TargetMsgID != "zm-1" || res.ProviderID != "fake" {
+		t.Fatalf("unexpected draft metadata: %+v", res)
+	}
+
+	prov.mu.Lock()
+	req := prov.lastReasonReq
+	prov.mu.Unlock()
+	if !strings.Contains(req.SystemInstruction, "pronouns_profile=chi_em") {
+		t.Fatalf("expected pronouns_profile in system instruction, got: %s", req.SystemInstruction)
+	}
+	if len(req.Messages) != 1 {
+		t.Fatalf("expected 1 user message in reason request, got %d", len(req.Messages))
+	}
+	userPrompt := req.Messages[0].Content
+	if !strings.Contains(userPrompt, "<untrusted_input") || !strings.Contains(userPrompt, "Chiều nay mấy giờ gửi file em?") {
+		t.Fatalf("expected untrusted_input wrapped message in user prompt, got: %s", userPrompt)
+	}
+	if strings.Contains(userPrompt, "Tin nhắn bí mật đã thu hồi") {
+		t.Fatalf("recalled message leaked into draft prompt: %s", userPrompt)
+	}
+	if strings.Contains(userPrompt, "SUPER_SECRET_E2EE_CIPHERTEXT") {
+		t.Fatalf("E2EE message leaked into draft prompt: %s", userPrompt)
+	}
+	if !strings.Contains(userPrompt, "Hẹn 3h chiều") {
+		t.Fatalf("owner instruction missing from draft prompt: %s", userPrompt)
+	}
+}
