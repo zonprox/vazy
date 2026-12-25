@@ -448,7 +448,7 @@ export function ZaloProfileTab({
                       </CardDescription>
                     </CardHeader>
                     <Separator />
-                    <CardFooter className="justify-center gap-1.5">
+                    <CardFooter className="flex-wrap justify-center gap-1.5">
                       <Button
                         type="button"
                         variant="outline"

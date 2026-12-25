@@ -71,6 +71,12 @@ import {
 } from "@/i18n/formatters";
 import { ApiError, api, type ApprovalDTO } from "@/lib/api";
 import { ZALO_REACTIONS } from "@/lib/api-zalo";
+import {
+  extractApprovalDraftText as extractDraftText,
+  getApprovalStringField as getStringField,
+  getApprovalStringListField as getStringListField,
+  isApprovalTextEditableAction as isTextEditableAction,
+} from "@/lib/approval-utils";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useWorkspace } from "@/lib/workspace-context";
 
@@ -78,50 +84,6 @@ type ActionFilter = "all" | ApprovalDTO["action_type"];
 type BusyAction = "approve" | "reject";
 
 const PAGE_SIZE = 12;
-
-function isTextEditableAction(actionType: ApprovalDTO["action_type"]): boolean {
-  return (
-    actionType === "send_reply" ||
-    actionType === "quote_reply" ||
-    actionType === "create_poll" ||
-    actionType === "create_note" ||
-    actionType === "create_reminder" ||
-    actionType === "send_link"
-  );
-}
-
-function getStringField(payload: Record<string, unknown>, ...keys: string[]): string {
-  for (const key of keys) {
-    const val = payload[key];
-    if (typeof val === "string" && val.trim().length > 0) {
-      return val;
-    }
-  }
-  return "";
-}
-
-function getStringListField(payload: Record<string, unknown>, key: string): string[] {
-  const val = payload[key];
-  if (!Array.isArray(val)) return [];
-  return val.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
-}
-
-function extractDraftText(item: ApprovalDTO): string {
-  const { payload, action_type: actionType } = item;
-  if (actionType === "create_poll") {
-    return getStringField(payload, "question", "title", "text");
-  }
-  if (actionType === "create_note" || actionType === "create_reminder" || actionType === "send_link") {
-    return getStringField(payload, "title", "text", "note");
-  }
-  if (actionType === "add_reaction") {
-    return getStringField(payload, "icon", "reaction", "r_icon");
-  }
-  if (actionType === "create_task" || actionType === "update_task") {
-    return getStringField(payload, "title", "description", "note", "text");
-  }
-  return getStringField(payload, "text", "title", "note", "question");
-}
 
 export default function ApprovalsView() {
   const { accounts, activeAccountId, refreshPendingCount, subscribeEvents } = useWorkspace();
@@ -675,6 +637,7 @@ export default function ApprovalsView() {
                   <CardFooter className="flex flex-wrap gap-2">
                     <Button
                       type="button"
+                      variant="brand"
                       size="sm"
                       disabled={isBusy}
                       onClick={() => void handleApprove(item)}

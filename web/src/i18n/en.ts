@@ -11,6 +11,8 @@ export const en = {
     edit: "Edit",
     create: "Create",
     close: "Close",
+    collapse: "Collapse",
+    expand: "Expand",
     refresh: "Refresh",
     search: "Search",
     allAccounts: "All accounts",

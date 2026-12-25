@@ -1,4 +1,5 @@
 import * as React from "react";
+import { cn } from "cn";
 import {
   ArrowLeftIcon,
   BotIcon,
@@ -308,7 +309,9 @@ export default function InboxView() {
 
   // Pane 3 Info & Board State
   const [infoDrawerOpen, setInfoDrawerOpen] = React.useState(false);
+  const [infoDrawerMounted, setInfoDrawerMounted] = React.useState(false);
   const [loadingDetails, setLoadingDetails] = React.useState(false);
+  const [loadingScope, setLoadingScope] = React.useState(false);
   const [boards, setBoards] = React.useState<ZaloBoardItemDTO[]>([]);
   const [contactDetail, setContactDetail] = React.useState<ZaloContactDTO | null>(null);
   const [mutualGroups, setMutualGroups] = React.useState<ZaloGroupDTO[]>([]);
@@ -317,6 +320,8 @@ export default function InboxView() {
   const [pendingMembers, setPendingMembers] = React.useState<ZaloGroupMemberDTO[]>([]);
   const [blockedMembers, setBlockedMembers] = React.useState<ZaloGroupMemberDTO[]>([]);
   const [activeScope, setActiveScope] = React.useState<ScopeDTO | null>(null);
+  const activeScopeRef = React.useRef<ScopeDTO | null>(null);
+  activeScopeRef.current = activeScope;
   const [scopeError, setScopeError] = React.useState<string | null>(null);
   const scopeVersionRef = React.useRef(0);
   const [savingScopeMode, setSavingScopeMode] = React.useState(false);
@@ -715,6 +720,7 @@ export default function InboxView() {
           setBlockedMembers([]);
           setActiveScope(null);
           setScopeError(null);
+          setLoadingScope(false);
         }
         return;
       }
@@ -734,11 +740,16 @@ export default function InboxView() {
       };
       const detailsKey = `inbox:details:${aid}:${tid}`;
       const cached = !force ? getCached<CachedDetails>(detailsKey) : null;
+      const hasLoadedScopeForThread =
+        activeScopeRef.current !== null &&
+        activeScopeRef.current.account_id === aid &&
+        activeScopeRef.current.thread_id === tid;
       if (cached) {
         setBoards(cached.data.boards);
-        if (scopeVersionRef.current === startedScopeVersion) {
+        if (scopeVersionRef.current === startedScopeVersion && cached.data.activeScope) {
           setActiveScope(cached.data.activeScope);
           setScopeError(null);
+          setLoadingScope(false);
         }
         setContactDetail(cached.data.contactDetail);
         setMutualGroups(cached.data.mutualGroups);
@@ -748,11 +759,12 @@ export default function InboxView() {
         setBlockedMembers(cached.data.blockedMembers);
         if (cached.fresh) {
           setLoadingDetails(false);
+          setLoadingScope(false);
           return;
         }
       } else {
-        if (!force) {
-          setActiveScope(null);
+        if (!hasLoadedScopeForThread) {
+          setLoadingScope(true);
         }
         setScopeError(null);
         setLoadingDetails(true);
@@ -781,6 +793,11 @@ export default function InboxView() {
               setScopeError(msg);
             }
             return { ok: false as const, error: msg };
+          })
+          .finally(() => {
+            if (!ctrl.signal.aborted) {
+              setLoadingScope(false);
+            }
           });
 
         const boardsPromise = zaloApi.boards.list(aid, tid);
@@ -2202,6 +2219,7 @@ export default function InboxView() {
       scopeVersionRef.current += 1;
       setActiveScope(nextScope);
       setScopeError(null);
+      setLoadingScope(false);
     }
     setThreads((prev) =>
       prev.map((th) =>
@@ -2518,7 +2536,15 @@ export default function InboxView() {
     />
   );
 
-  const shouldRenderInfoDrawer = Boolean(selectedThread) && (showDesktopInfoPane || infoDrawerOpen);
+  React.useEffect(() => {
+    if (infoDrawerOpen) {
+      setInfoDrawerMounted(true);
+    }
+  }, [infoDrawerOpen]);
+
+  const shouldRenderInfoDrawer =
+    Boolean(selectedThread) &&
+    (showDesktopInfoPane || infoDrawerOpen || (isDesktopThreePane && infoDrawerMounted));
   const threadImageGallery = React.useMemo<MediaLightboxItem[]>(() => {
     if (!selectedThread) return [];
     const seen = new Set<string>();
@@ -2568,6 +2594,7 @@ export default function InboxView() {
           }
           scopeLoadError={scopeError}
           loadingDetails={loadingDetails}
+          loadingScope={loadingScope}
           preserveRecalled={chatSettings.preserve_recalled}
           resignedUrls={resignedUrls}
           onResignMediaUrl={handleResignMediaUrl}
@@ -3323,15 +3350,11 @@ export default function InboxView() {
       />
 
       {isDesktopSplit ? (
-        <div className="h-[calc(100dvh-14.75rem)] min-h-[36rem]">
-          <ResizablePanelGroup
-            key={showDesktopInfoPane ? "inbox-three-pane" : "inbox-two-pane"}
-            orientation="horizontal"
-            className="size-full"
-          >
+        <div className="flex h-[calc(100dvh-14.75rem)] min-h-[36rem] min-w-0 gap-3">
+          <ResizablePanelGroup orientation="horizontal" className="min-w-0 flex-1">
             <ResizablePanel
               id="inbox-threads"
-              defaultSize={showDesktopInfoPane ? "24%" : "28%"}
+              defaultSize="28%"
               minSize={240}
               maxSize="42%"
               className="flex min-h-0 flex-col"
@@ -3345,31 +3368,24 @@ export default function InboxView() {
             />
             <ResizablePanel
               id="inbox-chat"
-              defaultSize={showDesktopInfoPane ? "50%" : "72%"}
+              defaultSize="72%"
               minSize={360}
               className="flex min-h-0 flex-col"
             >
               {chatPaneCard}
             </ResizablePanel>
-            {showDesktopInfoPane ? (
-              <>
-                <ResizableHandle
-                  withHandle
-                  aria-label={t.common.resizePanel}
-                  className="mx-1.5 bg-transparent hover:bg-transparent"
-                />
-                <ResizablePanel
-                  id="inbox-info"
-                  defaultSize="26%"
-                  minSize={260}
-                  maxSize="40%"
-                  className="flex min-h-0 flex-col"
-                >
-                  {desktopInfoPaneCard}
-                </ResizablePanel>
-              </>
-            ) : null}
           </ResizablePanelGroup>
+          {isDesktopThreePane && shouldRenderInfoDrawer ? (
+            <aside
+              aria-label={t.inbox.infoDrawerTitle}
+              className={cn(
+                "min-h-0 w-80 shrink-0 flex-col 2xl:w-96",
+                showDesktopInfoPane ? "flex" : "hidden",
+              )}
+            >
+              {desktopInfoPaneCard}
+            </aside>
+          ) : null}
         </div>
       ) : (
         <div className="grid min-h-[36rem] gap-4">

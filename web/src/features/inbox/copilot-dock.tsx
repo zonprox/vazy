@@ -1,5 +1,8 @@
+import * as React from "react";
+import { cn } from "cn";
 import {
   CheckIcon,
+  ChevronDownIcon,
   CornerDownLeftIcon,
   PencilIcon,
   RefreshCwIcon,
@@ -7,8 +10,16 @@ import {
   SparklesIcon,
   XIcon,
 } from "lucide-react";
+import { CopyButton } from "@/components/copy-button";
 import { Badge } from "@/components/ui/badge";
+import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import {
   InputGroup,
   InputGroupAddon,
@@ -34,6 +45,10 @@ import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber, formatPercent } from "@/i18n/formatters";
 import type { ApprovalDTO, MessageDTO, ReplySuggestionDTO } from "@/lib/api";
+import {
+  extractApprovalDraftText as extractSharedDraftText,
+  isApprovalTextEditableAction,
+} from "@/lib/approval-utils";
 
 interface CopilotDockProps {
   approvals: ApprovalDTO[];
@@ -57,9 +72,7 @@ interface CopilotDockProps {
 }
 
 export function extractApprovalDraftText(item: ApprovalDTO): string {
-  if (typeof item.payload.text === "string") return item.payload.text;
-  if (typeof item.payload.title === "string") return item.payload.title;
-  return item.source_quote || item.action_type;
+  return extractSharedDraftText(item) || item.source_quote || item.action_type;
 }
 
 export function CopilotDock({
@@ -84,90 +97,180 @@ export function CopilotDock({
 }: CopilotDockProps) {
   const { locale, t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const [expanded, setExpanded] = React.useState(true);
 
   const hasApprovals = approvals.length > 0;
   const hasSuggestionsSection = drafting || suggestions.length > 0;
+
+  React.useEffect(() => {
+    if (drafting || suggestions.length > 0 || editingApprovalId !== null) {
+      setExpanded(true);
+    }
+  }, [drafting, suggestions.length, editingApprovalId]);
 
   if (!hasApprovals && !hasSuggestionsSection) {
     return null;
   }
 
+  const headerTitle = hasApprovals ? t.inbox.pendingDraftsTitle : t.inbox.aiSuggestionsTitle;
+
   return (
-    <>
-      <ScrollArea className="max-h-52 shrink-0 bg-surface">
-        <div className="flex flex-col gap-3 px-4 py-3">
-        {/* Section 1: Pending Copilot Approval Drafts */}
-        {hasApprovals ? (
-          <div className="flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                <SparklesIcon className="size-3.5 text-brand" aria-hidden="true" />
-                <span>{t.inbox.pendingDraftsTitle}</span>
-              </div>
-              <Badge variant="secondary" className="tabular-nums">
-                {interpolate(t.inbox.pendingDraftsCount, {
-                  count: formatNumber(approvals.length, locale),
-                })}
-              </Badge>
-            </div>
+    <Collapsible
+      open={expanded}
+      onOpenChange={setExpanded}
+      className="flex min-w-0 shrink-0 flex-col bg-surface"
+    >
+      {/* Pinned Dock Header Bar */}
+      <div className="flex min-w-0 items-center justify-between gap-2 px-4 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <SparklesIcon className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
+          <span className="truncate text-xs font-medium text-foreground">{headerTitle}</span>
+          {hasApprovals ? (
+            <Badge variant="secondary" className="tabular-nums">
+              {interpolate(t.inbox.pendingDraftsCount, {
+                count: formatNumber(approvals.length, locale),
+              })}
+            </Badge>
+          ) : !drafting && suggestions.length > 0 ? (
+            <Badge variant="secondary" className="tabular-nums">
+              {interpolate(t.inbox.aiSuggestionsCount, {
+                count: formatNumber(suggestions.length, locale),
+              })}
+            </Badge>
+          ) : null}
+        </div>
 
-            <ItemGroup className="gap-2">
-              {approvals.map((item) => {
-                const draftText = extractApprovalDraftText(item);
-                const canEdit =
-                  item.action_type === "send_reply" || item.action_type === "quote_reply";
-                const isEditing = editingApprovalId === item.id;
-                const isBusy = busyApprovalId === item.id;
+        <div className="flex shrink-0 items-center gap-1">
+          {hasSuggestionsSection && !hasApprovals ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={t.inbox.aiDismissSuggestions}
+                    onClick={onDismissSuggestions}
+                  />
+                }
+              >
+                <XIcon aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent>{t.inbox.aiDismissSuggestions}</TooltipContent>
+            </Tooltip>
+          ) : null}
 
-                return (
-                  <Item
-                    key={item.id}
-                    role="listitem"
-                    variant="outline"
-                    size="sm"
-                    className="flex-col items-stretch gap-2"
-                  >
-                    <ItemHeader>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge variant="outline" className="font-mono">
-                          {item.short_code}
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <CollapsibleTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={expanded ? t.common.collapse : t.common.expand}
+                    />
+                  }
+                />
+              }
+            >
+              <ChevronDownIcon
+                aria-hidden="true"
+                className={cn(
+                  "transition-transform duration-150 motion-reduce:transition-none",
+                  !expanded && "-rotate-90",
+                )}
+              />
+            </TooltipTrigger>
+            <TooltipContent>{expanded ? t.common.collapse : t.common.expand}</TooltipContent>
+          </Tooltip>
+        </div>
+      </div>
+
+      <CollapsibleContent className="min-w-0">
+        <ScrollArea className="max-h-52 sm:max-h-56">
+          <div className="flex min-w-0 flex-col gap-2 px-3 pt-0.5 pb-2 sm:px-4 sm:pb-2.5">
+            {/* Section 1: Pending Copilot Approval Drafts */}
+            {hasApprovals ? (
+              <ItemGroup className="gap-2">
+                {approvals.map((item) => {
+                  const draftText = extractApprovalDraftText(item);
+                  const canEditText = isApprovalTextEditableAction(item.action_type);
+                  const canLoadInComposer =
+                    item.action_type === "send_reply" || item.action_type === "quote_reply";
+                  const isEditing = editingApprovalId === item.id;
+                  const isBusy = busyApprovalId === item.id;
+
+                  return (
+                    <Item
+                      key={item.id}
+                      role="listitem"
+                      variant="outline"
+                      size="xs"
+                      className="gap-1.5 bg-card sm:gap-2"
+                    >
+                      <ItemHeader>
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <Badge variant="outline" className="gap-0 font-mono">
+                            <span aria-hidden="true">#</span>
+                            <span>{item.short_code}</span>
+                          </Badge>
+                          <CopyButton
+                            value={`#${item.short_code}`}
+                            label={t.approvals.copyCodeAction}
+                            size="icon-xs"
+                          />
+                          <Badge variant="secondary">
+                            {t.approvals.actionTypes[item.action_type]}
+                          </Badge>
+                        </div>
+                        <Badge variant="muted" className="tabular-nums">
+                          {formatPercent(item.confidence, locale)}
                         </Badge>
-                        <Badge variant="secondary">
-                          {t.approvals.actionTypes[item.action_type]}
-                        </Badge>
-                      </div>
-                      <span className="text-xs text-muted-foreground tabular-nums">
-                        {formatPercent(item.confidence, locale)}
-                      </span>
-                    </ItemHeader>
+                      </ItemHeader>
 
-                    <ItemContent className="min-w-0">
-                      {item.source_quote ? (
-                        <ItemDescription className="line-clamp-1 text-xs">
-                          {interpolate(t.inbox.aiDraftForMessageLabel, {
-                            text: item.source_quote,
-                          })}
-                        </ItemDescription>
-                      ) : null}
+                      <ItemContent className="basis-full gap-1.5 sm:gap-2">
+                        {item.source_quote ? (
+                          <ItemDescription className="line-clamp-1 text-xs">
+                            {interpolate(t.inbox.aiDraftForMessageLabel, {
+                              text: item.source_quote,
+                            })}
+                          </ItemDescription>
+                        ) : null}
 
-                      {isEditing ? (
-                        <Textarea
-                          rows={2}
-                          value={editingApprovalText}
-                          onChange={(e) => onEditingApprovalChange(item.id, e.target.value)}
-                          aria-label={t.approvals.editDraftLabel}
-                        />
-                      ) : (
-                        <p className="whitespace-pre-wrap break-normal wrap-break-word text-sm text-foreground">
-                          {draftText}
-                        </p>
-                      )}
-                    </ItemContent>
-
-                    <ItemFooter className="justify-end">
-                      <ItemActions className="flex-wrap justify-end gap-1.5">
                         {isEditing ? (
-                          <>
+                          <Textarea
+                            rows={2}
+                            value={editingApprovalText}
+                            onCompositionEnd={onCompositionEnd}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === "Enter" &&
+                                (e.metaKey || e.ctrlKey) &&
+                                !isImeComposing(e) &&
+                                !isBusy &&
+                                editingApprovalText.trim()
+                              ) {
+                                e.preventDefault();
+                                onApproveDraft(item, editingApprovalText.trim());
+                              }
+                            }}
+                            onChange={(e) => onEditingApprovalChange(item.id, e.target.value)}
+                            aria-label={t.approvals.editDraftLabel}
+                          />
+                        ) : (
+                          <Bubble variant="muted" align="start" className="max-w-full">
+                            <BubbleContent className="px-2.5 py-1.5 whitespace-pre-wrap sm:px-3">
+                              {draftText}
+                            </BubbleContent>
+                          </Bubble>
+                        )}
+                      </ItemContent>
+
+                      <ItemFooter className="gap-1.5 pt-0.5">
+                        {isEditing ? (
+                          <ItemActions className="ms-auto flex-wrap justify-end gap-1.5">
                             <Button
                               type="button"
                               variant="ghost"
@@ -191,21 +294,11 @@ export function CopilotDock({
                               )}
                               <span>{t.approvals.approveSend}</span>
                             </Button>
-                          </>
+                          </ItemActions>
                         ) : (
                           <>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              disabled={isBusy}
-                              onClick={() => onRejectDraft(item)}
-                            >
-                              <XIcon data-icon="inline-start" aria-hidden="true" />
-                              <span>{t.approvals.reject}</span>
-                            </Button>
-                            {canEdit ? (
-                              <>
+                            {canLoadInComposer && canEditText ? (
+                              <ButtonGroup>
                                 <Button
                                   type="button"
                                   variant="outline"
@@ -229,138 +322,49 @@ export function CopilotDock({
                                   <PencilIcon data-icon="inline-start" aria-hidden="true" />
                                   <span>{t.inbox.draftEditInComposer}</span>
                                 </Button>
-                              </>
+                              </ButtonGroup>
+                            ) : canEditText ? (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                disabled={isBusy}
+                                onClick={() => onEditingApprovalChange(item.id, draftText)}
+                              >
+                                <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                                <span>{t.inbox.draftEditInComposer}</span>
+                              </Button>
                             ) : null}
-                            <Button
-                              type="button"
-                              variant="brand"
-                              size="xs"
-                              disabled={isBusy}
-                              onClick={() => onApproveDraft(item)}
-                            >
-                              {isBusy ? (
-                                <Spinner data-icon="inline-start" />
-                              ) : (
-                                <CheckIcon data-icon="inline-start" aria-hidden="true" />
-                              )}
-                              <span>{t.approvals.approveSend}</span>
-                            </Button>
+
+                            <ItemActions className="w-full justify-between gap-1.5 sm:ms-auto sm:w-auto sm:justify-end">
+                              <Button
+                                type="button"
+                                variant="destructive"
+                                size="xs"
+                                disabled={isBusy}
+                                onClick={() => onRejectDraft(item)}
+                              >
+                                <XIcon data-icon="inline-start" aria-hidden="true" />
+                                <span>{t.approvals.reject}</span>
+                              </Button>
+
+                              <Button
+                                type="button"
+                                variant="brand"
+                                size="xs"
+                                disabled={isBusy}
+                                onClick={() => onApproveDraft(item)}
+                              >
+                                {isBusy ? (
+                                  <Spinner data-icon="inline-start" />
+                                ) : (
+                                  <CheckIcon data-icon="inline-start" aria-hidden="true" />
+                                )}
+                                <span>{t.approvals.approveSend}</span>
+                              </Button>
+                            </ItemActions>
                           </>
                         )}
-                      </ItemActions>
-                    </ItemFooter>
-                  </Item>
-                );
-              })}
-            </ItemGroup>
-          </div>
-        ) : null}
-
-        {hasApprovals && hasSuggestionsSection ? <Separator /> : null}
-
-        {/* Section 2: Interactive AI Copilot Suggestions */}
-        {hasSuggestionsSection ? (
-          <div className="flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-foreground">
-                <SparklesIcon className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
-                <span className="truncate">{t.inbox.aiSuggestionsTitle}</span>
-                {!drafting && suggestions.length > 0 ? (
-                  <Badge variant="secondary" className="tabular-nums">
-                    {interpolate(t.inbox.aiSuggestionsCount, {
-                      count: formatNumber(suggestions.length, locale),
-                    })}
-                  </Badge>
-                ) : null}
-              </div>
-
-              <div className="flex shrink-0 items-center gap-1">
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={t.inbox.aiDismissSuggestions}
-                        onClick={onDismissSuggestions}
-                      />
-                    }
-                  >
-                    <XIcon aria-hidden="true" />
-                  </TooltipTrigger>
-                  <TooltipContent>{t.inbox.aiDismissSuggestions}</TooltipContent>
-                </Tooltip>
-              </div>
-            </div>
-
-            {draftTarget?.content_text ? (
-              <p className="truncate text-xs text-muted-foreground">
-                {interpolate(t.inbox.aiDraftForMessageLabel, {
-                  text: draftTarget.content_text,
-                })}
-              </p>
-            ) : null}
-
-            {drafting ? (
-              <Trace role="status" aria-live="polite">
-                <TraceLine status="running">
-                  <TraceIcon>
-                    <SparklesIcon aria-hidden="true" />
-                  </TraceIcon>
-                  <TraceTitle>{t.inbox.aiDraftingNotice}</TraceTitle>
-                </TraceLine>
-              </Trace>
-            ) : suggestions.length > 0 ? (
-              <ItemGroup className="gap-2">
-                {suggestions.map((suggestion) => {
-                  const isSendingThis = sendingSuggestionId === suggestion.id;
-                  const anyBusy = sendingSuggestionId !== null;
-                  return (
-                    <Item
-                      key={suggestion.id}
-                      role="listitem"
-                      variant="outline"
-                      size="sm"
-                      className="flex-col items-stretch gap-2"
-                    >
-                      <ItemContent className="min-w-0 gap-1.5">
-                        {suggestion.label ? (
-                          <div className="flex items-center gap-1.5">
-                            <Badge variant="secondary">{suggestion.label}</Badge>
-                          </div>
-                        ) : null}
-                        <p className="whitespace-pre-wrap break-normal wrap-break-word text-sm text-foreground">
-                          {suggestion.text}
-                        </p>
-                      </ItemContent>
-                      <ItemFooter className="justify-end">
-                        <ItemActions className="flex-wrap justify-end gap-1.5">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="xs"
-                            disabled={anyBusy}
-                            onClick={() => onUseSuggestion(suggestion)}
-                          >
-                            <CornerDownLeftIcon data-icon="inline-start" aria-hidden="true" />
-                            <span>{t.inbox.aiUseSuggestionAction}</span>
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="brand"
-                            size="xs"
-                            disabled={anyBusy}
-                            onClick={() => onSendSuggestion(suggestion)}
-                          >
-                            {isSendingThis ? (
-                              <Spinner data-icon="inline-start" />
-                            ) : (
-                              <SendIcon data-icon="inline-start" aria-hidden="true" />
-                            )}
-                            <span>{t.inbox.aiSendSuggestionAction}</span>
-                          </Button>
-                        </ItemActions>
                       </ItemFooter>
                     </Item>
                   );
@@ -368,44 +372,159 @@ export function CopilotDock({
               </ItemGroup>
             ) : null}
 
-            {/* Refine & Regenerate Bar */}
-            <InputGroup>
-              <InputGroupInput
-                value={instruction}
-                onChange={(e) => onInstructionChange(e.target.value)}
-                onCompositionEnd={onCompositionEnd}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !isImeComposing(e)) {
-                    e.preventDefault();
-                    if (!drafting) onRegenerateSuggestions();
-                  }
-                }}
-                placeholder={t.inbox.aiRefinePlaceholder}
-                aria-label={t.inbox.aiRefinePlaceholder}
-                disabled={drafting}
-              />
-              <InputGroupAddon align="inline-end">
-                <InputGroupButton
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  disabled={drafting}
-                  onClick={onRegenerateSuggestions}
-                >
-                  {drafting ? (
-                    <Spinner data-icon="inline-start" />
-                  ) : (
-                    <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
-                  )}
-                  <span>{t.inbox.aiRegenerateAction}</span>
-                </InputGroupButton>
-              </InputGroupAddon>
-            </InputGroup>
+            {hasApprovals && hasSuggestionsSection ? <Separator /> : null}
+
+            {/* Section 2: Interactive AI Copilot Suggestions */}
+            {hasSuggestionsSection ? (
+              <div className="flex min-w-0 flex-col gap-2">
+                {hasApprovals ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-foreground">
+                      <SparklesIcon className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
+                      <span className="truncate">{t.inbox.aiSuggestionsTitle}</span>
+                      {!drafting && suggestions.length > 0 ? (
+                        <Badge variant="secondary" className="tabular-nums">
+                          {interpolate(t.inbox.aiSuggestionsCount, {
+                            count: formatNumber(suggestions.length, locale),
+                          })}
+                        </Badge>
+                      ) : null}
+                    </div>
+
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={t.inbox.aiDismissSuggestions}
+                            onClick={onDismissSuggestions}
+                          />
+                        }
+                      >
+                        <XIcon aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent>{t.inbox.aiDismissSuggestions}</TooltipContent>
+                    </Tooltip>
+                  </div>
+                ) : null}
+
+                {draftTarget?.content_text ? (
+                  <p className="truncate text-xs text-muted-foreground">
+                    {interpolate(t.inbox.aiDraftForMessageLabel, {
+                      text: draftTarget.content_text,
+                    })}
+                  </p>
+                ) : null}
+
+                {drafting ? (
+                  <Trace role="status" aria-live="polite">
+                    <TraceLine status="running">
+                      <TraceIcon>
+                        <SparklesIcon aria-hidden="true" />
+                      </TraceIcon>
+                      <TraceTitle>{t.inbox.aiDraftingNotice}</TraceTitle>
+                    </TraceLine>
+                  </Trace>
+                ) : suggestions.length > 0 ? (
+                  <ItemGroup className="gap-2">
+                    {suggestions.map((suggestion) => {
+                      const isSendingThis = sendingSuggestionId === suggestion.id;
+                      const anyBusy = sendingSuggestionId !== null;
+                      return (
+                        <Item
+                          key={suggestion.id}
+                          role="listitem"
+                          variant="outline"
+                          size="xs"
+                          className="gap-2 bg-card"
+                        >
+                          <ItemContent className="basis-full gap-1.5">
+                            {suggestion.label ? (
+                              <div className="flex items-center gap-1.5">
+                                <Badge variant="secondary">{suggestion.label}</Badge>
+                              </div>
+                            ) : null}
+                            <Bubble variant="muted" align="start" className="max-w-full">
+                              <BubbleContent className="px-3 py-1.5 whitespace-pre-wrap">
+                                {suggestion.text}
+                              </BubbleContent>
+                            </Bubble>
+                          </ItemContent>
+                          <ItemFooter className="justify-end pt-0.5">
+                            <ItemActions className="flex-wrap justify-end gap-1.5">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                disabled={anyBusy}
+                                onClick={() => onUseSuggestion(suggestion)}
+                              >
+                                <CornerDownLeftIcon data-icon="inline-start" aria-hidden="true" />
+                                <span>{t.inbox.aiUseSuggestionAction}</span>
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="brand"
+                                size="xs"
+                                disabled={anyBusy}
+                                onClick={() => onSendSuggestion(suggestion)}
+                              >
+                                {isSendingThis ? (
+                                  <Spinner data-icon="inline-start" />
+                                ) : (
+                                  <SendIcon data-icon="inline-start" aria-hidden="true" />
+                                )}
+                                <span>{t.inbox.aiSendSuggestionAction}</span>
+                              </Button>
+                            </ItemActions>
+                          </ItemFooter>
+                        </Item>
+                      );
+                    })}
+                  </ItemGroup>
+                ) : null}
+
+                {/* Refine & Regenerate Bar */}
+                <InputGroup>
+                  <InputGroupInput
+                    value={instruction}
+                    onChange={(e) => onInstructionChange(e.target.value)}
+                    onCompositionEnd={onCompositionEnd}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !isImeComposing(e)) {
+                        e.preventDefault();
+                        if (!drafting) onRegenerateSuggestions();
+                      }
+                    }}
+                    placeholder={t.inbox.aiRefinePlaceholder}
+                    aria-label={t.inbox.aiRefinePlaceholder}
+                    disabled={drafting}
+                  />
+                  <InputGroupAddon align="inline-end">
+                    <InputGroupButton
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      disabled={drafting}
+                      onClick={onRegenerateSuggestions}
+                    >
+                      {drafting ? (
+                        <Spinner data-icon="inline-start" />
+                      ) : (
+                        <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                      )}
+                      <span>{t.inbox.aiRegenerateAction}</span>
+                    </InputGroupButton>
+                  </InputGroupAddon>
+                </InputGroup>
+              </div>
+            ) : null}
           </div>
-        ) : null}
-        </div>
-      </ScrollArea>
+        </ScrollArea>
+      </CollapsibleContent>
       <Separator />
-    </>
+    </Collapsible>
   );
 }

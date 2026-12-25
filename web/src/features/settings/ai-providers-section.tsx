@@ -34,6 +34,8 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
+import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -411,7 +413,7 @@ export function AIProvidersSection({
                               render={
                                 <span
                                   tabIndex={0}
-                                  className="inline-flex max-w-52 items-center gap-1.5 rounded-sm font-mono text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                                  className="inline-flex max-w-36 items-center gap-1.5 rounded-sm font-mono text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
                                 />
                               }
                             >
@@ -433,30 +435,63 @@ export function AIProvidersSection({
                       </TableCell>
 
                       <TableCell>
-                        <div className="flex flex-col gap-0.5 text-xs">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-muted-foreground">
-                              {t.settings.modelMainShort}:
-                            </span>
-                            <span className="max-w-44 truncate font-mono text-foreground">
-                              {provider.reasoner_model || "—"}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1.5 text-muted-foreground">
-                            <span>{t.settings.modelFastShort}:</span>
-                            <span className="max-w-40 truncate font-mono">
-                              {provider.triage_model || "—"}
-                            </span>
-                            {provider.embedding_model ? (
-                              <>
-                                <span>·</span>
-                                <span>{t.settings.modelEmbedShort}:</span>
-                                <span className="max-w-36 truncate font-mono">
-                                  {provider.embedding_model}
-                                </span>
-                              </>
-                            ) : null}
-                          </div>
+                        <div className="flex items-center gap-1.5 text-xs">
+                          <span className="max-w-36 truncate font-mono text-foreground">
+                            {provider.reasoner_model || "—"}
+                          </span>
+                          {provider.triage_model || provider.embedding_model ? (
+                            <HoverCard>
+                              <HoverCardTrigger
+                                render={
+                                  <Button
+                                    type="button"
+                                    variant="secondary"
+                                    size="xs"
+                                    className="font-mono tabular-nums"
+                                    aria-label={t.settings.colModels}
+                                  />
+                                }
+                              >
+                                +
+                                {(provider.triage_model ? 1 : 0) +
+                                  (provider.embedding_model ? 1 : 0)}
+                              </HoverCardTrigger>
+                              <HoverCardContent align="start" side="bottom" className="w-72">
+                                <div className="flex flex-col gap-2 text-xs">
+                                  <p className="font-medium text-foreground">
+                                    {t.settings.colModels}
+                                  </p>
+                                  <Separator />
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-muted-foreground">
+                                      {t.settings.modelMainShort}
+                                    </span>
+                                    <span className="truncate font-mono text-foreground">
+                                      {provider.reasoner_model || "—"}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-muted-foreground">
+                                      {t.settings.modelFastShort}
+                                    </span>
+                                    <span className="truncate font-mono text-foreground">
+                                      {provider.triage_model || "—"}
+                                    </span>
+                                  </div>
+                                  {provider.embedding_model ? (
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-muted-foreground">
+                                        {t.settings.modelEmbedShort}
+                                      </span>
+                                      <span className="truncate font-mono text-foreground">
+                                        {provider.embedding_model}
+                                      </span>
+                                    </div>
+                                  ) : null}
+                                </div>
+                              </HoverCardContent>
+                            </HoverCard>
+                          ) : null}
                         </div>
                       </TableCell>
 
@@ -493,11 +528,11 @@ export function AIProvidersSection({
                       </TableCell>
 
                       <TableCell className="text-end">
-                        <div className="inline-flex items-center justify-end gap-1.5">
+                        <div className="inline-flex items-center justify-end gap-1">
                           <Button
                             type="button"
                             variant="outline"
-                            size="sm"
+                            size="xs"
                             disabled={isBusy}
                             onClick={() => openEditDialog(provider)}
                           >

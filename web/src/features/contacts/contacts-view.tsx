@@ -6,7 +6,9 @@ import {
   RefreshCwIcon,
   SearchIcon,
   TriangleAlertIcon,
+  UserPlusIcon,
   UsersIcon,
+  UsersRoundIcon,
 } from "lucide-react";
 import { AccountColorDot, isAttentionAccountStatus } from "@/components/account-badge";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -447,6 +449,7 @@ export default function ContactsView() {
 
                 <Button
                   type="button"
+                  variant="brand"
                   size="sm"
                   disabled={selectedAccount.status !== "connected" || syncing}
                   onClick={() => void handleSync()}
@@ -525,6 +528,7 @@ export default function ContactsView() {
           >
             <TabsList className="scroll-fade-x">
               <TabsTrigger value="friends">
+                <UsersIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{t.contacts.friendsTab}</span>
                 {friends.length > 0 ? (
                   <Badge variant="secondary" className="tabular-nums">
@@ -533,6 +537,7 @@ export default function ContactsView() {
                 ) : null}
               </TabsTrigger>
               <TabsTrigger value="requests">
+                <UserPlusIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{t.contacts.requestsTab}</span>
                 {receivedCount > 0 ? (
                   <Badge variant="secondary" className="tabular-nums">
@@ -545,6 +550,7 @@ export default function ContactsView() {
                 <span>{t.contacts.findTab}</span>
               </TabsTrigger>
               <TabsTrigger value="groups">
+                <UsersRoundIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{t.contacts.groupsTab}</span>
                 {groups.length > 0 ? (
                   <Badge variant="secondary" className="tabular-nums">

@@ -1,5 +1,6 @@
 import * as React from "react";
 import { cn } from "cn";
+import { ShieldCheckIcon, ZapIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,6 +26,7 @@ import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber, formatPercent } from "@/i18n/formatters";
@@ -230,14 +232,6 @@ export function ScopeReplyForm({
     }
     return base;
   }, [t.scopes.takeoverCooldownOptions, scope.takeover_cooldown_minutes, locale]);
-
-  const taskCreationModeItems = React.useMemo(
-    () => [
-      { value: "auto", label: t.scopes.taskCreationAuto },
-      { value: "confirm", label: t.scopes.taskCreationConfirm },
-    ],
-    [t.scopes.taskCreationAuto, t.scopes.taskCreationConfirm],
-  );
 
   const quietEnabled = Boolean(scope.quiet_hours?.enabled);
   const quietStart = scope.quiet_hours?.start || DEFAULT_QUIET_START;
@@ -678,32 +672,39 @@ export function ScopeReplyForm({
           </Field>
 
           <Field data-disabled={disabled || !scope.allow_auto_task || undefined}>
-            <FieldLabel htmlFor={`${idPrefix}-task-creation-mode`}>
+            <FieldTitle id={`${idPrefix}-task-creation-mode-label`}>
               {t.scopes.taskCreationModeField}
-            </FieldLabel>
-            <Select
-              items={taskCreationModeItems}
-              value={scope.task_creation_mode}
+            </FieldTitle>
+            <ToggleGroup
+              size="sm"
+              variant="outline"
+              spacing={1}
               disabled={disabled || !scope.allow_auto_task}
-              onValueChange={(v) => {
-                if (v === "auto" || v === "confirm") {
-                  update({ task_creation_mode: v as TaskCreationMode });
+              aria-labelledby={`${idPrefix}-task-creation-mode-label`}
+              className="grid w-full grid-cols-2"
+              value={[scope.task_creation_mode]}
+              onValueChange={(vals) => {
+                const next = vals[0];
+                if (next === "auto" || next === "confirm") {
+                  update({ task_creation_mode: next as TaskCreationMode });
                 }
               }}
             >
-              <SelectTrigger id={`${idPrefix}-task-creation-mode`} className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectGroup>
-                  {taskCreationModeItems.map((item) => (
-                    <SelectItem key={item.value} value={item.value}>
-                      {item.label}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              </SelectContent>
-            </Select>
+              <ToggleGroupItem
+                value="auto"
+                className="h-auto min-h-9 px-2.5 py-1.5 text-center text-xs whitespace-normal leading-snug"
+              >
+                <ZapIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.scopes.taskCreationAuto}</span>
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value="confirm"
+                className="h-auto min-h-9 px-2.5 py-1.5 text-center text-xs whitespace-normal leading-snug"
+              >
+                <ShieldCheckIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.scopes.taskCreationConfirm}</span>
+              </ToggleGroupItem>
+            </ToggleGroup>
             <FieldDescription>
               {scope.allow_auto_task
                 ? t.scopes.taskCreationModeHint

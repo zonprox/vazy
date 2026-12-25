@@ -59,7 +59,7 @@ export function AccountBadge({
 
 export function AccountStatusBadge({ status }: { status: AccountStatus }) {
   const { t } = useI18n();
-  const label = t.connections.statusLabels[status];
+  const label = t.connections.statusLabels[status] ?? status;
   const isConnected = status === "connected";
   const isRateLimited = status === "rate_limited";
   const isAlert = isAttentionAccountStatus(status);

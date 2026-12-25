@@ -68,6 +68,15 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
       { name: "Dead Radix data-[state=delayed-open] selector", pattern: /data-\[state=delayed-open\]/ },
       { name: "Unscoped transition-all utility", pattern: /\btransition-all\b/ },
       { name: "Inline style object (violates strict style-src 'self' CSP)", pattern: /\bstyle=\{\{/ },
+      { name: "Raw <hr> element (use shadcn <Separator />)", pattern: /<hr\b/ },
+      {
+        name: "Equal width/height utility (prefer size-*)",
+        pattern: /\b(?:w-(\d+(?:\.\d+)?)\s+h-\1|h-(\d+(?:\.\d+)?)\s+w-\2)\b/,
+      },
+      {
+        name: "Conflicting flex-col on <Item> without flex-nowrap",
+        pattern: /<Item\b[^>]*\bflex-col\b(?![^>]*\bflex-nowrap\b)[^>]*>/,
+      },
     ];
 
     for (const file of sourceFiles) {

@@ -695,7 +695,7 @@ export function GroupsTab({
                         {interpolate(t.contacts.membersSummary, { count: invite.total_members })}
                       </ItemDescription>
                     </ItemContent>
-                    <ItemActions>
+                    <ItemActions className="flex-wrap justify-end">
                       <Button
                         type="button"
                         size="sm"

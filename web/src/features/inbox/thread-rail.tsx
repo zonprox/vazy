@@ -571,7 +571,7 @@ const ThreadRow = React.memo(function ThreadRow({
                       </span>
                       <span className="truncate">
                         {thread.last_message === "[Call]" ||
-                        thread.last_message.trim().toLowerCase() === "sendbubblemessage"
+                        (thread.last_message ?? "").trim().toLowerCase() === "sendbubblemessage"
                           ? t.inbox.callPreviewLabel
                           : thread.last_message || t.inbox.recalledNotice}
                       </span>
@@ -580,7 +580,7 @@ const ThreadRow = React.memo(function ThreadRow({
                     <span className="italic text-muted-foreground">{t.inbox.recalledNotice}</span>
                   )
                 ) : thread.last_message === "[Call]" ||
-                  thread.last_message.trim().toLowerCase() === "sendbubblemessage" ? (
+                  (thread.last_message ?? "").trim().toLowerCase() === "sendbubblemessage" ? (
                   t.inbox.callPreviewLabel
                 ) : (
                   thread.last_message || "—"
@@ -879,8 +879,10 @@ export function ThreadRail({
     if (items.length === 0) return null;
     return (
       <div className="flex flex-col gap-1">
-        <p className="px-2 pt-1 text-xs font-medium text-muted-foreground">{heading}</p>
-        <ul aria-label={heading} className="flex flex-col gap-1">
+        {heading ? (
+          <p className="px-2 pt-1 text-xs font-medium text-muted-foreground">{heading}</p>
+        ) : null}
+        <ul aria-label={heading || t.inbox.threadsHeading} className="flex flex-col gap-1">
           {items.map((th) => {
             const key = `${th.account_id}:${th.thread_id}`;
             const accountLabels = labelsByAccount[th.account_id] ?? [];
@@ -938,7 +940,7 @@ export function ThreadRail({
                 <Button
                   type="button"
                   variant="outline"
-                  size="icon"
+                  size="icon-sm"
                   aria-label={t.inbox.newChatAction}
                   onClick={onOpenNewChat}
                 />
@@ -955,7 +957,7 @@ export function ThreadRail({
                 <Button
                   type="button"
                   variant="outline"
-                  size="icon"
+                  size="icon-sm"
                   aria-label={t.inbox.newGroupAction}
                   onClick={onOpenNewGroup}
                 />
@@ -971,7 +973,7 @@ export function ThreadRail({
                 <Button
                   type="button"
                   variant="outline"
-                  size="icon"
+                  size="icon-sm"
                   disabled={!canSyncHistory || syncingHistory}
                   aria-label={t.inbox.syncOldMessagesAction}
                   onClick={onSyncOldMessages}
@@ -1026,10 +1028,10 @@ export function ThreadRail({
       <div
         role="toolbar"
         aria-label={t.inbox.threadsHeading}
-        className="flex flex-wrap items-center gap-1.5"
+        className="flex flex-wrap items-center gap-1"
       >
         <ToggleGroup
-          size="sm"
+          size="xs"
           variant="outline"
           spacing={1}
           aria-label={t.inbox.threadsHeading}
@@ -1059,7 +1061,7 @@ export function ThreadRail({
               <Button
                 type="button"
                 variant={filter === "labels" && selectedLabelEntry ? "default" : "outline"}
-                size="sm"
+                size="xs"
               />
             }
           >
@@ -1228,7 +1230,7 @@ export function ThreadRail({
             {renderSection(pinnedThreads, t.inbox.pinnedSection)}
             {renderSection(
               regularThreads,
-              pinnedThreads.length > 0 ? t.inbox.recentSection : t.inbox.threadsHeading,
+              pinnedThreads.length > 0 ? t.inbox.recentSection : "",
             )}
           </div>
         </ScrollArea>

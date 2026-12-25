@@ -11,6 +11,8 @@ export const vi = {
     edit: "Chỉnh sửa",
     create: "Tạo mới",
     close: "Đóng",
+    collapse: "Thu gọn",
+    expand: "Mở rộng",
     refresh: "Làm mới",
     search: "Tìm kiếm",
     allAccounts: "Tất cả tài khoản",

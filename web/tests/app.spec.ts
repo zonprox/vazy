@@ -1723,15 +1723,27 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     // Verify loaded server state
     const promptInput = page.getByLabel("Extra instructions for this conversation");
     await expect(promptInput).toHaveValue("Initial prompt");
-    const taskModeSelect = page.getByRole("combobox", { name: "When a task is detected" });
-    await expect(taskModeSelect).toContainText("Create task automatically");
+    const autoTaskBtn = page.getByRole("button", { name: "Create task automatically" });
+    const confirmTaskBtn = page.getByRole("button", { name: "Ask my confirmation first" });
+    await expect(autoTaskBtn).toHaveAttribute("aria-pressed", "true");
 
     // 2. Edit personal-chat assistant settings + toggle task_creation_mode -> confirm
     await promptInput.fill("Prefer direct answers without emojis.");
-    await taskModeSelect.click();
-    await page.getByRole("option", { name: "Ask my confirmation first" }).click();
-    await expect(taskModeSelect).toContainText("Ask my confirmation first");
+    await confirmTaskBtn.click();
+    await expect(confirmTaskBtn).toHaveAttribute("aria-pressed", "true");
     await expect(saveBtn).toBeEnabled();
+
+    // Toggling the details panel closed and open on desktop preserves unsaved edits & enabled Save button
+    if ((page.viewportSize()?.width ?? 0) >= 1280) {
+      const toggleBtn = page.getByRole("button", { name: "Toggle details panel" });
+      await toggleBtn.click();
+      await expect(promptInput).toBeHidden();
+      await toggleBtn.click();
+      await expect(promptInput).toBeVisible();
+      await expect(promptInput).toHaveValue("Prefer direct answers without emojis.");
+      await expect(confirmTaskBtn).toHaveAttribute("aria-pressed", "true");
+      await expect(saveBtn).toBeEnabled();
+    }
 
     // 3. Simulate background WS thread refresh & message burst; unsaved edits MUST survive!
     lastThreadText = "Alo em xem giúp chị nhé";
@@ -1749,7 +1761,7 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     );
     await threadsRefreshPromise;
     await expect(promptInput).toHaveValue("Prefer direct answers without emojis.");
-    await expect(taskModeSelect).toContainText("Ask my confirmation first");
+    await expect(confirmTaskBtn).toHaveAttribute("aria-pressed", "true");
     await expect(saveBtn).toBeEnabled();
 
     // 4. Save settings & verify full merged payload + clean labels + dirty reset
@@ -1770,8 +1782,9 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     await expect(page.getByLabel("Extra instructions for this conversation")).toHaveValue(
       "Prefer direct answers without emojis.",
     );
-    await expect(page.getByRole("combobox", { name: "When a task is detected" })).toContainText(
-      "Ask my confirmation first",
+    await expect(page.getByRole("button", { name: "Ask my confirmation first" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
     );
 
     const drawerAxe = await new AxeBuilder({ page })

@@ -9,6 +9,8 @@ export interface Messages {
     edit: string;
     create: string;
     close: string;
+    collapse: string;
+    expand: string;
     refresh: string;
     search: string;
     allAccounts: string;

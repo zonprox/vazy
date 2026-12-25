@@ -572,7 +572,7 @@ export default function TasksView() {
   );
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex w-full min-w-0 flex-col gap-6">
       <PageHeader
         eyebrow={t.tasks.eyebrow}
         title={t.tasks.title}
@@ -751,7 +751,7 @@ export default function TasksView() {
                   </Item>
                 ) : null}
 
-                <div className="grid grid-flow-col auto-cols-[minmax(16.5rem,1fr)] gap-4 overflow-x-auto overscroll-x-contain pb-2">
+                <div className="grid w-full min-w-0 grid-flow-col auto-cols-[minmax(16.5rem,1fr)] gap-4 overflow-x-auto overscroll-x-contain pb-2 scroll-fade-x">
                   {BOARD_STATUSES.map((colStatus) => {
                     const colTasks = filteredTasks.filter((item) => item.status === colStatus);
                     return (

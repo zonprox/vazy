@@ -144,6 +144,7 @@ interface InfoDrawerProps {
   scope: ScopeDTO | null;
   scopeLoadError?: string | null;
   loadingDetails: boolean;
+  loadingScope?: boolean;
   preserveRecalled?: boolean | undefined;
   resignedUrls: Record<string, string>;
   onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
@@ -411,6 +412,7 @@ export function InfoDrawer({
   scope,
   scopeLoadError = null,
   loadingDetails,
+  loadingScope,
   preserveRecalled = true,
   resignedUrls,
   onResignMediaUrl,
@@ -469,12 +471,24 @@ export function InfoDrawer({
   const threadKey = `${thread.account_id}:${thread.thread_id}`;
   const isScopeLoaded = scope !== null;
   const hasScopeLoadError = !isScopeLoaded && Boolean(scopeLoadError);
-  const isScopeLoading = !isScopeLoaded && loadingDetails && !hasScopeLoadError;
+  const isScopeLoading = !isScopeLoaded && (loadingScope ?? loadingDetails) && !hasScopeLoadError;
   const scopeFormDisabled = isScopeLoading || hasScopeLoadError;
 
+  const fallbackScope = React.useMemo(
+    () => normalizeScopeForEdit(buildScopeDefaults(thread)),
+    [
+      thread.account_id,
+      thread.thread_id,
+      thread.thread_type,
+      thread.display_name,
+      thread.avatar_url,
+      thread.mode,
+      thread.takeover_until,
+    ],
+  );
   const baselineScope = React.useMemo(
-    () => normalizeScopeForEdit(scope ?? buildScopeDefaults(thread)),
-    [scope, thread],
+    () => (scope ? normalizeScopeForEdit(scope) : fallbackScope),
+    [scope, fallbackScope],
   );
   const [scopeDraft, setScopeDraft] = React.useState<ScopeDTO>(baselineScope);
   const [savingScope, setSavingScope] = React.useState(false);
@@ -852,10 +866,7 @@ export function InfoDrawer({
           </div>
 
           {loadingDetails ? (
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Spinner />
-              <span>{t.common.loading}</span>
-            </div>
+            <SectionLoadingSkeleton variant="inline" className="py-1 text-xs" />
           ) : null}
 
           {/* Quick Action Row */}
@@ -2123,10 +2134,7 @@ export function InfoDrawer({
             {hasScopeLoadError && scopeLoadError ? (
               <LoadErrorAlert message={scopeLoadError} onRetry={onRefreshDetails} />
             ) : isScopeLoading ? (
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <Spinner />
-                <span>{t.common.loading}</span>
-              </div>
+              <SectionLoadingSkeleton variant="inline" className="py-1 text-xs" />
             ) : null}
 
             <form

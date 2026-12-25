@@ -845,7 +845,7 @@ function InteractivePollCard({
               size="xs"
               variant={opt.voted ? "muted" : "outline"}
               className={cn(
-                "w-full flex-col items-stretch gap-1.5 text-start",
+                "w-full flex-col flex-nowrap items-stretch gap-1.5 text-start",
                 opt.voted && "border-brand/50",
               )}
               render={

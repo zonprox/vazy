@@ -454,10 +454,10 @@ export function AuthViews() {
                       }
                     }}
                   >
-                    <ToggleGroupItem value="en" aria-label={t.common.languageEn}>
+                    <ToggleGroupItem value="en" aria-label={`EN — ${t.common.languageEn}`}>
                       EN
                     </ToggleGroupItem>
-                    <ToggleGroupItem value="vi" aria-label={t.common.languageVi}>
+                    <ToggleGroupItem value="vi" aria-label={`VI — ${t.common.languageVi}`}>
                       VI
                     </ToggleGroupItem>
                   </ToggleGroup>

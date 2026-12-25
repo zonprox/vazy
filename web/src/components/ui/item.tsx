@@ -35,7 +35,7 @@ function ItemSeparator({
 }
 
 const itemVariants = cva(
-  "group/item flex w-full flex-wrap items-center rounded-2xl border text-sm transition-colors duration-100 motion-reduce:transition-none outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/30 [a,button]:transition-colors [a,button]:motion-reduce:transition-none [a,button]:hover:bg-muted/70",
+  "group/item flex w-full min-w-0 flex-wrap items-center rounded-2xl border text-sm transition-colors duration-100 motion-reduce:transition-none outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/30 [a,button]:transition-colors [a,button]:motion-reduce:transition-none [a,button]:hover:bg-muted/70",
   {
     variants: {
       variant: {
@@ -117,7 +117,7 @@ function ItemContent({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="item-content"
       className={cn(
-        "flex flex-1 flex-col gap-1 group-data-[size=xs]/item:gap-0.5 [&+[data-slot=item-content]]:flex-none",
+        "flex min-w-0 flex-1 flex-col gap-1 group-data-[size=xs]/item:gap-0.5 [&+[data-slot=item-content]]:flex-none",
         className
       )}
       {...props}
@@ -156,7 +156,7 @@ function ItemActions({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="item-actions"
       className={cn(
-        "flex items-center gap-2 [&_svg:not([class*='size-'])]:size-4",
+        "flex min-w-0 flex-wrap items-center gap-2 [&_svg:not([class*='size-'])]:size-4",
         className
       )}
       {...props}
@@ -169,7 +169,7 @@ function ItemHeader({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="item-header"
       className={cn(
-        "flex basis-full items-center justify-between gap-2",
+        "flex min-w-0 basis-full flex-wrap items-center justify-between gap-2",
         className
       )}
       {...props}
@@ -182,7 +182,7 @@ function ItemFooter({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="item-footer"
       className={cn(
-        "flex basis-full items-center justify-between gap-2",
+        "flex min-w-0 basis-full flex-wrap items-center justify-between gap-2",
         className
       )}
       {...props}

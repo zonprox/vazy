@@ -59,6 +59,7 @@ import {
   InputGroupTextarea,
 } from "@/components/ui/input-group";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
+import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -70,6 +71,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
@@ -1214,7 +1216,7 @@ export function ChatComposer({
 
                     {(recentStickers.length > 0 || stickerCategories.length > 0) &&
                     !stickerQuery ? (
-                      <ScrollArea className="w-full">
+                      <ScrollArea className="w-full" orientation="horizontal">
                         <ToggleGroup
                           size="sm"
                           variant="outline"
@@ -1269,8 +1271,16 @@ export function ChatComposer({
                     ) : null}
 
                     {loadingStickers ? (
-                      <div className="flex items-center justify-center py-6">
-                        <Spinner />
+                      <div
+                        role="status"
+                        aria-label={t.common.loading}
+                        className="grid grid-cols-4 gap-1.5 py-2"
+                      >
+                        {Array.from({ length: 8 }, (_, idx) => (
+                          <AspectRatio key={idx} ratio="square">
+                            <Skeleton className="size-full rounded-xl" />
+                          </AspectRatio>
+                        ))}
                       </div>
                     ) : stickers.length === 0 ? (
                       <Empty size="sm">
@@ -1334,8 +1344,16 @@ export function ChatComposer({
                       <span>{giphyQuery.trim() ? giphyQuery : t.inbox.trendingGiphy}</span>
                     </p>
                     {loadingGifs ? (
-                      <div className="flex items-center justify-center py-6">
-                        <Spinner />
+                      <div
+                        role="status"
+                        aria-label={t.common.loading}
+                        className="grid grid-cols-2 gap-1.5 py-2"
+                      >
+                        {Array.from({ length: 4 }, (_, idx) => (
+                          <AspectRatio key={idx} ratio="4/3">
+                            <Skeleton className="size-full rounded-xl" />
+                          </AspectRatio>
+                        ))}
                       </div>
                     ) : gifs.length === 0 ? (
                       <Empty size="sm">
@@ -1598,6 +1616,9 @@ export function ChatComposer({
                 {t.inbox.formattingAction}
               </Badge>
             ) : null}
+            <span className="hidden items-center gap-1 text-xs text-muted-foreground xl:inline-flex">
+              <Kbd>{enterToSend ? "Enter" : "Ctrl+Enter"}</Kbd>
+            </span>
             <Tooltip>
               <TooltipTrigger
                 render={

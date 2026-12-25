@@ -432,7 +432,7 @@ export default function ScopesView() {
           <Table aria-label={t.scopes.title} className="density-compact">
             <TableHeader>
               <TableRow>
-                <TableHead className="w-16">{t.scopes.colRead}</TableHead>
+                <TableHead className="w-12">{t.scopes.colRead}</TableHead>
                 <TableHead>{t.scopes.colThread}</TableHead>
                 <TableHead>{t.scopes.colAccount}</TableHead>
                 <TableHead>{t.scopes.colMode}</TableHead>
@@ -486,7 +486,7 @@ export default function ScopesView() {
                             )}
                           </AvatarFallback>
                         </Avatar>
-                        <div className="min-w-0">
+                        <div className="max-w-36 min-w-0">
                           <p
                             className={cn(
                               "truncate font-medium",
@@ -524,6 +524,7 @@ export default function ScopesView() {
                           size="sm"
                           variant="outline"
                           spacing={0}
+                          className="[&_[data-slot=toggle-group-item]]:px-2 [&_[data-slot=toggle-group-item]]:text-xs"
                           aria-label={interpolate(t.scopes.modeAria, { name: threadLabel })}
                           value={[scope.mode]}
                           onValueChange={(vals) => {
@@ -555,7 +556,7 @@ export default function ScopesView() {
                       )}
                     </TableCell>
                     <TableCell>
-                      <div className="flex flex-wrap gap-1.5">
+                      <div className="flex flex-wrap gap-1">
                         <Badge variant="secondary">{roleLabel}</Badge>
                         <Badge variant="outline">{pronounLabel}</Badge>
                         {scope.custom_prompt && scope.custom_prompt.trim() !== "" ? (
@@ -579,12 +580,13 @@ export default function ScopesView() {
                     <TableCell className="text-end">
                       <Button
                         type="button"
-                        variant="ghost"
-                        size="sm"
+                        variant="outline"
+                        size="xs"
                         aria-label={interpolate(t.scopes.editPersonaAria, { name: threadLabel })}
                         onClick={() => openEditPersona(scope)}
                       >
-                        {t.scopes.editPersona}
+                        <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
+                        <span>{t.scopes.editPersona}</span>
                       </Button>
                     </TableCell>
                   </TableRow>

@@ -54,7 +54,6 @@ import { Input } from "@/components/ui/input";
 import {
   InputGroup,
   InputGroupAddon,
-  InputGroupButton,
   InputGroupText,
   InputGroupTextarea,
 } from "@/components/ui/input-group";
@@ -625,11 +624,11 @@ export default function AssistantView() {
                     <Kbd>Enter</Kbd>
                     <span>{t.assistant.composerHint}</span>
                   </InputGroupText>
-                  <InputGroupButton
+                  <Button
                     type="button"
                     variant="brand"
                     size="sm"
-                    className="ms-auto h-8 gap-1 px-3"
+                    className="ms-auto"
                     disabled={asking || prompt.trim().length === 0}
                     onClick={() => void sendPrompt(prompt)}
                   >
@@ -639,7 +638,7 @@ export default function AssistantView() {
                       <SendIcon data-icon="inline-start" aria-hidden="true" />
                     )}
                     <span>{t.assistant.askAction}</span>
-                  </InputGroupButton>
+                  </Button>
                 </InputGroupAddon>
               </InputGroup>
             </CardFooter>

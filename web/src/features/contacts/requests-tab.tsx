@@ -226,7 +226,7 @@ export function RequestsTab({
                     <div className="flex-1" />
                   )}
                   <Separator />
-                  <CardFooter className="flex items-center gap-2">
+                  <CardFooter className="flex flex-wrap items-center gap-2">
                     <Button
                       type="button"
                       size="sm"
