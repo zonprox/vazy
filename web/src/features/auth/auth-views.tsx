@@ -4,7 +4,7 @@ import { AuthShell } from "@/components/auth-shell";
 import { BRAND_CREDIT_URL, BrandCredit } from "@/components/brand-credit";
 import { PasswordInput } from "@/components/password-input";
 import { TurnstileWidget } from "@/components/turnstile-widget";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import {
@@ -28,11 +28,22 @@ import { useWorkspace } from "@/lib/workspace-context";
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{3,32}$/;
 
+type UsernameErrorCode = "invalidUsername";
+type PasswordErrorCode = "passwordTooShort" | "fieldRequired";
+type SetupCodeErrorCode = "setupCodeRequired";
+
 interface AuthFieldErrors {
-  username?: string;
-  password?: string;
-  setupCode?: string;
+  username?: UsernameErrorCode;
+  password?: PasswordErrorCode;
+  setupCode?: SetupCodeErrorCode;
 }
+
+type FormErrorState =
+  | { kind: "turnstileRequired" }
+  | { kind: "rateLimited" }
+  | { kind: "loginFailed" }
+  | { kind: "generic" }
+  | { kind: "server"; message: string };
 
 export function AuthViews() {
   const { authStatus, refreshAuth, navigate } = useWorkspace();
@@ -57,9 +68,9 @@ export function AuthViews() {
   const [preferredLocale, setPreferredLocale] = React.useState<Locale>(locale);
   const [turnstileToken, setTurnstileToken] = React.useState<string | undefined>(undefined);
   const [turnstileResetKey, setTurnstileResetKey] = React.useState(0);
-  const [turnstileError, setTurnstileError] = React.useState<string | null>(null);
+  const [turnstileError, setTurnstileError] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
-  const [formError, setFormError] = React.useState<string | null>(null);
+  const [formError, setFormError] = React.useState<FormErrorState | null>(null);
   const [fieldErrors, setFieldErrors] = React.useState<AuthFieldErrors>({});
 
   const usernameRef = React.useRef<HTMLInputElement | null>(null);
@@ -79,22 +90,50 @@ export function AuthViews() {
     });
   };
 
-  const validateUsername = (value: string): string | undefined => {
-    return USERNAME_RE.test(value.trim()) ? undefined : t.auth.invalidUsername;
+  const validateUsername = (value: string): UsernameErrorCode | undefined => {
+    return USERNAME_RE.test(value.trim()) ? undefined : "invalidUsername";
   };
 
-  const validatePassword = (value: string): string | undefined => {
-    if (isSetupMode && value.length < 12) return t.auth.passwordTooShort;
-    if (!isSetupMode && value.length === 0) return t.auth.loginFailed;
+  const validatePassword = (value: string): PasswordErrorCode | undefined => {
+    if (isSetupMode && value.length < 12) return "passwordTooShort";
+    if (!isSetupMode && value.length === 0) return "fieldRequired";
     return undefined;
   };
 
-  const validateSetupCode = (value: string): string | undefined => {
+  const validateSetupCode = (value: string): SetupCodeErrorCode | undefined => {
     if (isSetupMode && requiresSetupCode && value.trim().length === 0) {
-      return t.auth.setupCodeRequired;
+      return "setupCodeRequired";
     }
     return undefined;
   };
+
+  const usernameErrorText =
+    fieldErrors.username === "invalidUsername" ? t.auth.invalidUsername : undefined;
+  const passwordErrorText =
+    fieldErrors.password === "passwordTooShort"
+      ? t.auth.passwordTooShort
+      : fieldErrors.password === "fieldRequired"
+        ? t.common.fieldRequired
+        : undefined;
+  const setupCodeErrorText =
+    fieldErrors.setupCode === "setupCodeRequired" ? t.auth.setupCodeRequired : undefined;
+  const turnstileRequired = formError?.kind === "turnstileRequired";
+
+  const formErrorText = React.useMemo(() => {
+    if (!formError) return null;
+    switch (formError.kind) {
+      case "turnstileRequired":
+        return t.auth.turnstileRequired;
+      case "rateLimited":
+        return t.auth.rateLimited;
+      case "loginFailed":
+        return t.auth.loginFailed;
+      case "generic":
+        return t.common.errorGeneric;
+      case "server":
+        return formError.message;
+    }
+  }, [formError, t]);
 
   const handleToggleLocale = () => {
     const next: Locale = locale === "en" ? "vi" : "en";
@@ -104,6 +143,7 @@ export function AuthViews() {
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (submitting) return;
     setFormError(null);
     const nextErrors: AuthFieldErrors = {};
 
@@ -128,13 +168,14 @@ export function AuthViews() {
       return;
     }
 
+    setFieldErrors({});
+
     if (needsTurnstile && !turnstileToken) {
-      setFormError(t.auth.turnstileRequired);
+      setFormError({ kind: "turnstileRequired" });
       return;
     }
 
     const trimmedUser = username.trim();
-    setFieldErrors({});
     setSubmitting(true);
     try {
       if (isSetupMode) {
@@ -163,14 +204,14 @@ export function AuthViews() {
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 429) {
-          setFormError(t.auth.rateLimited);
+          setFormError({ kind: "rateLimited" });
         } else if (err.status === 401) {
-          setFormError(t.auth.loginFailed);
+          setFormError({ kind: "loginFailed" });
         } else {
-          setFormError(err.message);
+          setFormError({ kind: "server", message: err.message });
         }
       } else {
-        setFormError(t.common.errorGeneric);
+        setFormError({ kind: "generic" });
       }
     } finally {
       if (needsTurnstile) {
@@ -213,15 +254,25 @@ export function AuthViews() {
       <Card>
         <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-(--card-spacing)">
           <CardContent className="flex flex-col gap-5">
-            {formError ? (
+            {formErrorText ? (
               <Alert variant="destructive">
                 <ShieldAlertIcon aria-hidden="true" />
-                <AlertDescription>{formError}</AlertDescription>
+                <AlertTitle>
+                  {turnstileRequired
+                    ? t.auth.turnstileLabel
+                    : isSetupMode
+                      ? t.auth.createAdminAction
+                      : t.auth.signInAction}
+                </AlertTitle>
+                <AlertDescription>{formErrorText}</AlertDescription>
               </Alert>
             ) : null}
 
             <FieldGroup>
-              <Field data-invalid={fieldErrors.username ? true : undefined}>
+              <Field
+                data-invalid={usernameErrorText ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="auth-username">{t.auth.usernameLabel}</FieldLabel>
                 <Input
                   ref={usernameRef}
@@ -233,12 +284,13 @@ export function AuthViews() {
                   autoCapitalize="none"
                   spellCheck={false}
                   enterKeyHint="next"
+                  disabled={submitting}
                   value={username}
-                  aria-invalid={Boolean(fieldErrors.username)}
+                  aria-invalid={Boolean(usernameErrorText)}
                   aria-describedby={
                     [
                       isSetupMode ? "auth-username-hint" : null,
-                      fieldErrors.username ? "auth-username-error" : null,
+                      usernameErrorText ? "auth-username-error" : null,
                     ]
                       .filter(Boolean)
                       .join(" ") || undefined
@@ -264,13 +316,13 @@ export function AuthViews() {
                 {isSetupMode ? (
                   <FieldDescription id="auth-username-hint">{t.auth.usernameHint}</FieldDescription>
                 ) : null}
-                {fieldErrors.username ? (
-                  <FieldError id="auth-username-error">{fieldErrors.username}</FieldError>
+                {usernameErrorText ? (
+                  <FieldError id="auth-username-error">{usernameErrorText}</FieldError>
                 ) : null}
               </Field>
 
               {isSetupMode ? (
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="auth-display-name">{t.auth.displayNameLabel}</FieldLabel>
                   <Input
                     id="auth-display-name"
@@ -278,6 +330,7 @@ export function AuthViews() {
                     type="text"
                     autoComplete="name"
                     enterKeyHint="next"
+                    disabled={submitting}
                     value={displayName}
                     onCompositionEnd={onCompositionEnd}
                     onKeyDown={blockImeEnter}
@@ -286,20 +339,24 @@ export function AuthViews() {
                 </Field>
               ) : null}
 
-              <Field data-invalid={fieldErrors.password ? true : undefined}>
+              <Field
+                data-invalid={passwordErrorText ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="auth-password">{t.auth.passwordLabel}</FieldLabel>
                 <PasswordInput
                   ref={passwordRef}
                   id="auth-password"
                   name="password"
                   autoComplete={isSetupMode ? "new-password" : "current-password"}
-                  enterKeyHint={requiresSetupCode ? "next" : "done"}
+                  enterKeyHint={isSetupMode && requiresSetupCode ? "next" : "done"}
+                  disabled={submitting}
                   value={password}
-                  aria-invalid={Boolean(fieldErrors.password)}
+                  aria-invalid={Boolean(passwordErrorText)}
                   aria-describedby={
                     [
                       isSetupMode ? "auth-password-hint" : null,
-                      fieldErrors.password ? "auth-password-error" : null,
+                      passwordErrorText ? "auth-password-error" : null,
                     ]
                       .filter(Boolean)
                       .join(" ") || undefined
@@ -325,13 +382,16 @@ export function AuthViews() {
                 {isSetupMode ? (
                   <FieldDescription id="auth-password-hint">{t.auth.passwordHint}</FieldDescription>
                 ) : null}
-                {fieldErrors.password ? (
-                  <FieldError id="auth-password-error">{fieldErrors.password}</FieldError>
+                {passwordErrorText ? (
+                  <FieldError id="auth-password-error">{passwordErrorText}</FieldError>
                 ) : null}
               </Field>
 
               {isSetupMode && requiresSetupCode ? (
-                <Field data-invalid={fieldErrors.setupCode ? true : undefined}>
+                <Field
+                  data-invalid={setupCodeErrorText ? true : undefined}
+                  data-disabled={submitting || undefined}
+                >
                   <FieldLabel htmlFor="auth-setup-code">{t.auth.setupCodeLabel}</FieldLabel>
                   <Input
                     ref={setupCodeRef}
@@ -343,12 +403,13 @@ export function AuthViews() {
                     autoCapitalize="none"
                     spellCheck={false}
                     enterKeyHint="done"
+                    disabled={submitting}
                     className="font-mono"
                     value={setupCode}
-                    aria-invalid={Boolean(fieldErrors.setupCode)}
+                    aria-invalid={Boolean(setupCodeErrorText)}
                     aria-describedby={[
                       "auth-setup-code-hint",
-                      fieldErrors.setupCode ? "auth-setup-code-error" : null,
+                      setupCodeErrorText ? "auth-setup-code-error" : null,
                     ]
                       .filter(Boolean)
                       .join(" ")}
@@ -365,19 +426,24 @@ export function AuthViews() {
                   <FieldDescription id="auth-setup-code-hint">
                     {t.auth.setupCodeHint}
                   </FieldDescription>
-                  {fieldErrors.setupCode ? (
-                    <FieldError id="auth-setup-code-error">{fieldErrors.setupCode}</FieldError>
+                  {setupCodeErrorText ? (
+                    <FieldError id="auth-setup-code-error">{setupCodeErrorText}</FieldError>
                   ) : null}
                 </Field>
               ) : null}
 
               {isSetupMode ? (
-                <Field orientation="horizontal" className="items-center justify-between">
+                <Field
+                  orientation="horizontal"
+                  data-disabled={submitting || undefined}
+                  className="justify-between"
+                >
                   <FieldTitle id="auth-locale-label">{t.auth.localeLabel}</FieldTitle>
                   <ToggleGroup
                     size="sm"
                     variant="outline"
                     spacing={0}
+                    disabled={submitting}
                     aria-labelledby="auth-locale-label"
                     value={[preferredLocale]}
                     onValueChange={(vals) => {
@@ -388,14 +454,22 @@ export function AuthViews() {
                       }
                     }}
                   >
-                    <ToggleGroupItem value="en">EN</ToggleGroupItem>
-                    <ToggleGroupItem value="vi">VI</ToggleGroupItem>
+                    <ToggleGroupItem value="en" aria-label={t.common.languageEn}>
+                      EN
+                    </ToggleGroupItem>
+                    <ToggleGroupItem value="vi" aria-label={t.common.languageVi}>
+                      VI
+                    </ToggleGroupItem>
                   </ToggleGroup>
                 </Field>
               ) : null}
 
               {needsTurnstile ? (
-                <Field aria-labelledby="auth-turnstile-label">
+                <Field
+                  aria-labelledby="auth-turnstile-label"
+                  data-invalid={Boolean(turnstileError || turnstileRequired) || undefined}
+                  data-disabled={submitting || undefined}
+                >
                   <FieldTitle id="auth-turnstile-label">{t.auth.turnstileLabel}</FieldTitle>
                   <div className="flex flex-col gap-2">
                     <TurnstileWidget
@@ -406,24 +480,32 @@ export function AuthViews() {
                       resetKey={turnstileResetKey}
                       onTokenChange={(tok) => {
                         setTurnstileToken(tok);
-                        if (tok) setTurnstileError(null);
+                        if (tok) {
+                          setTurnstileError(false);
+                          setFormError((prev) =>
+                            prev?.kind === "turnstileRequired" ? null : prev,
+                          );
+                        }
                       }}
                       onError={() => {
                         setTurnstileToken(undefined);
-                        setTurnstileError(t.auth.turnstileError);
+                        setTurnstileError(true);
                       }}
                     />
                     {turnstileError ? (
                       <Alert variant="destructive">
                         <ShieldAlertIcon aria-hidden="true" />
+                        <AlertTitle>{t.auth.turnstileLabel}</AlertTitle>
                         <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-                          <span>{turnstileError}</span>
+                          <span>{t.auth.turnstileError}</span>
                           <Button
                             type="button"
                             variant="outline"
-                            size="xs"
+                            size="sm"
+                            disabled={submitting}
+                            className="min-h-11 sm:min-h-0"
                             onClick={() => {
-                              setTurnstileError(null);
+                              setTurnstileError(false);
                               setTurnstileResetKey((k) => k + 1);
                             }}
                           >

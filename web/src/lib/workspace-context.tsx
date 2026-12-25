@@ -155,16 +155,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  React.useEffect(() => {
-    return () => {
-      if (accountsRefreshTimerRef.current !== undefined) {
-        clearTimeout(accountsRefreshTimerRef.current);
-      }
-      if (pendingRefreshTimerRef.current !== undefined) {
-        clearTimeout(pendingRefreshTimerRef.current);
-      }
-    };
-  }, []);
+  const pendingReqIdRef = React.useRef(0);
 
   const refreshAuth = React.useCallback(async () => {
     setAuthLoading(true);
@@ -175,12 +166,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       return status;
     } catch (err) {
       setAuthStatus(null);
-      setAuthError(err instanceof Error ? err.message : "Failed to reach Vazy backend");
+      setAuthError(err instanceof Error ? err.message : t.common.errorGeneric);
       return null;
     } finally {
       setAuthLoading(false);
     }
-  }, []);
+  }, [t.common.errorGeneric]);
 
   const refreshAccounts = React.useCallback(async () => {
     try {
@@ -193,8 +184,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshPendingCount = React.useCallback(async () => {
+    const reqId = ++pendingReqIdRef.current;
     try {
       const pending = await api.approvals.list(activeAccountId, "pending", { priority: "low" });
+      if (reqId !== pendingReqIdRef.current) return;
       setPendingCount(pending.length);
     } catch {
       // Keep prior count
@@ -240,6 +233,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     if (!authenticated) {
       clearRefreshTimers();
       setAccounts([]);
+      setActiveAccountId(null);
       setPendingCount(0);
       setSyncProgressByAccount({});
       setPendingInboxTarget(null);
@@ -365,6 +359,26 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       case "zalo.group_event":
         invalidateCache("groups:");
         break;
+      case "task.followup": {
+        invalidateCache("tasks:");
+        const rawTask =
+          event.payload.task && typeof event.payload.task === "object"
+            ? (event.payload.task as { title?: unknown })
+            : null;
+        const taskTitle =
+          typeof rawTask?.title === "string" && rawTask.title.trim()
+            ? rawTask.title.trim()
+            : t.tasks.title;
+        toast.add({
+          title: interpolate(t.tasks.followupToastTitle, { title: taskTitle }),
+          type: "info",
+          actionProps: {
+            children: t.tasks.followupToastViewAction,
+            onClick: () => navigate("tasks"),
+          },
+        });
+        break;
+      }
       case "zalo.message":
       case "zalo.message_updated":
       case "zalo.board_updated":
@@ -391,21 +405,6 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       const results = await Promise.allSettled(
         uniqueIds.map(async (aid) => {
           trackedSyncModeRef.current.set(aid, mode);
-          setSyncProgressByAccount((prev) => ({
-            ...prev,
-            [aid]: {
-              account_id: aid,
-              mode,
-              phase: mode === "history" ? "messages" : "directory",
-              synced_count: 0,
-              total_count: 0,
-              threads_synced: 0,
-              messages_synced: 0,
-              hydrated: 0,
-              done: false,
-              updated_at: Date.now(),
-            },
-          }));
           try {
             const res =
               mode === "history"
@@ -416,6 +415,21 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                 anyAlreadyRunning = true;
               } else {
                 anyStartedAsync = true;
+                setSyncProgressByAccount((prev) => ({
+                  ...prev,
+                  [aid]: {
+                    account_id: aid,
+                    mode,
+                    phase: mode === "history" ? "messages" : "directory",
+                    synced_count: 0,
+                    total_count: 0,
+                    threads_synced: 0,
+                    messages_synced: 0,
+                    hydrated: 0,
+                    done: false,
+                    updated_at: Date.now(),
+                  },
+                }));
               }
             } else {
               // Immediate synchronous response (e.g. legacy mock or fast sync).
@@ -467,6 +481,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         }),
       );
 
+      if (anySyncImmediate) {
+        invalidateCache("scopes:");
+        invalidateCache("inbox:threads:");
+        invalidateCache("contacts:");
+        invalidateCache("groups:");
+      }
+
       const firstError = results.find((r) => r.status === "rejected");
       if (firstError && firstError.status === "rejected") {
         toast.add({
@@ -480,10 +501,6 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (anySyncImmediate) {
-        invalidateCache("scopes:");
-        invalidateCache("inbox:threads:");
-        invalidateCache("contacts:");
-        invalidateCache("groups:");
         toast.add({
           title:
             mode === "history"
@@ -524,6 +541,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       await api.auth.logout();
     } finally {
       setAccounts([]);
+      setActiveAccountId(null);
       setPendingCount(0);
       setSyncProgressByAccount({});
       setPendingInboxTarget(null);

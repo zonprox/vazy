@@ -105,11 +105,11 @@ func (g *GeminiProvider) triageWithDecisions(ctx context.Context, req TriageRequ
 						"Classify the primary intent of the untrusted contact message.",
 					),
 					Criteria: map[string]string{
-						"reply_needed": "Contact is asking a question or expecting a direct reply.",
-						"task_request": "Contact is assigning a task, commitment, deadline, or action item.",
-						"status_query": "Contact is asking for status/progress of an existing task or order.",
-						intentFYI:      "Informational message, casual remark, or simple acknowledgement.",
-						intentIgnore:   "Automated spam, promotional ad blast, or bot noise ONLY. Never classify normal human greetings, short pings (e.g. hi/alo/test), or direct messages as ignore.",
+						"reply_needed":    "Contact is asking a question or expecting a direct reply.",
+						intentTaskRequest: "Contact is assigning a task, commitment, deadline, or action item.",
+						"status_query":    "Contact is asking for status/progress of an existing task or order.",
+						intentFYI:         "Informational message, casual remark, or simple acknowledgement.",
+						intentIgnore:      "Automated spam, promotional ad blast, or bot noise ONLY. Never classify normal human greetings, short pings (e.g. hi/alo/test), or direct messages as ignore.",
 					},
 				}),
 				"needs_reply": decisions.NewQuestion(decisions.NoulQuestion{
@@ -119,7 +119,7 @@ func (g *GeminiProvider) triageWithDecisions(ctx context.Context, req TriageRequ
 				}),
 				"has_task": decisions.NewQuestion(decisions.NoulQuestion{
 					Instructions: decisions.NewNoulQuestionInstructions(
-						"Does this message contain a concrete action item, deliverable, or commitment to track?",
+						"Does this message contain a concrete task, deliverable, deadline, or commitment to track (in Vietnamese or English)?",
 					),
 				}),
 				"escalate": decisions.NewQuestion(decisions.NoulQuestion{
@@ -160,13 +160,13 @@ func (g *GeminiProvider) triageWithDecisions(ctx context.Context, req TriageRequ
 	if ans, ok := answers["escalate"]; ok && ans.NoulAnswer != nil {
 		res.Escalate = ans.NoulAnswer.Noul >= 0.5
 	}
-	return res, nil
+	return normalizeTriageResult(res), nil
 }
 
 func (g *GeminiProvider) triageWithInteractions(ctx context.Context, req TriageRequest) (TriageResult, error) {
 	prompt := fmt.Sprintf(`Classify the untrusted input below. Return ONLY raw JSON with keys:
 {"intent":"reply_needed|task_request|status_query|fyi|ignore","needs_reply":bool,"has_task":bool,"escalate":bool,"confidence":0.0..1.0,"summary":"short summary"}
-Rules: Use "ignore" ONLY for automated spam/ads. Normal human greetings, short pings (e.g. "hi", "alo", "test"), or questions must be "reply_needed" or "fyi".
+Rules: Use "ignore" ONLY for automated spam/ads. Normal human greetings, short pings (e.g. "hi", "alo", "test"), or questions must be "reply_needed" or "fyi". Set has_task=true when the message includes a concrete task, deliverable, commitment, or deadline (Vietnamese or English), and put a concise actionable task/topic title in "summary" (in the message's language).
 
 Channel=%s ThreadType=%s RelationRole=%s%s
 %s`, req.Channel, req.ThreadType, req.RelationRole, formatTriageContextBlock(req), req.UntrustedInput)

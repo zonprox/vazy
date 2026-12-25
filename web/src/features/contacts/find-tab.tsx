@@ -7,6 +7,8 @@ import {
   UserPlusIcon,
 } from "lucide-react";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
+import { QrCodeFrame } from "@/components/qr-code-frame";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -26,24 +28,22 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Item, ItemContent, ItemDescription } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import {
-  contactPrimaryName,
-  initialsFromName,
-  sanitizeImageSrc,
-} from "@/features/contacts/contact-helpers";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useI18n } from "@/i18n/context";
 import type { ZaloAccountDTO } from "@/lib/api";
 import { type ZaloContactDTO, zaloApi } from "@/lib/api-zalo";
+import { initialsFromName } from "@/lib/initials";
+import { sanitizeImageSrc } from "@/lib/media-url";
+import { contactLabel } from "./contact-helpers";
 
 type FindMode = "phone" | "batch" | "username";
 
@@ -63,6 +63,7 @@ export function FindTab({
   const [phoneInput, setPhoneInput] = React.useState("");
   const [batchInput, setBatchInput] = React.useState("");
   const [usernameInput, setUsernameInput] = React.useState("");
+  const [inputError, setInputError] = React.useState<string | null>(null);
   const [searching, setSearching] = React.useState(false);
   const [searchError, setSearchError] = React.useState<string | null>(null);
   const [hasSearched, setHasSearched] = React.useState(false);
@@ -71,22 +72,28 @@ export function FindTab({
   const [sendingUid, setSendingUid] = React.useState<string | null>(null);
   const [sentUids, setSentUids] = React.useState<Set<string>>(new Set());
 
+  const phoneInputRef = React.useRef<HTMLInputElement | null>(null);
+  const batchInputRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const usernameInputRef = React.useRef<HTMLInputElement | null>(null);
+
   // Personal QR state
   const [qrUrl, setQrUrl] = React.useState<string | null>(null);
   const [qrLoading, setQrLoading] = React.useState(false);
   const [qrError, setQrError] = React.useState<string | null>(null);
-  const resignedQrRef = React.useRef<string | null>(null);
+  const qrReqIdRef = React.useRef(0);
+  const searchReqIdRef = React.useRef(0);
 
   const accountId = account.id;
 
   const loadPersonalQR = React.useCallback(async () => {
+    const reqId = ++qrReqIdRef.current;
     setQrLoading(true);
     setQrError(null);
-    resignedQrRef.current = null;
     try {
       let ownUid = account.zalo_uid.trim();
       if (!ownUid) {
         const profileRes = await zaloApi.account.getProfile(accountId);
+        if (qrReqIdRef.current !== reqId) return;
         ownUid = profileRes.profile?.user_id?.trim() ?? "";
       }
       if (!ownUid) {
@@ -94,42 +101,34 @@ export function FindTab({
         return;
       }
       const detail = await zaloApi.contacts.getDetail(accountId, ownUid);
+      if (qrReqIdRef.current !== reqId) return;
       setQrUrl(sanitizeImageSrc(detail.qr_url) ?? null);
     } catch (err) {
+      if (qrReqIdRef.current !== reqId) return;
       setQrUrl(null);
       setQrError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setQrLoading(false);
+      if (qrReqIdRef.current === reqId) {
+        setQrLoading(false);
+      }
     }
   }, [accountId, account.zalo_uid, t.common.errorGeneric]);
 
   React.useEffect(() => {
+    searchReqIdRef.current += 1;
+    setSearching(false);
     setResults([]);
     setHasSearched(false);
     setSearchError(null);
+    setInputError(null);
     setGreetings({});
     setSentUids(new Set());
     void loadPersonalQR();
+    return () => {
+      qrReqIdRef.current += 1;
+      searchReqIdRef.current += 1;
+    };
   }, [accountId, loadPersonalQR]);
-
-  const handleQrImageError = async () => {
-    if (!qrUrl || resignedQrRef.current === qrUrl) {
-      setQrError(t.common.loadFailedTitle);
-      return;
-    }
-    resignedQrRef.current = qrUrl;
-    try {
-      const res = await zaloApi.inbox.resignMedia(accountId, { urls: [qrUrl] });
-      const fresh = sanitizeImageSrc(res.urls[qrUrl]);
-      if (fresh) {
-        setQrUrl(fresh);
-        return;
-      }
-      setQrError(t.common.loadFailedTitle);
-    } catch {
-      setQrError(t.common.loadFailedTitle);
-    }
-  };
 
   const handleSearch = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -138,7 +137,11 @@ export function FindTab({
     let payload: { phone?: string; phones?: string[]; username?: string } | null = null;
     if (mode === "phone") {
       const trimmed = phoneInput.trim();
-      if (!trimmed) return;
+      if (!trimmed) {
+        setInputError(t.common.fieldRequired);
+        phoneInputRef.current?.focus();
+        return;
+      }
       payload = { phone: trimmed };
     } else if (mode === "batch") {
       const phones = Array.from(
@@ -149,25 +152,39 @@ export function FindTab({
             .filter(Boolean),
         ),
       );
-      if (phones.length === 0) return;
+      if (phones.length === 0) {
+        setInputError(t.common.fieldRequired);
+        batchInputRef.current?.focus();
+        return;
+      }
       payload = { phones };
     } else {
       const cleaned = usernameInput.trim().replace(/^@+/, "");
-      if (!cleaned) return;
+      if (!cleaned) {
+        setInputError(t.common.fieldRequired);
+        usernameInputRef.current?.focus();
+        return;
+      }
       payload = { username: cleaned };
     }
 
+    const reqId = ++searchReqIdRef.current;
+    setInputError(null);
     setSearching(true);
     setSearchError(null);
     setHasSearched(true);
     try {
       const users = await zaloApi.contacts.search(accountId, payload);
+      if (searchReqIdRef.current !== reqId) return;
       setResults(users);
     } catch (err) {
+      if (searchReqIdRef.current !== reqId) return;
       setResults([]);
       setSearchError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setSearching(false);
+      if (searchReqIdRef.current === reqId) {
+        setSearching(false);
+      }
     }
   };
 
@@ -209,10 +226,15 @@ export function FindTab({
                 aria-label={t.contacts.findTab}
                 value={[mode]}
                 onValueChange={(vals) => {
-                  const next = vals[0] as FindMode | undefined;
-                  if (next) {
+                  const next = vals[0];
+                  if (next === "phone" || next === "batch" || next === "username") {
+                    searchReqIdRef.current += 1;
+                    setSearching(false);
                     setMode(next);
+                    setResults([]);
+                    setHasSearched(false);
                     setSearchError(null);
+                    setInputError(null);
                   }
                 }}
               >
@@ -224,64 +246,94 @@ export function FindTab({
           </CardHeader>
           <CardContent>
             <search>
-              <form onSubmit={handleSearch} className="flex flex-col gap-4">
+              <form onSubmit={handleSearch} noValidate className="flex flex-col gap-4">
                 <FieldGroup>
                   {mode === "phone" ? (
-                    <Field>
+                    <Field data-invalid={inputError ? true : undefined}>
                       <FieldLabel htmlFor="find-phone-input">
                         {t.contacts.findModePhone}
                       </FieldLabel>
                       <Input
+                        ref={phoneInputRef}
                         id="find-phone-input"
                         type="tel"
                         inputMode="tel"
+                        required
                         autoCorrect="off"
                         autoCapitalize="none"
                         spellCheck={false}
                         placeholder={t.contacts.phonePlaceholder}
                         value={phoneInput}
+                        aria-invalid={Boolean(inputError)}
+                        aria-describedby={inputError ? "find-query-error" : undefined}
                         onCompositionEnd={onCompositionEnd}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
                         }}
-                        onChange={(e) => setPhoneInput(e.target.value)}
+                        onChange={(e) => {
+                          setPhoneInput(e.target.value);
+                          if (inputError && e.target.value.trim()) setInputError(null);
+                        }}
                       />
+                      {inputError ? (
+                        <FieldError id="find-query-error">{inputError}</FieldError>
+                      ) : null}
                     </Field>
                   ) : mode === "batch" ? (
-                    <Field>
+                    <Field data-invalid={inputError ? true : undefined}>
                       <FieldLabel htmlFor="find-batch-input">
                         {t.contacts.findModeBatch}
                       </FieldLabel>
                       <Textarea
+                        ref={batchInputRef}
                         id="find-batch-input"
+                        required
                         rows={4}
                         autoCorrect="off"
                         autoCapitalize="none"
                         spellCheck={false}
                         placeholder={t.contacts.batchPhonesPlaceholder}
                         value={batchInput}
+                        aria-invalid={Boolean(inputError)}
+                        aria-describedby={inputError ? "find-query-error" : undefined}
                         onCompositionEnd={onCompositionEnd}
-                        onChange={(e) => setBatchInput(e.target.value)}
+                        onChange={(e) => {
+                          setBatchInput(e.target.value);
+                          if (inputError && e.target.value.trim()) setInputError(null);
+                        }}
                       />
+                      {inputError ? (
+                        <FieldError id="find-query-error">{inputError}</FieldError>
+                      ) : null}
                     </Field>
                   ) : (
-                    <Field>
+                    <Field data-invalid={inputError ? true : undefined}>
                       <FieldLabel htmlFor="find-username-input">
                         {t.contacts.findModeUsername}
                       </FieldLabel>
                       <Input
+                        ref={usernameInputRef}
                         id="find-username-input"
+                        required
                         autoCorrect="off"
                         autoCapitalize="none"
                         spellCheck={false}
                         placeholder={t.contacts.usernamePlaceholder}
                         value={usernameInput}
+                        aria-invalid={Boolean(inputError)}
+                        aria-describedby={inputError ? "find-query-error" : undefined}
                         onCompositionEnd={onCompositionEnd}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
                         }}
-                        onChange={(e) => setUsernameInput(e.target.value)}
+                        onChange={(e) => {
+                          setUsernameInput(e.target.value);
+                          if (inputError && e.target.value.trim()) setInputError(null);
+                        }}
                       />
+                      {inputError ? (
+                        <FieldError id="find-query-error">{inputError}</FieldError>
+                      ) : null}
                     </Field>
                   )}
                 </FieldGroup>
@@ -304,23 +356,9 @@ export function FindTab({
         {searchError ? <LoadErrorAlert message={searchError} /> : null}
 
         {searching ? (
-          <div role="status" aria-label={t.common.loading} className="grid gap-3 md:grid-cols-2">
-            {[0, 1].map((idx) => (
-              <Card key={idx} size="sm">
-                <CardHeader>
-                  <div className="flex items-center gap-3">
-                    <Skeleton className="size-10 shrink-0 rounded-full" />
-                    <div className="flex flex-1 flex-col gap-2">
-                      <Skeleton className="h-4 w-32" />
-                      <Skeleton className="h-3.5 w-24" />
-                    </div>
-                  </div>
-                </CardHeader>
-              </Card>
-            ))}
-          </div>
+          <SectionLoadingSkeleton variant="grid" rows={2} className="lg:grid-cols-2" />
         ) : hasSearched && results.length === 0 && !searchError ? (
-          <Empty className="py-10">
+          <Empty>
             <EmptyHeader>
               <EmptyMedia variant="icon">
                 <SearchIcon aria-hidden="true" />
@@ -332,11 +370,12 @@ export function FindTab({
         ) : results.length > 0 ? (
           <div className="grid gap-3 md:grid-cols-2">
             {results.map((user) => {
-              const name = contactPrimaryName(user);
+              const name = contactLabel(user);
               const avatarSrc = sanitizeImageSrc(user.avatar_url);
               const isSending = sendingUid === user.user_id;
               const isSent = sentUids.has(user.user_id);
               const greeting = greetings[user.user_id] ?? "";
+              const greetingInputId = `find-greeting-${user.user_id}`;
 
               return (
                 <Card key={user.user_id} size="sm" className="flex flex-col">
@@ -348,7 +387,7 @@ export function FindTab({
                       </Avatar>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <CardTitle className="truncate text-sm">{name}</CardTitle>
+                          <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
                           {user.is_friend ? (
                             <Badge variant="secondary">{t.contacts.friendsTab}</Badge>
                           ) : null}
@@ -376,21 +415,27 @@ export function FindTab({
                       ) : null}
 
                       {!user.is_friend && !isSent ? (
-                        <Input
-                          aria-label={t.contacts.requestMessagePlaceholder}
-                          placeholder={t.contacts.requestMessagePlaceholder}
-                          value={greeting}
-                          onCompositionEnd={onCompositionEnd}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !isImeComposing(e)) {
-                              e.preventDefault();
-                              void handleSendRequest(user);
+                        <Field>
+                          <FieldLabel htmlFor={greetingInputId} className="sr-only">
+                            {t.contacts.requestMessagePlaceholder}
+                          </FieldLabel>
+                          <Input
+                            id={greetingInputId}
+                            disabled={isSending}
+                            placeholder={t.contacts.requestMessagePlaceholder}
+                            value={greeting}
+                            onCompositionEnd={onCompositionEnd}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !isImeComposing(e)) {
+                                e.preventDefault();
+                                void handleSendRequest(user);
+                              }
+                            }}
+                            onChange={(e) =>
+                              setGreetings((prev) => ({ ...prev, [user.user_id]: e.target.value }))
                             }
-                          }}
-                          onChange={(e) =>
-                            setGreetings((prev) => ({ ...prev, [user.user_id]: e.target.value }))
-                          }
-                        />
+                          />
+                        </Field>
                       ) : null}
                     </CardContent>
                   ) : (
@@ -443,41 +488,37 @@ export function FindTab({
           </CardTitle>
           <CardDescription>{t.contacts.myQrDescription}</CardDescription>
           <CardAction>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              disabled={qrLoading}
-              aria-label={t.common.refresh}
-              onClick={() => void loadPersonalQR()}
-            >
-              {qrLoading ? <Spinner /> : <RefreshCwIcon aria-hidden="true" />}
-            </Button>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    disabled={qrLoading}
+                    aria-label={t.common.refresh}
+                    onClick={() => void loadPersonalQR()}
+                  />
+                }
+              >
+                {qrLoading ? <Spinner /> : <RefreshCwIcon aria-hidden="true" />}
+              </TooltipTrigger>
+              <TooltipContent>{t.common.refresh}</TooltipContent>
+            </Tooltip>
           </CardAction>
         </CardHeader>
         <CardContent className="flex flex-col items-center gap-3">
           {qrLoading ? (
-            <Skeleton className="size-52 rounded-2xl" />
+            <SectionLoadingSkeleton variant="media" />
           ) : qrError ? (
             <LoadErrorAlert
               message={qrError}
-              retryLabel={t.inbox.resignMediaAction}
               onRetry={() => void loadPersonalQR()}
             />
           ) : qrUrl ? (
-            <div className="flex size-56 items-center justify-center rounded-3xl border border-border/80 bg-qr-canvas p-3">
-              <img
-                src={qrUrl}
-                alt={t.contacts.myQrTitle}
-                width={200}
-                height={200}
-                decoding="async"
-                className="size-full rounded-2xl object-contain"
-                onError={() => void handleQrImageError()}
-              />
-            </div>
+            <QrCodeFrame src={qrUrl} alt={t.contacts.myQrTitle} />
           ) : (
-            <Empty className="py-6">
+            <Empty size="sm">
               <EmptyHeader>
                 <EmptyMedia variant="icon">
                   <QrCodeIcon aria-hidden="true" />

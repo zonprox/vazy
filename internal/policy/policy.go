@@ -8,6 +8,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"slices"
 	"strings"
 	"sync"
@@ -53,6 +54,9 @@ const (
 	GroupReplyAll                 = "all"
 	GroupReplyMentionsOrQuestions = "mentions_or_questions"
 	GroupReplyMentionsOnly        = "mentions_only"
+
+	TaskCreationAuto    = "auto"
+	TaskCreationConfirm = "confirm"
 )
 
 var (
@@ -68,6 +72,7 @@ var validReplyTones = []string{ReplyToneNatural, ReplyToneConcise, ReplyToneWarm
 var validReplyLanguages = []string{ReplyLanguageAuto, ReplyLanguageVI, ReplyLanguageEN}
 var validReplyLengths = []string{ReplyLengthShort, ReplyLengthMedium, ReplyLengthDetailed}
 var validGroupReplyPolicies = []string{GroupReplyAll, GroupReplyMentionsOrQuestions, GroupReplyMentionsOnly}
+var validTaskCreationModes = []string{TaskCreationAuto, TaskCreationConfirm}
 
 // QuietHours configures optional local-time suppression of autonomous/copilot drafts.
 type QuietHours struct {
@@ -102,6 +107,7 @@ type Scope struct {
 	QuoteReply              bool        `json:"quote_reply"`
 	GroupReplyPolicy        string      `json:"group_reply_policy"`
 	TakeoverCooldownMinutes int         `json:"takeover_cooldown_minutes"`
+	TaskCreationMode        string      `json:"task_creation_mode"`
 }
 
 // ScopeUpdate specifies mutable fields for PUT /api/v1/scopes/{account_id}/{thread_id}.
@@ -124,6 +130,7 @@ type ScopeUpdate struct {
 	QuoteReply              *bool       `json:"quote_reply,omitempty"`
 	GroupReplyPolicy        *string     `json:"group_reply_policy,omitempty"`
 	TakeoverCooldownMinutes *int        `json:"takeover_cooldown_minutes,omitempty"`
+	TaskCreationMode        *string     `json:"task_creation_mode,omitempty"`
 }
 
 // EvaluationAction indicates what the AI pipeline should do with an incoming event.
@@ -151,9 +158,23 @@ type Engine struct {
 	defaultTimezone string
 	now             func() time.Time
 
-	mu          sync.Mutex
-	recentSent  map[string]int64
-	recentOrder []string
+	mu           sync.Mutex
+	recentSent   map[string]int64
+	recentOrder  []string
+	upsertShards [64]sync.Mutex
+}
+
+func (e *Engine) scopeShardLock(accountID, threadID string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(accountID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(threadID))
+	return &e.upsertShards[h.Sum32()%uint32(len(e.upsertShards))]
+}
+
+type sqlRunner interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 // NewEngine constructs a policy Engine backed by db.
@@ -202,6 +223,7 @@ func DefaultScope(accountID, threadID, threadType string) Scope {
 		QuoteReply:              true,
 		GroupReplyPolicy:        GroupReplyAll,
 		TakeoverCooldownMinutes: DefaultTakeoverCooldownMinutes,
+		TaskCreationMode:        TaskCreationAuto,
 	}
 }
 
@@ -252,7 +274,7 @@ const scopeSelectFrom = `
 	       tp.mode, tp.relation_role, tp.pronouns_profile, tp.allow_auto_task, tp.allow_status_query,
 	       tp.confidence_threshold, tp.takeover_until, tp.quiet_hours_json,
 	       tp.custom_prompt, tp.reply_tone, tp.reply_language, tp.reply_length,
-	       tp.quote_reply, tp.group_reply_policy, tp.takeover_cooldown_minutes
+	       tp.quote_reply, tp.group_reply_policy, tp.takeover_cooldown_minutes, tp.task_creation_mode
 	FROM thread_policies tp
 	LEFT JOIN zalo_groups zg ON zg.account_id = tp.account_id AND zg.group_id = tp.thread_id
 	LEFT JOIN zalo_conversations zconv ON zconv.account_id = tp.account_id AND zconv.thread_id = tp.thread_id
@@ -269,6 +291,10 @@ func sanitizeThreadDisplayName(threadID, name string) string {
 
 // GetScope loads the policy for (accountID, threadID), returning DefaultScope if absent.
 func (e *Engine) GetScope(ctx context.Context, accountID, threadID, fallbackType string) (Scope, bool, error) {
+	return e.getScopeWith(ctx, e.db.SQL(), accountID, threadID, fallbackType)
+}
+
+func (e *Engine) getScopeWith(ctx context.Context, q sqlRunner, accountID, threadID, fallbackType string) (Scope, bool, error) {
 	accountID = strings.TrimSpace(accountID)
 	threadID = strings.TrimSpace(threadID)
 	if accountID == "" || threadID == "" {
@@ -284,14 +310,14 @@ func (e *Engine) GetScope(ctx context.Context, accountID, threadID, fallbackType
 		statusQuery    int
 		quoteReply     int
 	)
-	err := e.db.SQL().QueryRowContext(ctx, scopeSelectFrom+`
+	err := q.QueryRowContext(ctx, scopeSelectFrom+`
 		WHERE tp.account_id = ? AND tp.thread_id = ?
 	`, accountID, threadID).Scan(
 		&s.AccountID, &s.ThreadID, &s.ThreadType, &s.DisplayName, &s.Alias, &s.OriginalName, &s.AvatarURL, &labelsJSON,
 		&modeStr, &s.RelationRole, &s.PronounsProfile, &autoTask, &statusQuery,
 		&s.ConfidenceThreshold, &s.TakeoverUntil, &quietHoursJSON,
 		&s.CustomPrompt, &s.ReplyTone, &s.ReplyLanguage, &s.ReplyLength,
-		&quoteReply, &s.GroupReplyPolicy, &s.TakeoverCooldownMinutes,
+		&quoteReply, &s.GroupReplyPolicy, &s.TakeoverCooldownMinutes, &s.TaskCreationMode,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DefaultScope(accountID, threadID, fallbackType), false, nil
@@ -346,7 +372,7 @@ func (e *Engine) ListScopes(ctx context.Context, accountID string) ([]Scope, err
 			&modeStr, &s.RelationRole, &s.PronounsProfile, &autoTask, &statusQuery,
 			&s.ConfidenceThreshold, &s.TakeoverUntil, &quietHoursJSON,
 			&s.CustomPrompt, &s.ReplyTone, &s.ReplyLanguage, &s.ReplyLength,
-			&quoteReply, &s.GroupReplyPolicy, &s.TakeoverCooldownMinutes,
+			&quoteReply, &s.GroupReplyPolicy, &s.TakeoverCooldownMinutes, &s.TaskCreationMode,
 		); err != nil {
 			return nil, fmt.Errorf("scan thread_policy: %w", err)
 		}
@@ -373,10 +399,22 @@ func (e *Engine) UpsertScope(ctx context.Context, accountID, threadID string, up
 	if upd.ThreadType != nil && *upd.ThreadType != "" {
 		fallbackType = *upd.ThreadType
 	}
-	cur, _, err := e.GetScope(ctx, accountID, threadID, fallbackType)
+
+	shardMu := e.scopeShardLock(accountID, threadID)
+	shardMu.Lock()
+	defer shardMu.Unlock()
+
+	tx, err := e.db.BeginImmediate(ctx)
+	if err != nil {
+		return Scope{}, fmt.Errorf("begin upsert scope tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, _, err := e.getScopeWith(ctx, tx, accountID, threadID, fallbackType)
 	if err != nil {
 		return Scope{}, err
 	}
+	prevMode := cur.Mode
 
 	if upd.ThreadType != nil {
 		tt := strings.TrimSpace(*upd.ThreadType)
@@ -489,15 +527,92 @@ func (e *Engine) UpsertScope(ctx context.Context, accountID, threadID string, up
 			cur.TakeoverUntil = 0
 		}
 	}
+	if upd.TaskCreationMode != nil {
+		tcm := strings.TrimSpace(*upd.TaskCreationMode)
+		if !slices.Contains(validTaskCreationModes, tcm) {
+			return Scope{}, fmt.Errorf("%w: invalid task_creation_mode %q", ErrInvalidScope, tcm)
+		}
+		cur.TaskCreationMode = tcm
+	}
 
-	if err := e.saveScope(ctx, cur); err != nil {
+	if err := e.saveScopeWith(ctx, tx, cur); err != nil {
 		return Scope{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Scope{}, fmt.Errorf("commit upsert scope tx: %w", err)
+	}
+	e.db.MarkDirty()
+
+	if prevMode == ModeIgnore && cur.Mode != ModeIgnore {
+		e.backfillThreadFTS(ctx, accountID, threadID)
 	}
 	saved, found, err := e.GetScope(ctx, accountID, threadID, cur.ThreadType)
 	if err == nil && found {
 		return saved, nil
 	}
 	return cur, nil
+}
+
+const maxBackfillFTSMessages = 500
+
+// backfillThreadFTS indexes previously synced visible messages for a thread when
+// the owner opts it in from 'ignore' to an active AI mode, skipping E2EE/recalled/control messages.
+func (e *Engine) backfillThreadFTS(ctx context.Context, accountID, threadID string) {
+	type ftsRow struct {
+		id, text, media string
+	}
+	toIndex := func() []ftsRow {
+		rows, err := e.db.SQL().QueryContext(ctx, `
+			SELECT m.id, m.msg_type, m.content_text, m.media_extract
+			FROM messages m
+			WHERE m.account_id = ? AND m.thread_id = ?
+			  AND m.is_deleted_local = 0 AND m.is_recalled = 0
+			  AND m.msg_type != ?
+			  AND TRIM(m.content_text) != ''
+			  AND NOT EXISTS (SELECT 1 FROM message_fts mf WHERE mf.msg_id = m.id)
+			ORDER BY m.sent_at DESC
+			LIMIT ?
+		`, accountID, threadID, zalo.MsgTypeE2EE, maxBackfillFTSMessages)
+		if err != nil {
+			return nil
+		}
+		defer func() { _ = rows.Close() }()
+
+		var out []ftsRow
+		for rows.Next() {
+			var id, msgType, text, media string
+			if rows.Scan(&id, &msgType, &text, &media) != nil {
+				continue
+			}
+			trimmed := strings.TrimSpace(text)
+			if trimmed == "" || zalo.IsEncryptedMsgType(msgType) || zalo.IsEncryptedE2EEPayload(trimmed) || zalo.IsControlMessage(msgType, trimmed) {
+				continue
+			}
+			out = append(out, ftsRow{id: id, text: trimmed, media: media})
+		}
+		return out
+	}()
+	if len(toIndex) == 0 {
+		return
+	}
+
+	tx, err := e.db.BeginImmediate(ctx)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, r := range toIndex {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
+			SELECT ?, ?, ?, ?, ?
+			WHERE NOT EXISTS (SELECT 1 FROM message_fts WHERE msg_id = ?)
+		`, r.id, accountID, threadID, r.text, r.media, r.id); err != nil {
+			return
+		}
+	}
+	if tx.Commit() == nil {
+		e.db.MarkDirty()
+	}
 }
 
 // HasEnabledScopes reports whether accountID has at least one opted-in thread (mode != 'ignore').
@@ -760,7 +875,7 @@ func (e *Engine) EvaluateIncoming(ctx context.Context, ev zalo.IncomingEvent) (E
 	}
 }
 
-func (e *Engine) saveScope(ctx context.Context, s Scope) error {
+func (e *Engine) saveScopeWith(ctx context.Context, exec sqlRunner, s Scope) error {
 	labelsJSON, err := json.Marshal(normalizeLabels(s.Labels))
 	if err != nil {
 		return err
@@ -774,14 +889,17 @@ func (e *Engine) saveScope(ctx context.Context, s Scope) error {
 	}
 	now := e.now().UTC().Unix()
 	cleanName := sanitizeThreadDisplayName(s.ThreadID, s.DisplayName)
-	_, err = e.db.SQL().ExecContext(ctx, `
+	if strings.TrimSpace(s.TaskCreationMode) == "" {
+		s.TaskCreationMode = TaskCreationAuto
+	}
+	_, err = exec.ExecContext(ctx, `
 		INSERT INTO thread_policies (
 			account_id, thread_id, thread_type, display_name, avatar_url, labels_json,
 			mode, relation_role, pronouns_profile, allow_auto_task, allow_status_query,
 			confidence_threshold, takeover_until, quiet_hours_json,
 			custom_prompt, reply_tone, reply_language, reply_length,
-			quote_reply, group_reply_policy, takeover_cooldown_minutes, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			quote_reply, group_reply_policy, takeover_cooldown_minutes, task_creation_mode, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, thread_id) DO UPDATE SET
 			thread_type = excluded.thread_type,
 			display_name = CASE
@@ -806,18 +924,18 @@ func (e *Engine) saveScope(ctx context.Context, s Scope) error {
 			quote_reply = excluded.quote_reply,
 			group_reply_policy = excluded.group_reply_policy,
 			takeover_cooldown_minutes = excluded.takeover_cooldown_minutes,
+			task_creation_mode = excluded.task_creation_mode,
 			updated_at = excluded.updated_at
 	`,
 		s.AccountID, s.ThreadID, s.ThreadType, cleanName, s.AvatarURL, string(labelsJSON),
 		string(s.Mode), s.RelationRole, s.PronounsProfile, boolToInt(s.AllowAutoTask), boolToInt(s.AllowStatusQuery),
 		s.ConfidenceThreshold, s.TakeoverUntil, string(quietJSON),
 		s.CustomPrompt, s.ReplyTone, s.ReplyLanguage, s.ReplyLength,
-		boolToInt(s.QuoteReply), s.GroupReplyPolicy, s.TakeoverCooldownMinutes, now,
+		boolToInt(s.QuoteReply), s.GroupReplyPolicy, s.TakeoverCooldownMinutes, s.TaskCreationMode, now,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert thread_policy: %w", err)
 	}
-	e.db.MarkDirty()
 	return nil
 }
 

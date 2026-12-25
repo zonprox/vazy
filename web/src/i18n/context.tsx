@@ -1,4 +1,5 @@
 import * as React from "react";
+import { toast } from "@/components/ui/toast";
 import type { Locale } from "@/lib/api";
 import type { Messages } from "./schema.ts";
 
@@ -82,18 +83,21 @@ export function I18nProvider({
   }));
   const latestLocaleRef = React.useRef<Locale>(initialLocale);
 
+  const persistLocale = (loc: Locale) => {
+    if (typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, loc);
+    } catch {
+      // Ignore storage failures
+    }
+  };
+
   const setLocale = React.useCallback((next: Locale) => {
     latestLocaleRef.current = next;
-    if (typeof window !== "undefined") {
-      try {
-        window.localStorage.setItem(LOCALE_STORAGE_KEY, next);
-      } catch {
-        // Ignore storage failures
-      }
-    }
 
     const cached = loadedDictionaries.get(next);
     if (cached) {
+      persistLocale(next);
       React.startTransition(() => {
         setState((prev) =>
           prev.locale === next && prev.messages === cached ? prev : { locale: next, messages: cached },
@@ -105,12 +109,17 @@ export function I18nProvider({
     void loadLocaleMessages(next)
       .then((dict) => {
         if (latestLocaleRef.current !== next) return;
+        persistLocale(next);
         React.startTransition(() => {
           setState({ locale: next, messages: dict });
         });
       })
       .catch(() => {
-        // Keep current locale on transient chunk load failure; retry allowed on next toggle.
+        if (latestLocaleRef.current !== next) return;
+        const currentMessages = lastLoadedMessages;
+        if (currentMessages) {
+          toast.add({ title: currentMessages.common.errorGeneric, type: "error" });
+        }
       });
   }, []);
 

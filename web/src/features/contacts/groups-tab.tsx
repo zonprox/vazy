@@ -1,7 +1,6 @@
 import * as React from "react";
 import {
   CheckIcon,
-  CopyIcon,
   LinkIcon,
   MessageSquareIcon,
   PlusIcon,
@@ -9,7 +8,11 @@ import {
   TrashIcon,
   UsersIcon,
 } from "lucide-react";
+import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { CopyButton } from "@/components/copy-button";
+import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import {
   ResponsiveDialog,
   ResponsiveDialogBody,
@@ -20,16 +23,6 @@ import {
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -76,17 +69,13 @@ import {
 } from "@/components/ui/item";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import {
-  contactPrimaryName,
-  initialsFromName,
-  sanitizeImageSrc,
-} from "@/features/contacts/contact-helpers";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
+import { formatNumber } from "@/i18n/formatters";
 import {
   type ZaloContactDTO,
   type ZaloGroupDTO,
@@ -94,8 +83,13 @@ import {
   type ZaloGroupLinkPreviewDTO,
   zaloApi,
 } from "@/lib/api-zalo";
+import { initialsFromName } from "@/lib/initials";
+import { sanitizeImageSrc } from "@/lib/media-url";
+import { contactLabel } from "./contact-helpers";
 
 type GroupTypeFilter = "all" | "group" | "community";
+
+const GROUPS_PAGE_SIZE = 24;
 
 function CreateGroupDialog({
   accountId,
@@ -132,7 +126,7 @@ function CreateGroupDialog({
     const q = friendQuery.trim().toLowerCase();
     if (!q) return friends;
     return friends.filter((f) => {
-      const label = contactPrimaryName(f).toLowerCase();
+      const label = contactLabel(f).toLowerCase();
       return (
         label.includes(q) ||
         f.zalo_name.toLowerCase().includes(q) ||
@@ -155,7 +149,7 @@ function CreateGroupDialog({
     if (submitting) return;
     const trimmedName = name.trim();
     if (!trimmedName) {
-      setNameError(t.inbox.groupNameLabel);
+      setNameError(t.common.fieldRequired);
       nameInputRef.current?.focus();
       return;
     }
@@ -166,7 +160,7 @@ function CreateGroupDialog({
         name: trimmedName,
         members: Array.from(selectedUids),
       });
-      toast.add({ title: t.contacts.createGroupAction, type: "success" });
+      toast.add({ title: t.contacts.groupCreatedToast, type: "success" });
       onOpenChange(false);
       await onCreated();
     } catch (err) {
@@ -180,8 +174,8 @@ function CreateGroupDialog({
   };
 
   return (
-    <ResponsiveDialog open={open} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent closeLabel={t.common.close} className="sm:max-w-lg">
+    <ResponsiveDialog open={open} busy={submitting} onOpenChange={onOpenChange}>
+      <ResponsiveDialogContent className="sm:max-w-lg">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.inbox.newGroupTitle}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>{t.contacts.noGroupsDescription}</ResponsiveDialogDescription>
@@ -190,12 +184,16 @@ function CreateGroupDialog({
         <ResponsiveDialogBody>
           <form id="create-group-form" onSubmit={handleSubmit} noValidate className="flex flex-col gap-5">
             <FieldGroup>
-              <Field data-invalid={nameError ? true : undefined}>
+              <Field
+                data-invalid={nameError ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="create-group-name">{t.inbox.groupNameLabel}</FieldLabel>
                 <Input
                   ref={nameInputRef}
                   id="create-group-name"
                   required
+                  disabled={submitting}
                   value={name}
                   aria-invalid={Boolean(nameError)}
                   aria-describedby={nameError ? "create-group-name-error" : undefined}
@@ -208,7 +206,7 @@ function CreateGroupDialog({
                     if (nameError && e.target.value.trim()) setNameError(null);
                   }}
                   onBlur={() => {
-                    if (!name.trim()) setNameError(t.inbox.groupNameLabel);
+                    if (!name.trim()) setNameError(t.common.fieldRequired);
                   }}
                 />
                 {nameError ? (
@@ -229,12 +227,28 @@ function CreateGroupDialog({
               ) : null}
 
               {friends.length === 0 ? (
-                <p className="text-sm text-muted-foreground">{t.contacts.noFriendsTitle}</p>
+                <Empty size="sm">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <UsersIcon aria-hidden="true" />
+                    </EmptyMedia>
+                    <EmptyTitle>{t.contacts.noFriendsTitle}</EmptyTitle>
+                  </EmptyHeader>
+                </Empty>
+              ) : filteredFriends.length === 0 ? (
+                <Empty size="sm">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <SearchIcon aria-hidden="true" />
+                    </EmptyMedia>
+                    <EmptyTitle>{t.contacts.noMatchingContacts}</EmptyTitle>
+                  </EmptyHeader>
+                </Empty>
               ) : (
                 <ScrollArea className="max-h-60">
                   <FieldGroup className="gap-2 pe-1">
                     {filteredFriends.map((friend) => {
-                      const label = contactPrimaryName(friend);
+                      const label = contactLabel(friend);
                       const avatarSrc = sanitizeImageSrc(friend.avatar_url);
                       const checked = selectedUids.has(friend.user_id);
                       const checkboxId = `create-grp-friend-${friend.user_id}`;
@@ -242,11 +256,13 @@ function CreateGroupDialog({
                         <Field
                           key={friend.user_id}
                           orientation="horizontal"
+                          data-disabled={submitting || undefined}
                           className="items-center rounded-2xl border border-border/70 bg-surface px-3 py-2"
                         >
                           <FieldLabel htmlFor={checkboxId} className="min-w-0 flex-1 font-normal">
                             <Checkbox
                               id={checkboxId}
+                              disabled={submitting}
                               checked={checked}
                               onCheckedChange={(val) => toggleFriend(friend.user_id, Boolean(val))}
                             />
@@ -290,8 +306,10 @@ function JoinGroupLinkDialog({
 }) {
   const { t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const linkInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [link, setLink] = React.useState("");
+  const [linkError, setLinkError] = React.useState<string | null>(null);
   const [preview, setPreview] = React.useState<ZaloGroupLinkPreviewDTO | null>(null);
   const [previewing, setPreviewing] = React.useState(false);
   const [joining, setJoining] = React.useState(false);
@@ -300,14 +318,21 @@ function JoinGroupLinkDialog({
   React.useEffect(() => {
     if (!open) return;
     setLink("");
+    setLinkError(null);
     setPreview(null);
     setError(null);
   }, [open]);
 
   const handlePreview = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (previewing) return;
     const trimmed = link.trim();
-    if (!trimmed || previewing) return;
+    if (!trimmed) {
+      setLinkError(t.common.fieldRequired);
+      linkInputRef.current?.focus();
+      return;
+    }
+    setLinkError(null);
     setPreviewing(true);
     setError(null);
     try {
@@ -322,13 +347,19 @@ function JoinGroupLinkDialog({
   };
 
   const handleJoin = async () => {
+    if (joining) return;
     const trimmed = link.trim();
-    if (!trimmed || joining) return;
+    if (!trimmed) {
+      setLinkError(t.common.fieldRequired);
+      linkInputRef.current?.focus();
+      return;
+    }
+    setLinkError(null);
     setJoining(true);
     setError(null);
     try {
       await zaloApi.groups.joinLink(accountId, trimmed);
-      toast.add({ title: t.contacts.joinGroupAction, type: "success" });
+      toast.add({ title: t.contacts.groupJoinedToast, type: "success" });
       onOpenChange(false);
       await onJoined();
     } catch (err) {
@@ -341,8 +372,8 @@ function JoinGroupLinkDialog({
   const previewAvatar = sanitizeImageSrc(preview?.avatar_url);
 
   return (
-    <ResponsiveDialog open={open} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent closeLabel={t.common.close} className="sm:max-w-md">
+    <ResponsiveDialog open={open} busy={joining || previewing} onOpenChange={onOpenChange}>
+      <ResponsiveDialogContent className="sm:max-w-md">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.contacts.joinByLinkAction}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>{t.inbox.inviteLinkTitle}</ResponsiveDialogDescription>
@@ -350,26 +381,35 @@ function JoinGroupLinkDialog({
 
         <ResponsiveDialogBody>
           <div className="flex flex-col gap-4">
-            <form onSubmit={handlePreview} className="flex flex-col gap-3">
+            <form onSubmit={handlePreview} noValidate className="flex flex-col gap-3">
               <FieldGroup>
-                <Field>
+                <Field
+                  data-invalid={linkError ? true : undefined}
+                  data-disabled={joining || previewing || undefined}
+                >
                   <FieldLabel htmlFor="join-link-input">{t.inbox.inviteLinkTitle}</FieldLabel>
-                  <InputGroup>
+                  <InputGroup data-disabled={joining || previewing ? "true" : undefined}>
                     <InputGroupInput
+                      ref={linkInputRef}
                       id="join-link-input"
                       type="url"
                       inputMode="url"
+                      required
+                      disabled={joining || previewing}
                       autoCorrect="off"
                       autoCapitalize="none"
                       spellCheck={false}
                       placeholder={t.contacts.joinLinkPlaceholder}
                       value={link}
+                      aria-invalid={Boolean(linkError)}
+                      aria-describedby={linkError ? "join-link-error" : undefined}
                       onCompositionEnd={onCompositionEnd}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
                       }}
                       onChange={(e) => {
                         setLink(e.target.value);
+                        if (linkError && e.target.value.trim()) setLinkError(null);
                         setPreview(null);
                         setError(null);
                       }}
@@ -379,13 +419,14 @@ function JoinGroupLinkDialog({
                         type="submit"
                         variant="outline"
                         size="xs"
-                        disabled={!link.trim() || previewing}
+                        disabled={previewing}
                       >
-                        {previewing ? <Spinner /> : null}
+                        {previewing ? <Spinner data-icon="inline-start" /> : null}
                         <span>{t.contacts.previewLinkAction}</span>
                       </InputGroupButton>
                     </InputGroupAddon>
                   </InputGroup>
+                  {linkError ? <FieldError id="join-link-error">{linkError}</FieldError> : null}
                 </Field>
               </FieldGroup>
             </form>
@@ -403,7 +444,14 @@ function JoinGroupLinkDialog({
                       <AvatarFallback>{initialsFromName(preview.name)}</AvatarFallback>
                     </Avatar>
                     <div className="min-w-0 flex-1">
-                      <CardTitle className="truncate text-sm">{preview.name}</CardTitle>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <CardTitle render={<h3 />} className="truncate text-sm">
+                          {preview.name}
+                        </CardTitle>
+                        {preview.is_member ? (
+                          <Badge variant="secondary">{t.contacts.alreadyMemberBadge}</Badge>
+                        ) : null}
+                      </div>
                       <CardDescription className="text-xs tabular-nums">
                         {interpolate(t.contacts.membersSummary, { count: preview.total_members })}
                       </CardDescription>
@@ -462,24 +510,31 @@ export function GroupsTab({
   onReload: () => Promise<void>;
   onOpenGroupChat: (group: ZaloGroupDTO) => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
 
   const [query, setQuery] = React.useState("");
   const [typeFilter, setTypeFilter] = React.useState<GroupTypeFilter>("all");
+  const [page, setPage] = React.useState(1);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [joinLinkOpen, setJoinLinkOpen] = React.useState(false);
   const [busyInviteId, setBusyInviteId] = React.useState<string | null>(null);
   const [confirmDeleteInvite, setConfirmDeleteInvite] = React.useState<ZaloGroupInviteDTO | null>(
     null,
   );
-  const [copiedGroupId, setCopiedGroupId] = React.useState<string | null>(null);
 
   React.useEffect(() => {
+    setQuery("");
+    setTypeFilter("all");
+    setPage(1);
     setCreateOpen(false);
     setJoinLinkOpen(false);
     setBusyInviteId(null);
     setConfirmDeleteInvite(null);
   }, [accountId]);
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [query, typeFilter]);
 
   const counts = React.useMemo(() => {
     let communityCount = 0;
@@ -491,8 +546,9 @@ export function GroupsTab({
     return { all: groups.length, group: groupCount, community: communityCount };
   }, [groups]);
 
+  const deferredQuery = React.useDeferredValue(query);
   const filteredGroups = React.useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     return groups.filter((g) => {
       if (typeFilter === "community" && g.group_type !== 2) return false;
       if (typeFilter === "group" && g.group_type === 2) return false;
@@ -503,7 +559,21 @@ export function GroupsTab({
         g.group_id.toLowerCase().includes(q)
       );
     });
-  }, [groups, typeFilter, query]);
+  }, [groups, typeFilter, deferredQuery]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredGroups.length / GROUPS_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+
+  React.useEffect(() => {
+    if (page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [page, totalPages]);
+
+  const paginatedGroups = React.useMemo(() => {
+    const start = (safePage - 1) * GROUPS_PAGE_SIZE;
+    return filteredGroups.slice(start, start + GROUPS_PAGE_SIZE);
+  }, [filteredGroups, safePage]);
 
   const handleJoinInvite = async (invite: ZaloGroupInviteDTO) => {
     setBusyInviteId(invite.group_id);
@@ -522,13 +592,13 @@ export function GroupsTab({
   };
 
   const handleConfirmDeleteInvite = async () => {
-    if (!confirmDeleteInvite) return;
+    if (!confirmDeleteInvite || busyInviteId !== null) return;
     const target = confirmDeleteInvite;
-    setConfirmDeleteInvite(null);
     setBusyInviteId(target.group_id);
     try {
       await zaloApi.groups.deleteInvite(accountId, target.group_id);
       toast.add({ title: t.contacts.inviteDeclinedToast, type: "info" });
+      setConfirmDeleteInvite(null);
       await onReload();
     } catch (err) {
       toast.add({
@@ -537,20 +607,6 @@ export function GroupsTab({
       });
     } finally {
       setBusyInviteId(null);
-    }
-  };
-
-  const handleCopyInviteLink = async (group: ZaloGroupDTO) => {
-    if (!group.invite_link) return;
-    try {
-      await navigator.clipboard.writeText(group.invite_link);
-      setCopiedGroupId(group.group_id);
-      toast.add({ title: t.common.copied, type: "success" });
-      setTimeout(() => {
-        setCopiedGroupId((prev) => (prev === group.group_id ? null : prev));
-      }, 2000);
-    } catch {
-      toast.add({ title: t.common.errorGeneric, type: "error" });
     }
   };
 
@@ -572,18 +628,24 @@ export function GroupsTab({
             aria-label={t.contacts.groupsTab}
             value={[typeFilter]}
             onValueChange={(vals) => {
-              const next = vals[0] as GroupTypeFilter | undefined;
-              if (next) setTypeFilter(next);
+              const next = vals[0];
+              if (next === "all" || next === "group" || next === "community") {
+                setTypeFilter(next);
+              }
             }}
           >
             <ToggleGroupItem value="all" className="tabular-nums">
-              {interpolate(t.contacts.filterAll, { count: counts.all })}
+              {interpolate(t.contacts.filterAll, { count: formatNumber(counts.all, locale) })}
             </ToggleGroupItem>
             <ToggleGroupItem value="group" className="tabular-nums">
-              {`${t.scopes.threadTypes.group} (${counts.group})`}
+              {interpolate(t.contacts.filterGroups, {
+                count: formatNumber(counts.group, locale),
+              })}
             </ToggleGroupItem>
             <ToggleGroupItem value="community" className="tabular-nums">
-              {`${t.contacts.communityBadge} (${counts.community})`}
+              {interpolate(t.contacts.filterCommunities, {
+                count: formatNumber(counts.community, locale),
+              })}
             </ToggleGroupItem>
           </ToggleGroup>
         </div>
@@ -647,16 +709,23 @@ export function GroupsTab({
                         )}
                         <span>{t.contacts.acceptInviteAction}</span>
                       </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="icon-sm"
-                        disabled={isBusy}
-                        aria-label={t.contacts.declineInviteAction}
-                        onClick={() => setConfirmDeleteInvite(invite)}
-                      >
-                        <TrashIcon aria-hidden="true" />
-                      </Button>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="icon-sm"
+                              disabled={isBusy}
+                              aria-label={t.contacts.declineInviteAction}
+                              onClick={() => setConfirmDeleteInvite(invite)}
+                            />
+                          }
+                        >
+                          <TrashIcon aria-hidden="true" />
+                        </TooltipTrigger>
+                        <TooltipContent>{t.contacts.declineInviteAction}</TooltipContent>
+                      </Tooltip>
                     </ItemActions>
                   </Item>
                 );
@@ -671,27 +740,9 @@ export function GroupsTab({
       ) : null}
 
       {loading && groups.length === 0 ? (
-        <div
-          role="status"
-          aria-label={t.common.loading}
-          className="grid gap-3 md:grid-cols-2 xl:grid-cols-3"
-        >
-          {[0, 1, 2, 3, 4, 5].map((idx) => (
-            <Card key={idx} size="sm">
-              <CardHeader>
-                <div className="flex items-center gap-3">
-                  <Skeleton className="size-10 shrink-0 rounded-full" />
-                  <div className="flex flex-1 flex-col gap-2">
-                    <Skeleton className="h-4 w-36" />
-                    <Skeleton className="h-3.5 w-24" />
-                  </div>
-                </div>
-              </CardHeader>
-            </Card>
-          ))}
-        </div>
+        <SectionLoadingSkeleton variant="grid" rows={6} />
       ) : groups.length === 0 && !loadError ? (
-        <Empty className="py-12">
+        <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <UsersIcon aria-hidden="true" />
@@ -701,7 +752,7 @@ export function GroupsTab({
           </EmptyHeader>
         </Empty>
       ) : filteredGroups.length === 0 ? (
-        <Empty className="py-10">
+        <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <SearchIcon aria-hidden="true" />
@@ -724,78 +775,79 @@ export function GroupsTab({
           </EmptyContent>
         </Empty>
       ) : (
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-          {filteredGroups.map((group) => {
-            const avatarSrc = sanitizeImageSrc(group.avatar_url);
-            const isCommunity = group.group_type === 2;
-            const isCopied = copiedGroupId === group.group_id;
+        <div className="flex flex-col gap-4">
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {paginatedGroups.map((group) => {
+              const avatarSrc = sanitizeImageSrc(group.avatar_url);
+              const isCommunity = group.group_type === 2;
 
-            return (
-              <Card key={group.group_id} size="sm" className="flex flex-col">
-                <CardHeader>
-                  <div className="flex items-start gap-3">
-                    <Avatar className="size-10 shrink-0">
-                      {avatarSrc ? <AvatarImage src={avatarSrc} alt={group.name} /> : null}
-                      <AvatarFallback>{initialsFromName(group.name)}</AvatarFallback>
-                    </Avatar>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <CardTitle className="truncate text-sm">
-                          {group.name || group.group_id}
-                        </CardTitle>
-                        {isCommunity ? (
-                          <Badge variant="secondary">{t.contacts.communityBadge}</Badge>
-                        ) : null}
+              return (
+                <Card key={group.group_id} size="sm" className="flex flex-col">
+                  <CardHeader>
+                    <div className="flex items-start gap-3">
+                      <Avatar className="size-10 shrink-0">
+                        {avatarSrc ? <AvatarImage src={avatarSrc} alt={group.name} /> : null}
+                        <AvatarFallback>{initialsFromName(group.name)}</AvatarFallback>
+                      </Avatar>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <CardTitle render={<h3 />} className="truncate text-sm">
+                            {group.name || group.group_id}
+                          </CardTitle>
+                          {isCommunity ? (
+                            <Badge variant="secondary">{t.contacts.communityBadge}</Badge>
+                          ) : null}
+                        </div>
+                        <CardDescription className="text-xs tabular-nums">
+                          {interpolate(t.contacts.membersSummary, { count: group.total_members })}
+                        </CardDescription>
                       </div>
-                      <CardDescription className="text-xs tabular-nums">
-                        {interpolate(t.contacts.membersSummary, { count: group.total_members })}
-                      </CardDescription>
                     </div>
-                  </div>
-                </CardHeader>
+                  </CardHeader>
 
-                {group.description ? (
-                  <CardContent className="flex-1">
-                    <p className="line-clamp-2 text-sm text-muted-foreground">
-                      {group.description}
-                    </p>
-                  </CardContent>
-                ) : (
-                  <div className="flex-1" />
-                )}
+                  {group.description ? (
+                    <CardContent className="flex-1">
+                      <p className="line-clamp-2 text-sm text-muted-foreground">
+                        {group.description}
+                      </p>
+                    </CardContent>
+                  ) : (
+                    <div className="flex-1" />
+                  )}
 
-                <Separator />
+                  <Separator />
 
-                <CardFooter className="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="flex-1"
-                    onClick={() => onOpenGroupChat(group)}
-                  >
-                    <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
-                    <span>{t.contacts.messageAction}</span>
-                  </Button>
-                  {group.invite_link_enabled && group.invite_link ? (
+                  <CardFooter className="flex flex-wrap items-center gap-2">
                     <Button
                       type="button"
-                      variant="ghost"
+                      variant="outline"
                       size="sm"
-                      onClick={() => void handleCopyInviteLink(group)}
+                      className="flex-1"
+                      onClick={() => onOpenGroupChat(group)}
                     >
-                      {isCopied ? (
-                        <CheckIcon data-icon="inline-start" aria-hidden="true" />
-                      ) : (
-                        <CopyIcon data-icon="inline-start" aria-hidden="true" />
-                      )}
-                      <span>{isCopied ? t.common.copied : t.inbox.copyLinkAction}</span>
+                      <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
+                      <span>{t.contacts.messageAction}</span>
                     </Button>
-                  ) : null}
-                </CardFooter>
-              </Card>
-            );
-          })}
+                    {group.invite_link_enabled && group.invite_link ? (
+                      <CopyButton
+                        value={group.invite_link}
+                        label={t.inbox.copyLinkAction}
+                        iconOnly={false}
+                        variant="ghost"
+                        size="sm"
+                      />
+                    ) : null}
+                  </CardFooter>
+                </Card>
+              );
+            })}
+          </div>
+          <ListPagination
+            page={safePage}
+            pageSize={GROUPS_PAGE_SIZE}
+            totalItems={filteredGroups.length}
+            onPageChange={setPage}
+          />
         </div>
       )}
 
@@ -814,36 +866,23 @@ export function GroupsTab({
         onJoined={onReload}
       />
 
-      <AlertDialog
+      <ConfirmAlertDialog
         open={confirmDeleteInvite !== null}
         onOpenChange={(open) => {
           if (!open) setConfirmDeleteInvite(null);
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {confirmDeleteInvite
-                ? interpolate(t.contacts.deleteInviteTitle, {
-                    name: confirmDeleteInvite.group_name || confirmDeleteInvite.group_id,
-                  })
-                : ""}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t.contacts.deleteInviteDescription}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t.common.cancel}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={() => void handleConfirmDeleteInvite()}
-            >
-              {t.contacts.declineInviteAction}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        title={
+          confirmDeleteInvite
+            ? interpolate(t.contacts.deleteInviteTitle, {
+                name: confirmDeleteInvite.group_name || confirmDeleteInvite.group_id,
+              })
+            : ""
+        }
+        description={t.contacts.deleteInviteDescription}
+        confirmLabel={t.contacts.declineInviteAction}
+        busy={busyInviteId !== null}
+        onConfirm={handleConfirmDeleteInvite}
+      />
     </div>
   );
 }

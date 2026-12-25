@@ -27,8 +27,10 @@ import {
   Undo2Icon,
   UsersIcon,
 } from "lucide-react";
+import { AccountBadge } from "@/components/account-badge";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { SearchInput } from "@/components/search-input";
 import { Avatar, AvatarBadge, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -70,16 +72,16 @@ import {
 } from "@/components/ui/empty";
 import { Item, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber, formatShortTime } from "@/i18n/formatters";
 import type { InboxThreadDTO } from "@/lib/api";
 import type { ZaloLabelDTO } from "@/lib/api-zalo";
+import { initialsFromName } from "@/lib/initials";
 import { getLabelBadgeClass, getLabelDotClass } from "@/lib/label-colors";
+import { sanitizeImageSrc } from "@/lib/media-url";
 import {
   AUTO_DELETE_TTL_OPTIONS,
   isThreadMuted,
@@ -98,9 +100,10 @@ interface ThreadRailProps {
   selectedKey: string | null;
   bucket: ThreadBucket;
   filter: ThreadFilter;
-  selectedLabelId: number | null;
+  selectedLabelKey: string | null;
   query: string;
   labelsByAccount: Record<string, ZaloLabelDTO[]>;
+  accountColorById?: Record<string, string>;
   onlineByAccountUser: Record<string, boolean>;
   typingByThreadKey: Record<string, TypingState>;
   hiddenUnlocked: boolean;
@@ -111,7 +114,7 @@ interface ThreadRailProps {
   onQueryChange: (next: string) => void;
   onBucketChange: (next: ThreadBucket) => void;
   onFilterChange: (next: ThreadFilter) => void;
-  onSelectLabelFilter: (labelId: number | null) => void;
+  onSelectLabelFilter: (labelKey: string | null) => void;
   onSelectThread: (key: string) => void;
   onRetry: () => void;
   onSyncOldMessages: () => void;
@@ -430,6 +433,7 @@ const ThreadRow = React.memo(function ThreadRow({
   muted,
   typing,
   preserveRecalled,
+  accountColorTag,
   labels,
   accountLabels,
   onSelect,
@@ -448,6 +452,7 @@ const ThreadRow = React.memo(function ThreadRow({
   muted: boolean;
   typing: TypingState | undefined;
   preserveRecalled: boolean;
+  accountColorTag?: string | undefined;
   labels: ZaloLabelDTO[];
   accountLabels: ZaloLabelDTO[];
   onSelect: () => void;
@@ -474,6 +479,8 @@ const ThreadRow = React.memo(function ThreadRow({
         })
       : thread.display_name || thread.thread_id;
 
+  const safeAvatarUrl = sanitizeImageSrc(thread.avatar_url);
+
   return (
     <ContextMenu>
       <ContextMenuTrigger className="thread-row-deferred group/thread-row relative flex items-center">
@@ -495,12 +502,12 @@ const ThreadRow = React.memo(function ThreadRow({
         >
           <ItemMedia>
             <Avatar className="size-10 shrink-0">
-              {thread.avatar_url ? <AvatarImage src={thread.avatar_url} alt="" /> : null}
+              {safeAvatarUrl ? <AvatarImage src={safeAvatarUrl} alt="" /> : null}
               <AvatarFallback>
                 {thread.is_my_cloud ? (
                   <CloudIcon aria-hidden="true" />
                 ) : (
-                  title.slice(0, 2).toUpperCase()
+                  initialsFromName(title)
                 )}
               </AvatarFallback>
               {online && thread.thread_type === "user" && !thread.is_my_cloud ? (
@@ -531,6 +538,7 @@ const ThreadRow = React.memo(function ThreadRow({
                     alias={thread.alias}
                     originalName={thread.original_name}
                     fallback={thread.thread_id}
+                    focusable={false}
                   />
                 )}
               </ItemTitle>
@@ -581,41 +589,49 @@ const ThreadRow = React.memo(function ThreadRow({
               <div className="flex shrink-0 items-center gap-1">
                 {muted ? (
                   <BellOffIcon
+                    role="img"
                     aria-label={t.inbox.mutedBadge}
                     className="size-3.5 text-muted-foreground"
                   />
                 ) : null}
                 {(thread.auto_delete_ttl_ms ?? 0) > 0 ? (
                   <TimerIcon
+                    role="img"
                     aria-label={t.inbox.autoDeleteBadge}
                     className="size-3.5 text-muted-foreground"
                   />
                 ) : null}
                 {unread ? (
-                  <Badge
-                    variant="default"
-                    className="h-5 min-w-5 justify-center bg-brand px-1.5 text-primary-foreground tabular-nums"
-                    aria-label={interpolate(t.inbox.unreadCount, {
-                      count: unreadCount > 0 ? unreadCount : 1,
-                    })}
-                  >
-                    {unreadCount > 0 ? formatNumber(unreadCount, locale) : " "}
-                  </Badge>
+                  unreadCount > 0 ? (
+                    <Badge
+                      variant="brand-solid"
+                      className="min-w-5 justify-center px-1.5 tabular-nums"
+                      aria-label={interpolate(t.inbox.unreadCount, {
+                        count: unreadCount,
+                      })}
+                    >
+                      {formatNumber(unreadCount, locale)}
+                    </Badge>
+                  ) : (
+                    <span
+                      role="img"
+                      aria-label={interpolate(t.inbox.unreadCount, { count: 1 })}
+                      className="size-2.5 shrink-0 rounded-full bg-brand"
+                    />
+                  )
                 ) : null}
               </div>
             </div>
 
             <div className="mt-0.5 flex flex-wrap items-center gap-1">
-              <Badge variant="outline" className="text-xs">
-                {thread.account_label}
-              </Badge>
+              <AccountBadge label={thread.account_label} colorTag={accountColorTag} />
               {thread.mode === "autonomous" ? (
-                <Badge variant="secondary" className="gap-1">
+                <Badge variant="secondary">
                   <BotIcon data-icon="inline-start" aria-hidden="true" />
                   <span>{t.scopes.modeAutonomous}</span>
                 </Badge>
               ) : thread.mode === "copilot" ? (
-                <Badge variant="secondary" className="gap-1">
+                <Badge variant="secondary">
                   <SparklesIcon data-icon="inline-start" aria-hidden="true" />
                   <span>{t.scopes.modeCopilot}</span>
                 </Badge>
@@ -648,7 +664,7 @@ const ThreadRow = React.memo(function ThreadRow({
           </ItemContent>
         </Item>
 
-        <div className="absolute end-1.5 top-2 z-10">
+        <div className="absolute end-1.5 top-2">
           <DropdownMenu>
             <DropdownMenuTrigger
               render={
@@ -656,7 +672,7 @@ const ThreadRow = React.memo(function ThreadRow({
                   type="button"
                   variant="ghost"
                   size="icon-xs"
-                  aria-label={`${t.common.actions} · ${title}`}
+                  aria-label={interpolate(t.common.actionsForAria, { name: title })}
                   className="opacity-80 hover:opacity-100 focus-visible:opacity-100 sm:opacity-0 sm:group-hover/thread-row:opacity-100 sm:group-focus-within/thread-row:opacity-100"
                 />
               }
@@ -718,9 +734,10 @@ export function ThreadRail({
   selectedKey,
   bucket,
   filter,
-  selectedLabelId,
+  selectedLabelKey,
   query,
   labelsByAccount,
+  accountColorById,
   onlineByAccountUser,
   typingByThreadKey,
   hiddenUnlocked,
@@ -750,16 +767,22 @@ export function ThreadRail({
   const deferredQuery = React.useDeferredValue(query);
 
   const allUniqueLabels = React.useMemo(() => {
-    const map = new Map<number, ZaloLabelDTO>();
-    for (const list of Object.values(labelsByAccount)) {
+    const map = new Map<string, { key: string; accountId: string; label: ZaloLabelDTO }>();
+    for (const [accountId, list] of Object.entries(labelsByAccount)) {
       for (const lbl of list) {
-        if (!map.has(lbl.id)) {
-          map.set(lbl.id, lbl);
+        const key = `${accountId}:${lbl.id}`;
+        if (!map.has(key)) {
+          map.set(key, { key, accountId, label: lbl });
         }
       }
     }
-    return [...map.values()].sort((a, b) => a.offset - b.offset);
+    return [...map.values()].sort((a, b) => a.label.offset - b.label.offset);
   }, [labelsByAccount]);
+
+  const selectedLabelEntry =
+    selectedLabelKey !== null
+      ? allUniqueLabels.find((entry) => entry.key === selectedLabelKey) ?? null
+      : null;
 
   const bucketUnreadCounts = React.useMemo(() => {
     let priority = 0;
@@ -794,14 +817,16 @@ export function ThreadRail({
           if (!th.unread_marked && (th.unread_count ?? 0) === 0) return false;
         } else if (filter === "groups") {
           if (th.thread_type !== "group") return false;
-        } else if (filter === "labels" && selectedLabelId !== null) {
+        } else if (filter === "labels" && selectedLabelEntry !== null) {
+          if (th.account_id !== selectedLabelEntry.accountId) return false;
           const accLabels = labelsByAccount[th.account_id] ?? [];
           const threadLabels = mergeThreadLabels(th, accLabels);
-          if (!threadLabels.some((lbl) => lbl.id === selectedLabelId)) return false;
+          if (!threadLabels.some((lbl) => lbl.id === selectedLabelEntry.label.id)) return false;
         }
       }
       if (!q) return true;
       return (
+        (th.is_my_cloud && t.inbox.myCloudTitle.toLowerCase().includes(q)) ||
         th.display_name.toLowerCase().includes(q) ||
         (th.alias ?? "").toLowerCase().includes(q) ||
         (th.original_name ?? "").toLowerCase().includes(q) ||
@@ -810,7 +835,32 @@ export function ThreadRail({
         th.last_message.toLowerCase().includes(q)
       );
     });
-  }, [threads, bucket, filter, selectedLabelId, deferredQuery, labelsByAccount]);
+  }, [
+    threads,
+    bucket,
+    filter,
+    selectedLabelEntry,
+    deferredQuery,
+    labelsByAccount,
+    t.inbox.myCloudTitle,
+  ]);
+
+  const showMyCloud = React.useMemo(() => {
+    if (!myCloudThread || myCloudThread.is_hidden || bucket !== "priority") return false;
+    if (filter !== "all" && filter !== "unread") return false;
+    if (filter === "unread") {
+      const isUnread = Boolean(myCloudThread.unread_marked || (myCloudThread.unread_count ?? 0) > 0);
+      if (!isUnread) return false;
+    }
+    const q = deferredQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      t.inbox.myCloudTitle.toLowerCase().includes(q) ||
+      myCloudThread.display_name.toLowerCase().includes(q) ||
+      myCloudThread.account_label.toLowerCase().includes(q) ||
+      myCloudThread.last_message.toLowerCase().includes(q)
+    );
+  }, [myCloudThread, bucket, filter, deferredQuery, t.inbox.myCloudTitle]);
 
   const pinnedThreads = React.useMemo(
     () =>
@@ -824,11 +874,6 @@ export function ThreadRail({
     () => visibleThreads.filter((th) => !th.is_pinned && !th.is_my_cloud),
     [visibleThreads],
   );
-
-  const selectedLabelObj =
-    selectedLabelId !== null
-      ? allUniqueLabels.find((lbl) => lbl.id === selectedLabelId) ?? null
-      : null;
 
   const renderSection = (items: InboxThreadDTO[], heading: string) => {
     if (items.length === 0) return null;
@@ -854,6 +899,7 @@ export function ThreadRail({
                   muted={muted}
                   typing={typing}
                   preserveRecalled={preserveRecalled}
+                  accountColorTag={accountColorById?.[th.account_id]}
                   labels={rowLabels}
                   accountLabels={accountLabels}
                   onSelect={() => onSelectThread(key)}
@@ -941,36 +987,40 @@ export function ThreadRail({
         </ButtonGroup>
       </div>
 
-      {/* Zalo-style Priority / Other Tabs */}
-      <Tabs
-        value={bucket}
-        onValueChange={(next) => {
-          const nextBucket = next as ThreadBucket;
-          onBucketChange(nextBucket);
+      {/* Zalo-style Priority / Other Filter Switch */}
+      <ToggleGroup
+        size="sm"
+        variant="outline"
+        spacing={0}
+        aria-label={t.inbox.threadsHeading}
+        className="w-full"
+        value={[bucket]}
+        onValueChange={(vals) => {
+          const next = vals[0];
+          if (next !== "priority" && next !== "other") return;
+          onBucketChange(next);
           if (filter === "hidden") {
             onFilterChange("all");
           }
         }}
       >
-        <TabsList variant="line" className="w-full border-b border-border/60">
-          <TabsTrigger value="priority" className="gap-1.5 text-xs">
-            <span>{t.inbox.tabPriority}</span>
-            {bucketUnreadCounts.priority > 0 ? (
-              <Badge variant="secondary" className="h-5 min-w-5 px-1.5 text-xs tabular-nums">
-                {formatNumber(bucketUnreadCounts.priority, locale)}
-              </Badge>
-            ) : null}
-          </TabsTrigger>
-          <TabsTrigger value="other" className="gap-1.5 text-xs">
-            <span>{t.inbox.tabOther}</span>
-            {bucketUnreadCounts.other > 0 ? (
-              <Badge variant="secondary" className="h-5 min-w-5 px-1.5 text-xs tabular-nums">
-                {formatNumber(bucketUnreadCounts.other, locale)}
-              </Badge>
-            ) : null}
-          </TabsTrigger>
-        </TabsList>
-      </Tabs>
+        <ToggleGroupItem value="priority" className="flex-1 gap-1.5">
+          <span>{t.inbox.tabPriority}</span>
+          {bucketUnreadCounts.priority > 0 ? (
+            <Badge variant="secondary" className="min-w-5 px-1.5 tabular-nums">
+              {formatNumber(bucketUnreadCounts.priority, locale)}
+            </Badge>
+          ) : null}
+        </ToggleGroupItem>
+        <ToggleGroupItem value="other" className="flex-1 gap-1.5">
+          <span>{t.inbox.tabOther}</span>
+          {bucketUnreadCounts.other > 0 ? (
+            <Badge variant="secondary" className="min-w-5 px-1.5 tabular-nums">
+              {formatNumber(bucketUnreadCounts.other, locale)}
+            </Badge>
+          ) : null}
+        </ToggleGroupItem>
+      </ToggleGroup>
 
       {/* Filter Pills */}
       <div
@@ -981,13 +1031,15 @@ export function ThreadRail({
         <ToggleGroup
           size="sm"
           variant="outline"
-          spacing={0}
+          spacing={1}
           aria-label={t.inbox.threadsHeading}
           className="flex-wrap"
           value={filter === "labels" ? [] : [filter]}
           onValueChange={(vals) => {
-            const next = vals[0] as ThreadFilter | undefined;
-            if (!next) return;
+            const next = vals[0];
+            if (next !== "all" && next !== "unread" && next !== "groups" && next !== "hidden") {
+              return;
+            }
             if (next === "all") onSelectLabelFilter(null);
             onFilterChange(next);
           }}
@@ -996,7 +1048,7 @@ export function ThreadRail({
           <ToggleGroupItem value="unread">{t.inbox.filterUnread}</ToggleGroupItem>
           <ToggleGroupItem value="groups">{t.inbox.filterGroups}</ToggleGroupItem>
           <ToggleGroupItem value="hidden">
-            <LockIcon aria-hidden="true" />
+            <LockIcon data-icon="inline-start" aria-hidden="true" />
             <span>{t.inbox.filterHidden}</span>
           </ToggleGroupItem>
         </ToggleGroup>
@@ -1006,14 +1058,14 @@ export function ThreadRail({
             render={
               <Button
                 type="button"
-                variant={filter === "labels" && selectedLabelObj ? "default" : "outline"}
+                variant={filter === "labels" && selectedLabelEntry ? "default" : "outline"}
                 size="sm"
               />
             }
           >
             <TagIcon data-icon="inline-start" aria-hidden="true" />
             <span className="max-w-24 truncate">
-              {selectedLabelObj ? selectedLabelObj.text : t.inbox.filterLabels}
+              {selectedLabelEntry ? selectedLabelEntry.label.text : t.inbox.filterLabels}
             </span>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-52">
@@ -1025,23 +1077,26 @@ export function ThreadRail({
                 }}
               >
                 <span className="flex-1">{t.inbox.allLabels}</span>
-                {selectedLabelId === null ? <CheckIcon aria-hidden="true" /> : null}
+                {selectedLabelKey === null ? <CheckIcon aria-hidden="true" /> : null}
               </DropdownMenuItem>
               {allUniqueLabels.length > 0 ? <DropdownMenuSeparator /> : null}
-              {allUniqueLabels.map((lbl) => (
+              {allUniqueLabels.map((entry) => (
                 <DropdownMenuItem
-                  key={lbl.id}
+                  key={entry.key}
                   onClick={() => {
-                    onSelectLabelFilter(lbl.id);
+                    onSelectLabelFilter(entry.key);
                     onFilterChange("labels");
                   }}
                 >
                   <span
                     aria-hidden="true"
-                    className={cn("size-2 shrink-0 rounded-full", getLabelDotClass(lbl.color))}
+                    className={cn(
+                      "size-2 shrink-0 rounded-full",
+                      getLabelDotClass(entry.label.color),
+                    )}
                   />
-                  <span className="flex-1 truncate">{lbl.text}</span>
-                  {selectedLabelId === lbl.id ? <CheckIcon aria-hidden="true" /> : null}
+                  <span className="flex-1 truncate">{entry.label.text}</span>
+                  {selectedLabelKey === entry.key ? <CheckIcon aria-hidden="true" /> : null}
                 </DropdownMenuItem>
               ))}
             </DropdownMenuGroup>
@@ -1053,7 +1108,7 @@ export function ThreadRail({
       {error ? <LoadErrorAlert message={error} onRetry={onRetry} /> : null}
 
       {/* My Cloud Dedicated Shortcut */}
-      {myCloudThread && bucket === "priority" && (filter === "all" || filter === "unread") && !query.trim() ? (
+      {showMyCloud && myCloudThread ? (
         <Item
           size="xs"
           variant={
@@ -1082,9 +1137,10 @@ export function ThreadRail({
           <ItemContent className="min-w-0">
             <div className="flex items-center justify-between gap-2">
               <ItemTitle className="truncate">{t.inbox.myCloudTitle}</ItemTitle>
-              <Badge variant="outline" className="text-xs">
-                {myCloudThread.account_label}
-              </Badge>
+              <AccountBadge
+                label={myCloudThread.account_label}
+                colorTag={accountColorById?.[myCloudThread.account_id]}
+              />
             </div>
             <ItemDescription className="line-clamp-1 text-xs">
               {myCloudThread.last_message_encrypted ? (
@@ -1116,19 +1172,9 @@ export function ThreadRail({
 
       {/* Thread List */}
       {loading && threads.length === 0 ? (
-        <div role="status" aria-label={t.common.loading} className="flex flex-col gap-2.5 py-2">
-          {[0, 1, 2, 3, 4].map((idx) => (
-            <div key={idx} className="flex items-center gap-2.5">
-              <Skeleton className="size-10 shrink-0 rounded-full" />
-              <div className="flex flex-1 flex-col gap-1.5">
-                <Skeleton className="h-4 w-28" />
-                <Skeleton className="h-3.5 w-full" />
-              </div>
-            </div>
-          ))}
-        </div>
+        <SectionLoadingSkeleton variant="list" rows={6} className="py-1" />
       ) : filter === "hidden" && !hiddenUnlocked ? (
-        <Empty className="py-8">
+        <Empty size="sm">
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <LockIcon aria-hidden="true" />
@@ -1143,7 +1189,7 @@ export function ThreadRail({
           </EmptyContent>
         </Empty>
       ) : threads.length === 0 && !error ? (
-        <Empty className="py-8">
+        <Empty size="sm">
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <InboxIcon aria-hidden="true" />
@@ -1152,8 +1198,8 @@ export function ThreadRail({
             <EmptyDescription>{t.inbox.noCheckedThreadsDescription}</EmptyDescription>
           </EmptyHeader>
         </Empty>
-      ) : visibleThreads.length === 0 ? (
-        <Empty className="py-8">
+      ) : visibleThreads.length === 0 && !showMyCloud ? (
+        <Empty size="sm">
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <SearchIcon aria-hidden="true" />

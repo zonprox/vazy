@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,8 +38,9 @@ const (
 	roleAssistant = "assistant"
 	roleTool      = "tool"
 
-	intentFYI    = "fyi"
-	intentIgnore = "ignore"
+	intentFYI         = "fyi"
+	intentIgnore      = "ignore"
+	intentTaskRequest = "task_request"
 
 	schemeHTTP  = "http"
 	schemeHTTPS = "https"
@@ -877,8 +879,17 @@ func (r *Registry) buildProvider(ctx context.Context, cfg ProviderConfig) (Provi
 	}
 }
 
+var reasoningThoughtTagPattern = regexp.MustCompile(`(?is)<think>.*?</think>`)
+
+// stripReasoningThoughtTags removes model-emitted <think>...</think> chain-of-thought
+// blocks so reasoning models on OpenAI-compatible endpoints never leak internal thoughts
+// into JSON parsers or outbound Zalo messages.
+func stripReasoningThoughtTags(raw string) string {
+	return strings.TrimSpace(reasoningThoughtTagPattern.ReplaceAllString(raw, ""))
+}
+
 func parseTriageJSON(raw string) (TriageResult, error) {
-	cleaned := strings.TrimSpace(raw)
+	cleaned := stripReasoningThoughtTags(raw)
 	cleaned = strings.TrimPrefix(cleaned, "```json")
 	cleaned = strings.TrimPrefix(cleaned, "```")
 	cleaned = strings.TrimSuffix(cleaned, "```")
@@ -886,20 +897,33 @@ func parseTriageJSON(raw string) (TriageResult, error) {
 
 	var res TriageResult
 	if err := json.Unmarshal([]byte(cleaned), &res); err != nil {
-		return TriageResult{}, fmt.Errorf("parse triage JSON: %w", err)
+		if start := strings.IndexByte(cleaned, '{'); start >= 0 {
+			if end := strings.LastIndexByte(cleaned, '}'); end > start {
+				if fallbackErr := json.Unmarshal([]byte(cleaned[start:end+1]), &res); fallbackErr == nil {
+					err = nil
+				}
+			}
+		}
+		if err != nil {
+			return TriageResult{}, fmt.Errorf("parse triage JSON: %w", err)
+		}
 	}
-	if res.Confidence < 0 {
+	return normalizeTriageResult(res), nil
+}
+
+func normalizeTriageResult(res TriageResult) TriageResult {
+	if math.IsNaN(res.Confidence) || math.IsInf(res.Confidence, 0) || res.Confidence < 0 {
 		res.Confidence = 0
-	}
-	if res.Confidence > 1 {
+	} else if res.Confidence > 1 {
 		res.Confidence = 1
 	}
 	switch res.Intent {
-	case "reply_needed", "task_request", "status_query", intentFYI, intentIgnore:
+	case "reply_needed", intentTaskRequest, "status_query", intentFYI, intentIgnore:
 	default:
 		res.Intent = intentFYI
 	}
-	return res, nil
+	res.Summary = strings.TrimSpace(res.Summary)
+	return res
 }
 
 func boolToInt(b bool) int {

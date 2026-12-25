@@ -1,5 +1,5 @@
 import * as React from "react";
-import { cn } from "cn";
+import { AccountColorPicker, accountHasSession } from "@/components/account-badge";
 import {
   ResponsiveDialog,
   ResponsiveDialogBody,
@@ -25,8 +25,6 @@ import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { ACCOUNT_COLOR_SWATCHES } from "@/features/connections/account-colors";
 import { useI18n } from "@/i18n/context";
 import { api, type ZaloAccountDTO } from "@/lib/api";
 
@@ -54,16 +52,7 @@ export function EditAccountDialog({
   const [labelError, setLabelError] = React.useState<string | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
 
-  const hasSession = account
-    ? account.has_session !== undefined
-      ? account.has_session
-      : Boolean(
-          account.zalo_uid ||
-            account.status === "connected" ||
-            account.status === "connecting" ||
-            account.status === "paused_duplicate_session",
-        )
-    : false;
+  const hasSession = account ? accountHasSession(account) : false;
 
   React.useEffect(() => {
     if (!account) return;
@@ -123,8 +112,8 @@ export function EditAccountDialog({
   };
 
   return (
-    <ResponsiveDialog open={account !== null} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent closeLabel={t.common.close}>
+    <ResponsiveDialog open={account !== null} busy={submitting} onOpenChange={onOpenChange}>
+      <ResponsiveDialogContent>
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.connections.editDialogTitle}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>
@@ -135,12 +124,16 @@ export function EditAccountDialog({
         <ResponsiveDialogBody>
           <form id="edit-account-form" onSubmit={handleSubmit} noValidate>
             <FieldGroup>
-              <Field data-invalid={labelError ? true : undefined}>
+              <Field
+                data-invalid={labelError ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="edit-acc-label">{t.connections.accountLabelField}</FieldLabel>
                 <Input
                   ref={labelInputRef}
                   id="edit-acc-label"
                   required
+                  disabled={submitting}
                   value={label}
                   aria-invalid={Boolean(labelError)}
                   aria-describedby={labelError ? "edit-acc-label-error" : undefined}
@@ -163,38 +156,25 @@ export function EditAccountDialog({
                 ) : null}
               </Field>
 
-              <Field>
+              <Field data-disabled={submitting || undefined}>
                 <FieldTitle id="edit-acc-color-label">{t.connections.colorTagField}</FieldTitle>
-                <ToggleGroup
-                  size="sm"
-                  variant="outline"
-                  spacing={1}
-                  className="flex-wrap"
-                  aria-labelledby="edit-acc-color-label"
-                  value={[colorTag]}
-                  onValueChange={(vals) => {
-                    const next = vals[0];
-                    if (next) setColorTag(next);
-                  }}
-                >
-                  {ACCOUNT_COLOR_SWATCHES.map((swatch) => (
-                    <ToggleGroupItem key={swatch.value} value={swatch.value}>
-                      <span
-                        aria-hidden="true"
-                        className={cn("size-2.5 shrink-0 rounded-full", swatch.dotClass)}
-                      />
-                      <span>{t.connections.colors[swatch.value]}</span>
-                    </ToggleGroupItem>
-                  ))}
-                </ToggleGroup>
+                <AccountColorPicker
+                  value={colorTag}
+                  disabled={submitting}
+                  onValueChange={setColorTag}
+                  labelledBy="edit-acc-color-label"
+                />
               </Field>
 
-              <Field data-disabled={clearProxy ? true : undefined}>
+              <Field data-disabled={clearProxy || submitting ? true : undefined}>
                 <FieldLabel htmlFor="edit-acc-proxy">{t.connections.proxyUrlField}</FieldLabel>
                 <Input
                   id="edit-acc-proxy"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   placeholder={t.connections.proxyPlaceholder}
-                  disabled={clearProxy}
+                  disabled={clearProxy || submitting}
                   value={proxyUrl}
                   onCompositionEnd={onCompositionEnd}
                   onKeyDown={blockImeEnter}
@@ -206,9 +186,10 @@ export function EditAccountDialog({
               </Field>
 
               {account?.has_proxy ? (
-                <Field orientation="horizontal">
+                <Field orientation="horizontal" data-disabled={submitting || undefined}>
                   <Checkbox
                     id="edit-acc-clear-proxy"
+                    disabled={submitting}
                     checked={clearProxy}
                     onCheckedChange={(checked) => {
                       const next = Boolean(checked);
@@ -227,7 +208,7 @@ export function EditAccountDialog({
               <Field
                 orientation="horizontal"
                 className="items-center justify-between"
-                data-disabled={!hasSession && !enabled ? true : undefined}
+                data-disabled={(!hasSession && !enabled) || submitting ? true : undefined}
               >
                 <FieldContent>
                   <FieldLabel htmlFor="edit-acc-enabled">
@@ -240,7 +221,7 @@ export function EditAccountDialog({
                 <Switch
                   id="edit-acc-enabled"
                   checked={enabled}
-                  disabled={!hasSession && !enabled}
+                  disabled={(!hasSession && !enabled) || submitting}
                   onCheckedChange={setEnabled}
                 />
               </Field>

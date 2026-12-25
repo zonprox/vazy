@@ -181,6 +181,10 @@ type fakeZaloMgr struct {
 	sent []zalo.SendTextRequest
 }
 
+func (f *fakeZaloMgr) Events() <-chan zalo.IncomingEvent {
+	return nil
+}
+
 func (f *fakeZaloMgr) SendText(_ context.Context, _ string, req zalo.SendTextRequest) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1450,5 +1454,706 @@ func TestOpenAICompatibleNilToolArgsAndDetailed400Error(t *testing.T) {
 	}
 	if !strings.Contains(capturedBody, `"arguments":"{}"`) {
 		t.Fatalf("expected empty JSON object arguments in request body, got: %s", capturedBody)
+	}
+}
+
+func TestPronounsCustomPromptOwnerVoiceLearningAndStyleIsolation(t *testing.T) {
+	t.Parallel()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "ai-voice-style.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 17)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	now := time.Now().UTC().Unix()
+	acctID := uuid.NewV7().String()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, created_at, updated_at)
+		VALUES (?, 'u-owner', 'Personal', 'imei-voice', 'ua', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+
+	// Seed owner-authored alias in zalo_contacts for this thread.
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_contacts (account_id, user_id, display_name, zalo_name, alias, updated_at)
+		VALUES (?, 't-partner', 'Minh Anh', 'Minh Anh', 'Bé Bông', ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("insert contact alias: %v", err)
+	}
+
+	// Seed historical messages BEFORE opting the thread in (while thread is still 'ignore'):
+	// includes authentic owner replies (is_self=1, is_bot_sent=0), a previous AI reply (is_bot_sent=1),
+	// a recalled message, an E2EE message, the current incoming message, and a separate private thread.
+	baseMs := (now - 3600) * 1000
+	seedMsgs := []struct {
+		id, threadID, zmid, senderUID, senderName, msgType, text string
+		isSelf, isBot, isRecalled                                int
+		sentAtMs                                                 int64
+	}{
+		{"m-1", "t-partner", "zm-1", "t-partner", "Minh Anh", "text", "Anh về tới nhà chưa?", 0, 0, 0, baseMs + 10_000},
+		{"m-2", "t-partner", "zm-2", "u-owner", "Owner", "text", "Anh mới về tới nè bé, tắm xíu rồi ăn cơm nha", 1, 0, 0, baseMs + 25_000},
+		{"m-3", "t-partner", "zm-3", "t-partner", "Minh Anh", "text", "Tối đi cafe ko anh?", 0, 0, 0, baseMs + 120_000},
+		{"m-4", "t-partner", "zm-4", "u-owner", "Owner", "text", "Okii bé, 8h anh qua đón nha", 1, 0, 0, baseMs + 135_000},
+		{"m-5", "t-partner", "zm-5", "self", "Vazy AI", "text", "Chào bạn, mình là trợ lý AI có thể giúp gì?", 1, 1, 0, baseMs + 200_000},
+		{"m-6", "t-partner", "zm-6", "u-owner", "Owner", "text", "Tin nhắn bí mật đã thu hồi", 1, 0, 1, baseMs + 210_000},
+		{"m-7", "t-partner", "zm-7", "t-partner", "Minh Anh", zalo.MsgTypeE2EE, "ENCRYPTED_SECRET_PAYLOAD", 0, 0, 0, baseMs + 220_000},
+		{"m-cur", "t-partner", "zm-cur", "t-partner", "Minh Anh", "text", "Trưa nay ăn gì nè?", 0, 0, 0, baseMs + 300_000},
+		// Separate thread in the same account — MUST NEVER leak across threads.
+		{"m-other-1", "t-other", "zm-other-1", "t-other", "HR", "text", "Lương tháng này sao?", 0, 0, 0, baseMs + 50_000},
+		{"m-other-2", "t-other", "zm-other-2", "u-owner", "Owner", "text", "Secret salary 50M", 1, 0, 0, baseMs + 60_000},
+	}
+	for _, m := range seedMsgs {
+		if _, err := db.SQL().ExecContext(t.Context(), `
+			INSERT INTO messages (
+				id, account_id, thread_id, zalo_msg_id, sender_uid, sender_name,
+				msg_type, content_text, is_self, is_bot_sent, is_recalled, sent_at, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, m.id, acctID, m.threadID, m.zmid, m.senderUID, m.senderName,
+			m.msgType, m.text, m.isSelf, m.isBot, m.isRecalled, m.sentAtMs, m.sentAtMs/1000); err != nil {
+			t.Fatalf("seed message %s: %v", m.id, err)
+		}
+	}
+
+	// Seed style_memory with BOTH a conflicting pronoun profile (minh_ban) and a matching profile (anh_em)
+	// under the same relation_role='personal'. Only anh_em may be included.
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO style_memory (id, account_id, relation_role, pronouns_profile, context_summary, approved_text, created_by_owner, created_at)
+		VALUES
+			('sm-wrong', ?, 'personal', 'minh_ban', 'Cảm ơn nhé', 'Mình cảm ơn bạn nhé', 1, ?),
+			('sm-right', ?, 'personal', 'anh_em', 'Nhớ mua trà sữa', 'Anh nhớ rồi em nha', 1, ?)
+	`, acctID, now-10, acctID, now-5); err != nil {
+		t.Fatalf("seed style_memory: %v", err)
+	}
+
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", time.Now)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	customPrompt := "Luôn xưng anh - gọi bé, cuối câu thêm nha."
+	if _, err := pol.UpsertScope(t.Context(), acctID, "t-partner", policy.ScopeUpdate{
+		ThreadType:      new("user"),
+		Mode:            new(policy.ModeAutonomous),
+		RelationRole:    new("personal"),
+		PronounsProfile: new("anh_em"),
+		ReplyTone:       new(policy.ReplyToneCasual),
+		ReplyLanguage:   new(policy.ReplyLanguageVI),
+		ReplyLength:     new(policy.ReplyLengthShort),
+		CustomPrompt:    &customPrompt,
+	}); err != nil {
+		t.Fatalf("UpsertScope: %v", err)
+	}
+
+	// Verify FTS backfill ran on ignore -> autonomous activation and excluded recalled/E2EE rows.
+	var ftsGoodCount, ftsBadCount int
+	if err := db.SQL().QueryRowContext(t.Context(), `
+		SELECT COUNT(*) FROM message_fts WHERE account_id = ? AND thread_id = 't-partner' AND content_text LIKE '%Okii bé%'
+	`, acctID).Scan(&ftsGoodCount); err != nil || ftsGoodCount != 1 {
+		t.Fatalf("expected historical message backfilled into message_fts, count=%d err=%v", ftsGoodCount, err)
+	}
+	if err := db.SQL().QueryRowContext(t.Context(), `
+		SELECT COUNT(*) FROM message_fts WHERE account_id = ? AND thread_id = 't-partner'
+		  AND (content_text LIKE '%thu hồi%' OR content_text LIKE '%ENCRYPTED_SECRET_PAYLOAD%')
+	`, acctID).Scan(&ftsBadCount); err != nil || ftsBadCount != 0 {
+		t.Fatalf("recalled/E2EE messages must not be backfilled into message_fts, count=%d err=%v", ftsBadCount, err)
+	}
+
+	fakeZ := &fakeZaloMgr{}
+	tasksSvc, err := task.NewService(db, nil, time.Now)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	approvals, err := approval.NewQueue(db, fakeZ, pol, tasksSvc, time.Now)
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+	prov := &fakeProvider{
+		triageResult: TriageResult{Intent: "reply_needed", NeedsReply: true, Confidence: 0.96, Escalate: false},
+		reasonResponses: []ReasonResponse{
+			{Text: "<think>Check pronouns anh - bé and casual style</think>\nĐể anh đặt bún bò cho bé nha"},
+			{Text: "<think>Draft options</think>\n{\"suggestions\":[{\"label\":\"Thân mật\",\"text\":\"Để anh đặt bún bò cho bé nha\"}]}"},
+		},
+	}
+	reg, err := NewRegistry(t.Context(), db, vault, "")
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	reg.SetOverrideProvider(prov)
+
+	agent, err := NewAgent(db, reg, pol, approvals, tasksSvc, fakeZ, nil, nil, nil, AgentConfig{})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+
+	agent.processCoalescedBatch(t.Context(), CoalescedBatch{
+		AccountID:  acctID,
+		ThreadID:   "t-partner",
+		ThreadType: "user",
+		Combined:   "Trưa nay ăn gì nè?",
+		Events: []zalo.IncomingEvent{{
+			AccountID:      acctID,
+			Type:           zalo.EventMessage,
+			ThreadID:       "t-partner",
+			ThreadType:     "user",
+			PersistedMsgID: "m-cur",
+			ZaloMsgID:      "zm-cur",
+			SenderUID:      "t-partner",
+			SenderName:     "Minh Anh",
+			Text:           "Trưa nay ăn gì nè?",
+			TimestampMs:    baseMs + 300_000,
+		}},
+	})
+
+	prov.mu.Lock()
+	reasonReq := prov.lastReasonReq
+	prov.mu.Unlock()
+
+	sys := reasonReq.SystemInstruction
+	for _, want := range []string{
+		`MANDATORY PRONOUNS ("anh_em"`,
+		`refer to yourself as "anh"`,
+		`address the contact as "em"`,
+		"MANDATORY OWNER CUSTOM INSTRUCTIONS",
+		customPrompt,
+		"Owner's saved nickname for this contact: Bé Bông",
+		"Owner's Authentic Past Replies in This Conversation",
+		"Anh mới về tới nè bé, tắm xíu rồi ăn cơm nha",
+		"Okii bé, 8h anh qua đón nha",
+		"Anh nhớ rồi em nha",
+	} {
+		if !strings.Contains(sys, want) {
+			t.Fatalf("system prompt missing %q:\n%s", want, sys)
+		}
+	}
+	for _, forbid := range []string{
+		"Mình cảm ơn bạn nhé",
+		"Secret salary 50M",
+		"Chào bạn, mình là trợ lý AI có thể giúp gì?",
+		"Tin nhắn bí mật đã thu hồi",
+		"ENCRYPTED_SECRET_PAYLOAD",
+	} {
+		if strings.Contains(sys, forbid) {
+			t.Fatalf("system prompt must NOT contain %q:\n%s", forbid, sys)
+		}
+	}
+
+	if len(reasonReq.Messages) != 1 || reasonReq.Messages[0].Role != roleUser {
+		t.Fatalf("expected 1 merged user message, got %d", len(reasonReq.Messages))
+	}
+	userTurn := reasonReq.Messages[0].Content
+	if !strings.Contains(userTurn, "Owner (human): Anh mới về tới nè bé, tắm xíu rồi ăn cơm nha") {
+		t.Fatalf("expected authentic owner turn labeled outside untrusted_input, got:\n%s", userTurn)
+	}
+	if !strings.Contains(userTurn, "Previous AI reply: Chào bạn, mình là trợ lý AI có thể giúp gì?") {
+		t.Fatalf("expected bot-sent message distinguished as Previous AI reply, got:\n%s", userTurn)
+	}
+	if strings.Contains(userTurn, `sender="participant"`) {
+		t.Fatalf("owner/history turns must no longer be collapsed into participant untrusted_input:\n%s", userTurn)
+	}
+	idxFirst := strings.Index(userTurn, "Anh về tới nhà chưa?")
+	idxSecond := strings.Index(userTurn, "Tối đi cafe ko anh?")
+	if idxFirst < 0 || idxSecond < 0 || idxFirst >= idxSecond {
+		t.Fatalf("expected chronological (oldest -> newest) transcript ordering, got:\n%s", userTurn)
+	}
+	if strings.Count(userTurn, "Trưa nay ăn gì nè?") != 1 {
+		t.Fatalf("expected current incoming batch not duplicated in recent history, got:\n%s", userTurn)
+	}
+
+	// Verify reasoning <think> tags were stripped from the outbound Zalo reply.
+	fakeZ.mu.Lock()
+	if len(fakeZ.sent) != 1 {
+		fakeZ.mu.Unlock()
+		t.Fatalf("expected 1 autonomous send, got %d", len(fakeZ.sent))
+	}
+	sentText := fakeZ.sent[0].Text
+	fakeZ.mu.Unlock()
+	if sentText != "Để anh đặt bún bò cho bé nha" {
+		t.Fatalf("expected stripped clean reply, got %q", sentText)
+	}
+
+	// Verify DraftThreadReplies also receives Owner's Authentic Past Replies, explicit pronouns,
+	// distinguishes Owner (human) vs Previous AI reply, and parses JSON after <think> tags.
+	draftRes, err := agent.DraftThreadReplies(t.Context(), DraftThreadRepliesInput{
+		AccountID: acctID,
+		ThreadID:  "t-partner",
+		Count:     1,
+	})
+	if err != nil {
+		t.Fatalf("DraftThreadReplies: %v", err)
+	}
+	if len(draftRes.Suggestions) != 1 || draftRes.Suggestions[0].Text != "Để anh đặt bún bò cho bé nha" {
+		t.Fatalf("unexpected draft suggestions: %+v", draftRes.Suggestions)
+	}
+	prov.mu.Lock()
+	draftReq := prov.lastReasonReq
+	prov.mu.Unlock()
+	if !strings.Contains(draftReq.SystemInstruction, "Owner's Authentic Past Replies in This Conversation") ||
+		!strings.Contains(draftReq.SystemInstruction, "Okii bé, 8h anh qua đón nha") ||
+		!strings.Contains(draftReq.SystemInstruction, `MANDATORY PRONOUNS ("anh_em"`) {
+		t.Fatalf("DraftThreadReplies system prompt missing voice samples or pronoun rules:\n%s", draftReq.SystemInstruction)
+	}
+	if len(draftReq.Messages) != 1 ||
+		!strings.Contains(draftReq.Messages[0].Content, "Owner (human): Okii bé, 8h anh qua đón nha") ||
+		!strings.Contains(draftReq.Messages[0].Content, "Previous AI reply: Chào bạn, mình là trợ lý AI có thể giúp gì?") {
+		t.Fatalf("DraftThreadReplies user prompt did not distinguish Owner (human) vs Previous AI reply:\n%s", draftReq.Messages[0].Content)
+	}
+}
+
+func TestCleanReplyForScopeAndSmileySuppression(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		raw          string
+		customPrompt string
+		want         string
+	}{
+		{
+			name: "strip deadpan unicode smileys and collapse spaces",
+			raw:  "<think>internal</think>Dạ xong rồi 🙂 , anh check giúp em nhé 🙃 ☺ ☺️",
+			want: "Dạ xong rồi, anh check giúp em nhé",
+		},
+		{
+			name: "strip standalone ascii smileys",
+			raw:  "Ok anh nha :) hẹn anh chiều :-)",
+			want: "Ok anh nha hẹn anh chiều",
+		},
+		{
+			name: "preserve vietnamese laughing emoticons",
+			raw:  "Haha ok anh :)) mai gặp nhé :-))",
+			want: "Haha ok anh :)) mai gặp nhé :-))",
+		},
+		{
+			name: "preserve balanced parentheses and timestamps and urls",
+			raw:  "Họp lúc 10:30 tại https://example.com/a:b (ok :) nhé",
+			want: "Họp lúc 10:30 tại https://example.com/a:b (ok) nhé",
+		},
+		{
+			name:         "honor explicit custom_prompt emoji override",
+			raw:          "Chào anh 🙂 hẹn 10:30 :)",
+			customPrompt: "Dùng emoji 🙂 cho thân thiện",
+			want:         "Chào anh 🙂 hẹn 10:30",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.customPrompt == "" {
+				if got := cleanDraftedReplyText(tc.raw); got != tc.want {
+					t.Fatalf("cleanDraftedReplyText(%q) = %q, want %q", tc.raw, got, tc.want)
+				}
+			}
+			if got := cleanReplyForScope(tc.raw, tc.customPrompt); got != tc.want {
+				t.Fatalf("cleanReplyForScope(%q, %q) = %q, want %q", tc.raw, tc.customPrompt, got, tc.want)
+			}
+		})
+	}
+}
+
+type scriptedProvider struct {
+	mu          sync.Mutex
+	triageCalls int
+	reasonCalls int
+	triageRes   TriageResult
+	reasonRes   ReasonResponse
+	lastReason  ReasonRequest
+	reasonFn    func(req ReasonRequest) ReasonResponse
+}
+
+func (s *scriptedProvider) ID() string { return "scripted" }
+
+func (s *scriptedProvider) Triage(_ context.Context, _ TriageRequest) (TriageResult, error) {
+	s.mu.Lock()
+	s.triageCalls++
+	res := s.triageRes
+	s.mu.Unlock()
+	return res, nil
+}
+
+func (s *scriptedProvider) Reason(_ context.Context, req ReasonRequest) (ReasonResponse, error) {
+	s.mu.Lock()
+	s.reasonCalls++
+	s.lastReason = req
+	fn := s.reasonFn
+	res := s.reasonRes
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(req), nil
+	}
+	return res, nil
+}
+
+func (s *scriptedProvider) Transcribe(_ context.Context, _ []byte, _ string) (string, error) {
+	return "", ErrUnsupportedOperation
+}
+
+func (s *scriptedProvider) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	return nil, ErrUnsupportedOperation
+}
+
+func setupAIAgentHarness(t *testing.T, prov Provider) (*storage.DB, *Agent, *policy.Engine, *approval.Queue, *task.Service, *fakeZaloMgr, string) {
+	t.Helper()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "ai-harness.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 23)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	acctID := uuid.NewV7().String()
+	now := time.Now().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, enabled, created_at, updated_at)
+		VALUES (?, 'self-uid', 'Work', 'imei-h', 'ua-h', 'connected', 1, ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+
+	reg, err := NewRegistry(t.Context(), db, vault, "")
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	reg.SetOverrideProvider(prov)
+
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", time.Now)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	fakeZ := &fakeZaloMgr{}
+	taskSvc, err := task.NewService(db, nil, time.Now)
+	if err != nil {
+		t.Fatalf("task.NewService: %v", err)
+	}
+	appQ, err := approval.NewQueue(db, fakeZ, pol, taskSvc, time.Now)
+	if err != nil {
+		t.Fatalf("approval.NewQueue: %v", err)
+	}
+	agent, err := NewAgent(db, reg, pol, appQ, taskSvc, fakeZ, nil, nil, nil, AgentConfig{
+		CoalesceWindow:    8 * time.Second,
+		MaxCoalesceWindow: 30 * time.Second,
+		Now:               time.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	return db, agent, pol, appQ, taskSvc, fakeZ, acctID
+}
+
+func TestObserveCooldownAndTakeoverSkipTriageSynctest(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		prov := &scriptedProvider{
+			triageRes: TriageResult{Intent: "reply_needed", NeedsReply: true, Confidence: 0.9},
+		}
+		_, agent, pol, _, _, _, acctID := setupAIAgentHarness(t, prov)
+		agent.Start(t.Context())
+		defer agent.Stop(false)
+
+		modeAuto := policy.ModeAutonomous
+		allowTaskFalse := false
+		if _, err := pol.UpsertScope(t.Context(), acctID, "t-cool", policy.ScopeUpdate{
+			Mode:          &modeAuto,
+			AllowAutoTask: &allowTaskFalse,
+		}); err != nil {
+			t.Fatalf("UpsertScope: %v", err)
+		}
+
+		// 1. Contact message sits in coalescer; owner replies manually -> ClearThread cancels it.
+		if err := agent.HandleZaloEvent(t.Context(), zalo.IncomingEvent{
+			AccountID: acctID, Type: zalo.EventMessage, ThreadID: "t-cool", ThreadType: "user",
+			ZaloMsgID: "c1", SenderUID: "t-cool", Text: "Anh ơi?", TimestampMs: time.Now().UnixMilli(),
+		}); err != nil {
+			t.Fatalf("HandleZaloEvent contact1: %v", err)
+		}
+		time.Sleep(2 * time.Second)
+		if err := agent.HandleZaloEvent(t.Context(), zalo.IncomingEvent{
+			AccountID: acctID, Type: zalo.EventMessage, ThreadID: "t-cool", ThreadType: "user",
+			ZaloMsgID: "o1", SenderUID: "self-uid", IsSelf: true, Text: "Anh đây", TimestampMs: time.Now().UnixMilli(),
+		}); err != nil {
+			t.Fatalf("HandleZaloEvent owner takeover: %v", err)
+		}
+
+		// 2. Subsequent contact message during human_takeover_cooldown must not enqueue or triage.
+		if err := agent.HandleZaloEvent(t.Context(), zalo.IncomingEvent{
+			AccountID: acctID, Type: zalo.EventMessage, ThreadID: "t-cool", ThreadType: "user",
+			ZaloMsgID: "c2", SenderUID: "t-cool", Text: "Alo anh", TimestampMs: time.Now().UnixMilli(),
+		}); err != nil {
+			t.Fatalf("HandleZaloEvent contact2: %v", err)
+		}
+
+		// 3. Direct observe mode with AllowAutoTask=false must also skip triage completely.
+		modeObs := policy.ModeObserve
+		if _, err := pol.UpsertScope(t.Context(), acctID, "t-obs", policy.ScopeUpdate{
+			Mode:          &modeObs,
+			AllowAutoTask: &allowTaskFalse,
+		}); err != nil {
+			t.Fatalf("UpsertScope observe: %v", err)
+		}
+		agent.ProcessBatchNow(t.Context(), CoalescedBatch{
+			AccountID: acctID, ThreadID: "t-obs", ThreadType: "user", Combined: "Just checking",
+			Events: []zalo.IncomingEvent{{AccountID: acctID, ThreadID: "t-obs", ThreadType: "user", ZaloMsgID: "o2", SenderUID: "t-obs", Text: "Just checking"}},
+		})
+
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+
+		prov.mu.Lock()
+		tc, rc := prov.triageCalls, prov.reasonCalls
+		prov.mu.Unlock()
+		if tc != 0 || rc != 0 {
+			t.Fatalf("expected 0 triage and 0 reason calls during observe/takeover without auto-task, got triage=%d reason=%d", tc, rc)
+		}
+	})
+}
+
+func TestFYIGateNaNClampAndTaskCreationModes(t *testing.T) {
+	t.Parallel()
+
+	prov := &scriptedProvider{}
+	db, agent, pol, appQ, taskSvc, fakeZ, acctID := setupAIAgentHarness(t, prov)
+
+	modeCopilot := policy.ModeCopilot
+	allowTaskTrue := true
+	confirmMode := policy.TaskCreationConfirm
+	autoMode := policy.TaskCreationAuto
+
+	// Thread 1: confirm mode.
+	if _, err := pol.UpsertScope(t.Context(), acctID, "t-confirm", policy.ScopeUpdate{
+		Mode:             &modeCopilot,
+		AllowAutoTask:    &allowTaskTrue,
+		TaskCreationMode: &confirmMode,
+	}); err != nil {
+		t.Fatalf("UpsertScope t-confirm: %v", err)
+	}
+
+	// 1. fyi + needs_reply=false + NaN confidence + has_task=false -> zero Reason calls, zero approvals, zero tasks.
+	prov.triageRes = TriageResult{
+		Intent:     "fyi",
+		NeedsReply: false,
+		HasTask:    false,
+		Confidence: math.NaN(),
+	}
+	agent.ProcessBatchNow(t.Context(), CoalescedBatch{
+		AccountID: acctID, ThreadID: "t-confirm", ThreadType: "user", Combined: "Ok anh nhé",
+		Events: []zalo.IncomingEvent{{AccountID: acctID, ThreadID: "t-confirm", ThreadType: "user", ZaloMsgID: "m-fyi-1", SenderUID: "u-client", Text: "Ok anh nhé"}},
+	})
+	prov.mu.Lock()
+	if prov.reasonCalls != 0 {
+		prov.mu.Unlock()
+		t.Fatalf("expected 0 reason calls on fyi/needs_reply=false, got %d", prov.reasonCalls)
+	}
+	prov.mu.Unlock()
+	if pending, _ := appQ.List(t.Context(), acctID, "pending"); len(pending) != 0 {
+		t.Fatalf("expected 0 pending approvals on fyi, got %d", len(pending))
+	}
+
+	// 2. task_request + needs_reply=false + has_task=true in confirm mode -> creates pending create_task approval (no direct task yet).
+	prov.triageRes = TriageResult{
+		Intent:     "task_request",
+		NeedsReply: false,
+		HasTask:    true,
+		Confidence: 1.5, // clamped to 1.0
+		Summary:    "Send signed contract PDF",
+	}
+	agent.ProcessBatchNow(t.Context(), CoalescedBatch{
+		AccountID: acctID, ThreadID: "t-confirm", ThreadType: "user", Combined: "Em gửi hợp đồng đã ký trước 5h chiều nhé",
+		Events: []zalo.IncomingEvent{{AccountID: acctID, ThreadID: "t-confirm", ThreadType: "user", ZaloMsgID: "m-task-confirm", SenderUID: "u-client", Text: "Em gửi hợp đồng đã ký trước 5h chiều nhé"}},
+	})
+	// Repeat semantically identical task in confirm mode -> duplicate confirmation suppressed!
+	agent.ProcessBatchNow(t.Context(), CoalescedBatch{
+		AccountID: acctID, ThreadID: "t-confirm", ThreadType: "user", Combined: "Nhắc gửi hợp đồng đã ký trước 5h chiều",
+		Events: []zalo.IncomingEvent{{AccountID: acctID, ThreadID: "t-confirm", ThreadType: "user", ZaloMsgID: "m-task-confirm-2", SenderUID: "u-client", Text: "Nhắc gửi hợp đồng đã ký trước 5h chiều"}},
+	})
+
+	pending, err := appQ.List(t.Context(), acctID, "pending")
+	if err != nil {
+		t.Fatalf("appQ.List: %v", err)
+	}
+	if len(pending) != 1 || pending[0].ActionType != approval.ActionCreateTask {
+		t.Fatalf("expected 1 deduplicated create_task approval, got %+v", pending)
+	}
+	if pending[0].Confidence != 1.0 {
+		t.Fatalf("expected clamped confidence=1.0, got %v", pending[0].Confidence)
+	}
+	if tasksBeforeApprove, _ := taskSvc.ListTasks(t.Context(), acctID); len(tasksBeforeApprove) != 0 {
+		t.Fatalf("confirm mode must NOT create task before owner approval, got %d", len(tasksBeforeApprove))
+	}
+
+	// Approving creates the task with forwarded source_msg_id.
+	if _, err := appQ.Approve(t.Context(), pending[0].ID, "webui:admin", ""); err != nil {
+		t.Fatalf("Approve create_task: %v", err)
+	}
+	tasksAfterApprove, _ := taskSvc.ListTasks(t.Context(), acctID)
+	if len(tasksAfterApprove) != 1 || tasksAfterApprove[0].Title != "Send signed contract PDF" {
+		t.Fatalf("expected created task after approval, got %+v", tasksAfterApprove)
+	}
+	var srcMsgID string
+	_ = db.SQL().QueryRowContext(t.Context(), `SELECT source_msg_id FROM tasks WHERE id = ?`, tasksAfterApprove[0].ID).Scan(&srcMsgID)
+	if srcMsgID != "m-task-confirm" {
+		t.Fatalf("source_msg_id = %q, want m-task-confirm", srcMsgID)
+	}
+
+	// 3. Thread 2: auto mode -> creates task immediately without approval queue.
+	if _, err := pol.UpsertScope(t.Context(), acctID, "t-auto", policy.ScopeUpdate{
+		Mode:             &modeCopilot,
+		AllowAutoTask:    &allowTaskTrue,
+		TaskCreationMode: &autoMode,
+	}); err != nil {
+		t.Fatalf("UpsertScope t-auto: %v", err)
+	}
+	prov.triageRes = TriageResult{
+		Intent:     "task_request",
+		NeedsReply: false,
+		HasTask:    true,
+		Confidence: -0.4, // clamped to 0.0
+		Summary:    "Prepare Q1 budget deck",
+	}
+	agent.ProcessBatchNow(t.Context(), CoalescedBatch{
+		AccountID: acctID, ThreadID: "t-auto", ThreadType: "user", Combined: "Làm giúp anh slide ngân sách Q1",
+		Events: []zalo.IncomingEvent{{AccountID: acctID, ThreadID: "t-auto", ThreadType: "user", ZaloMsgID: "m-task-auto", SenderUID: "u-boss", Text: "Làm giúp anh slide ngân sách Q1"}},
+	})
+	tasksAuto, _ := taskSvc.ListTasks(t.Context(), acctID)
+	if len(tasksAuto) != 2 {
+		t.Fatalf("expected 2 total tasks after auto mode, got %d", len(tasksAuto))
+	}
+
+	// 4. Recent turns include media_extract when content_text is empty & deterministic tie ordering,
+	//    plus DraftThreadReplies drops suggestions that become empty after smiley stripping.
+	nowMs := time.Now().UnixMilli()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, sender_name, msg_type, content_text, media_extract, sent_at, created_at)
+		VALUES
+			('m-tie-a', ?, 't-auto', 'z-tie-a', 'u-boss', 'Boss', 'text', 'First message', '', ?, ?),
+			('m-tie-b', ?, 't-auto', 'z-tie-b', 'u-boss', 'Boss', 'photo', '', 'Budget screenshot shows 500M VND', ?, ?)
+	`, acctID, nowMs, nowMs/1000, acctID, nowMs, nowMs/1000); err != nil {
+		t.Fatalf("seed tie/media turns: %v", err)
+	}
+	rag := agent.retrieveAccountScopedContext(t.Context(), acctID, "t-auto", "budget", "boss", "em_anh", nil)
+	if len(rag.RecentTurns) != 2 || rag.RecentTurns[0].ID != "m-tie-a" || rag.RecentTurns[1].Text != "[Media] Budget screenshot shows 500M VND" {
+		t.Fatalf("unexpected deterministic/media recent turns: %+v", rag.RecentTurns)
+	}
+
+	// Ongoing thread + DraftThreadReplies filters out smiley-only suggestion, cleans others,
+	// and deduplicates suggestions that become identical after smiley cleaning.
+	prov.reasonFn = func(req ReasonRequest) ReasonResponse {
+		return ReasonResponse{
+			Text: `{"suggestions":[{"label":"EmojiOnly","text":"🙂"},{"label":"Clean1","text":"Dạ em nhận rồi ạ 🙂"},{"label":"Clean2","text":"Dạ em nhận rồi ạ :)"}]}`,
+		}
+	}
+	draftOut, err := agent.DraftThreadReplies(t.Context(), DraftThreadRepliesInput{
+		AccountID: acctID,
+		ThreadID:  "t-auto",
+		Count:     3,
+	})
+	if err != nil {
+		t.Fatalf("DraftThreadReplies: %v", err)
+	}
+	if len(draftOut.Suggestions) != 1 || draftOut.Suggestions[0].Text != "Dạ em nhận rồi ạ" {
+		t.Fatalf("expected deduplicated cleaned single suggestion, got %+v", draftOut.Suggestions)
+	}
+
+	// 4b. Verify handleDetectedTask NaN confidence persisted as 0.0 + mediaExtract fallback when combinedText=="" and Summary=="" + priority normalization.
+	confirmScope, _, _ := pol.GetScope(t.Context(), acctID, "t-confirm", "user")
+	agent.handleDetectedTask(
+		t.Context(),
+		confirmScope,
+		zalo.IncomingEvent{AccountID: acctID, ThreadID: "t-confirm", ThreadType: "user", ZaloMsgID: "m-media-nan", SenderUID: "u-client"},
+		"u-client",
+		"",
+		"Voice transcript: please ship prototype by Friday",
+		map[string]any{"priority": "invalid_priority_value"},
+		TriageResult{Intent: "task_request", HasTask: true, Confidence: math.NaN(), Summary: ""},
+	)
+	nanPending, err := appQ.List(t.Context(), acctID, "pending")
+	if err != nil || len(nanPending) != 1 {
+		t.Fatalf("expected 1 pending task confirmation from mediaExtract+NaN, got %+v (err=%v)", nanPending, err)
+	}
+	if nanPending[0].Confidence != 0.0 {
+		t.Fatalf("expected persisted Confidence=0.0 for NaN input, got %v", nanPending[0].Confidence)
+	}
+	if title, _ := nanPending[0].Payload["title"].(string); !strings.Contains(title, "Voice transcript: please ship prototype") {
+		t.Fatalf("expected mediaExtract fallback title, got %q", title)
+	}
+	if prio, _ := nanPending[0].Payload["priority"].(string); prio != priorityMed {
+		t.Fatalf("expected normalized priority=%q, got %q", priorityMed, prio)
+	}
+	prov.mu.Lock()
+	if !strings.Contains(prov.lastReason.SystemInstruction, "Ongoing conversation") {
+		prov.mu.Unlock()
+		t.Fatalf("expected ongoing conversation conciseness prompt, got:\n%s", prov.lastReason.SystemInstruction)
+	}
+	prov.mu.Unlock()
+
+	// 5. Owner tool update_task_progress enforces ExpectedAccountID cross-account guard.
+	acct2 := uuid.NewV7().String()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, enabled, created_at, updated_at)
+		VALUES (?, 'self-2', 'Other', 'imei-2', 'ua-2', 'connected', 1, ?, ?)
+	`, acct2, time.Now().Unix(), time.Now().Unix()); err != nil {
+		t.Fatalf("insert acct2: %v", err)
+	}
+	foreignTask, err := taskSvc.CreateTask(t.Context(), task.CreateInput{
+		AccountID: acct2,
+		Title:     "Foreign secret task",
+	})
+	if err != nil {
+		t.Fatalf("create foreignTask: %v", err)
+	}
+	resStr, isErr := agent.executeOwnerTool(t.Context(), acctID, ToolCall{
+		ID:   "tc-x",
+		Name: "update_task_progress",
+		Arguments: map[string]any{
+			"task_id":      foreignTask.ID,
+			"progress_pct": float64(50),
+			"note":         "hijack",
+		},
+	})
+	if !isErr {
+		t.Fatalf("expected cross-account update_task_progress to fail, got %s", resStr)
+	}
+
+	// Same-account prefix update succeeds (using full/unique UUIDv7 prefix) and title query also works.
+	ownTaskID := tasksAfterApprove[0].ID
+	resStr, isErr = agent.executeOwnerTool(t.Context(), acctID, ToolCall{
+		ID:   "tc-ok",
+		Name: "update_task_progress",
+		Arguments: map[string]any{
+			"task_id":      ownTaskID[:24],
+			"progress_pct": float64(80),
+			"status":       "in_progress",
+			"note":         "Signed by legal",
+		},
+	})
+	if isErr {
+		t.Fatalf("expected same-account update_task_progress to succeed, got %s", resStr)
+	}
+	updatedOwn, err := taskSvc.GetTask(t.Context(), ownTaskID)
+	if err != nil || updatedOwn.ProgressPct != 80 || updatedOwn.Status != "in_progress" {
+		t.Fatalf("unexpected updatedOwn: (%+v, %v)", updatedOwn, err)
+	}
+	fakeZ.mu.Lock()
+	sentCount := len(fakeZ.sent)
+	fakeZ.mu.Unlock()
+	if sentCount != 0 {
+		t.Fatalf("expected 0 outbound Zalo messages, got %d", sentCount)
 	}
 }

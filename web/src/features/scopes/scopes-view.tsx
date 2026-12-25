@@ -9,8 +9,11 @@ import {
   UserIcon,
   UsersIcon,
 } from "lucide-react";
+import { AccountBadge } from "@/components/account-badge";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
+import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { PageHeader } from "@/components/page-header";
 import {
   ResponsiveDialog,
@@ -26,7 +29,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Empty,
@@ -36,7 +39,6 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import {
   Table,
@@ -51,7 +53,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
 import { api, type ScopeDTO, type ThreadMode } from "@/lib/api";
-import { getCached, setCached } from "@/lib/swr-cache";
+import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 import {
   ScopeReplyForm,
@@ -60,6 +62,8 @@ import {
 } from "./scope-reply-form";
 
 type ScopeFilter = "all" | "checked" | "user" | "group";
+
+const SCOPES_PAGE_SIZE = 25;
 
 export default function ScopesView() {
   const { accounts, activeAccountId, subscribeEvents, startAccountSync } = useWorkspace();
@@ -76,10 +80,12 @@ export default function ScopesView() {
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [query, setQuery] = React.useState("");
   const [filter, setFilter] = React.useState<ScopeFilter>("all");
+  const [page, setPage] = React.useState(1);
   const [editing, setEditing] = React.useState<ScopeDTO | null>(null);
   const [saving, setSaving] = React.useState(false);
   const lastActiveModeRef = React.useRef<Map<string, Exclude<ThreadMode, "ignore">>>(new Map());
   const wsReloadTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const reqIdRef = React.useRef(0);
 
   const openEditPersona = (scope: ScopeDTO) => {
     setEditing(normalizeScopeForEdit(scope));
@@ -87,23 +93,29 @@ export default function ScopesView() {
 
   const loadScopes = React.useCallback(
     async (opts?: { silent?: boolean }) => {
+      const reqId = ++reqIdRef.current;
       const cacheKey = `scopes:${activeAccountId ?? "all"}`;
       const cached = getCached<ScopeDTO[]>(cacheKey);
       if (cached) {
         setScopes(cached.data);
         if (!opts?.silent) setLoading(false);
       } else if (!opts?.silent) {
+        setScopes([]);
         setLoading(true);
       }
       setLoadError(null);
       try {
         const list = await api.scopes.list(activeAccountId);
         setCached(cacheKey, list, 60_000);
+        if (reqId !== reqIdRef.current) return;
         setScopes(list);
       } catch (err) {
+        if (reqId !== reqIdRef.current) return;
         setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
       } finally {
-        setLoading(false);
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+        }
       }
     },
     [activeAccountId, t.common.errorGeneric],
@@ -172,7 +184,7 @@ export default function ScopesView() {
   };
 
   const accountMap = React.useMemo(
-    () => new Map(accounts.map((a) => [a.id, a.label])),
+    () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
   );
 
@@ -201,10 +213,22 @@ export default function ScopesView() {
         (s.alias ?? "").toLowerCase().includes(q) ||
         (s.original_name ?? "").toLowerCase().includes(q) ||
         s.thread_id.toLowerCase().includes(q) ||
-        (accountMap.get(s.account_id) ?? "").toLowerCase().includes(q)
+        (accountMap.get(s.account_id)?.label ?? "").toLowerCase().includes(q)
       );
     });
   }, [scopes, deferredQuery, filter, accountMap]);
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [filter, deferredQuery, activeAccountId]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / SCOPES_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+
+  const paginatedScopes = React.useMemo(() => {
+    const start = (safePage - 1) * SCOPES_PAGE_SIZE;
+    return filtered.slice(start, start + SCOPES_PAGE_SIZE);
+  }, [filtered, safePage]);
 
   const handleModeChange = async (scope: ScopeDTO, nextMode: ThreadMode) => {
     const key = `${scope.account_id}:${scope.thread_id}`;
@@ -225,13 +249,16 @@ export default function ScopesView() {
         mode: nextMode,
         thread_type: scope.thread_type,
       });
-      setScopes((prev) =>
-        prev.map((item) =>
+      invalidateCache("scopes:");
+      setScopes((prev) => {
+        const next = prev.map((item) =>
           item.account_id === res.scope.account_id && item.thread_id === res.scope.thread_id
             ? res.scope
             : item,
-        ),
-      );
+        );
+        setCached(scopesCacheKey, next, 60_000);
+        return next;
+      });
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
@@ -256,15 +283,18 @@ export default function ScopesView() {
     setSaving(true);
     try {
       const res = await api.scopes.update(editing.account_id, editing.thread_id, payload);
-      setScopes((prev) =>
-        prev.map((item) =>
+      invalidateCache("scopes:");
+      setScopes((prev) => {
+        const next = prev.map((item) =>
           item.account_id === res.scope.account_id && item.thread_id === res.scope.thread_id
             ? res.scope
             : item,
-        ),
-      );
+        );
+        setCached(scopesCacheKey, next, 60_000);
+        return next;
+      });
       setEditing(null);
-      toast.add({ title: t.common.save, type: "success" });
+      toast.add({ title: t.common.savedToast, type: "success" });
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
@@ -347,14 +377,8 @@ export default function ScopesView() {
       ) : null}
 
       {loading && scopes.length === 0 ? (
-        <Card role="status" aria-label={t.common.loading}>
-          <CardContent className="flex flex-col gap-3">
-            {[0, 1, 2, 3].map((idx) => (
-              <Skeleton key={idx} className="h-11 w-full rounded-xl" />
-            ))}
-          </CardContent>
-        </Card>
-      ) : filtered.length === 0 && !loadError ? (
+        <SectionLoadingSkeleton variant="table" rows={4} />
+      ) : loadError && scopes.length === 0 ? null : filtered.length === 0 ? (
         <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -383,7 +407,7 @@ export default function ScopesView() {
                 ) : (
                   <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
                 )}
-                <span>{t.scopes.syncThreadsAction}</span>
+                <span>{syncButtonLabel}</span>
               </Button>
             </EmptyContent>
           ) : scopes.length > 0 ? (
@@ -403,8 +427,9 @@ export default function ScopesView() {
           ) : null}
         </Empty>
       ) : (
-        <Card className="overflow-hidden py-0">
-          <Table className="density-compact">
+        <div className="flex flex-col gap-4">
+        <Card className="py-0">
+          <Table aria-label={t.scopes.title} className="density-compact">
             <TableHeader>
               <TableRow>
                 <TableHead className="w-16">{t.scopes.colRead}</TableHead>
@@ -417,7 +442,7 @@ export default function ScopesView() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {filtered.map((scope) => {
+              {paginatedScopes.map((scope) => {
                 const isChecked = scope.mode !== "ignore";
                 const threadLabel =
                   scope.thread_type === "user"
@@ -488,9 +513,10 @@ export default function ScopesView() {
                       </div>
                     </TableCell>
                     <TableCell>
-                      <Badge variant="outline">
-                        {accountMap.get(scope.account_id) ?? scope.account_id}
-                      </Badge>
+                      <AccountBadge
+                        label={accountMap.get(scope.account_id)?.label ?? scope.account_id}
+                        colorTag={accountMap.get(scope.account_id)?.color_tag}
+                      />
                     </TableCell>
                     <TableCell>
                       {isChecked ? (
@@ -567,10 +593,21 @@ export default function ScopesView() {
             </TableBody>
           </Table>
         </Card>
+        <ListPagination
+          page={safePage}
+          pageSize={SCOPES_PAGE_SIZE}
+          totalItems={filtered.length}
+          onPageChange={setPage}
+        />
+        </div>
       )}
 
-      <ResponsiveDialog open={editing !== null} onOpenChange={(open) => !open && setEditing(null)}>
-        <ResponsiveDialogContent className="sm:max-w-xl" closeLabel={t.common.close}>
+      <ResponsiveDialog
+        open={editing !== null}
+        busy={saving}
+        onOpenChange={(open) => !open && setEditing(null)}
+      >
+        <ResponsiveDialogContent className="sm:max-w-xl">
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>{t.scopes.personaDialogTitle}</ResponsiveDialogTitle>
             <ResponsiveDialogDescription>
@@ -579,7 +616,7 @@ export default function ScopesView() {
           </ResponsiveDialogHeader>
           <ResponsiveDialogBody>
             {editing ? (
-              <form id="edit-persona-form" onSubmit={handleSavePersona}>
+              <form id="edit-persona-form" noValidate onSubmit={handleSavePersona}>
                 <ScopeReplyForm
                   value={editing}
                   onChange={setEditing}

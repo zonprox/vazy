@@ -14,29 +14,45 @@ type Notifier interface {
 	SendNotification(ctx context.Context, accountID string, text string, parseMode string) error
 }
 
-// SchedulerConfig configures daily Morning Brief, EOD Digest, and overdue nudge checks.
+const (
+	defaultStaleTaskThreshold = 24 * time.Hour
+	defaultFollowupCooldown   = 24 * time.Hour
+	defaultFollowupDueWindow  = 24 * time.Hour
+	defaultOverdueCooldown    = 4 * time.Hour
+)
+
+// SchedulerConfig configures daily Morning Brief, EOD Digest, overdue nudges, and owner follow-ups.
 type SchedulerConfig struct {
-	Timezone     string
-	MorningTime  string // HH:MM
-	EODTime      string // HH:MM
-	TickInterval time.Duration
+	Timezone           string
+	MorningTime        string // HH:MM
+	EODTime            string // HH:MM
+	TickInterval       time.Duration
+	StaleTaskThreshold time.Duration
+	FollowupCooldown   time.Duration
+	FollowupDueWindow  time.Duration
+	OnFollowup         func(ctx context.Context, t Task, message string)
 }
 
-// Scheduler runs proactive Morning Brief, EOD Digest, and overdue task nudges.
+// Scheduler runs proactive Morning Brief, EOD Digest, overdue nudges, and owner-only task progress follow-ups.
 type Scheduler struct {
-	tasks    *Service
-	notifier Notifier
-	logger   *slog.Logger
-	loc      *time.Location
-	morning  string
-	eod      string
-	tick     time.Duration
-	now      func() time.Time
+	tasks             *Service
+	notifier          Notifier
+	logger            *slog.Logger
+	loc               *time.Location
+	morning           string
+	eod               string
+	tick              time.Duration
+	staleThreshold    time.Duration
+	followupCooldown  time.Duration
+	followupDueWindow time.Duration
+	onFollowup        func(ctx context.Context, t Task, message string)
+	now               func() time.Time
 
-	mu           sync.Mutex
-	lastMorning  string
-	lastEOD      string
-	nudgedTaskAt map[string]int64
+	mu               sync.Mutex
+	lastMorning      string
+	lastEOD          string
+	nudgedOverdueAt  map[string]int64
+	nudgedFollowupAt map[string]int64
 }
 
 // NewScheduler constructs a proactive task Scheduler.
@@ -64,6 +80,18 @@ func NewScheduler(tasks *Service, notifier Notifier, cfg SchedulerConfig, logger
 	if tick <= 0 {
 		tick = time.Minute
 	}
+	staleThreshold := cfg.StaleTaskThreshold
+	if staleThreshold <= 0 {
+		staleThreshold = defaultStaleTaskThreshold
+	}
+	followupCooldown := cfg.FollowupCooldown
+	if followupCooldown <= 0 {
+		followupCooldown = defaultFollowupCooldown
+	}
+	followupDueWindow := cfg.FollowupDueWindow
+	if followupDueWindow <= 0 {
+		followupDueWindow = defaultFollowupDueWindow
+	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
@@ -71,15 +99,20 @@ func NewScheduler(tasks *Service, notifier Notifier, cfg SchedulerConfig, logger
 		nowFn = time.Now
 	}
 	return &Scheduler{
-		tasks:        tasks,
-		notifier:     notifier,
-		logger:       logger,
-		loc:          loc,
-		morning:      morning,
-		eod:          eod,
-		tick:         tick,
-		now:          nowFn,
-		nudgedTaskAt: make(map[string]int64),
+		tasks:             tasks,
+		notifier:          notifier,
+		logger:            logger,
+		loc:               loc,
+		morning:           morning,
+		eod:               eod,
+		tick:              tick,
+		staleThreshold:    staleThreshold,
+		followupCooldown:  followupCooldown,
+		followupDueWindow: followupDueWindow,
+		onFollowup:        cfg.OnFollowup,
+		now:               nowFn,
+		nudgedOverdueAt:   make(map[string]int64),
+		nudgedFollowupAt:  make(map[string]int64),
 	}, nil
 }
 
@@ -103,20 +136,56 @@ func (s *Scheduler) Step(ctx context.Context) {
 	now := s.now().In(s.loc)
 	dayKey := now.Format("2006-01-02")
 	hhmm := now.Format("15:04")
+	nowUnix := now.UTC().Unix()
 
 	// 1. Overdue commitment detection & nudge.
-	if overdue, err := s.tasks.MarkOverdueAndList(ctx, now.UTC().Unix()); err == nil && len(overdue) > 0 {
+	nudgedThisStep := make(map[string]struct{})
+	if overdue, err := s.tasks.MarkOverdueAndList(ctx, nowUnix); err == nil && len(overdue) > 0 {
 		for _, t := range overdue {
-			if s.shouldNudge(t.ID, now.Unix()) && s.notifier != nil {
+			nudgedThisStep[t.ID] = struct{}{}
+			if s.notifier != nil && s.canNudgeOverdue(t.ID, now.Unix()) {
 				msg := fmt.Sprintf("*Overdue Task* [%s]\n• %s (status: %s)", safeAccountLabel(t.AccountLabel), t.Title, t.Status)
 				if err := s.notifier.SendNotification(ctx, t.AccountID, msg, "markdown"); err != nil {
 					s.logger.Debug("overdue nudge notification skipped", "task_id", t.ID, "error", err)
+				} else {
+					s.recordNudgeOverdue(t.ID, now.Unix())
 				}
 			}
 		}
 	}
 
-	// 2. Morning Brief (>= configured HH:MM local time, once per YYYY-MM-DD).
+	// 2. Owner-only proactive task progress follow-ups (never sends outbound messages to contacts).
+	if followups, err := s.tasks.QueryTasksNeedingFollowup(ctx, nowUnix, s.staleThreshold, s.followupCooldown, s.followupDueWindow); err == nil && len(followups) > 0 {
+		for _, t := range followups {
+			if _, alreadyOverdue := nudgedThisStep[t.ID]; alreadyOverdue {
+				continue
+			}
+			if !s.canNudgeFollowup(t.ID, now.Unix()) {
+				continue
+			}
+			msg := formatOwnerFollowupMessage(t)
+			delivered := false
+			if s.notifier != nil {
+				if err := s.notifier.SendNotification(ctx, t.AccountID, msg, "markdown"); err != nil {
+					s.logger.Debug("task followup notification skipped", "task_id", t.ID, "error", err)
+				} else {
+					delivered = true
+				}
+			}
+			if s.onFollowup != nil {
+				s.onFollowup(ctx, t, msg)
+				delivered = true
+			}
+			if delivered {
+				s.recordNudgeFollowup(t.ID, now.Unix())
+				if err := s.tasks.MarkFollowupSent(ctx, t.ID, nowUnix); err != nil {
+					s.logger.Debug("mark followup sent failed", "task_id", t.ID, "error", err)
+				}
+			}
+		}
+	}
+
+	// 3. Morning Brief (>= configured HH:MM local time, once per YYYY-MM-DD).
 	if hhmm >= s.morning && s.markDaily(&s.lastMorning, dayKey) {
 		if brief, err := s.BuildDigest(ctx, "Morning Brief", ""); err == nil && brief != "" && s.notifier != nil {
 			if err := s.notifier.SendNotification(ctx, "", brief, "markdown"); err != nil {
@@ -173,22 +242,48 @@ func (s *Scheduler) markDaily(slot *string, dayKey string) bool {
 	return true
 }
 
-func (s *Scheduler) shouldNudge(taskID string, nowUnix int64) bool {
+func (s *Scheduler) canNudgeOverdue(taskID string, nowUnix int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.nudgedTaskAt) > 1024 {
+	return canNudgeLocked(s.nudgedOverdueAt, taskID, nowUnix, defaultOverdueCooldown)
+}
+
+func (s *Scheduler) recordNudgeOverdue(taskID string, nowUnix int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	recordNudgeLocked(s.nudgedOverdueAt, taskID, nowUnix)
+}
+
+func (s *Scheduler) canNudgeFollowup(taskID string, nowUnix int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return canNudgeLocked(s.nudgedFollowupAt, taskID, nowUnix, s.followupCooldown)
+}
+
+func (s *Scheduler) recordNudgeFollowup(taskID string, nowUnix int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	recordNudgeLocked(s.nudgedFollowupAt, taskID, nowUnix)
+}
+
+func canNudgeLocked(m map[string]int64, taskID string, nowUnix int64, cooldown time.Duration) bool {
+	prev, ok := m[taskID]
+	if !ok {
+		return true
+	}
+	return nowUnix-prev >= max(int64(cooldown.Seconds()), 0)
+}
+
+func recordNudgeLocked(m map[string]int64, taskID string, nowUnix int64) {
+	if len(m) > 1024 {
 		cutoff := nowUnix - 86400
-		for k, ts := range s.nudgedTaskAt {
+		for k, ts := range m {
 			if ts < cutoff {
-				delete(s.nudgedTaskAt, k)
+				delete(m, k)
 			}
 		}
 	}
-	if prev, ok := s.nudgedTaskAt[taskID]; ok && nowUnix-prev < 4*3600 {
-		return false
-	}
-	s.nudgedTaskAt[taskID] = nowUnix
-	return true
+	m[taskID] = nowUnix
 }
 
 func safeAccountLabel(label string) string {
@@ -196,4 +291,14 @@ func safeAccountLabel(label string) string {
 		return "Account"
 	}
 	return label
+}
+
+func formatOwnerFollowupMessage(t Task) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "*Task Progress Check-In* [%s]\n• %s (%s, %d%%)", safeAccountLabel(t.AccountLabel), t.Title, t.Status, t.ProgressPct)
+	if threadName := strings.TrimSpace(t.SourceThreadName); threadName != "" {
+		fmt.Fprintf(&b, "\nFrom: %s", threadName)
+	}
+	fmt.Fprintf(&b, "\nID: `%s` — Reply `/progress %s <0-100%%> [note]` to update.", t.ID, t.ID)
+	return b.String()
 }

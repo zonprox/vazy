@@ -1,5 +1,5 @@
 export const ACCOUNT_COLOR_SWATCHES = [
-  { value: "blue", dotClass: "bg-chart-1" },
+  { value: "blue", dotClass: "bg-brand" },
   { value: "teal", dotClass: "bg-chart-2" },
   { value: "amber", dotClass: "bg-chart-3" },
   { value: "violet", dotClass: "bg-chart-4" },

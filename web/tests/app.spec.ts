@@ -23,7 +23,7 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
   test("first-run setup with Turnstile under active Trusted Types, bilingual EN/VI, and workspace navigation", async ({
     page,
   }) => {
-    test.setTimeout(60_000);
+    test.setTimeout(90_000);
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
     page.on("console", (msg) => {
@@ -35,7 +35,62 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
 
     let initialized = false;
     let authenticated = false;
-    const scopeModes = new Map<string, string>();
+    const scopesState = new Map<string, Record<string, unknown>>([
+      [
+        "acc-1:t-1",
+        {
+          account_id: "acc-1",
+          thread_id: "t-1",
+          thread_type: "user",
+          display_name: "Lan Client",
+          avatar_url: "",
+          labels: [],
+          mode: "copilot",
+          relation_role: "client",
+          pronouns_profile: "chi_em",
+          allow_auto_task: true,
+          task_creation_mode: "auto",
+          allow_status_query: true,
+          confidence_threshold: 0.85,
+          takeover_until: 0,
+          quiet_hours: null,
+          custom_prompt: "",
+          reply_tone: "natural",
+          reply_language: "auto",
+          reply_length: "medium",
+          quote_reply: true,
+          group_reply_policy: "all",
+          takeover_cooldown_minutes: 30,
+        },
+      ],
+      [
+        "acc-1:g-2",
+        {
+          account_id: "acc-1",
+          thread_id: "g-2",
+          thread_type: "group",
+          display_name: "Product Squad",
+          avatar_url: "",
+          labels: [],
+          mode: "ignore",
+          relation_role: "colleague",
+          pronouns_profile: "minh_ban",
+          allow_auto_task: false,
+          task_creation_mode: "auto",
+          allow_status_query: false,
+          confidence_threshold: 0.85,
+          takeover_until: 0,
+          quiet_hours: null,
+          custom_prompt: "",
+          reply_tone: "natural",
+          reply_language: "auto",
+          reply_length: "medium",
+          quote_reply: true,
+          group_reply_policy: "all",
+          takeover_cooldown_minutes: 30,
+        },
+      ],
+    ]);
 
     const accountsState = [
       {
@@ -252,38 +307,7 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
           status: 200,
           contentType: "application/json",
           body: JSON.stringify({
-            scopes: [
-              {
-                account_id: "acc-1",
-                thread_id: "t-1",
-                thread_type: "user",
-                display_name: "Lan Client",
-                avatar_url: "",
-                labels: [],
-                mode: "copilot",
-                relation_role: "client",
-                pronouns_profile: "chi_em",
-                allow_auto_task: true,
-                allow_status_query: true,
-                confidence_threshold: 0.85,
-                takeover_until: 0,
-              },
-              {
-                account_id: "acc-1",
-                thread_id: "g-2",
-                thread_type: "group",
-                display_name: "Product Squad",
-                avatar_url: "",
-                labels: [],
-                mode: "ignore",
-                relation_role: "colleague",
-                pronouns_profile: "minh_ban",
-                allow_auto_task: false,
-                allow_status_query: false,
-                confidence_threshold: 0.85,
-                takeover_until: 0,
-              },
-            ],
+            scopes: Array.from(scopesState.values()),
           }),
         });
         return;
@@ -293,26 +317,37 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
         const parts = path.split("/");
         const accountId = parts[4] ?? "acc-1";
         const threadId = parts[5] ?? "t-1";
+        const key = `${accountId}:${threadId}`;
+        const existing = scopesState.get(key) ?? {
+          account_id: accountId,
+          thread_id: threadId,
+          thread_type: threadId.startsWith("g-") ? "group" : "user",
+          display_name: threadId === "g-2" ? "Product Squad" : "Lan Client",
+          avatar_url: "",
+          labels: [],
+          mode: "copilot",
+          relation_role: "client",
+          pronouns_profile: "chi_em",
+          allow_auto_task: true,
+          task_creation_mode: "auto",
+          allow_status_query: true,
+          confidence_threshold: 0.85,
+          takeover_until: 0,
+          quiet_hours: null,
+          custom_prompt: "",
+          reply_tone: "natural",
+          reply_language: "auto",
+          reply_length: "medium",
+          quote_reply: true,
+          group_reply_policy: "all",
+          takeover_cooldown_minutes: 30,
+        };
         await route.fulfill({
           status: 200,
           contentType: "application/json",
           body: JSON.stringify({
-            found: true,
-            scope: {
-              account_id: accountId,
-              thread_id: threadId,
-              thread_type: threadId.startsWith("g-") ? "group" : "user",
-              display_name: threadId === "g-2" ? "Product Squad" : "Lan Client",
-              avatar_url: "",
-              labels: [],
-              mode: scopeModes.get(`${accountId}:${threadId}`) ?? "copilot",
-              relation_role: "client",
-              pronouns_profile: "chi_em",
-              allow_auto_task: true,
-              allow_status_query: true,
-              confidence_threshold: 0.85,
-              takeover_until: 0,
-            },
+            found: scopesState.has(key),
+            scope: existing,
           }),
         });
         return;
@@ -335,14 +370,43 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
         const parts = path.split("/");
         const accountId = parts[4] ?? "acc-1";
         const threadId = parts[5] ?? "t-1";
+        const key = `${accountId}:${threadId}`;
         const body = req.postDataJSON() as Record<string, unknown>;
-        if (typeof body.mode === "string") {
-          scopeModes.set(`${accountId}:${threadId}`, body.mode);
-        }
+        const prev = scopesState.get(key) ?? {
+          account_id: accountId,
+          thread_id: threadId,
+          thread_type: threadId.startsWith("g-") ? "group" : "user",
+          display_name: threadId === "g-2" ? "Product Squad" : "Lan Client",
+          avatar_url: "",
+          labels: [],
+          mode: "copilot",
+          relation_role: "client",
+          pronouns_profile: "chi_em",
+          allow_auto_task: true,
+          task_creation_mode: "auto",
+          allow_status_query: true,
+          confidence_threshold: 0.85,
+          takeover_until: 0,
+          quiet_hours: null,
+          custom_prompt: "",
+          reply_tone: "natural",
+          reply_language: "auto",
+          reply_length: "medium",
+          quote_reply: true,
+          group_reply_policy: "all",
+          takeover_cooldown_minutes: 30,
+        };
+        const merged = {
+          ...prev,
+          ...body,
+          account_id: accountId,
+          thread_id: threadId,
+        };
+        scopesState.set(key, merged);
         await route.fulfill({
           status: 200,
           contentType: "application/json",
-          body: JSON.stringify({ scope: body }),
+          body: JSON.stringify({ scope: merged }),
         });
         return;
       }
@@ -1122,9 +1186,12 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     expect(persistedPinFound).toBe(false);
 
     await page.getByRole("button", { name: "All", exact: true }).first().click();
-    const mobileRailClose = page.locator('[data-slot="sheet-close"]').first();
+    const mobileRailClose = page
+      .locator('[data-slot="drawer-close"], [data-slot="sheet-close"]')
+      .first();
     if (await mobileRailClose.isVisible()) {
       await mobileRailClose.click();
+      await expect(mobileRailClose).toBeHidden();
     }
 
     // Pause AI (30m) and resume AI directly from the Inbox header toggle
@@ -1156,7 +1223,9 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     const navigateTo = async (label: string, expectedHeading: string) => {
       const trigger = page.locator('[data-sidebar="trigger"]');
       const mobileSheet = page.locator('[data-mobile="true"]');
-      const navBtn = page.getByRole("button", { name: label, exact: true }).first();
+      const navBtn = page
+        .getByRole("button", { name: new RegExp(`^${label}(?:\\s|$)`) })
+        .first();
       if (await mobileSheet.isVisible()) {
         await expect(mobileSheet).toBeHidden();
       }
@@ -1271,6 +1340,480 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
       .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
       .analyze();
     expect(storageAxe.violations).toEqual([]);
+
+    // Open global Command Palette via header trigger, verify WCAG 2.2 AA, and jump to Approvals
+    await page.getByRole("button", { name: "Quick jump" }).click();
+    const commandSearch = page.getByPlaceholder("Jump to a view, account, or action…");
+    await expect(commandSearch).toBeVisible();
+    const commandAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(commandAxe.violations).toEqual([]);
+    await commandSearch.fill("Approvals");
+    await page.locator('[data-slot="command-item"]').filter({ hasText: "Approvals" }).first().click();
+    await expect(commandSearch).toBeHidden();
+    await expect(page.getByRole("heading", { name: "Approvals" })).toBeVisible();
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("personal-chat InfoDrawer assistant settings save, WS refresh resilience, fail-closed retry, reload persistence, and task followup", async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    let activeWs: import("@playwright/test").WebSocketRoute | null = null;
+    let failNextScopeGet = true;
+    let lastThreadText = "Chị gửi báo giá giúp em nhé";
+    const capturedScopePutPayloads: Array<Record<string, unknown>> = [];
+
+    const scopesState = new Map<string, Record<string, unknown>>([
+      [
+        "acc-1:t-1",
+        {
+          account_id: "acc-1",
+          thread_id: "t-1",
+          thread_type: "user",
+          display_name: "Lan Client",
+          avatar_url: "",
+          labels: [],
+          mode: "copilot",
+          relation_role: "client",
+          pronouns_profile: "chi_em",
+          allow_auto_task: true,
+          task_creation_mode: "auto",
+          allow_status_query: true,
+          confidence_threshold: 0.85,
+          takeover_until: 0,
+          quiet_hours: null,
+          custom_prompt: "Initial prompt",
+          reply_tone: "natural",
+          reply_language: "auto",
+          reply_length: "medium",
+          quote_reply: true,
+          group_reply_policy: "all",
+          takeover_cooldown_minutes: 30,
+        },
+      ],
+    ]);
+
+    const tasksState: Array<Record<string, unknown>> = [
+      {
+        id: "task-1",
+        account_id: "acc-1",
+        account_label: "Work Zalo",
+        title: "Send Q2 invoice",
+        description: "Follow up on client invoice",
+        status: "in_progress",
+        progress_pct: 25,
+        priority: "high",
+        requester_uid: "u-lan",
+        assignee_uid: "1001",
+        source_thread_id: "t-1",
+        source_thread_name: "Lan Client",
+        visibility: "private",
+        zalo_reminder_id: "",
+        due_at: Math.floor(Date.now() / 1000) + 3600,
+        updated_at: Math.floor(Date.now() / 1000) - 3600,
+        last_followup_at: 0,
+        followup_count: 0,
+      },
+    ];
+
+    await page.route("http://127.0.0.1:4173/**", async (route) => {
+      if (route.request().resourceType() === "document") {
+        const response = await route.fetch();
+        await route.fulfill({
+          response,
+          headers: {
+            ...response.headers(),
+            "content-security-policy": STRICT_CSP,
+            "permissions-policy": "camera=(), geolocation=(), microphone=()",
+          },
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.routeWebSocket("**/api/v1/events", (ws) => {
+      activeWs = ws;
+      ws.onMessage(() => {});
+    });
+
+    await page.route("**/api/v1/**", async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const path = url.pathname;
+
+      if (path === "/api/v1/auth/status") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            initialized: true,
+            authenticated: true,
+            requires_setup_code: false,
+            allow_mic_recording: false,
+            turnstile_site_key: "",
+            admin: { username: "admin", display_name: "Owner", preferred_locale: "en" },
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            accounts: [
+              {
+                id: "acc-1",
+                zalo_uid: "1001",
+                label: "Work Zalo",
+                color_tag: "blue",
+                display_name: "Minh Nguyen",
+                avatar_url: "",
+                has_proxy: false,
+                has_session: true,
+                status: "connected",
+                last_error: "",
+                enabled: true,
+                last_connected_at: Math.floor(Date.now() / 1000) - 60,
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/approvals") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ approvals: [] }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/inbox/threads") {
+        const storedScope = scopesState.get("acc-1:t-1");
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            threads: [
+              {
+                account_id: "acc-1",
+                account_label: "Work Zalo",
+                thread_id: "t-1",
+                thread_type: "user",
+                display_name: "Lan Client",
+                avatar_url: "",
+                is_my_cloud: false,
+                is_pinned: false,
+                mute_until: 0,
+                is_archived: false,
+                is_hidden: false,
+                unread_marked: false,
+                unread_count: 0,
+                auto_delete_ttl_ms: 0,
+                labels: ["crm-vip-label"],
+                mode: storedScope?.mode ?? "copilot",
+                takeover_until: storedScope?.takeover_until ?? 0,
+                last_message: lastThreadText,
+                last_sent_at: Math.floor(Date.now() / 1000),
+                pending_approvals: 0,
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path.endsWith("/messages") && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            messages: [
+              {
+                id: "m-1",
+                account_id: "acc-1",
+                thread_id: "t-1",
+                zalo_msg_id: "zm-1",
+                sender_uid: "u-lan",
+                sender_name: "Lan Client",
+                msg_type: "text",
+                content_text: lastThreadText,
+                media_extract: "",
+                is_self: false,
+                is_bot_sent: false,
+                sent_at: Math.floor(Date.now() / 1000) - 30,
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/scopes" && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ scopes: Array.from(scopesState.values()) }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/scopes/acc-1/t-1" && req.method() === "GET") {
+        if (failNextScopeGet) {
+          failNextScopeGet = false;
+          await route.fulfill({
+            status: 500,
+            contentType: "application/json",
+            body: JSON.stringify({ error: { code: "scope_read_failed", message: "Temporary read failure" } }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ found: true, scope: scopesState.get("acc-1:t-1") }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/scopes/acc-1/t-1" && req.method() === "PUT") {
+        const body = req.postDataJSON() as Record<string, unknown>;
+        capturedScopePutPayloads.push(body);
+        const merged = {
+          ...scopesState.get("acc-1:t-1"),
+          ...body,
+          account_id: "acc-1",
+          thread_id: "t-1",
+        };
+        scopesState.set("acc-1:t-1", merged);
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ scope: merged }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/tasks" && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ tasks: tasksState }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/tasks/task-1" && req.method() === "PATCH") {
+        const body = req.postDataJSON() as Record<string, unknown>;
+        Object.assign(tasksState[0]!, body, { updated_at: Math.floor(Date.now() / 1000) });
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ task: tasksState[0] }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts/acc-1/labels") {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ labels: [] }) });
+        return;
+      }
+      if (path === "/api/v1/zalo/accounts/acc-1/friends" || path === "/api/v1/zalo/accounts/acc-1/friends/online") {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ friends: [] }) });
+        return;
+      }
+      if (path === "/api/v1/zalo/accounts/acc-1/threads/t-1/boards") {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ boards: [] }) });
+        return;
+      }
+      if (path === "/api/v1/zalo/accounts/acc-1/friends/t-1" || path === "/api/v1/zalo/accounts/acc-1/friends/u-lan") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            contact: {
+              user_id: "t-1",
+              zalo_name: "Lan Nguyen",
+              display_name: "Lan Client",
+              alias: "",
+              username: "lanclient",
+              phone_number: "",
+              avatar_url: "",
+              cover_url: "",
+              gender: 2,
+              dob: "",
+              bio_status: "",
+              is_friend: true,
+              is_close_friend: false,
+              is_blocked: false,
+              is_feed_blocked: false,
+              is_online: true,
+              last_online_at: Math.floor(Date.now() / 1000),
+            },
+            mutual_groups: [],
+          }),
+        });
+        return;
+      }
+      if (path === "/api/v1/settings/chat") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            settings: {
+              block_seen: false,
+              block_typing: false,
+              block_delivered: false,
+              preserve_recalled: true,
+              enter_to_send: true,
+              show_link_previews: true,
+              updated_at: 0,
+            },
+          }),
+        });
+        return;
+      }
+
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([]) });
+    });
+
+    await page.goto("/inbox");
+    await expect(page.getByRole("heading", { name: "Inbox" })).toBeVisible();
+    await expect(page.getByText(lastThreadText).first()).toBeVisible();
+
+    const openPersonalAiTab = async () => {
+      const assistantTab = page.getByRole("tab", { name: "Assistant" });
+      if (!(await assistantTab.isVisible())) {
+        await page.getByRole("button", { name: "Toggle details panel" }).click();
+      }
+      await expect(assistantTab).toBeVisible();
+      await assistantTab.click();
+    };
+
+    // 1. Fail-closed load error + Retry
+    await openPersonalAiTab();
+    await expect(page.getByText("Temporary read failure")).toBeVisible();
+    const saveBtn = page.getByRole("button", { name: "Save settings" });
+    await expect(saveBtn).toBeDisabled();
+    await page.getByRole("button", { name: "Retry" }).click();
+    await expect(page.getByText("Temporary read failure")).toBeHidden();
+    expect(consoleErrors).toEqual([
+      "Failed to load resource: the server responded with a status of 500 (Internal Server Error)",
+    ]);
+    consoleErrors.length = 0;
+
+    // Verify loaded server state
+    const promptInput = page.getByLabel("Extra instructions for this conversation");
+    await expect(promptInput).toHaveValue("Initial prompt");
+    const taskModeSelect = page.getByRole("combobox", { name: "When a task is detected" });
+    await expect(taskModeSelect).toContainText("Create task automatically");
+
+    // 2. Edit personal-chat assistant settings + toggle task_creation_mode -> confirm
+    await promptInput.fill("Prefer direct answers without emojis.");
+    await taskModeSelect.click();
+    await page.getByRole("option", { name: "Ask my confirmation first" }).click();
+    await expect(taskModeSelect).toContainText("Ask my confirmation first");
+    await expect(saveBtn).toBeEnabled();
+
+    // 3. Simulate background WS thread refresh & message burst; unsaved edits MUST survive!
+    lastThreadText = "Alo em xem giúp chị nhé";
+    expect(activeWs).not.toBeNull();
+    const threadsRefreshPromise = page.waitForResponse(
+      (res) => res.url().includes("/api/v1/inbox/threads") && res.status() === 200,
+    );
+    activeWs!.send(
+      JSON.stringify({
+        type: "zalo.conversation_updated",
+        account_id: "acc-1",
+        timestamp: Date.now(),
+        payload: { account_id: "acc-1", thread_id: "t-1", action: "message" },
+      }),
+    );
+    await threadsRefreshPromise;
+    await expect(promptInput).toHaveValue("Prefer direct answers without emojis.");
+    await expect(taskModeSelect).toContainText("Ask my confirmation first");
+    await expect(saveBtn).toBeEnabled();
+
+    // 4. Save settings & verify full merged payload + clean labels + dirty reset
+    await saveBtn.click();
+    await expect.poll(() => capturedScopePutPayloads.length).toBe(1);
+    expect(capturedScopePutPayloads[0]).toMatchObject({
+      custom_prompt: "Prefer direct answers without emojis.",
+      task_creation_mode: "confirm",
+      labels: [],
+      allow_auto_task: true,
+    });
+    await expect(saveBtn).toBeDisabled();
+
+    // 5. Reload page and verify persisted state survives full reload
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Inbox" })).toBeVisible();
+    await openPersonalAiTab();
+    await expect(page.getByLabel("Extra instructions for this conversation")).toHaveValue(
+      "Prefer direct answers without emojis.",
+    );
+    await expect(page.getByRole("combobox", { name: "When a task is detected" })).toContainText(
+      "Ask my confirmation first",
+    );
+
+    const drawerAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(drawerAxe.violations).toEqual([]);
+
+    // Close mobile sheet if open before checking toast & Tasks view
+    const closeSheetBtn = page.locator('[data-slot="sheet-close"]').first();
+    if (await closeSheetBtn.isVisible()) {
+      await closeSheetBtn.click();
+      await expect(closeSheetBtn).toBeHidden();
+    }
+
+    // 6. Emit task.followup WS event and verify owner toast + TasksView follow-up badge & quick update
+    tasksState[0]!.followup_count = 1;
+    tasksState[0]!.last_followup_at = Math.floor(Date.now() / 1000);
+    expect(activeWs).not.toBeNull();
+    activeWs!.send(
+      JSON.stringify({
+        type: "task.followup",
+        account_id: "acc-1",
+        timestamp: Date.now(),
+        payload: {
+          task: tasksState[0],
+          message: "Progress check-in: Send Q2 invoice",
+        },
+      }),
+    );
+    await expect(page.getByText("Progress check-in: Send Q2 invoice")).toBeVisible();
+    await page.getByRole("button", { name: "View task" }).click();
+    await expect(page.getByRole("heading", { name: "Tasks" })).toBeVisible();
+    await expect(page.getByText("Check-in #1")).toBeVisible();
+
+    const tasksAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(tasksAxe.violations).toEqual([]);
+
+    await page.getByRole("button", { name: "Actions for Send Q2 invoice" }).click();
+    await page.getByRole("menuitem", { name: /Quick progress: 50%/ }).click();
+    await expect(page.getByText("50%").first()).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);

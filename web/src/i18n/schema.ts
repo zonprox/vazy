@@ -42,6 +42,33 @@ export interface Messages {
     all: string;
     clearFilters: string;
     actions: string;
+    fieldRequired: string;
+    savedToast: string;
+    startTime: string;
+    endTime: string;
+    paginationLabel: string;
+    previous: string;
+    next: string;
+    previousPage: string;
+    nextPage: string;
+    morePages: string;
+    pageSummary: string;
+    languageEn: string;
+    languageVi: string;
+    discardChanges: string;
+    editItemAria: string;
+    deleteItemAria: string;
+    actionsForAria: string;
+    clearAccountFilter: string;
+    selectOptionPlaceholder: string;
+    invalidImageFile: string;
+    pickDate: string;
+    pickDateTime: string;
+    timeLabel: string;
+    today: string;
+    clearDate: string;
+    slidePosition: string;
+    resizePanel: string;
   };
   nav: {
     workspaceGroup: string;
@@ -66,6 +93,14 @@ export interface Messages {
     themeSystemCurrent: string;
     liveStatusTooltip: string;
     offlineStatusTooltip: string;
+    commandPaletteAction: string;
+    commandPaletteTitle: string;
+    commandPaletteDescription: string;
+    commandPalettePlaceholder: string;
+    commandPaletteEmpty: string;
+    commandGroupNavigation: string;
+    commandGroupAccounts: string;
+    commandGroupPreferences: string;
   };
   auth: {
     setupTitle: string;
@@ -254,6 +289,7 @@ export interface Messages {
         birthdayDayMonth: string;
         activeStatusLabel: string;
         zaloLangLabel: string;
+        quickControlsTitle: string;
         groupPresence: string;
         groupDiscovery: string;
         groupStrangers: string;
@@ -300,6 +336,20 @@ export interface Messages {
       autoRepliesHeading: string;
       addAutoReplyAction: string;
       autoReplyContentLabel: string;
+      noAutoRepliesTitle: string;
+      noAutoRepliesDescription: string;
+      noCatalogsTitle: string;
+      noCatalogsDescription: string;
+      noProductsTitle: string;
+      noProductsDescription: string;
+      deleteCatalogWarning: string;
+      scheduleTimeLegend: string;
+      invalidTimeRange: string;
+      hasMediaBadge: string;
+      bankDialogDescription: string;
+      autoReplyDialogDescription: string;
+      catalogDialogDescription: string;
+      productDialogDescription: string;
       autoReplyEnabledLabel: string;
       catalogsHeading: string;
       newCatalogAction: string;
@@ -381,6 +431,14 @@ export interface Messages {
     communityBadge: string;
     noGroupsTitle: string;
     noGroupsDescription: string;
+    invitedToGroupsToast: string;
+    groupCreatedToast: string;
+    groupJoinedToast: string;
+    filterGroups: string;
+    filterCommunities: string;
+    alreadyMemberBadge: string;
+    noMatchingContacts: string;
+    noMatchingGroups: string;
   };
   scopes: {
     eyebrow: string;
@@ -475,6 +533,7 @@ export interface Messages {
       m30: string;
       m60: string;
       m120: string;
+      customMinutes: string;
     };
     quietHoursField: string;
     quietHoursHint: string;
@@ -483,6 +542,11 @@ export interface Messages {
     saveReplySettingsAction: string;
     unsavedChangesHint: string;
     allowAutoTask: string;
+    taskCreationModeField: string;
+    taskCreationAuto: string;
+    taskCreationConfirm: string;
+    taskCreationModeHint: string;
+    taskCreationDisabledHint: string;
     allowStatusQuery: string;
     allowStatusQueryHint: string;
     aclBadge: string;
@@ -561,7 +625,6 @@ export interface Messages {
     allLabels: string;
     typingNotice: string;
     onlineNow: string;
-    lastSeenAt: string;
     membersCount: string;
     unreadCount: string;
     mutedBadge: string;
@@ -708,10 +771,28 @@ export interface Messages {
     gifsTab: string;
     recentStickersTab: string;
     noStickersFound: string;
+    noGifsFound: string;
     stickerLoadError: string;
     searchStickers: string;
     searchGiphy: string;
     trendingGiphy: string;
+    cancelRecordingAction: string;
+    drawerOverviewTab: string;
+    drawerBoardTab: string;
+    noSharedMediaDescription: string;
+    noSharedFilesDescription: string;
+    noSharedLinksDescription: string;
+    noBoardNotesDescription: string;
+    noBoardPollsDescription: string;
+    noBoardRemindersDescription: string;
+    noPinnedDescription: string;
+    reportReasonField: string;
+    reportReasons: {
+      spam: string;
+      scam: string;
+      harassment: string;
+      other: string;
+    };
     sendCardAction: string;
     sendBankCardAction: string;
     bankSelectLabel: string;
@@ -771,6 +852,9 @@ export interface Messages {
     sharedMediaTab: string;
     sharedFilesTab: string;
     sharedLinksTab: string;
+    sharedEmptyMedia: string;
+    sharedEmptyFiles: string;
+    sharedEmptyLinks: string;
     boardTabNotes: string;
     boardTabPolls: string;
     boardTabReminders: string;
@@ -912,6 +996,8 @@ export interface Messages {
     title: string;
     subtitle: string;
     filterAll: string;
+    searchPlaceholder: string;
+    copyCodeAction: string;
     draftCharsCount: string;
     approveSend: string;
     editSend: string;
@@ -929,6 +1015,8 @@ export interface Messages {
     editDraftLabel: string;
     noApprovalsTitle: string;
     noApprovalsDescription: string;
+    noFilterMatchesTitle: string;
+    noFilterMatchesDescription: string;
     approvedToast: string;
     rejectedToast: string;
     conflictToast: string;
@@ -953,6 +1041,9 @@ export interface Messages {
     newTaskAction: string;
     searchPlaceholder: string;
     allPriorities: string;
+    allStatuses: string;
+    archivedHiddenNotice: string;
+    viewInTableAction: string;
     emptyColumn: string;
     markDoneAction: string;
     editTaskAction: string;
@@ -1001,10 +1092,19 @@ export interface Messages {
     };
     noTasksTitle: string;
     noTasksDescription: string;
+    noFilterMatchesTitle: string;
+    noFilterMatchesDescription: string;
     createdToast: string;
     savedToast: string;
     markedDoneToast: string;
     deletedToast: string;
+    followupBadge: string;
+    followupCountBadge: string;
+    followupToastTitle: string;
+    followupToastViewAction: string;
+    followupQuickUpdateAction: string;
+    quickProgressLabel: string;
+    progressUpdatedToast: string;
   };
   assistant: {
     eyebrow: string;
@@ -1044,6 +1144,7 @@ export interface Messages {
     noDocsTitle: string;
     noDocsDescription: string;
     welcomePrompt: string;
+    thinkingLabel: string;
     aiAvatarFallback: string;
   };
   settings: {
@@ -1170,6 +1271,9 @@ export interface Messages {
       unitMs: string;
       removedSummary: string;
       refreshAction: string;
+      selectAllCategories: string;
+      clearCategories: string;
+      unsavedChangesBadge: string;
     };
     chatPrivacyTitle: string;
     chatPrivacyDescription: string;
@@ -1274,6 +1378,8 @@ export interface Messages {
     fetchModelsFailedTitle: string;
     fetchModelsNeedEndpoint: string;
     fetchModelsNeedKey: string;
+    testConnectionNeedEndpoint: string;
+    testConnectionNeedKey: string;
     connectionCheckToastOk: string;
     connectionCheckToastFail: string;
     passwordSectionTitle: string;

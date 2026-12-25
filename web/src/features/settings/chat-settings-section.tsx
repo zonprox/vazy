@@ -1,4 +1,6 @@
 import * as React from "react";
+import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import {
   Card,
   CardContent,
@@ -12,9 +14,10 @@ import {
   FieldDescription,
   FieldGroup,
   FieldLabel,
+  FieldLegend,
+  FieldSet,
 } from "@/components/ui/field";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { useI18n } from "@/i18n/context";
@@ -25,12 +28,16 @@ type ChatSettingKey = keyof Omit<ChatSettingsDTO, "updated_at">;
 interface ChatSettingsSectionProps {
   settings: ChatSettingsDTO | null;
   loading: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   onChange: (next: ChatSettingsDTO) => void;
 }
 
 export function ChatSettingsSection({
   settings,
   loading,
+  error,
+  onRetry,
   onChange,
 }: ChatSettingsSectionProps) {
   const { t } = useI18n();
@@ -57,25 +64,41 @@ export function ChatSettingsSection({
     }
   };
 
-  if (loading || !settings) {
+  if (loading && !settings) {
+    return <SectionLoadingSkeleton variant="form" rows={2} className="max-w-2xl" />;
+  }
+
+  if (!settings) {
     return (
-      <div className="flex max-w-2xl flex-col gap-4">
-        <Skeleton className="h-56 w-full rounded-3xl" />
-        <Skeleton className="h-56 w-full rounded-3xl" />
+      <div className="max-w-2xl">
+        <LoadErrorAlert
+          message={error || t.common.errorGeneric}
+          {...(onRetry ? { onRetry } : {})}
+        />
       </div>
     );
   }
+
+  const isSaving = savingKey !== null;
 
   return (
     <div className="flex max-w-2xl flex-col gap-6">
       <Card>
         <CardHeader>
-          <CardTitle>{t.settings.chatPrivacyTitle}</CardTitle>
+          <CardTitle render={<h2 />}>{t.settings.chatPrivacyTitle}</CardTitle>
           <CardDescription>{t.settings.chatPrivacyDescription}</CardDescription>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
-            <Field orientation="horizontal" className="items-start justify-between gap-4">
+          <FieldSet>
+            <FieldLegend variant="label" className="sr-only">
+              {t.settings.chatPrivacyTitle}
+            </FieldLegend>
+            <FieldGroup className="gap-5">
+            <Field
+              orientation="horizontal"
+              className="items-start justify-between gap-4"
+              data-disabled={isSaving || undefined}
+            >
               <FieldContent>
                 <FieldLabel htmlFor="chat-setting-block-seen">
                   {t.settings.blockSeenLabel}
@@ -85,14 +108,18 @@ export function ChatSettingsSection({
               <Switch
                 id="chat-setting-block-seen"
                 checked={settings.block_seen}
-                disabled={savingKey !== null}
+                disabled={isSaving}
                 onCheckedChange={(checked) => void handleToggle("block_seen", checked)}
               />
             </Field>
 
             <Separator />
 
-            <Field orientation="horizontal" className="items-start justify-between gap-4">
+            <Field
+              orientation="horizontal"
+              className="items-start justify-between gap-4"
+              data-disabled={isSaving || undefined}
+            >
               <FieldContent>
                 <FieldLabel htmlFor="chat-setting-block-typing">
                   {t.settings.blockTypingLabel}
@@ -102,14 +129,18 @@ export function ChatSettingsSection({
               <Switch
                 id="chat-setting-block-typing"
                 checked={settings.block_typing}
-                disabled={savingKey !== null}
+                disabled={isSaving}
                 onCheckedChange={(checked) => void handleToggle("block_typing", checked)}
               />
             </Field>
 
             <Separator />
 
-            <Field orientation="horizontal" className="items-start justify-between gap-4">
+            <Field
+              orientation="horizontal"
+              className="items-start justify-between gap-4"
+              data-disabled={isSaving || undefined}
+            >
               <FieldContent>
                 <FieldLabel htmlFor="chat-setting-block-delivered">
                   {t.settings.blockDeliveredLabel}
@@ -119,22 +150,31 @@ export function ChatSettingsSection({
               <Switch
                 id="chat-setting-block-delivered"
                 checked={settings.block_delivered}
-                disabled={savingKey !== null}
+                disabled={isSaving}
                 onCheckedChange={(checked) => void handleToggle("block_delivered", checked)}
               />
             </Field>
-          </FieldGroup>
+            </FieldGroup>
+          </FieldSet>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle>{t.settings.chatBehaviorTitle}</CardTitle>
+          <CardTitle render={<h2 />}>{t.settings.chatBehaviorTitle}</CardTitle>
           <CardDescription>{t.settings.chatBehaviorDescription}</CardDescription>
         </CardHeader>
         <CardContent>
-          <FieldGroup className="gap-5">
-            <Field orientation="horizontal" className="items-start justify-between gap-4">
+          <FieldSet>
+            <FieldLegend variant="label" className="sr-only">
+              {t.settings.chatBehaviorTitle}
+            </FieldLegend>
+            <FieldGroup className="gap-5">
+            <Field
+              orientation="horizontal"
+              className="items-start justify-between gap-4"
+              data-disabled={isSaving || undefined}
+            >
               <FieldContent>
                 <FieldLabel htmlFor="chat-setting-preserve-recalled">
                   {t.settings.preserveRecalledLabel}
@@ -144,14 +184,18 @@ export function ChatSettingsSection({
               <Switch
                 id="chat-setting-preserve-recalled"
                 checked={settings.preserve_recalled}
-                disabled={savingKey !== null}
+                disabled={isSaving}
                 onCheckedChange={(checked) => void handleToggle("preserve_recalled", checked)}
               />
             </Field>
 
             <Separator />
 
-            <Field orientation="horizontal" className="items-start justify-between gap-4">
+            <Field
+              orientation="horizontal"
+              className="items-start justify-between gap-4"
+              data-disabled={isSaving || undefined}
+            >
               <FieldContent>
                 <FieldLabel htmlFor="chat-setting-enter-to-send">
                   {t.settings.enterToSendLabel}
@@ -161,14 +205,18 @@ export function ChatSettingsSection({
               <Switch
                 id="chat-setting-enter-to-send"
                 checked={settings.enter_to_send}
-                disabled={savingKey !== null}
+                disabled={isSaving}
                 onCheckedChange={(checked) => void handleToggle("enter_to_send", checked)}
               />
             </Field>
 
             <Separator />
 
-            <Field orientation="horizontal" className="items-start justify-between gap-4">
+            <Field
+              orientation="horizontal"
+              className="items-start justify-between gap-4"
+              data-disabled={isSaving || undefined}
+            >
               <FieldContent>
                 <FieldLabel htmlFor="chat-setting-link-previews">
                   {t.settings.showLinkPreviewsLabel}
@@ -178,11 +226,12 @@ export function ChatSettingsSection({
               <Switch
                 id="chat-setting-link-previews"
                 checked={settings.show_link_previews}
-                disabled={savingKey !== null}
+                disabled={isSaving}
                 onCheckedChange={(checked) => void handleToggle("show_link_previews", checked)}
               />
             </Field>
-          </FieldGroup>
+            </FieldGroup>
+          </FieldSet>
         </CardContent>
       </Card>
     </div>

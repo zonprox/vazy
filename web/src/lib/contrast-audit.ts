@@ -400,10 +400,36 @@ export function auditMuoiTokens(css: string): AuditReport {
 			const brand = oklchToLinearSrgb(tokens['brand']);
 			checkPair(mode, 'brand on background', brand, bg, 4.5);
 			checkPair(mode, 'brand on card', brand, card, 4.5);
+			checkPair(mode, 'primary-foreground on brand', primaryFg, brand, 4.5);
 			if (tokens['surface']) {
 				const surface = oklchToLinearSrgb(tokens['surface']);
 				checkPair(mode, 'brand on surface', brand, surface, 4.5);
 			}
+			if (tokens['brand-hover']) {
+				const brandHover = oklchToLinearSrgb(tokens['brand-hover']);
+				checkPair(mode, 'primary-foreground on brand-hover', primaryFg, brandHover, 4.5);
+			}
+			if (tokens['brand-text']) {
+				const brandText = oklchToLinearSrgb(tokens['brand-text']);
+				checkPair(mode, 'brand-text on brand/12', brandText, compositeLinear(brand, card, 0.12), 4.5);
+				checkPair(mode, 'brand-text on brand/20', brandText, compositeLinear(brand, card, 0.2), 4.5);
+			}
+		}
+		if (tokens['status-live'] && tokens['status-live-text']) {
+			const statusLive = oklchToLinearSrgb(tokens['status-live']);
+			const statusLiveText = oklchToLinearSrgb(tokens['status-live-text']);
+			checkPair(mode, 'status-live-text on card', statusLiveText, card, 4.5);
+			checkPair(mode, 'status-live-text on secondary', statusLiveText, secondary, 4.5);
+			checkPair(mode, 'status-live-text on status-live/12', statusLiveText, compositeLinear(statusLive, card, 0.12), 4.5);
+			checkPair(mode, 'status-live-text on status-live/20', statusLiveText, compositeLinear(statusLive, card, 0.2), 4.5);
+		}
+		if (tokens['chart-3'] && tokens['warning-text']) {
+			const chart3 = oklchToLinearSrgb(tokens['chart-3']);
+			const warningText = oklchToLinearSrgb(tokens['warning-text']);
+			checkPair(mode, 'warning-text on card', warningText, card, 4.5);
+			checkPair(mode, 'warning-text on secondary', warningText, secondary, 4.5);
+			checkPair(mode, 'warning-text on chart-3/12', warningText, compositeLinear(chart3, card, 0.12), 4.5);
+			checkPair(mode, 'warning-text on chart-3/20', warningText, compositeLinear(chart3, card, 0.2), 4.5);
 		}
 		if (tokens['sidebar'] && tokens['sidebar-foreground']) {
 			const sidebar = oklchToLinearSrgb(tokens['sidebar']);
@@ -413,7 +439,9 @@ export function auditMuoiTokens(css: string): AuditReport {
 		for (const chartKey of ['chart-1', 'chart-2', 'chart-3', 'chart-4', 'chart-5'] as const) {
 			const chart = tokens[chartKey];
 			if (chart) {
-				checkPair(mode, `${chartKey} on card`, oklchToLinearSrgb(chart), card, 3.0);
+				const chartRgb = oklchToLinearSrgb(chart);
+				checkPair(mode, `${chartKey} on card`, chartRgb, card, 3.0);
+				checkPair(mode, `foreground on ${chartKey}/12 pill`, fg, compositeLinear(chartRgb, card, 0.12), 4.5);
 			}
 		}
 	}

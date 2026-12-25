@@ -10,20 +10,14 @@ import {
   StarIcon,
   TrashIcon,
 } from "lucide-react";
+import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { ListPagination } from "@/components/list-pagination";
+import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { SearchInput } from "@/components/search-input";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card } from "@/components/ui/card";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -40,7 +34,6 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -66,6 +59,12 @@ const AIProviderDialog = React.lazy(() =>
 
 type ProviderFilter = "all" | "enabled" | "custom";
 
+type ProviderDialogState =
+  | { open: boolean; mode: "create"; provider: null }
+  | { open: boolean; mode: "edit"; provider: AIProviderDTO };
+
+const PROVIDERS_PAGE_SIZE = 20;
+
 function isLocalEndpoint(rawUrl: string): boolean {
   if (!rawUrl) return false;
   try {
@@ -74,10 +73,12 @@ function isLocalEndpoint(rawUrl: string): boolean {
       host === "localhost" ||
       host === "127.0.0.1" ||
       host === "::1" ||
+      host === "[::1]" ||
       host === "host.docker.internal" ||
       host.endsWith(".local") ||
       host.startsWith("192.168.") ||
-      host.startsWith("10.")
+      host.startsWith("10.") ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
     );
   } catch {
     return false;
@@ -87,12 +88,16 @@ function isLocalEndpoint(rawUrl: string): boolean {
 export function AIProvidersSection({
   providers,
   loading,
+  loadError,
+  onRetry,
   onReload,
   onCompositionEnd,
   blockImeEnter,
 }: {
   providers: AIProviderDTO[];
   loading: boolean;
+  loadError?: string | null;
+  onRetry?: () => void;
   onReload: () => Promise<void>;
   onCompositionEnd: React.CompositionEventHandler<HTMLElement>;
   blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
@@ -101,11 +106,34 @@ export function AIProvidersSection({
 
   const [filter, setFilter] = React.useState<ProviderFilter>("all");
   const [query, setQuery] = React.useState("");
-  const [busyId, setBusyId] = React.useState<string | null>(null);
-  const [dialogState, setDialogState] = React.useState<
-    { open: true; mode: "create"; provider: null } | { open: true; mode: "edit"; provider: AIProviderDTO } | { open: false; mode: "create"; provider: null }
-  >({ open: false, mode: "create", provider: null });
+  const [page, setPage] = React.useState(1);
+  const [busyIds, setBusyIds] = React.useState<Set<string>>(() => new Set());
+  const [dialogMounted, setDialogMounted] = React.useState(false);
+  const [dialogState, setDialogState] = React.useState<ProviderDialogState>({
+    open: false,
+    mode: "create",
+    provider: null,
+  });
   const [deleteTarget, setDeleteTarget] = React.useState<AIProviderDTO | null>(null);
+
+  const setRowBusy = React.useCallback((id: string, busy: boolean) => {
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const openCreateDialog = () => {
+    setDialogMounted(true);
+    setDialogState({ open: true, mode: "create", provider: null });
+  };
+
+  const openEditDialog = (provider: AIProviderDTO) => {
+    setDialogMounted(true);
+    setDialogState({ open: true, mode: "edit", provider });
+  };
 
   const counts = React.useMemo(() => {
     let enabled = 0;
@@ -138,14 +166,27 @@ export function AIProvidersSection({
     });
   }, [providers, filter, query, t.settings.providerTypes]);
 
+  React.useEffect(() => {
+    setPage(1);
+  }, [filter, query]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PROVIDERS_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+
+  const paginatedProviders = React.useMemo(() => {
+    const start = (safePage - 1) * PROVIDERS_PAGE_SIZE;
+    return filtered.slice(start, start + PROVIDERS_PAGE_SIZE);
+  }, [filtered, safePage]);
+
   const handleQuickUpdate = async (
     provider: AIProviderDTO,
     patch: { enabled?: boolean; is_default?: boolean },
   ) => {
-    setBusyId(provider.id);
+    if (busyIds.has(provider.id)) return;
+    setRowBusy(provider.id, true);
     try {
-      const nextDefault = patch.is_default ?? provider.is_default;
       const nextEnabled = patch.enabled ?? (patch.is_default ? true : provider.enabled);
+      const nextDefault = nextEnabled ? (patch.is_default ?? provider.is_default) : false;
       await api.settings.updateProvider(provider.id, {
         ...(!isBuiltinProvider(provider) ? { display_name: provider.display_name } : {}),
         base_url: provider.base_url,
@@ -163,12 +204,13 @@ export function AIProvidersSection({
         type: "error",
       });
     } finally {
-      setBusyId(null);
+      setRowBusy(provider.id, false);
     }
   };
 
   const handleTestProvider = async (provider: AIProviderDTO) => {
-    setBusyId(provider.id);
+    if (busyIds.has(provider.id)) return;
+    setRowBusy(provider.id, true);
     try {
       const res = await api.settings.testProvider({ provider_id: provider.id });
       if (res.ok) {
@@ -194,15 +236,17 @@ export function AIProvidersSection({
         type: "error",
       });
     } finally {
-      setBusyId(null);
+      setRowBusy(provider.id, false);
     }
   };
 
   const confirmDelete = async () => {
-    if (!deleteTarget) return;
-    setBusyId(deleteTarget.id);
+    if (!deleteTarget || busyIds.has(deleteTarget.id)) return;
+    const targetId = deleteTarget.id;
+    setRowBusy(targetId, true);
     try {
-      await api.settings.deleteProvider(deleteTarget.id);
+      await api.settings.deleteProvider(targetId);
+      setDeleteTarget(null);
       toast.add({ title: t.settings.providerDeletedToast, type: "success" });
       await onReload();
     } catch (err) {
@@ -211,8 +255,7 @@ export function AIProvidersSection({
         type: "error",
       });
     } finally {
-      setBusyId(null);
-      setDeleteTarget(null);
+      setRowBusy(targetId, false);
     }
   };
 
@@ -253,7 +296,7 @@ export function AIProvidersSection({
             type="button"
             variant="brand"
             size="sm"
-            onClick={() => setDialogState({ open: true, mode: "create", provider: null })}
+            onClick={openCreateDialog}
           >
             <PlusIcon data-icon="inline-start" aria-hidden="true" />
             <span>{t.settings.addCustomProviderAction}</span>
@@ -261,14 +304,28 @@ export function AIProvidersSection({
         </div>
       </div>
 
+      {loadError ? (
+        <LoadErrorAlert message={loadError} {...(onRetry ? { onRetry } : {})} />
+      ) : null}
+
       {loading && providers.length === 0 ? (
-        <Card role="status" aria-label={t.common.loading}>
-          <CardContent className="flex flex-col gap-3">
-            {[0, 1, 2, 3].map((idx) => (
-              <Skeleton key={idx} className="h-12 w-full rounded-xl" />
-            ))}
-          </CardContent>
-        </Card>
+        <SectionLoadingSkeleton variant="table" rows={4} />
+      ) : loadError && providers.length === 0 ? null : providers.length === 0 ? (
+        <Empty>
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <SparklesIcon aria-hidden="true" />
+            </EmptyMedia>
+            <EmptyTitle>{t.settings.createProviderDialogTitle}</EmptyTitle>
+            <EmptyDescription>{t.settings.createProviderDialogDescription}</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button type="button" variant="brand" size="sm" onClick={openCreateDialog}>
+              <PlusIcon data-icon="inline-start" aria-hidden="true" />
+              <span>{t.settings.addCustomProviderAction}</span>
+            </Button>
+          </EmptyContent>
+        </Empty>
       ) : filtered.length === 0 ? (
         <Empty>
           <EmptyHeader>
@@ -284,7 +341,7 @@ export function AIProvidersSection({
                 type="button"
                 variant="brand"
                 size="sm"
-                onClick={() => setDialogState({ open: true, mode: "create", provider: null })}
+                onClick={openCreateDialog}
               >
                 <PlusIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{t.settings.addCustomProviderAction}</span>
@@ -304,226 +361,235 @@ export function AIProvidersSection({
           </EmptyContent>
         </Empty>
       ) : (
-        <Card className="overflow-hidden py-0">
-          <Table className="density-compact">
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t.settings.colProvider}</TableHead>
-                <TableHead>{t.settings.colEndpoint}</TableHead>
-                <TableHead>{t.settings.colModels}</TableHead>
-                <TableHead>{t.settings.colApiKey}</TableHead>
-                <TableHead>{t.settings.colStatus}</TableHead>
-                <TableHead className="text-end">{t.common.actions}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {filtered.map((provider) => {
-                const pType = resolveProviderType(provider);
-                const builtin = isBuiltinProvider(provider);
-                const isBusy = busyId === provider.id;
-                const keyOptional =
-                  pType === "ollama" ||
-                  (pType === "openai_compatible" && isLocalEndpoint(provider.base_url));
+        <div className="flex flex-col gap-4">
+          <Card className="py-0">
+            <Table aria-label={t.settings.aiProvidersTab} className="density-compact">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{t.settings.colProvider}</TableHead>
+                  <TableHead>{t.settings.colEndpoint}</TableHead>
+                  <TableHead>{t.settings.colModels}</TableHead>
+                  <TableHead>{t.settings.colApiKey}</TableHead>
+                  <TableHead>{t.settings.colStatus}</TableHead>
+                  <TableHead className="text-end">{t.common.actions}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {paginatedProviders.map((provider) => {
+                  const pType = resolveProviderType(provider);
+                  const builtin = isBuiltinProvider(provider);
+                  const isBusy = busyIds.has(provider.id);
+                  const keyOptional =
+                    pType === "ollama" ||
+                    (pType === "openai_compatible" && isLocalEndpoint(provider.base_url));
 
-                return (
-                  <TableRow key={provider.id}>
-                    <TableCell>
-                      <div className="flex flex-col gap-1">
-                        <div className="flex items-center gap-2">
-                          <span className="max-w-44 truncate font-medium text-foreground">
-                            {provider.display_name}
-                          </span>
-                          {provider.is_default ? (
-                            <Badge variant="secondary">
-                              <StarIcon data-icon="inline-start" aria-hidden="true" />
-                              <span>{t.settings.defaultProviderLabel}</span>
-                            </Badge>
-                          ) : null}
+                  return (
+                    <TableRow key={provider.id}>
+                      <TableCell>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-2">
+                            <span className="max-w-44 truncate font-medium text-foreground">
+                              {provider.display_name}
+                            </span>
+                            {provider.is_default ? (
+                              <Badge variant="secondary">
+                                <StarIcon data-icon="inline-start" aria-hidden="true" />
+                                <span>{t.settings.defaultProviderLabel}</span>
+                              </Badge>
+                            ) : null}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <Badge variant="outline">{t.settings.providerTypes[pType]}</Badge>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
-                          <Badge variant="outline">{t.settings.providerTypes[pType]}</Badge>
-                        </div>
-                      </div>
-                    </TableCell>
+                      </TableCell>
 
-                    <TableCell>
-                      {provider.base_url ? (
-                        <Tooltip>
-                          <TooltipTrigger
-                            render={
-                              <span
-                                tabIndex={0}
-                                className="inline-flex max-w-52 items-center gap-1.5 font-mono text-xs text-foreground"
+                      <TableCell>
+                        {provider.base_url ? (
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <span
+                                  tabIndex={0}
+                                  className="inline-flex max-w-52 items-center gap-1.5 rounded-sm font-mono text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                                />
+                              }
+                            >
+                              <GlobeIcon
+                                className="size-3.5 shrink-0 text-muted-foreground"
+                                aria-hidden="true"
                               />
-                            }
-                          >
-                            <GlobeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                            <span className="truncate">{provider.base_url}</span>
-                          </TooltipTrigger>
-                          <TooltipContent side="bottom" className="max-w-sm font-mono text-xs">
-                            {provider.base_url}
-                          </TooltipContent>
-                        </Tooltip>
-                      ) : (
-                        <span className="text-xs text-muted-foreground">
-                          {t.settings.defaultEndpointLabel}
-                        </span>
-                      )}
-                    </TableCell>
-
-                    <TableCell>
-                      <div className="flex flex-col gap-0.5 text-xs">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-muted-foreground">{t.settings.modelMainShort}:</span>
-                          <span className="max-w-44 truncate font-mono text-foreground">
-                            {provider.reasoner_model || "—"}
+                              <span className="truncate">{provider.base_url}</span>
+                            </TooltipTrigger>
+                            <TooltipContent side="bottom" className="max-w-sm font-mono text-xs">
+                              {provider.base_url}
+                            </TooltipContent>
+                          </Tooltip>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">
+                            {t.settings.defaultEndpointLabel}
                           </span>
-                        </div>
-                        <div className="flex items-center gap-1.5 text-muted-foreground">
-                          <span>{t.settings.modelFastShort}:</span>
-                          <span className="max-w-40 truncate font-mono">
-                            {provider.triage_model || "—"}
-                          </span>
-                          {provider.embedding_model ? (
-                            <>
-                              <span>·</span>
-                              <span>{t.settings.modelEmbedShort}:</span>
-                              <span className="max-w-36 truncate font-mono">
-                                {provider.embedding_model}
-                              </span>
-                            </>
-                          ) : null}
-                        </div>
-                      </div>
-                    </TableCell>
+                        )}
+                      </TableCell>
 
-                    <TableCell>
-                      {provider.has_api_key ? (
-                        <Badge variant="secondary">
-                          <KeyRoundIcon data-icon="inline-start" aria-hidden="true" />
-                          <span>{t.settings.apiKeyConfiguredBadge}</span>
-                        </Badge>
-                      ) : keyOptional ? (
-                        <Badge variant="outline">{t.settings.apiKeyOptionalBadge}</Badge>
-                      ) : (
-                        <Badge variant="outline">{t.settings.apiKeyMissingBadge}</Badge>
-                      )}
-                    </TableCell>
-
-                    <TableCell>
-                      <div className="flex items-center gap-2">
-                        <Switch
-                          size="sm"
-                          disabled={isBusy}
-                          checked={provider.enabled}
-                          aria-label={interpolate(t.settings.toggleProviderAria, {
-                            name: provider.display_name,
-                          })}
-                          onCheckedChange={(checked) =>
-                            void handleQuickUpdate(provider, { enabled: checked })
-                          }
-                        />
-                        <span className="text-xs text-muted-foreground">
-                          {provider.enabled ? t.settings.enabledLabel : t.settings.disabledLabel}
-                        </span>
-                      </div>
-                    </TableCell>
-
-                    <TableCell className="text-end">
-                      <div className="inline-flex items-center justify-end gap-1.5">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={isBusy}
-                          onClick={() =>
-                            setDialogState({ open: true, mode: "edit", provider })
-                          }
-                        >
-                          <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
-                          <span>{t.settings.configureAction}</span>
-                        </Button>
-
-                        <DropdownMenu>
-                          <DropdownMenuTrigger
-                            render={
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                disabled={isBusy}
-                                aria-label={interpolate(t.settings.providerActionsAria, {
-                                  name: provider.display_name,
-                                })}
-                              />
-                            }
-                          >
-                            {isBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end" className="min-w-48">
-                            <DropdownMenuGroup>
-                              <DropdownMenuItem
-                                onClick={() => void handleTestProvider(provider)}
-                              >
-                                <PlugZapIcon aria-hidden="true" />
-                                <span>{t.settings.testConnectionAction}</span>
-                              </DropdownMenuItem>
-                              <DropdownMenuItem
-                                onClick={() =>
-                                  setDialogState({ open: true, mode: "edit", provider })
-                                }
-                              >
-                                <SlidersHorizontalIcon aria-hidden="true" />
-                                <span>{t.settings.configureAction}</span>
-                              </DropdownMenuItem>
-                              <DropdownMenuItem
-                                disabled={provider.is_default}
-                                onClick={() =>
-                                  void handleQuickUpdate(provider, {
-                                    is_default: true,
-                                    enabled: true,
-                                  })
-                                }
-                              >
-                                <StarIcon aria-hidden="true" />
-                                <span>{t.settings.setDefaultAction}</span>
-                              </DropdownMenuItem>
-                            </DropdownMenuGroup>
-
-                            {!builtin ? (
+                      <TableCell>
+                        <div className="flex flex-col gap-0.5 text-xs">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-muted-foreground">
+                              {t.settings.modelMainShort}:
+                            </span>
+                            <span className="max-w-44 truncate font-mono text-foreground">
+                              {provider.reasoner_model || "—"}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 text-muted-foreground">
+                            <span>{t.settings.modelFastShort}:</span>
+                            <span className="max-w-40 truncate font-mono">
+                              {provider.triage_model || "—"}
+                            </span>
+                            {provider.embedding_model ? (
                               <>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuGroup>
-                                  <DropdownMenuItem
-                                    variant="destructive"
-                                    onClick={() => setDeleteTarget(provider)}
-                                  >
-                                    <TrashIcon aria-hidden="true" />
-                                    <span>{t.settings.deleteProviderAction}</span>
-                                  </DropdownMenuItem>
-                                </DropdownMenuGroup>
+                                <span>·</span>
+                                <span>{t.settings.modelEmbedShort}:</span>
+                                <span className="max-w-36 truncate font-mono">
+                                  {provider.embedding_model}
+                                </span>
                               </>
                             ) : null}
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </Card>
+                          </div>
+                        </div>
+                      </TableCell>
+
+                      <TableCell>
+                        {provider.has_api_key ? (
+                          <Badge variant="success">
+                            <KeyRoundIcon data-icon="inline-start" aria-hidden="true" />
+                            <span>{t.settings.apiKeyConfiguredBadge}</span>
+                          </Badge>
+                        ) : keyOptional ? (
+                          <Badge variant="muted">{t.settings.apiKeyOptionalBadge}</Badge>
+                        ) : (
+                          <Badge variant="warning">{t.settings.apiKeyMissingBadge}</Badge>
+                        )}
+                      </TableCell>
+
+                      <TableCell>
+                        <div className="flex items-center gap-2">
+                          <Switch
+                            size="sm"
+                            disabled={isBusy}
+                            checked={provider.enabled}
+                            aria-label={interpolate(t.settings.toggleProviderAria, {
+                              name: provider.display_name,
+                            })}
+                            onCheckedChange={(checked) =>
+                              void handleQuickUpdate(provider, { enabled: checked })
+                            }
+                          />
+                          <span className="text-xs text-muted-foreground">
+                            {provider.enabled ? t.settings.enabledLabel : t.settings.disabledLabel}
+                          </span>
+                        </div>
+                      </TableCell>
+
+                      <TableCell className="text-end">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() => openEditDialog(provider)}
+                          >
+                            <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
+                            <span>{t.settings.configureAction}</span>
+                          </Button>
+
+                          <DropdownMenu>
+                            <DropdownMenuTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  disabled={isBusy}
+                                  aria-label={interpolate(t.settings.providerActionsAria, {
+                                    name: provider.display_name,
+                                  })}
+                                />
+                              }
+                            >
+                              {isBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="min-w-48">
+                              <DropdownMenuGroup>
+                                <DropdownMenuItem
+                                  onClick={() => void handleTestProvider(provider)}
+                                >
+                                  <PlugZapIcon aria-hidden="true" />
+                                  <span>{t.settings.testConnectionAction}</span>
+                                </DropdownMenuItem>
+                                <DropdownMenuItem onClick={() => openEditDialog(provider)}>
+                                  <SlidersHorizontalIcon aria-hidden="true" />
+                                  <span>{t.settings.configureAction}</span>
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  disabled={provider.is_default}
+                                  onClick={() =>
+                                    void handleQuickUpdate(provider, {
+                                      is_default: true,
+                                      enabled: true,
+                                    })
+                                  }
+                                >
+                                  <StarIcon aria-hidden="true" />
+                                  <span>{t.settings.setDefaultAction}</span>
+                                </DropdownMenuItem>
+                              </DropdownMenuGroup>
+
+                              {!builtin ? (
+                                <>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuGroup>
+                                    <DropdownMenuItem
+                                      variant="destructive"
+                                      onClick={() => setDeleteTarget(provider)}
+                                    >
+                                      <TrashIcon aria-hidden="true" />
+                                      <span>{t.settings.deleteProviderAction}</span>
+                                    </DropdownMenuItem>
+                                  </DropdownMenuGroup>
+                                </>
+                              ) : null}
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </Card>
+          <ListPagination
+            page={safePage}
+            pageSize={PROVIDERS_PAGE_SIZE}
+            totalItems={filtered.length}
+            onPageChange={setPage}
+          />
+        </div>
       )}
 
-      {dialogState.open ? (
+      {dialogMounted ? (
         <React.Suspense fallback={null}>
           <AIProviderDialog
             open={dialogState.open}
             mode={dialogState.mode}
             provider={dialogState.provider}
             onOpenChange={(open) => {
-              if (!open) setDialogState({ open: false, mode: "create", provider: null });
+              if (!open) {
+                setDialogState((prev) => ({ ...prev, open: false }));
+              }
             }}
             onSaved={onReload}
             onCompositionEnd={onCompositionEnd}
@@ -532,31 +598,24 @@ export function AIProvidersSection({
         </React.Suspense>
       ) : null}
 
-      <AlertDialog
+      <ConfirmAlertDialog
         open={deleteTarget !== null}
-        onOpenChange={(open) => !open && setDeleteTarget(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {deleteTarget
-                ? interpolate(t.settings.confirmDeleteProviderTitle, {
-                    name: deleteTarget.display_name,
-                  })
-                : t.common.confirmDeleteTitle}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t.settings.confirmDeleteProviderDescription}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t.common.cancel}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => void confirmDelete()}>
-              {t.common.delete}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        onOpenChange={(open) => {
+          if (!open && !(deleteTarget && busyIds.has(deleteTarget.id))) {
+            setDeleteTarget(null);
+          }
+        }}
+        title={
+          deleteTarget
+            ? interpolate(t.settings.confirmDeleteProviderTitle, {
+                name: deleteTarget.display_name,
+              })
+            : t.common.confirmDeleteTitle
+        }
+        description={t.settings.confirmDeleteProviderDescription}
+        busy={deleteTarget !== null && busyIds.has(deleteTarget.id)}
+        onConfirm={confirmDelete}
+      />
     </div>
   );
 }

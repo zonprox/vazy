@@ -18,30 +18,43 @@ import {
   DrawerHeader,
   DrawerTitle,
 } from "@/components/ui/drawer";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useOptionalI18n } from "@/i18n/context";
 
-const ResponsiveDialogContext = React.createContext<{ isMobile: boolean }>({ isMobile: false });
+const ResponsiveDialogContext = React.createContext<{ isMobile: boolean; busy: boolean }>({
+  isMobile: false,
+  busy: false,
+});
 
 export function ResponsiveDialog({
   open,
   onOpenChange,
+  busy = false,
   children,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  busy?: boolean;
   children: React.ReactNode;
 }) {
   const isMobile = useIsMobile();
+  const handleOpenChange = React.useCallback(
+    (next: boolean) => {
+      if (!next && busy) return;
+      onOpenChange(next);
+    },
+    [busy, onOpenChange],
+  );
 
   return (
-    <ResponsiveDialogContext.Provider value={{ isMobile }}>
+    <ResponsiveDialogContext.Provider value={{ isMobile, busy }}>
       {isMobile ? (
-        <Drawer open={open} onOpenChange={onOpenChange} showSwipeHandle>
+        <Drawer open={open} onOpenChange={handleOpenChange} showSwipeHandle>
           {children}
         </Drawer>
       ) : (
-        <Dialog open={open} onOpenChange={onOpenChange}>
+        <Dialog open={open} onOpenChange={handleOpenChange}>
           {children}
         </Dialog>
       )}
@@ -52,26 +65,46 @@ export function ResponsiveDialog({
 export function ResponsiveDialogContent({
   className,
   closeLabel,
+  showCloseButton = true,
+  initialFocus,
+  finalFocus,
   children,
 }: {
   className?: string;
   closeLabel?: string;
+  showCloseButton?: boolean;
+  initialFocus?: React.ComponentProps<typeof DialogContent>["initialFocus"];
+  finalFocus?: React.ComponentProps<typeof DialogContent>["finalFocus"];
   children: React.ReactNode;
 }) {
-  const { isMobile } = React.useContext(ResponsiveDialogContext);
+  const { isMobile, busy } = React.useContext(ResponsiveDialogContext);
   const { t } = useOptionalI18n();
   const resolvedCloseLabel = closeLabel ?? t.common.close;
 
   if (isMobile) {
     return (
-      <DrawerContent className={cn("max-h-[90dvh]", className)}>
+      <DrawerContent
+        showCloseButton={showCloseButton}
+        closeLabel={resolvedCloseLabel}
+        closeDisabled={busy}
+        initialFocus={initialFocus}
+        finalFocus={finalFocus}
+        className={cn("max-h-[90dvh]", className)}
+      >
         {children}
       </DrawerContent>
     );
   }
 
   return (
-    <DialogContent closeLabel={resolvedCloseLabel} className={className}>
+    <DialogContent
+      showCloseButton={showCloseButton}
+      closeLabel={resolvedCloseLabel}
+      closeDisabled={busy}
+      initialFocus={initialFocus}
+      finalFocus={finalFocus}
+      className={cn("overflow-clip", className)}
+    >
       {children}
     </DialogContent>
   );
@@ -86,9 +119,13 @@ export function ResponsiveDialogHeader({
 }) {
   const { isMobile } = React.useContext(ResponsiveDialogContext);
   if (isMobile) {
-    return <DrawerHeader className={cn("px-5 pt-3 pb-2 text-start", className)}>{children}</DrawerHeader>;
+    return (
+      <DrawerHeader className={cn("px-5 pt-3 pb-2 pe-14 text-start", className)}>
+        {children}
+      </DrawerHeader>
+    );
   }
-  return <DialogHeader className={className}>{children}</DialogHeader>;
+  return <DialogHeader className={cn("shrink-0 pe-10", className)}>{children}</DialogHeader>;
 }
 
 export function ResponsiveDialogTitle({
@@ -129,12 +166,21 @@ export function ResponsiveDialogBody({
   const { isMobile } = React.useContext(ResponsiveDialogContext);
   if (isMobile) {
     return (
-      <div className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-3", className)}>
-        {children}
-      </div>
+      <ScrollArea className="min-h-0 flex-1">
+        <div className={cn("px-5 py-3", className)}>{children}</div>
+      </ScrollArea>
     );
   }
-  return <div className={cn("min-w-0", className)}>{children}</div>;
+  return (
+    <div
+      className={cn(
+        "-mx-6 min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-6 py-0.5",
+        className,
+      )}
+    >
+      {children}
+    </div>
+  );
 }
 
 export function ResponsiveDialogFooter({
@@ -148,7 +194,7 @@ export function ResponsiveDialogFooter({
   closeLabel?: string;
   children?: React.ReactNode;
 }) {
-  const { isMobile } = React.useContext(ResponsiveDialogContext);
+  const { isMobile, busy } = React.useContext(ResponsiveDialogContext);
   const { t } = useOptionalI18n();
   const resolvedCloseLabel = closeLabel ?? t.common.close;
 
@@ -157,7 +203,10 @@ export function ResponsiveDialogFooter({
       <DrawerFooter className={cn("border-t border-border/60 px-5 pt-3 pb-5", className)}>
         {children}
         {showCloseButton ? (
-          <DrawerClose render={<Button type="button" variant="outline" className="w-full" />}>
+          <DrawerClose
+            disabled={busy}
+            render={<Button type="button" variant="outline" disabled={busy} className="w-full" />}
+          >
             {resolvedCloseLabel}
           </DrawerClose>
         ) : null}
@@ -166,7 +215,12 @@ export function ResponsiveDialogFooter({
   }
 
   return (
-    <DialogFooter showCloseButton={showCloseButton} closeLabel={resolvedCloseLabel} className={className}>
+    <DialogFooter
+      showCloseButton={showCloseButton}
+      closeLabel={resolvedCloseLabel}
+      closeDisabled={busy}
+      className={cn("shrink-0", className)}
+    >
       {children}
     </DialogFooter>
   );

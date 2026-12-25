@@ -1,5 +1,6 @@
 import * as React from "react";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import {
   Accordion,
   AccordionContent,
@@ -23,7 +24,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
@@ -65,6 +65,7 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
   const [updatingActiveStatus, setUpdatingActiveStatus] = React.useState(false);
   const [zaloLang, setZaloLang] = React.useState<"vi" | "en" | null>(null);
   const [updatingLang, setUpdatingLang] = React.useState(false);
+  const reqIdRef = React.useRef(0);
 
   const birthdayItems = React.useMemo(
     () => [
@@ -80,32 +81,45 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
   );
 
   const load = React.useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const res = await zaloApi.account.getSettings(accountId);
+      if (reqIdRef.current !== reqId) return;
       setSettings(res.settings);
       setActiveStatus(res.settings.show_online_status);
     } catch (err) {
+      if (reqIdRef.current !== reqId) return;
       setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setLoading(false);
+      if (reqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, [accountId, t.common.errorGeneric]);
 
   React.useEffect(() => {
     void load();
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [load]);
 
   const handleToggleActiveStatus = async (checked: boolean) => {
     const prev = activeStatus;
+    const prevShowOnline = settings?.show_online_status;
     setActiveStatus(checked);
+    setSettings((curr) => (curr ? { ...curr, show_online_status: checked } : curr));
     setUpdatingActiveStatus(true);
     try {
       await zaloApi.account.setActiveStatus(accountId, checked);
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
     } catch (err) {
       setActiveStatus(prev);
+      if (prevShowOnline !== undefined) {
+        setSettings((curr) => (curr ? { ...curr, show_online_status: prevShowOnline } : curr));
+      }
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
@@ -140,6 +154,7 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
     try {
       const res = await zaloApi.account.updateSettings(accountId, settings);
       setSettings(res.settings);
+      setActiveStatus(res.settings.show_online_status);
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
     } catch (err) {
       toast.add({
@@ -152,12 +167,7 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
   };
 
   if (loading) {
-    return (
-      <div className="flex flex-col gap-4">
-        <Skeleton className="h-28 w-full rounded-3xl" />
-        <Skeleton className="h-80 w-full rounded-3xl" />
-      </div>
-    );
+    return <SectionLoadingSkeleton variant="form" rows={3} />;
   }
 
   if (loadError || !settings) {
@@ -188,15 +198,20 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
           <Field
             key={key}
             orientation="horizontal"
+            data-disabled={saving || undefined}
             className="items-center justify-between gap-4"
           >
             <FieldLabel htmlFor={controlId}>{labelByKey[key]}</FieldLabel>
             <Switch
               id={controlId}
+              disabled={saving}
               checked={settings[key]}
-              onCheckedChange={(checked) =>
-                setSettings((prev) => (prev ? { ...prev, [key]: checked } : prev))
-              }
+              onCheckedChange={(checked) => {
+                setSettings((prev) => (prev ? { ...prev, [key]: checked } : prev));
+                if (key === "show_online_status") {
+                  setActiveStatus(checked);
+                }
+              }}
             />
           </Field>
         );
@@ -209,57 +224,72 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
       <Card variant="surface" size="sm">
         <CardHeader>
           <CardTitle render={<h3 />} className="text-sm">
-            {t.connections.zaloSettings.privacy.groupPresence}
+            {t.connections.zaloSettings.privacy.quickControlsTitle}
           </CardTitle>
         </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          <Field orientation="horizontal" className="items-center justify-between">
-            <FieldLabel htmlFor="zalo-active-status">
-              {t.connections.zaloSettings.privacy.activeStatusLabel}
-            </FieldLabel>
-            <Switch
-              id="zalo-active-status"
-              checked={activeStatus}
-              disabled={updatingActiveStatus}
-              onCheckedChange={(checked) => void handleToggleActiveStatus(checked)}
-            />
-          </Field>
-
-          <Separator />
-
-          <Field orientation="horizontal" className="items-center justify-between gap-4">
-            <FieldTitle id="zalo-app-lang-label">
-              {t.connections.zaloSettings.privacy.zaloLangLabel}
-            </FieldTitle>
-            <ToggleGroup
-              size="sm"
-              variant="outline"
-              spacing={0}
-              aria-labelledby="zalo-app-lang-label"
-              disabled={updatingLang}
-              value={zaloLang ? [zaloLang] : []}
-              onValueChange={(vals) => {
-                const next = vals[0];
-                if (next === "vi" || next === "en") {
-                  void handleLanguageChange(next);
-                }
-              }}
+        <CardContent>
+          <FieldGroup className="gap-4">
+            <Field
+              orientation="horizontal"
+              data-disabled={updatingActiveStatus || undefined}
+              className="items-center justify-between"
             >
-              <ToggleGroupItem value="vi">Tiếng Việt</ToggleGroupItem>
-              <ToggleGroupItem value="en">English</ToggleGroupItem>
-            </ToggleGroup>
-          </Field>
+              <FieldLabel htmlFor="zalo-active-status">
+                {t.connections.zaloSettings.privacy.activeStatusLabel}
+              </FieldLabel>
+              <Switch
+                id="zalo-active-status"
+                checked={activeStatus}
+                disabled={updatingActiveStatus}
+                onCheckedChange={(checked) => void handleToggleActiveStatus(checked)}
+              />
+            </Field>
+
+            <Separator />
+
+            <Field
+              orientation="horizontal"
+              data-disabled={updatingLang || undefined}
+              className="items-center justify-between gap-4"
+            >
+              <FieldTitle id="zalo-app-lang-label">
+                {t.connections.zaloSettings.privacy.zaloLangLabel}
+              </FieldTitle>
+              <ToggleGroup
+                size="sm"
+                variant="outline"
+                spacing={0}
+                aria-labelledby="zalo-app-lang-label"
+                disabled={updatingLang}
+                value={zaloLang ? [zaloLang] : []}
+                onValueChange={(vals) => {
+                  const next = vals[0];
+                  if (next === "vi" || next === "en") {
+                    void handleLanguageChange(next);
+                  }
+                }}
+              >
+                <ToggleGroupItem value="vi" lang="vi">
+                  {t.common.languageVi}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="en" lang="en">
+                  {t.common.languageEn}
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </Field>
+          </FieldGroup>
         </CardContent>
       </Card>
 
-      <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-5">
+      <form onSubmit={(e) => void handleSubmit(e)} noValidate className="flex flex-col gap-5">
         <FieldGroup>
-          <Field>
+          <Field data-disabled={saving || undefined}>
             <FieldLabel htmlFor="zalo-privacy-birthday">
               {t.connections.zaloSettings.privacy.viewBirthday}
             </FieldLabel>
             <Select
               items={birthdayItems}
+              disabled={saving}
               value={String(settings.view_birthday)}
               onValueChange={(val) => {
                 if (val !== null) {

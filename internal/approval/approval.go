@@ -605,6 +605,7 @@ func (q *Queue) dispatchAction(ctx context.Context, accountID, threadID, actionT
 			RequesterUID:   stringFromMap(payload, "requester_uid"),
 			SourceThreadID: threadID,
 			SourceThreadTy: stringFromMap(payload, "thread_type"),
+			SourceMsgID:    stringFromMap(payload, "source_msg_id"),
 			Visibility:     stringFromMap(payload, "visibility"),
 			DueAt:          int64FromMap(payload, "due_at"),
 			AuthorRole:     "ai",

@@ -46,6 +46,8 @@ async function waitForHealthz(baseURL: string, proc: ChildProcessWithoutNullStre
 }
 
 test.describe("Vazy Full-Stack Real Binary E2E Acceptance", () => {
+  test.describe.configure({ mode: "serial" });
+
   let workDir = "";
   let binPath = "";
   let dataDir = "";
@@ -296,6 +298,7 @@ test.describe("Vazy Full-Stack Real Binary E2E Acceptance", () => {
     await page.getByRole("tab", { name: "Activity Log" }).click();
     await expect(page.getByText("admin.setup")).toBeVisible();
     await expect(page.getByText("settings.ai_created")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Refresh" })).toBeEnabled();
 
     const axeSettings = await new AxeBuilder({ page })
       .withTags(["wcag2a", "wcag2aa", "wcag22aa"])

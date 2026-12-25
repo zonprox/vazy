@@ -20,7 +20,7 @@ function Card({
       data-size={size}
       data-variant={variant}
       className={cn(
-        "group/card gap-(--card-spacing) overflow-clip rounded-4xl border py-(--card-spacing) text-sm text-card-foreground [--card-spacing:--spacing(6)] has-data-[slot=card-media]:pt-0 has-[>img:first-child]:pt-0 data-[size=sm]:[--card-spacing:--spacing(4)] in-[.density-compact]:[--card-spacing:--spacing(4)] *:[img:first-child]:rounded-t-4xl *:[img:last-child]:rounded-b-4xl",
+        "group/card min-w-0 gap-(--card-spacing) overflow-clip rounded-4xl border py-(--card-spacing) text-sm text-card-foreground [--card-spacing:--spacing(6)] has-data-[slot=card-media]:pt-0 has-[>img:first-child]:pt-0 data-[size=sm]:[--card-spacing:--spacing(4)] in-[.density-compact]:[--card-spacing:--spacing(4)] *:[img:first-child]:rounded-t-4xl *:[img:last-child]:rounded-b-4xl",
         layout === "subgrid"
           ? "flex flex-col md:grid md:grid-rows-subgrid"
           : "flex flex-col",

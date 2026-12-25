@@ -6,7 +6,10 @@ import {
   TagIcon,
   TrashIcon,
 } from "lucide-react";
+import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import {
   ResponsiveDialog,
   ResponsiveDialogBody,
@@ -16,16 +19,6 @@ import {
   ResponsiveDialogHeader,
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -45,14 +38,20 @@ import {
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Item, ItemActions, ItemContent, ItemGroup } from "@/components/ui/item";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { useI18n } from "@/i18n/context";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import { zaloApi, type ZaloLabelDTO } from "@/lib/api-zalo";
-import { LABEL_COLOR_PALETTE, resolveLabelColorToken } from "@/lib/label-colors";
+import {
+  getLabelWireHex,
+  LABEL_COLOR_PALETTE,
+  resolveLabelColorToken,
+} from "@/lib/label-colors";
+
+const PAGE_SIZE = 16;
 
 export function ZaloLabelsTab({
   accountId,
@@ -68,6 +67,7 @@ export function ZaloLabelsTab({
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [labels, setLabels] = React.useState<ZaloLabelDTO[]>([]);
+  const [page, setPage] = React.useState(1);
 
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [editingLabel, setEditingLabel] = React.useState<ZaloLabelDTO | null>(null);
@@ -76,26 +76,50 @@ export function ZaloLabelsTab({
   const [labelColorId, setLabelColorId] = React.useState("blue");
   const [saving, setSaving] = React.useState(false);
   const labelInputRef = React.useRef<HTMLInputElement | null>(null);
+  const reqIdRef = React.useRef(0);
 
   const [deleteTarget, setDeleteTarget] = React.useState<ZaloLabelDTO | null>(null);
   const [deleting, setDeleting] = React.useState(false);
 
   const load = React.useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const list = await zaloApi.conversations.listLabels(accountId);
+      if (reqIdRef.current !== reqId) return;
       setLabels(list);
     } catch (err) {
+      if (reqIdRef.current !== reqId) return;
       setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setLoading(false);
+      if (reqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, [accountId, t.common.errorGeneric]);
 
   React.useEffect(() => {
+    setPage(1);
     void load();
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [load]);
+
+  const totalPages = Math.max(1, Math.ceil(labels.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+
+  React.useEffect(() => {
+    if (page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [page, totalPages]);
+
+  const paginatedLabels = React.useMemo(() => {
+    const start = (safePage - 1) * PAGE_SIZE;
+    return labels.slice(start, start + PAGE_SIZE);
+  }, [labels, safePage]);
 
   const openCreate = () => {
     setEditingLabel(null);
@@ -117,7 +141,7 @@ export function ZaloLabelsTab({
     e.preventDefault();
     const trimmed = labelText.trim();
     if (!trimmed) {
-      setLabelError(t.connections.zaloSettings.labelNamePlaceholder);
+      setLabelError(t.common.fieldRequired);
       labelInputRef.current?.focus();
       return;
     }
@@ -125,6 +149,7 @@ export function ZaloLabelsTab({
 
     setSaving(true);
     try {
+      const wireColor = getLabelWireHex(labelColorId);
       let nextLabels: ZaloLabelDTO[];
       if (editingLabel) {
         nextLabels = labels.map((item) =>
@@ -132,7 +157,7 @@ export function ZaloLabelsTab({
             ? {
                 ...item,
                 text: trimmed,
-                color: labelColorId,
+                color: wireColor,
               }
             : item,
         );
@@ -145,7 +170,7 @@ export function ZaloLabelsTab({
         const newItem: ZaloLabelDTO = {
           id: maxId + 1,
           text: trimmed,
-          color: labelColorId,
+          color: wireColor,
           emoji: "",
           offset: labels.length,
           conversations: [],
@@ -188,12 +213,7 @@ export function ZaloLabelsTab({
   };
 
   if (loading) {
-    return (
-      <div className="flex flex-col gap-3">
-        <Skeleton className="h-16 w-full rounded-3xl" />
-        <Skeleton className="h-16 w-full rounded-3xl" />
-      </div>
-    );
+    return <SectionLoadingSkeleton variant="list" rows={4} />;
   }
 
   if (loadError) {
@@ -202,12 +222,14 @@ export function ZaloLabelsTab({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex items-center justify-end gap-2">
-        <Button type="button" variant="brand" size="sm" onClick={openCreate}>
-          <PlusIcon data-icon="inline-start" aria-hidden="true" />
-          <span>{t.connections.zaloSettings.newLabelAction}</span>
-        </Button>
-      </div>
+      {labels.length > 0 ? (
+        <div className="flex items-center justify-end gap-2">
+          <Button type="button" variant="brand" size="sm" onClick={openCreate}>
+            <PlusIcon data-icon="inline-start" aria-hidden="true" />
+            <span>{t.connections.zaloSettings.newLabelAction}</span>
+          </Button>
+        </div>
+      ) : null}
 
       {labels.length === 0 ? (
         <Empty>
@@ -226,51 +248,73 @@ export function ZaloLabelsTab({
           </EmptyContent>
         </Empty>
       ) : (
-        <ItemGroup className="gap-2.5">
-          {labels.map((label) => {
-            const token = resolveLabelColorToken(label.color);
-            return (
-              <Item key={label.id} role="listitem" variant="muted" size="sm">
-                <ItemContent className="min-w-0 flex-row items-center gap-2.5">
-                  <span
-                    aria-hidden="true"
-                    className={cn("size-3 shrink-0 rounded-full", token.dotClass)}
-                  />
-                  <Badge variant="outline" className={cn("max-w-52 truncate", token.badgeClass)}>
-                    {label.emoji ? `${label.emoji} ${label.text}` : label.text}
-                  </Badge>
-                  <span className="text-xs text-muted-foreground tabular-nums">
-                    {formatNumber(label.conversations.length, locale)}
-                  </span>
-                </ItemContent>
-                <ItemActions className="gap-1">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={t.common.edit}
-                    onClick={() => openEdit(label)}
-                  >
-                    <PencilIcon aria-hidden="true" />
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={t.common.delete}
-                    onClick={() => setDeleteTarget(label)}
-                  >
-                    <TrashIcon aria-hidden="true" />
-                  </Button>
-                </ItemActions>
-              </Item>
-            );
-          })}
-        </ItemGroup>
+        <div className="flex flex-col gap-4">
+          <ItemGroup className="gap-2.5">
+            {paginatedLabels.map((label) => {
+              const token = resolveLabelColorToken(label.color);
+              return (
+                <Item key={label.id} role="listitem" variant="muted" size="sm">
+                  <ItemContent className="min-w-0 flex-row items-center gap-2.5">
+                    <span
+                      aria-hidden="true"
+                      className={cn("size-3 shrink-0 rounded-full", token.dotClass)}
+                    />
+                    <Badge variant="outline" className={cn("max-w-52 truncate", token.badgeClass)}>
+                      {label.emoji ? `${label.emoji} ${label.text}` : label.text}
+                    </Badge>
+                    <span className="text-xs text-muted-foreground tabular-nums">
+                      {formatNumber(label.conversations.length, locale)}
+                    </span>
+                  </ItemContent>
+                  <ItemActions className="gap-1">
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={interpolate(t.common.editItemAria, { name: label.text })}
+                            onClick={() => openEdit(label)}
+                          />
+                        }
+                      >
+                        <PencilIcon aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent>{t.common.edit}</TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={interpolate(t.common.deleteItemAria, { name: label.text })}
+                            onClick={() => setDeleteTarget(label)}
+                          />
+                        }
+                      >
+                        <TrashIcon aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent>{t.common.delete}</TooltipContent>
+                    </Tooltip>
+                  </ItemActions>
+                </Item>
+              );
+            })}
+          </ItemGroup>
+          <ListPagination
+            page={safePage}
+            pageSize={PAGE_SIZE}
+            totalItems={labels.length}
+            onPageChange={setPage}
+          />
+        </div>
       )}
 
-      <ResponsiveDialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <ResponsiveDialogContent closeLabel={t.common.close}>
+      <ResponsiveDialog open={dialogOpen} busy={saving} onOpenChange={setDialogOpen}>
+        <ResponsiveDialogContent>
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>
               {editingLabel ? t.common.edit : t.connections.zaloSettings.newLabelAction}
@@ -282,7 +326,10 @@ export function ZaloLabelsTab({
           <ResponsiveDialogBody>
             <form id="zalo-label-form" onSubmit={(e) => void handleSave(e)} noValidate>
               <FieldGroup>
-                <Field data-invalid={labelError ? true : undefined}>
+                <Field
+                  data-invalid={labelError ? true : undefined}
+                  data-disabled={saving || undefined}
+                >
                   <FieldLabel htmlFor="zalo-label-text">
                     {t.connections.zaloSettings.labelNamePlaceholder}
                   </FieldLabel>
@@ -290,6 +337,7 @@ export function ZaloLabelsTab({
                     ref={labelInputRef}
                     id="zalo-label-text"
                     required
+                    disabled={saving}
                     placeholder={t.connections.zaloSettings.labelNamePlaceholder}
                     value={labelText}
                     aria-invalid={Boolean(labelError)}
@@ -306,7 +354,7 @@ export function ZaloLabelsTab({
                   ) : null}
                 </Field>
 
-                <Field>
+                <Field data-disabled={saving || undefined}>
                   <FieldTitle id="zalo-label-color-title">
                     {t.connections.zaloSettings.labelColorLabel}
                   </FieldTitle>
@@ -314,6 +362,7 @@ export function ZaloLabelsTab({
                     size="sm"
                     variant="outline"
                     spacing={1}
+                    disabled={saving}
                     className="flex-wrap"
                     aria-labelledby="zalo-label-color-title"
                     value={[labelColorId]}
@@ -359,28 +408,14 @@ export function ZaloLabelsTab({
         </ResponsiveDialogContent>
       </ResponsiveDialog>
 
-      <AlertDialog
+      <ConfirmAlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t.common.confirmDeleteTitle}</AlertDialogTitle>
-            <AlertDialogDescription>{t.common.confirmDeleteDescription}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>{t.common.cancel}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={deleting}
-              onClick={() => void confirmDelete()}
-            >
-              {deleting ? <Spinner data-icon="inline-start" /> : null}
-              <span>{t.common.delete}</span>
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        title={t.common.confirmDeleteTitle}
+        description={t.common.confirmDeleteDescription}
+        busy={deleting}
+        onConfirm={confirmDelete}
+      />
     </div>
   );
 }

@@ -500,3 +500,168 @@ func TestAgentRegisterBotRoutesAllCommandsAndMediaWorkflows(t *testing.T) {
 		t.Fatalf("expected typing chat actions for voice/photo/file/NL handlers, got %d", actionCount)
 	}
 }
+
+func TestBotProgressCommandAndCrossAccountIsolation(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db, err := storage.Open(ctx, filepath.Join(t.TempDir(), "bot_progress.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 11)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	nowSec := time.Now().Unix()
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, enabled, created_at, updated_at)
+		VALUES
+			('acct-1', 'u1', 'Work', 'imei-1', 'ua-1', 'connected', 1, ?, ?),
+			('acct-2', 'u2', 'Personal', 'imei-2', 'ua-2', 'connected', 1, ?, ?)
+	`, nowSec, nowSec, nowSec, nowSec); err != nil {
+		t.Fatalf("seed accounts: %v", err)
+	}
+
+	var botMu sync.Mutex
+	var replies []string
+	botAPISrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		method := parts[len(parts)-1]
+		raw, _ := io.ReadAll(r.Body)
+		var result any
+		switch method {
+		case "getMe":
+			result = zalobot.BotInfo{ID: "bz-1", AccountName: "WorkBot", AccountType: "BOT"}
+		case "setWebhook", "deleteWebhook", "sendChatAction":
+			result = true
+		case "sendMessage":
+			var req zalobot.SendMessageRequest
+			_ = json.Unmarshal(raw, &req)
+			botMu.Lock()
+			replies = append(replies, req.Text)
+			botMu.Unlock()
+			result = zalobot.Message{MessageID: "out-" + uuid.NewV7().String(), Chat: zalobot.Chat{ID: req.ChatID}, Text: req.Text}
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		out, _ := json.Marshal(map[string]any{"ok": true, "result": result})
+		_, _ = w.Write(out)
+	}))
+	defer botAPISrv.Close()
+
+	botMgr, err := zalobot.NewManager(db, vault, zalobot.NewClient(botAPISrv.URL, botAPISrv.Client()), "https://vazy.example.com", nil)
+	if err != nil {
+		t.Fatalf("zalobot.NewManager: %v", err)
+	}
+	if err := botMgr.Start(ctx); err != nil {
+		t.Fatalf("botMgr.Start: %v", err)
+	}
+	defer func() { _ = botMgr.Stop(context.Background()) }()
+
+	reg, err := NewRegistry(ctx, db, vault, "")
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", time.Now)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	taskSvc, err := task.NewService(db, nil, time.Now)
+	if err != nil {
+		t.Fatalf("task.NewService: %v", err)
+	}
+	appQ, err := approval.NewQueue(db, &fakeZaloMgr{}, pol, taskSvc, time.Now)
+	if err != nil {
+		t.Fatalf("approval.NewQueue: %v", err)
+	}
+	agent, err := NewAgent(db, reg, pol, appQ, taskSvc, &fakeZaloMgr{}, botMgr, nil, nil, AgentConfig{})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	agent.RegisterBotRoutes(botMgr, BotRouteDeps{})
+
+	secret := strings.Repeat("k", 20)
+	bot, err := botMgr.CreateBot(ctx, zalobot.CreateBotRequest{
+		Label:          "WorkBot",
+		BotToken:       "555:ai-tok",
+		Mode:           zalobot.ModeWebhook,
+		BoundAccountID: new("acct-1"),
+		OwnerIDs:       []string{"owner-1"},
+		WebhookSecret:  secret,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	t1, err := taskSvc.CreateTask(ctx, task.CreateInput{AccountID: "acct-1", Title: "Prepare Q4 tax report"})
+	if err != nil {
+		t.Fatalf("CreateTask t1: %v", err)
+	}
+	t2, err := taskSvc.CreateTask(ctx, task.CreateInput{AccountID: "acct-2", Title: "Private family errand"})
+	if err != nil {
+		t.Fatalf("CreateTask t2: %v", err)
+	}
+
+	sendCmd := func(text string) {
+		upd := zalobot.Update{
+			EventName: "message.received",
+			Message: &zalobot.Message{
+				MessageID: uuid.NewV7().String(),
+				From:      zalobot.User{ID: "owner-1", DisplayName: "Owner"},
+				Chat:      zalobot.Chat{ID: "chat-1", ChatType: "PRIVATE"},
+				Text:      text,
+			},
+		}
+		raw, _ := json.Marshal(upd)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/webhooks/zalobot/"+bot.ID, strings.NewReader(string(raw)))
+		req.Header.Set(zalobot.WebhookSecretHeader, secret)
+		rec := httptest.NewRecorder()
+		botMgr.ServeWebhook(rec, req, bot.ID)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ServeWebhook(%q) status = %d, want 200", text, rec.Code)
+		}
+	}
+
+	// 1. Update acct-1 task using 8-char prefix + percentage + note.
+	sendCmd(fmt.Sprintf("/progress %s 75%% Waiting for CFO signoff", t1.ID[:8]))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		botMu.Lock()
+		cnt := len(replies)
+		botMu.Unlock()
+		if cnt >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	gotT1, err := taskSvc.GetTask(ctx, t1.ID)
+	if err != nil || gotT1.ProgressPct != 75 {
+		t.Fatalf("expected t1 progress_pct=75, got (%+v, %v)", gotT1, err)
+	}
+
+	// 2. Attempt to update acct-2 task from acct-1 bound bot -> must fail cross-account guard.
+	sendCmd(fmt.Sprintf("/progress %s 100%%", t2.ID))
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		botMu.Lock()
+		cnt := len(replies)
+		botMu.Unlock()
+		if cnt >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	gotT2, err := taskSvc.GetTask(ctx, t2.ID)
+	if err != nil || gotT2.ProgressPct != 0 || gotT2.Status != "new" {
+		t.Fatalf("cross-account /progress must NOT mutate t2, got (%+v, %v)", gotT2, err)
+	}
+}

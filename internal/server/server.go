@@ -838,6 +838,17 @@ func decodeOptionalJSONBytes(body []byte, dst any) error {
 	return json.Unmarshal(trimmed, dst)
 }
 
+func decodeOptionalJSONBody(r *http.Request, dst any) error {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > maxJSONBodyBytes {
+		return errors.New("request body too large")
+	}
+	return decodeOptionalJSONBytes(body, dst)
+}
+
 type apiErrorBody struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`

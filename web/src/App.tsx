@@ -1,8 +1,10 @@
 import * as React from "react";
 import { CSPProvider } from "@base-ui/react/csp-provider";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { Spinner } from "@/components/ui/spinner";
 import { Toaster } from "@/components/ui/toast";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { I18nProvider, useI18n } from "@/i18n/context";
 import type { Messages } from "@/i18n/schema";
 import type { Locale } from "@/lib/api";
@@ -109,17 +111,7 @@ function RouteContent() {
 
   return (
     <RouteErrorBoundary resetKey={route} fallbackMessage={t.common.errorGeneric}>
-      <React.Suspense
-        fallback={
-          <div
-            role="status"
-            className="flex items-center gap-2 py-12 text-sm text-muted-foreground"
-          >
-            <Spinner />
-            <span>{t.common.loading}</span>
-          </div>
-        }
-      >
+      <React.Suspense fallback={<SectionLoadingSkeleton variant="table" rows={5} />}>
         {view}
       </React.Suspense>
     </RouteErrorBoundary>
@@ -178,10 +170,12 @@ export function App({
   return (
     <CSPProvider disableStyleElements>
       <I18nProvider initialLocale={initialLocale} initialMessages={initialMessages}>
-        <WorkspaceProvider>
-          <RootRouter />
-          <Toaster />
-        </WorkspaceProvider>
+        <TooltipProvider>
+          <WorkspaceProvider>
+            <RootRouter />
+            <Toaster />
+          </WorkspaceProvider>
+        </TooltipProvider>
       </I18nProvider>
     </CSPProvider>
   );

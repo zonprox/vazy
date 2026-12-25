@@ -2,10 +2,13 @@ import {
   BotIcon,
   PlusIcon,
   TrashIcon,
+  TriangleAlertIcon,
   WebhookIcon,
   XIcon,
 } from "lucide-react";
+import { AccountBadge } from "@/components/account-badge";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -36,6 +39,7 @@ import {
 } from "@/components/ui/empty";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import type { ZaloAccountDTO, ZaloBotDTO } from "@/lib/api";
@@ -50,8 +54,9 @@ export interface WebhookDiagnostic {
 export function ZaloBotsSection({
   bots,
   accounts,
+  loading,
   botsError,
-  busyId,
+  busyIds,
   webhookDiagnostic,
   onRetryLoad,
   onDismissDiagnostic,
@@ -61,8 +66,9 @@ export function ZaloBotsSection({
 }: {
   bots: ZaloBotDTO[];
   accounts: ZaloAccountDTO[];
+  loading: boolean;
   botsError: string | null;
-  busyId: string | null;
+  busyIds: ReadonlySet<string>;
   webhookDiagnostic: WebhookDiagnostic | null;
   onRetryLoad: () => void;
   onDismissDiagnostic: () => void;
@@ -90,15 +96,22 @@ export function ZaloBotsSection({
             </CodeBlockTitle>
             <CodeBlockActions>
               <CodeBlockCopyButton value={webhookDiagnostic.diagnostic} />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={t.connections.dismissDiagnostic}
-                onClick={onDismissDiagnostic}
-              >
-                <XIcon aria-hidden="true" />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={t.connections.dismissDiagnostic}
+                      onClick={onDismissDiagnostic}
+                    />
+                  }
+                >
+                  <XIcon aria-hidden="true" />
+                </TooltipTrigger>
+                <TooltipContent>{t.connections.dismissDiagnostic}</TooltipContent>
+              </Tooltip>
             </CodeBlockActions>
           </CodeBlockHeader>
           <CodeBlockContent wrap className="max-h-64">
@@ -107,7 +120,9 @@ export function ZaloBotsSection({
         </CodeBlock>
       ) : null}
 
-      {bots.length === 0 && !botsError ? (
+      {loading && bots.length === 0 ? (
+        <SectionLoadingSkeleton variant="cards" rows={2} />
+      ) : bots.length === 0 && !botsError ? (
         <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -126,15 +141,24 @@ export function ZaloBotsSection({
       ) : (
         <div className="grid gap-4 md:grid-cols-2">
           {bots.map((bot) => {
+            const isBusy = busyIds.has(bot.id);
             const boundAcc = accounts.find((a) => a.id === bot.bound_account_id);
             const statusText =
               t.connections.botStatuses[
                 bot.status as keyof typeof t.connections.botStatuses
               ] ?? bot.status;
+            const statusVariant =
+              bot.status === "running"
+                ? "success"
+                : bot.status === "quota_paused"
+                  ? "warning"
+                  : bot.status === "error"
+                    ? "destructive"
+                    : "outline";
             return (
               <Card key={bot.id}>
                 <CardHeader>
-                  <CardTitle className="truncate">{bot.label}</CardTitle>
+                  <CardTitle render={<h2 />} className="truncate">{bot.label}</CardTitle>
                   <CardDescription className="truncate font-mono text-xs">
                     @{bot.username || bot.bot_zalo_id}
                   </CardDescription>
@@ -144,16 +168,20 @@ export function ZaloBotsSection({
                         ? t.connections.botModeWebhook
                         : t.connections.botModePolling}
                     </Badge>
-                    <Badge variant={bot.status === "running" ? "secondary" : "destructive"}>
+                    <Badge variant={statusVariant}>
                       {statusText}
                     </Badge>
                   </CardAction>
                 </CardHeader>
 
                 <CardContent className="flex flex-1 flex-col gap-3">
-                  <p className="text-xs text-muted-foreground">
-                    {boundAcc ? boundAcc.label : t.connections.botUnifiedAccount}
-                  </p>
+                  <div>
+                    {boundAcc ? (
+                      <AccountBadge label={boundAcc.label} colorTag={boundAcc.color_tag} />
+                    ) : (
+                      <Badge variant="secondary">{t.connections.botUnifiedAccount}</Badge>
+                    )}
+                  </div>
                   <div className="flex flex-wrap gap-1.5">
                     {bot.owner_ids.map((ownerId) => (
                       <Badge key={ownerId} variant="outline" className="font-mono">
@@ -169,6 +197,7 @@ export function ZaloBotsSection({
                   </p>
                   {bot.last_error ? (
                     <Alert variant="destructive">
+                      <TriangleAlertIcon aria-hidden="true" />
                       <AlertTitle>{statusText}</AlertTitle>
                       <AlertDescription>{bot.last_error}</AlertDescription>
                     </Alert>
@@ -183,10 +212,10 @@ export function ZaloBotsSection({
                       type="button"
                       variant="outline"
                       size="sm"
-                      disabled={busyId === bot.id}
+                      disabled={isBusy}
                       onClick={() => onTestWebhook(bot)}
                     >
-                      {busyId === bot.id ? (
+                      {isBusy ? (
                         <Spinner data-icon="inline-start" />
                       ) : (
                         <WebhookIcon data-icon="inline-start" aria-hidden="true" />
@@ -194,16 +223,24 @@ export function ZaloBotsSection({
                       <span>{t.connections.testWebhook}</span>
                     </Button>
                   ) : null}
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    size="icon-sm"
-                    className="ms-auto"
-                    aria-label={t.common.delete}
-                    onClick={() => onDelete(bot.id)}
-                  >
-                    <TrashIcon aria-hidden="true" />
-                  </Button>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          size="icon-sm"
+                          className="ms-auto"
+                          disabled={isBusy}
+                          aria-label={interpolate(t.common.deleteItemAria, { name: bot.label })}
+                          onClick={() => onDelete(bot.id)}
+                        />
+                      }
+                    >
+                      <TrashIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent>{t.common.delete}</TooltipContent>
+                  </Tooltip>
                 </CardFooter>
               </Card>
             );

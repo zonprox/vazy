@@ -1,4 +1,5 @@
 import * as React from "react";
+import { cn } from "cn";
 import { ChevronDownIcon } from "lucide-react";
 import {
   ResponsiveDialog,
@@ -65,9 +66,21 @@ export function CookieImportDialog({
       userAgent?: string;
     } = {};
     if (!label.trim()) nextErrors.label = t.connections.accountLabelRequired;
-    if (!cookiesJson.trim()) nextErrors.cookiesJson = t.connections.cookiesJsonField;
-    if (!imei.trim()) nextErrors.imei = t.connections.imeiField;
-    if (!userAgent.trim()) nextErrors.userAgent = t.connections.userAgentField;
+    const trimmedCookies = cookiesJson.trim();
+    if (!trimmedCookies) {
+      nextErrors.cookiesJson = t.common.fieldRequired;
+    } else {
+      try {
+        const parsed: unknown = JSON.parse(trimmedCookies);
+        if (typeof parsed !== "object" || parsed === null) {
+          nextErrors.cookiesJson = t.connections.cookieDialogDescription;
+        }
+      } catch {
+        nextErrors.cookiesJson = t.connections.cookieDialogDescription;
+      }
+    }
+    if (!imei.trim()) nextErrors.imei = t.common.fieldRequired;
+    if (!userAgent.trim()) nextErrors.userAgent = t.common.fieldRequired;
 
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
@@ -108,8 +121,15 @@ export function CookieImportDialog({
   };
 
   return (
-    <ResponsiveDialog open={open} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent closeLabel={t.common.close}>
+    <ResponsiveDialog
+      open={open}
+      busy={submitting}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) setErrors({});
+        onOpenChange(nextOpen);
+      }}
+    >
+      <ResponsiveDialogContent>
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.connections.cookieDialogTitle}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>
@@ -120,12 +140,16 @@ export function CookieImportDialog({
         <ResponsiveDialogBody>
           <form id="cookie-import-form" onSubmit={handleSubmit} noValidate>
             <FieldGroup>
-              <Field data-invalid={errors.label ? true : undefined}>
+              <Field
+                data-invalid={errors.label ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="cookie-label">{t.connections.accountLabelField}</FieldLabel>
                 <Input
                   ref={labelRef}
                   id="cookie-label"
                   required
+                  disabled={submitting}
                   value={label}
                   aria-invalid={Boolean(errors.label)}
                   aria-describedby={errors.label ? "cookie-label-error" : undefined}
@@ -146,25 +170,41 @@ export function CookieImportDialog({
                   <FieldError id="cookie-label-error">{errors.label}</FieldError>
                 ) : null}
               </Field>
-              <Field data-invalid={errors.cookiesJson ? true : undefined}>
+              <Field
+                data-invalid={errors.cookiesJson ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="cookie-json">{t.connections.cookiesJsonField}</FieldLabel>
                 <Textarea
                   ref={cookiesRef}
                   id="cookie-json"
                   required
+                  disabled={submitting}
                   rows={3}
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   className="font-mono text-xs"
                   value={cookiesJson}
                   aria-invalid={Boolean(errors.cookiesJson)}
                   aria-describedby={errors.cookiesJson ? "cookie-json-error" : undefined}
+                  onCompositionEnd={onCompositionEnd}
                   onChange={(e) => {
-                    setCookiesJson(e.target.value);
-                    if (errors.cookiesJson && e.target.value.trim()) {
-                      setErrors((prev) => {
-                        const next = { ...prev };
-                        delete next.cookiesJson;
-                        return next;
-                      });
+                    const nextVal = e.target.value;
+                    setCookiesJson(nextVal);
+                    if (errors.cookiesJson && nextVal.trim()) {
+                      try {
+                        const parsed: unknown = JSON.parse(nextVal.trim());
+                        if (typeof parsed === "object" && parsed !== null) {
+                          setErrors((prev) => {
+                            const next = { ...prev };
+                            delete next.cookiesJson;
+                            return next;
+                          });
+                        }
+                      } catch {
+                        // Keep validation error until valid JSON is entered.
+                      }
                     }
                   }}
                 />
@@ -172,12 +212,19 @@ export function CookieImportDialog({
                   <FieldError id="cookie-json-error">{errors.cookiesJson}</FieldError>
                 ) : null}
               </Field>
-              <Field data-invalid={errors.imei ? true : undefined}>
+              <Field
+                data-invalid={errors.imei ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="cookie-imei">{t.connections.imeiField}</FieldLabel>
                 <Input
                   ref={imeiRef}
                   id="cookie-imei"
                   required
+                  disabled={submitting}
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   className="font-mono text-xs"
                   value={imei}
                   aria-invalid={Boolean(errors.imei)}
@@ -197,12 +244,19 @@ export function CookieImportDialog({
                 />
                 {errors.imei ? <FieldError id="cookie-imei-error">{errors.imei}</FieldError> : null}
               </Field>
-              <Field data-invalid={errors.userAgent ? true : undefined}>
+              <Field
+                data-invalid={errors.userAgent ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="cookie-ua">{t.connections.userAgentField}</FieldLabel>
                 <Input
                   ref={uaRef}
                   id="cookie-ua"
                   required
+                  disabled={submitting}
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   value={userAgent}
                   aria-invalid={Boolean(errors.userAgent)}
                   aria-describedby={errors.userAgent ? "cookie-ua-error" : undefined}
@@ -238,14 +292,21 @@ export function CookieImportDialog({
                   <ChevronDownIcon
                     data-icon="inline-end"
                     aria-hidden="true"
-                    className={advancedOpen ? "rotate-180 transition-transform" : "transition-transform"}
+                    className={cn(
+                      "transition-transform motion-reduce:transition-none",
+                      advancedOpen && "rotate-180",
+                    )}
                   />
                 </CollapsibleTrigger>
                 <CollapsibleContent className="pt-2">
-                  <Field>
+                  <Field data-disabled={submitting || undefined}>
                     <FieldLabel htmlFor="cookie-proxy">{t.connections.proxyUrlField}</FieldLabel>
                     <Input
                       id="cookie-proxy"
+                      disabled={submitting}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       placeholder={t.connections.proxyPlaceholder}
                       value={proxy}
                       onCompositionEnd={onCompositionEnd}

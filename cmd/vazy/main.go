@@ -291,6 +291,17 @@ func runServe() error {
 		Timezone:    cfg.Timezone,
 		MorningTime: cfg.MorningBriefCron,
 		EODTime:     cfg.EODDigestCron,
+		OnFollowup: func(_ context.Context, t task.Task, message string) {
+			wsHub.Broadcast(ai.RealtimeEvent{
+				Type:      "task.followup",
+				AccountID: t.AccountID,
+				Timestamp: time.Now().UTC().Unix(),
+				Payload: map[string]any{
+					"task":    t,
+					"message": message,
+				},
+			})
+		},
 	}, logger, nil)
 	if err != nil {
 		return fmt.Errorf("init task scheduler: %w", err)

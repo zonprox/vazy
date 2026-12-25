@@ -5,10 +5,15 @@ import {
   Link2Icon,
   PencilIcon,
   RefreshCwIcon,
+  SearchIcon,
   XIcon,
 } from "lucide-react";
+import { AccountBadge } from "@/components/account-badge";
 import { ContactName } from "@/components/contact-name";
+import { CopyButton } from "@/components/copy-button";
+import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { PageHeader } from "@/components/page-header";
 import {
   ResponsiveDialog,
@@ -19,6 +24,7 @@ import {
   ResponsiveDialogHeader,
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
+import { SearchInput } from "@/components/search-input";
 import { Badge } from "@/components/ui/badge";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
@@ -31,6 +37,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { CodeBlock, CodeBlockContent } from "@/components/ui/code-block";
 import {
   Empty,
   EmptyContent,
@@ -40,9 +47,15 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
-import { Item, ItemContent, ItemDescription, ItemTitle } from "@/components/ui/item";
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemMedia,
+  ItemTitle,
+} from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
@@ -54,13 +67,17 @@ import {
   formatNumber,
   formatPercent,
   formatRelativeTime,
+  toIsoDateTime,
 } from "@/i18n/formatters";
 import { ApiError, api, type ApprovalDTO } from "@/lib/api";
 import { ZALO_REACTIONS } from "@/lib/api-zalo";
-import { getCached, setCached } from "@/lib/swr-cache";
+import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useWorkspace } from "@/lib/workspace-context";
 
 type ActionFilter = "all" | ApprovalDTO["action_type"];
+type BusyAction = "approve" | "reject";
+
+const PAGE_SIZE = 12;
 
 function isTextEditableAction(actionType: ApprovalDTO["action_type"]): boolean {
   return (
@@ -100,47 +117,68 @@ function extractDraftText(item: ApprovalDTO): string {
   if (actionType === "add_reaction") {
     return getStringField(payload, "icon", "reaction", "r_icon");
   }
-  const candidate = payload.text ?? payload.title ?? payload.note ?? payload.question ?? "";
-  if (typeof candidate === "string") return candidate;
-  return JSON.stringify(payload, null, 2);
+  if (actionType === "create_task" || actionType === "update_task") {
+    return getStringField(payload, "title", "description", "note", "text");
+  }
+  return getStringField(payload, "text", "title", "note", "question");
 }
 
 export default function ApprovalsView() {
-  const { activeAccountId, refreshPendingCount, subscribeEvents } = useWorkspace();
+  const { accounts, activeAccountId, refreshPendingCount, subscribeEvents } = useWorkspace();
   const { locale, t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const accountColorMap = React.useMemo(
+    () => new Map(accounts.map((a) => [a.id, a.color_tag])),
+    [accounts],
+  );
 
   const cacheKey = `approvals:${activeAccountId ?? "all"}`;
   const [items, setItems] = React.useState<ApprovalDTO[]>(
     () => getCached<ApprovalDTO[]>(cacheKey)?.data ?? [],
   );
   const [actionFilter, setActionFilter] = React.useState<ActionFilter>("all");
+  const [query, setQuery] = React.useState("");
+  const [page, setPage] = React.useState(1);
   const [loading, setLoading] = React.useState(() => getCached<ApprovalDTO[]>(cacheKey) === null);
   const [loadError, setLoadError] = React.useState<string | null>(null);
-  const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [busyActions, setBusyActions] = React.useState<Record<string, BusyAction>>({});
   const [editing, setEditing] = React.useState<ApprovalDTO | null>(null);
   const [editedText, setEditedText] = React.useState("");
 
+  const reqIdRef = React.useRef(0);
+  const busyIdsRef = React.useRef(new Set<string>());
+
   const loadApprovals = React.useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     const key = `approvals:${activeAccountId ?? "all"}`;
     const cached = getCached<ApprovalDTO[]>(key);
     if (cached) {
       setItems(cached.data);
       setLoading(false);
     } else {
+      setItems([]);
       setLoading(true);
     }
     setLoadError(null);
     try {
       const list = await api.approvals.list(activeAccountId, "pending");
+      if (reqId !== reqIdRef.current) return;
       setCached(key, list, 30_000);
       setItems(list);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [activeAccountId, t.common.errorGeneric]);
+
+  React.useEffect(() => {
+    setActionFilter("all");
+    setPage(1);
+  }, [activeAccountId]);
 
   React.useEffect(() => {
     void loadApprovals();
@@ -162,13 +200,57 @@ export default function ApprovalsView() {
     return [...counts.entries()];
   }, [items]);
 
+  const presentTypeSet = React.useMemo(
+    () => new Set(presentTypes.map(([actionType]) => actionType)),
+    [presentTypes],
+  );
+  const effectiveFilter: ActionFilter =
+    actionFilter !== "all" && presentTypeSet.has(actionFilter) ? actionFilter : "all";
+
+  React.useEffect(() => {
+    if (actionFilter !== "all" && !presentTypeSet.has(actionFilter)) {
+      setActionFilter("all");
+    }
+  }, [actionFilter, presentTypeSet]);
+
+  const deferredQuery = React.useDeferredValue(query);
   const filteredItems = React.useMemo(() => {
-    if (actionFilter === "all") return items;
-    return items.filter((item) => item.action_type === actionFilter);
-  }, [items, actionFilter]);
+    const q = deferredQuery.trim().toLowerCase();
+    return items.filter((item) => {
+      if (effectiveFilter !== "all" && item.action_type !== effectiveFilter) return false;
+      if (!q) return true;
+      const draft = extractDraftText(item);
+      const linkHref =
+        item.action_type === "send_link" ? getStringField(item.payload, "url", "href") : "";
+      return (
+        item.short_code.toLowerCase().includes(q) ||
+        `#${item.short_code}`.toLowerCase().includes(q) ||
+        item.thread_name.toLowerCase().includes(q) ||
+        (item.thread_alias ?? "").toLowerCase().includes(q) ||
+        (item.thread_original_name ?? "").toLowerCase().includes(q) ||
+        item.thread_id.toLowerCase().includes(q) ||
+        item.account_label.toLowerCase().includes(q) ||
+        item.source_quote.toLowerCase().includes(q) ||
+        draft.toLowerCase().includes(q) ||
+        linkHref.toLowerCase().includes(q)
+      );
+    });
+  }, [items, effectiveFilter, deferredQuery]);
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [effectiveFilter, deferredQuery, activeAccountId]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredItems.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedItems = React.useMemo(
+    () => filteredItems.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filteredItems, safePage],
+  );
 
   const handleResolveError = (err: unknown) => {
     if (err instanceof ApiError && err.status === 409) {
+      invalidateCache("approvals:");
       toast.add({ title: t.approvals.conflictToast, type: "warning" });
       void loadApprovals();
       void refreshPendingCount();
@@ -181,33 +263,52 @@ export default function ApprovalsView() {
   };
 
   const handleApprove = async (item: ApprovalDTO, customText?: string) => {
-    setBusyId(item.id);
+    if (busyIdsRef.current.has(item.id)) return;
+    busyIdsRef.current.add(item.id);
+    setBusyActions((prev) => ({ ...prev, [item.id]: "approve" }));
     try {
       await api.approvals.approve(item.id, customText);
+      invalidateCache("approvals:");
       setItems((prev) => prev.filter((x) => x.id !== item.id));
-      setEditing(null);
+      setEditing((prev) => (prev?.id === item.id ? null : prev));
       await refreshPendingCount();
       toast.add({ title: t.approvals.approvedToast, type: "success" });
     } catch (err) {
       handleResolveError(err);
     } finally {
-      setBusyId(null);
+      busyIdsRef.current.delete(item.id);
+      setBusyActions((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
     }
   };
 
   const handleReject = async (item: ApprovalDTO) => {
-    setBusyId(item.id);
+    if (busyIdsRef.current.has(item.id)) return;
+    busyIdsRef.current.add(item.id);
+    setBusyActions((prev) => ({ ...prev, [item.id]: "reject" }));
     try {
       await api.approvals.reject(item.id);
+      invalidateCache("approvals:");
       setItems((prev) => prev.filter((x) => x.id !== item.id));
+      setEditing((prev) => (prev?.id === item.id ? null : prev));
       await refreshPendingCount();
       toast.add({ title: t.approvals.rejectedToast, type: "info" });
     } catch (err) {
       handleResolveError(err);
     } finally {
-      setBusyId(null);
+      busyIdsRef.current.delete(item.id);
+      setBusyActions((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
     }
   };
+
+  const isEditBusy = editing !== null && busyActions[editing.id] !== undefined;
 
   return (
     <div className="flex flex-col gap-6">
@@ -233,28 +334,45 @@ export default function ApprovalsView() {
         }
       />
 
-      {presentTypes.length > 1 ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <ToggleGroup
-            size="sm"
-            variant="outline"
-            spacing={0}
-            aria-label={t.approvals.title}
-            value={[actionFilter]}
-            onValueChange={(vals) => {
-              const next = vals[0] as ActionFilter | undefined;
-              if (next) setActionFilter(next);
+      {items.length > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <SearchInput
+            value={query}
+            onValueChange={(next) => {
+              setQuery(next);
+              setPage(1);
             }}
-          >
-            <ToggleGroupItem value="all" className="tabular-nums">
-              {interpolate(t.approvals.filterAll, { count: items.length })}
-            </ToggleGroupItem>
-            {presentTypes.map(([actionType, count]) => (
-              <ToggleGroupItem key={actionType} value={actionType} className="tabular-nums">
-                {t.approvals.actionTypes[actionType]} ({count})
+            placeholder={t.approvals.searchPlaceholder}
+            className="w-full sm:w-72"
+          />
+          {presentTypes.length > 1 ? (
+            <ToggleGroup
+              size="sm"
+              variant="outline"
+              spacing={1}
+              className="flex-wrap"
+              aria-label={t.approvals.title}
+              value={[effectiveFilter]}
+              onValueChange={(vals) => {
+                const next = vals[0] as ActionFilter | undefined;
+                if (next) {
+                  setActionFilter(next);
+                  setPage(1);
+                }
+              }}
+            >
+              <ToggleGroupItem value="all" className="tabular-nums">
+                {interpolate(t.approvals.filterAll, {
+                  count: formatNumber(items.length, locale),
+                })}
               </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
+              {presentTypes.map(([actionType, count]) => (
+                <ToggleGroupItem key={actionType} value={actionType} className="tabular-nums">
+                  {t.approvals.actionTypes[actionType]} ({formatNumber(count, locale)})
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+          ) : null}
         </div>
       ) : null}
 
@@ -263,21 +381,8 @@ export default function ApprovalsView() {
       ) : null}
 
       {loading && items.length === 0 ? (
-        <div role="status" aria-label={t.common.loading} className="grid gap-4 md:grid-cols-2">
-          {[0, 1].map((idx) => (
-            <Card key={idx}>
-              <CardHeader>
-                <Skeleton className="h-5 w-40" />
-                <Skeleton className="h-4 w-56" />
-              </CardHeader>
-              <CardContent className="flex flex-col gap-3">
-                <Skeleton className="h-14 w-full rounded-2xl" />
-                <Skeleton className="h-20 w-full rounded-2xl" />
-              </CardContent>
-            </Card>
-          ))}
-        </div>
-      ) : items.length === 0 && !loadError ? (
+        <SectionLoadingSkeleton variant="cards" rows={4} />
+      ) : loadError && items.length === 0 ? null : items.length === 0 ? (
         <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -291,211 +396,353 @@ export default function ApprovalsView() {
         <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
-              <CheckCheckIcon aria-hidden="true" />
+              <SearchIcon aria-hidden="true" />
             </EmptyMedia>
-            <EmptyTitle>{t.approvals.noApprovalsTitle}</EmptyTitle>
-            <EmptyDescription>{t.approvals.noApprovalsDescription}</EmptyDescription>
+            <EmptyTitle>{t.approvals.noFilterMatchesTitle}</EmptyTitle>
+            <EmptyDescription>{t.approvals.noFilterMatchesDescription}</EmptyDescription>
           </EmptyHeader>
           <EmptyContent>
             <Button
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => setActionFilter("all")}
+              onClick={() => {
+                setActionFilter("all");
+                setQuery("");
+                setPage(1);
+              }}
             >
               {t.common.clearFilters}
             </Button>
           </EmptyContent>
         </Empty>
       ) : (
-        <div className="grid gap-4 md:grid-cols-2">
-          {filteredItems.map((item) => {
-            const isBusy = busyId === item.id;
-            const draft = extractDraftText(item);
-            const editable = isTextEditableAction(item.action_type);
-            const quoteText = getStringField(item.payload, "quote_text", "qmsg");
-            const pollOptions =
-              item.action_type === "create_poll" ? getStringListField(item.payload, "options") : [];
-            const linkHref =
-              item.action_type === "send_link"
-                ? getStringField(item.payload, "url", "href")
+        <>
+          <div className="grid gap-4 md:grid-cols-2">
+            {pagedItems.map((item) => {
+              const busyAction = busyActions[item.id];
+              const isBusy = busyAction !== undefined;
+              const draft = extractDraftText(item);
+              const editable = isTextEditableAction(item.action_type);
+              const quoteText = getStringField(item.payload, "quote_text", "qmsg");
+              const pollOptions =
+                item.action_type === "create_poll"
+                  ? getStringListField(item.payload, "options")
+                  : [];
+              const linkHref =
+                item.action_type === "send_link"
+                  ? getStringField(item.payload, "url", "href")
+                  : "";
+              const startTime =
+                typeof item.payload.start_time === "number"
+                  ? item.payload.start_time
+                  : typeof item.payload.due_at === "number"
+                    ? item.payload.due_at
+                    : 0;
+              const reactionSpec =
+                item.action_type === "add_reaction"
+                  ? ZALO_REACTIONS.find((r) => r.code === draft)
+                  : undefined;
+
+              const isTaskAction =
+                item.action_type === "create_task" || item.action_type === "update_task";
+              const taskTitle = isTaskAction ? getStringField(item.payload, "title") : "";
+              const taskDesc = isTaskAction
+                ? getStringField(item.payload, "description", "note")
                 : "";
-            const startTime =
-              typeof item.payload.start_time === "number"
-                ? item.payload.start_time
-                : typeof item.payload.due_at === "number"
-                  ? item.payload.due_at
-                  : 0;
-            const reactionSpec =
-              item.action_type === "add_reaction"
-                ? ZALO_REACTIONS.find((r) => r.code === draft)
-                : undefined;
+              const taskStatusRaw = isTaskAction ? getStringField(item.payload, "status") : "";
+              const taskPriorityRaw = isTaskAction ? getStringField(item.payload, "priority") : "";
+              const taskProgress =
+                isTaskAction && typeof item.payload.progress_pct === "number"
+                  ? item.payload.progress_pct
+                  : null;
+              const taskStatusLabel =
+                taskStatusRaw && taskStatusRaw in t.tasks.statuses
+                  ? t.tasks.statuses[taskStatusRaw as keyof typeof t.tasks.statuses]
+                  : taskStatusRaw;
+              const taskPriorityLabel =
+                taskPriorityRaw && taskPriorityRaw in t.tasks.priorities
+                  ? t.tasks.priorities[taskPriorityRaw as keyof typeof t.tasks.priorities]
+                  : taskPriorityRaw;
+              const hasStructuredTask =
+                isTaskAction &&
+                Boolean(
+                  taskTitle ||
+                    taskDesc ||
+                    taskStatusLabel ||
+                    taskPriorityLabel ||
+                    taskProgress !== null,
+                );
+              const showRawPayloadFallback =
+                !isTaskAction &&
+                item.action_type !== "add_reaction" &&
+                draft.trim().length === 0 &&
+                !linkHref &&
+                pollOptions.length === 0;
 
-            return (
-              <Card key={item.id}>
-                <CardHeader>
-                  <CardTitle className="truncate">
-                    <ContactName
-                      displayName={item.thread_name}
-                      alias={item.thread_alias}
-                      originalName={item.thread_original_name}
-                      fallback={item.thread_id}
-                    />
-                  </CardTitle>
-                  <CardDescription className="tabular-nums">
-                    {interpolate(t.approvals.confidenceLabel, {
-                      pct: formatPercent(item.confidence, locale),
-                    })}{" "}
-                    ·{" "}
-                    {interpolate(t.approvals.expiresInLabel, {
-                      time: formatRelativeTime(item.expires_at, locale),
-                    })}
-                  </CardDescription>
-                  <CardAction className="flex flex-wrap items-center justify-end gap-1.5">
-                    <Badge variant="outline" className="font-mono">
-                      #{item.short_code}
-                    </Badge>
-                    <Badge variant="secondary">{item.account_label}</Badge>
-                    <Badge variant="outline">{t.approvals.actionTypes[item.action_type]}</Badge>
-                  </CardAction>
-                </CardHeader>
+              const createdIso = toIsoDateTime(item.created_at);
+              const expiresIso = toIsoDateTime(item.expires_at);
+              const startTimeIso = toIsoDateTime(startTime);
 
-                <CardContent className="flex flex-1 flex-col gap-3">
-                  {item.source_quote ? (
-                    <Item variant="muted" size="xs">
-                      <ItemContent>
-                        <ItemTitle>{t.approvals.sourceQuoteLabel}</ItemTitle>
-                        <ItemDescription className="line-clamp-3">
-                          {item.source_quote}
-                        </ItemDescription>
-                      </ItemContent>
-                    </Item>
-                  ) : null}
+              return (
+                <Card key={item.id}>
+                  <CardHeader>
+                    <CardTitle render={<h2 />} className="min-w-0 truncate">
+                      <ContactName
+                        displayName={item.thread_name}
+                        alias={item.thread_alias}
+                        originalName={item.thread_original_name}
+                        fallback={item.thread_id}
+                      />
+                    </CardTitle>
+                    <CardDescription className="tabular-nums">
+                      {interpolate(t.approvals.confidenceLabel, {
+                        pct: formatPercent(item.confidence, locale),
+                      })}
+                      {createdIso ? (
+                        <>
+                          {" "}
+                          ·{" "}
+                          <time dateTime={createdIso}>
+                            {formatRelativeTime(item.created_at, locale)}
+                          </time>
+                        </>
+                      ) : null}{" "}
+                      ·{" "}
+                      {expiresIso ? (
+                        <time dateTime={expiresIso}>
+                          {interpolate(t.approvals.expiresInLabel, {
+                            time: formatRelativeTime(item.expires_at, locale),
+                          })}
+                        </time>
+                      ) : (
+                        interpolate(t.approvals.expiresInLabel, {
+                          time: formatRelativeTime(item.expires_at, locale),
+                        })
+                      )}
+                    </CardDescription>
+                    <CardAction className="flex items-center gap-0.5">
+                      <Badge variant="outline" className="font-mono">
+                        #{item.short_code}
+                      </Badge>
+                      <CopyButton
+                        value={`#${item.short_code}`}
+                        label={t.approvals.copyCodeAction}
+                      />
+                    </CardAction>
+                    <div className="col-span-full flex flex-wrap items-center gap-1.5 pt-1">
+                      <AccountBadge
+                        label={item.account_label}
+                        colorTag={accountColorMap.get(item.account_id)}
+                      />
+                      <Badge variant="secondary">{t.approvals.actionTypes[item.action_type]}</Badge>
+                    </div>
+                  </CardHeader>
 
-                  {item.action_type === "quote_reply" && quoteText ? (
-                    <Item variant="outline" size="xs">
-                      <ItemContent>
-                        <ItemTitle>{t.approvals.quoteTargetLabel}</ItemTitle>
-                        <ItemDescription className="line-clamp-2">{quoteText}</ItemDescription>
-                      </ItemContent>
-                    </Item>
-                  ) : null}
+                  <CardContent className="flex flex-1 flex-col gap-3">
+                    {item.source_quote ? (
+                      <Item variant="muted" size="xs">
+                        <ItemContent>
+                          <ItemTitle>{t.approvals.sourceQuoteLabel}</ItemTitle>
+                          <ItemDescription className="line-clamp-3">
+                            {item.source_quote}
+                          </ItemDescription>
+                        </ItemContent>
+                      </Item>
+                    ) : null}
 
-                  {item.action_type === "add_reaction" ? (
-                    <Item variant="outline" size="xs">
-                      <ItemContent>
-                        <ItemTitle>{t.approvals.reactionTargetLabel}</ItemTitle>
-                        <ItemDescription className="flex items-center gap-2 text-base text-foreground">
-                          <span aria-hidden="true">{reactionSpec?.glyph ?? draft}</span>
-                          <span className="text-sm">
+                    {item.action_type === "quote_reply" && quoteText ? (
+                      <Item variant="outline" size="xs">
+                        <ItemContent>
+                          <ItemTitle>{t.approvals.quoteTargetLabel}</ItemTitle>
+                          <ItemDescription className="line-clamp-2">{quoteText}</ItemDescription>
+                        </ItemContent>
+                      </Item>
+                    ) : null}
+
+                    {item.action_type === "add_reaction" ? (
+                      <Item variant="outline" size="xs">
+                        <ItemMedia variant="default" aria-hidden="true">
+                          {reactionSpec?.glyph ?? draft}
+                        </ItemMedia>
+                        <ItemContent>
+                          <ItemTitle>{t.approvals.reactionTargetLabel}</ItemTitle>
+                          <ItemDescription>
                             {reactionSpec
                               ? t.inbox.reactions[
                                   reactionSpec.labelKey as keyof typeof t.inbox.reactions
                                 ]
                               : draft}
-                          </span>
-                        </ItemDescription>
-                      </ItemContent>
-                    </Item>
-                  ) : (
-                    <Bubble variant="outline" align="start" className="max-w-full">
-                      <BubbleContent className="whitespace-pre-wrap">{draft}</BubbleContent>
-                    </Bubble>
-                  )}
+                          </ItemDescription>
+                        </ItemContent>
+                      </Item>
+                    ) : isTaskAction ? (
+                      hasStructuredTask ? (
+                        <Item variant="outline" size="xs">
+                          <ItemContent className="gap-1.5">
+                            <ItemTitle>
+                              {taskTitle || t.approvals.actionTypes[item.action_type]}
+                            </ItemTitle>
+                            {taskDesc ? (
+                              <ItemDescription className="line-clamp-none whitespace-pre-wrap">
+                                {taskDesc}
+                              </ItemDescription>
+                            ) : null}
+                            {taskStatusLabel || taskPriorityLabel || taskProgress !== null ? (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                {taskStatusLabel ? (
+                                  <Badge variant="secondary">{taskStatusLabel}</Badge>
+                                ) : null}
+                                {taskPriorityLabel ? (
+                                  <Badge variant="outline">{taskPriorityLabel}</Badge>
+                                ) : null}
+                                {taskProgress !== null ? (
+                                  <Badge variant="outline" className="tabular-nums">
+                                    {formatPercent(taskProgress / 100, locale)}
+                                  </Badge>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </ItemContent>
+                        </Item>
+                      ) : (
+                        <CodeBlock size="sm">
+                          <CodeBlockContent wrap className="max-h-48">
+                            {JSON.stringify(item.payload, null, 2)}
+                          </CodeBlockContent>
+                        </CodeBlock>
+                      )
+                    ) : draft.trim().length > 0 ? (
+                      <Bubble variant="outline" align="start" className="max-w-full">
+                        <BubbleContent className="whitespace-pre-wrap">{draft}</BubbleContent>
+                      </Bubble>
+                    ) : showRawPayloadFallback ? (
+                      <CodeBlock size="sm">
+                        <CodeBlockContent wrap className="max-h-48">
+                          {JSON.stringify(item.payload, null, 2)}
+                        </CodeBlockContent>
+                      </CodeBlock>
+                    ) : null}
 
-                  {pollOptions.length > 0 ? (
-                    <div className="flex flex-col gap-1.5">
-                      <p className="text-xs font-medium text-muted-foreground">
-                        {t.approvals.pollOptionsLabel}
-                      </p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {pollOptions.map((opt, idx) => (
-                          <Badge key={`${item.id}-opt-${idx}`} variant="secondary">
-                            {opt}
-                          </Badge>
-                        ))}
+                    {pollOptions.length > 0 ? (
+                      <div className="flex flex-col gap-1.5">
+                        <p className="text-xs font-medium text-muted-foreground">
+                          {t.approvals.pollOptionsLabel}
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {pollOptions.map((opt, idx) => (
+                            <Badge key={`${item.id}-opt-${idx}`} variant="secondary">
+                              {opt}
+                            </Badge>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  ) : null}
+                    ) : null}
 
-                  {linkHref ? (
-                    <Item variant="muted" size="xs">
-                      <ItemContent>
-                        <ItemTitle className="flex items-center gap-1.5">
+                    {linkHref ? (
+                      <Item variant="muted" size="xs">
+                        <ItemMedia variant="icon" className="text-muted-foreground">
                           <Link2Icon aria-hidden="true" />
-                          <span>{t.approvals.linkTargetLabel}</span>
-                        </ItemTitle>
-                        <ItemDescription className="truncate font-mono text-xs">
-                          {linkHref}
-                        </ItemDescription>
-                      </ItemContent>
-                    </Item>
-                  ) : null}
+                        </ItemMedia>
+                        <ItemContent className="min-w-0">
+                          <ItemTitle>{t.approvals.linkTargetLabel}</ItemTitle>
+                          <ItemDescription className="line-clamp-none break-all font-mono">
+                            {linkHref}
+                          </ItemDescription>
+                        </ItemContent>
+                        <ItemActions>
+                          <CopyButton value={linkHref} />
+                        </ItemActions>
+                      </Item>
+                    ) : null}
 
-                  {startTime > 0 ? (
-                    <p className="text-xs text-muted-foreground tabular-nums">
-                      {formatDateTime(startTime, locale)}
-                    </p>
-                  ) : null}
+                    {startTime > 0 ? (
+                      <time
+                        dateTime={startTimeIso}
+                        className="text-xs text-muted-foreground tabular-nums"
+                      >
+                        {formatDateTime(startTime, locale)}
+                      </time>
+                    ) : null}
 
-                  {!editable ? (
-                    <p className="text-xs text-muted-foreground">{t.approvals.nonEditableHint}</p>
-                  ) : null}
-                </CardContent>
+                    {!editable ? (
+                      <p className="text-xs text-muted-foreground">{t.approvals.nonEditableHint}</p>
+                    ) : null}
+                  </CardContent>
 
-                <Separator />
+                  <Separator />
 
-                <CardFooter className="flex flex-wrap gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={isBusy}
-                    onClick={() => void handleApprove(item)}
-                  >
-                    {isBusy ? (
-                      <Spinner data-icon="inline-start" />
-                    ) : (
-                      <CheckIcon data-icon="inline-start" aria-hidden="true" />
-                    )}
-                    <span>{t.approvals.approveSend}</span>
-                  </Button>
-
-                  {editable ? (
+                  <CardFooter className="flex flex-wrap gap-2">
                     <Button
                       type="button"
-                      variant="outline"
                       size="sm"
                       disabled={isBusy}
-                      onClick={() => {
-                        setEditing(item);
-                        setEditedText(draft);
-                      }}
+                      onClick={() => void handleApprove(item)}
                     >
-                      <PencilIcon data-icon="inline-start" aria-hidden="true" />
-                      <span>{t.approvals.editSend}</span>
+                      {busyAction === "approve" ? (
+                        <Spinner data-icon="inline-start" />
+                      ) : (
+                        <CheckIcon data-icon="inline-start" aria-hidden="true" />
+                      )}
+                      <span>{t.approvals.approveSend}</span>
                     </Button>
-                  ) : null}
 
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    size="sm"
-                    disabled={isBusy}
-                    className="ms-auto"
-                    onClick={() => void handleReject(item)}
-                  >
-                    <XIcon data-icon="inline-start" aria-hidden="true" />
-                    <span>{t.approvals.reject}</span>
-                  </Button>
-                </CardFooter>
-              </Card>
-            );
-          })}
-        </div>
+                    {editable ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setEditing(item);
+                          setEditedText(draft);
+                        }}
+                      >
+                        <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                        <span>{t.approvals.editSend}</span>
+                      </Button>
+                    ) : null}
+
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      size="sm"
+                      disabled={isBusy}
+                      className="ms-auto"
+                      onClick={() => void handleReject(item)}
+                    >
+                      {busyAction === "reject" ? (
+                        <Spinner data-icon="inline-start" />
+                      ) : (
+                        <XIcon data-icon="inline-start" aria-hidden="true" />
+                      )}
+                      <span>{t.approvals.reject}</span>
+                    </Button>
+                  </CardFooter>
+                </Card>
+              );
+            })}
+          </div>
+
+          <ListPagination
+            page={safePage}
+            pageSize={PAGE_SIZE}
+            totalItems={filteredItems.length}
+            onPageChange={setPage}
+          />
+        </>
       )}
 
-      <ResponsiveDialog open={editing !== null} onOpenChange={(open) => !open && setEditing(null)}>
-        <ResponsiveDialogContent closeLabel={t.common.close}>
+      <ResponsiveDialog
+        open={editing !== null}
+        busy={isEditBusy}
+        onOpenChange={(open) => {
+          if (!open) {
+            setEditing(null);
+          }
+        }}
+      >
+        <ResponsiveDialogContent>
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>{t.approvals.editDialogTitle}</ResponsiveDialogTitle>
             <ResponsiveDialogDescription>
@@ -505,20 +752,22 @@ export default function ApprovalsView() {
           <ResponsiveDialogBody>
             <form
               id="edit-approval-form"
+              noValidate
               onSubmit={(e) => {
                 e.preventDefault();
-                if (editing && editedText.trim()) {
+                if (editing && !isEditBusy && editedText.trim()) {
                   void handleApprove(editing, editedText.trim());
                 }
               }}
             >
               <FieldGroup>
-                <Field>
+                <Field data-disabled={isEditBusy || undefined}>
                   <FieldLabel htmlFor="approval-edit-text">{t.approvals.editDraftLabel}</FieldLabel>
                   <Textarea
                     id="approval-edit-text"
                     required
                     rows={5}
+                    disabled={isEditBusy}
                     value={editedText}
                     onCompositionEnd={onCompositionEnd}
                     onKeyDown={(e) => {
@@ -526,6 +775,7 @@ export default function ApprovalsView() {
                         e.key === "Enter" &&
                         (e.metaKey || e.ctrlKey) &&
                         !isImeComposing(e) &&
+                        !isEditBusy &&
                         editing &&
                         editedText.trim()
                       ) {
@@ -549,9 +799,13 @@ export default function ApprovalsView() {
               type="submit"
               form="edit-approval-form"
               variant="brand"
-              disabled={busyId !== null || editedText.trim().length === 0}
+              disabled={isEditBusy || editedText.trim().length === 0}
             >
-              {busyId !== null ? <Spinner data-icon="inline-start" /> : null}
+              {isEditBusy ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <CheckIcon data-icon="inline-start" aria-hidden="true" />
+              )}
               <span>{t.approvals.approveSend}</span>
             </Button>
           </ResponsiveDialogFooter>

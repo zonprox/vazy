@@ -61,6 +61,8 @@ describe("Bilingual EN/VI i18n parity", () => {
       /from\.id/i,
       /3000\/3003/,
       /\bacl\b/i,
+      /\ballowlisted\b/i,
+      /\bzBusiness\b/,
       /zero default credentials/i,
     ];
 
@@ -70,12 +72,46 @@ describe("Bilingual EN/VI i18n parity", () => {
     ] as const) {
       const leaves = flattenLeaves(dict as unknown as Record<string, unknown>);
       for (const [key, val] of Object.entries(leaves)) {
+        assert.ok(
+          !val.includes("..."),
+          `Use typographic ellipsis (…) instead of ASCII '...' in ${lang}.${key}: ${JSON.stringify(val)}`,
+        );
         for (const pattern of forbidden) {
           assert.ok(
             !pattern.test(val),
             `Forbidden internal jargon ${pattern} found in ${lang}.${key}: ${JSON.stringify(val)}`,
           );
         }
+      }
+    }
+  });
+
+  it("enforces zero header echo (eyebrow, title, subtitle) across all workspace views", () => {
+    const sections = [
+      "inbox",
+      "contacts",
+      "approvals",
+      "tasks",
+      "scopes",
+      "connections",
+      "assistant",
+      "settings",
+    ] as const;
+
+    for (const [lang, dict] of [
+      ["en", en],
+      ["vi", vi],
+    ] as const) {
+      for (const section of sections) {
+        const { eyebrow, title, subtitle } = dict[section];
+        const e = eyebrow.trim().toLowerCase();
+        const t = title.trim().toLowerCase();
+        const s = subtitle.trim().toLowerCase();
+        assert.notEqual(e, t, `Header echo between eyebrow and title in ${lang}.${section}`);
+        assert.ok(
+          !s.includes(t),
+          `Header echo: title ${JSON.stringify(title)} repeated in subtitle of ${lang}.${section}: ${JSON.stringify(subtitle)}`,
+        );
       }
     }
   });

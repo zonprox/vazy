@@ -56,7 +56,7 @@ function BreadcrumbLink({
     props: mergeProps<"a">(
       {
         className: cn(
-          "inline-flex min-h-11 min-w-11 items-center transition-colors hover:text-foreground sm:min-h-0 sm:min-w-0",
+          "inline-flex min-h-11 min-w-11 items-center rounded-sm transition-colors motion-reduce:transition-none outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/30 sm:min-h-0 sm:min-w-0",
           className
         ),
       },
@@ -114,8 +114,6 @@ function BreadcrumbEllipsis({
   return (
     <span
       data-slot="breadcrumb-ellipsis"
-      role="presentation"
-      aria-hidden="true"
       className={cn(
         "flex size-5 items-center justify-center [&>svg]:size-4",
         className

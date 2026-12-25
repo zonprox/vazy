@@ -1,13 +1,15 @@
 import * as React from "react";
-import { cn } from "cn";
 import {
   CheckIcon,
   MessageSquareIcon,
+  SearchIcon,
   UsersIcon,
   XIcon,
 } from "lucide-react";
-import { ContactName, formatContactNameText } from "@/components/contact-name";
+import { ContactName } from "@/components/contact-name";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
+import { OnlineStatusIndicator } from "@/components/online-status";
 import {
   ResponsiveDialog,
   ResponsiveDialogBody,
@@ -53,22 +55,18 @@ import {
 } from "@/components/ui/item";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
-import {
-  contactPrimaryName,
-  initialsFromName,
-  sanitizeImageSrc,
-} from "@/features/contacts/contact-helpers";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatRelativeTime } from "@/i18n/formatters";
 import {
   type ZaloContactDTO,
   type ZaloGroupDTO,
   zaloApi,
 } from "@/lib/api-zalo";
+import { initialsFromName } from "@/lib/initials";
+import { sanitizeImageSrc } from "@/lib/media-url";
+import { contactLabel } from "./contact-helpers";
 
 export function FriendDetailDialog({
   accountId,
@@ -85,7 +83,7 @@ export function FriendDetailDialog({
   onOpenInviteToGroups: (contact: ZaloContactDTO) => void;
   onContactChanged: () => Promise<void>;
 }) {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
 
   const [detailContact, setDetailContact] = React.useState<ZaloContactDTO | null>(null);
@@ -96,33 +94,44 @@ export function FriendDetailDialog({
   const [savingAlias, setSavingAlias] = React.useState(false);
 
   const targetUid = contact?.user_id ?? null;
+  const reqIdRef = React.useRef(0);
 
   const loadDetail = React.useCallback(async () => {
     if (!targetUid) return;
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const res = await zaloApi.contacts.getDetail(accountId, targetUid);
+      if (reqIdRef.current !== reqId) return;
       setDetailContact(res.contact);
       setMutualGroups(res.mutual_groups ?? []);
       setAliasDraft(res.contact.alias ?? "");
     } catch (err) {
+      if (reqIdRef.current !== reqId) return;
       setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setLoading(false);
+      if (reqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, [accountId, targetUid, t.common.errorGeneric]);
 
   React.useEffect(() => {
     if (!contact) {
+      reqIdRef.current += 1;
       setDetailContact(null);
       setMutualGroups([]);
       setLoadError(null);
+      setLoading(false);
       return;
     }
     setDetailContact(contact);
     setAliasDraft(contact.alias ?? "");
     void loadDetail();
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [contact, loadDetail]);
 
   const activeContact = detailContact ?? contact;
@@ -171,25 +180,23 @@ export function FriendDetailDialog({
     }
   };
 
-  const displayName = activeContact ? contactPrimaryName(activeContact) : "";
+  const displayName = activeContact ? contactLabel(activeContact) : "";
   const avatarSrc = sanitizeImageSrc(activeContact?.avatar_url);
+  const dialogSubtitle = React.useMemo(() => {
+    if (!activeContact) return "";
+    const parts = [
+      activeContact.username ? `@${activeContact.username}` : null,
+      activeContact.phone_number || null,
+    ].filter(Boolean);
+    return parts.join(" · ") || t.contacts.subtitle;
+  }, [activeContact, t.contacts.subtitle]);
 
   return (
-    <ResponsiveDialog open={contact !== null} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent closeLabel={t.common.close} className="sm:max-w-lg">
+    <ResponsiveDialog open={contact !== null} busy={savingAlias} onOpenChange={onOpenChange}>
+      <ResponsiveDialogContent className="sm:max-w-lg">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.contacts.viewProfileAction}</ResponsiveDialogTitle>
-          <ResponsiveDialogDescription>
-            {activeContact
-              ? formatContactNameText({
-                  displayName: activeContact.display_name,
-                  alias: activeContact.alias,
-                  originalName: activeContact.original_name,
-                  zaloName: activeContact.zalo_name,
-                  fallback: activeContact.user_id,
-                })
-              : displayName}
-          </ResponsiveDialogDescription>
+          <ResponsiveDialogDescription>{dialogSubtitle}</ResponsiveDialogDescription>
         </ResponsiveDialogHeader>
 
         <ResponsiveDialogBody>
@@ -218,24 +225,10 @@ export function FriendDetailDialog({
                     ) : null}
                   </div>
                   <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    <span className="inline-flex items-center gap-1.5" data-status-indicator="">
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "size-2 shrink-0 rounded-full",
-                          activeContact.is_online ? "bg-status-live" : "bg-muted-foreground/50",
-                        )}
-                      />
-                      <span>
-                        {activeContact.is_online
-                          ? t.inbox.onlineNow
-                          : activeContact.last_online_at > 0
-                            ? interpolate(t.contacts.lastOnlineLabel, {
-                                time: formatRelativeTime(activeContact.last_online_at, locale),
-                              })
-                            : t.common.offline}
-                      </span>
-                    </span>
+                    <OnlineStatusIndicator
+                      online={activeContact.is_online}
+                      lastOnlineAt={activeContact.last_online_at}
+                    />
                     {activeContact.username ? (
                       <span className="font-mono">@{activeContact.username}</span>
                     ) : null}
@@ -284,13 +277,14 @@ export function FriendDetailDialog({
 
               <Separator />
 
-              <form onSubmit={handleSaveAlias}>
+              <form onSubmit={handleSaveAlias} noValidate>
                 <FieldGroup>
-                  <Field>
+                  <Field data-disabled={savingAlias || undefined}>
                     <FieldLabel htmlFor="detail-alias-input">{t.inbox.aliasLabel}</FieldLabel>
-                    <InputGroup>
+                    <InputGroup data-disabled={savingAlias ? "true" : undefined}>
                       <InputGroupInput
                         id="detail-alias-input"
+                        disabled={savingAlias}
                         placeholder={t.inbox.aliasPlaceholder}
                         value={aliasDraft}
                         onCompositionEnd={onCompositionEnd}
@@ -319,9 +313,9 @@ export function FriendDetailDialog({
                           disabled={savingAlias}
                         >
                           {savingAlias ? (
-                            <Spinner />
+                            <Spinner data-icon="inline-start" />
                           ) : (
-                            <CheckIcon aria-hidden="true" />
+                            <CheckIcon data-icon="inline-start" aria-hidden="true" />
                           )}
                           <span>{t.inbox.saveAliasAction}</span>
                         </InputGroupButton>
@@ -338,12 +332,16 @@ export function FriendDetailDialog({
                 {loadError ? (
                   <LoadErrorAlert message={loadError} onRetry={() => void loadDetail()} />
                 ) : loading ? (
-                  <div className="flex flex-col gap-2" role="status" aria-label={t.common.loading}>
-                    <Skeleton className="h-10 w-full rounded-2xl" />
-                    <Skeleton className="h-10 w-full rounded-2xl" />
-                  </div>
+                  <SectionLoadingSkeleton variant="list" rows={2} />
                 ) : mutualGroups.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">{t.inbox.noMutualGroups}</p>
+                  <Empty size="sm">
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        <UsersIcon aria-hidden="true" />
+                      </EmptyMedia>
+                      <EmptyTitle>{t.inbox.noMutualGroups}</EmptyTitle>
+                    </EmptyHeader>
+                  </Empty>
                 ) : (
                   <ScrollArea className="max-h-48">
                     <ItemGroup className="gap-1.5 pe-1">
@@ -403,25 +401,38 @@ export function InviteToGroupsDialog({
   const [loading, setLoading] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
+  const reqIdRef = React.useRef(0);
 
   const loadGroups = React.useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const list = await zaloApi.groups.list(accountId);
+      if (reqIdRef.current !== reqId) return;
       setGroups(list);
     } catch (err) {
+      if (reqIdRef.current !== reqId) return;
       setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setLoading(false);
+      if (reqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, [accountId, t.common.errorGeneric]);
 
   React.useEffect(() => {
-    if (!contact) return;
+    if (!contact) {
+      reqIdRef.current += 1;
+      setLoading(false);
+      return;
+    }
     setSelectedIds(new Set());
     setQuery("");
     void loadGroups();
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [contact, loadGroups]);
 
   const filteredGroups = React.useMemo(() => {
@@ -450,7 +461,7 @@ export function InviteToGroupsDialog({
         user_id: contact.user_id,
         group_ids: Array.from(selectedIds),
       });
-      toast.add({ title: t.contacts.inviteToGroupsAction, type: "success" });
+      toast.add({ title: t.contacts.invitedToGroupsToast, type: "success" });
       onOpenChange(false);
     } catch (err) {
       toast.add({
@@ -462,18 +473,23 @@ export function InviteToGroupsDialog({
     }
   };
 
-  const contactName = contact ? contactPrimaryName(contact) : "";
+  const contactName = contact ? contactLabel(contact) : "";
 
   return (
-    <ResponsiveDialog open={contact !== null} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent closeLabel={t.common.close} className="sm:max-w-md">
+    <ResponsiveDialog open={contact !== null} busy={submitting} onOpenChange={onOpenChange}>
+      <ResponsiveDialogContent className="sm:max-w-md">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.contacts.inviteToGroupsAction}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>{contactName}</ResponsiveDialogDescription>
         </ResponsiveDialogHeader>
 
         <ResponsiveDialogBody>
-          <form id="invite-user-groups-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
+          <form
+            id="invite-user-groups-form"
+            onSubmit={handleSubmit}
+            noValidate
+            className="flex flex-col gap-4"
+          >
             {groups.length > 0 ? (
               <SearchInput
                 value={query}
@@ -485,19 +501,24 @@ export function InviteToGroupsDialog({
             {loadError ? (
               <LoadErrorAlert message={loadError} onRetry={() => void loadGroups()} />
             ) : loading ? (
-              <div className="flex flex-col gap-2" role="status" aria-label={t.common.loading}>
-                <Skeleton className="h-11 w-full rounded-2xl" />
-                <Skeleton className="h-11 w-full rounded-2xl" />
-                <Skeleton className="h-11 w-full rounded-2xl" />
-              </div>
+              <SectionLoadingSkeleton variant="list" rows={3} />
             ) : groups.length === 0 ? (
-              <Empty className="py-6">
+              <Empty size="sm">
                 <EmptyHeader>
                   <EmptyMedia variant="icon">
                     <UsersIcon aria-hidden="true" />
                   </EmptyMedia>
                   <EmptyTitle>{t.contacts.noGroupsTitle}</EmptyTitle>
                   <EmptyDescription>{t.contacts.noGroupsDescription}</EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : filteredGroups.length === 0 ? (
+              <Empty size="sm">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <SearchIcon aria-hidden="true" />
+                  </EmptyMedia>
+                  <EmptyTitle>{t.contacts.noMatchingGroups}</EmptyTitle>
                 </EmptyHeader>
               </Empty>
             ) : (
@@ -513,11 +534,13 @@ export function InviteToGroupsDialog({
                         <Field
                           key={grp.group_id}
                           orientation="horizontal"
+                          data-disabled={submitting || undefined}
                           className="items-center justify-between rounded-2xl border border-border/70 bg-surface px-3 py-2"
                         >
                           <FieldLabel htmlFor={checkboxId} className="min-w-0 flex-1 font-normal">
                             <Checkbox
                               id={checkboxId}
+                              disabled={submitting}
                               checked={checked}
                               onCheckedChange={(val) => toggleGroup(grp.group_id, Boolean(val))}
                             />

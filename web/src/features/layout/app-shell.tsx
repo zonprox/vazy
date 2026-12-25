@@ -1,5 +1,4 @@
 import * as React from "react";
-import { cn } from "cn";
 import {
   BotIcon,
   CheckCheckIcon,
@@ -12,6 +11,7 @@ import {
   LogOutIcon,
   MoonIcon,
   PlugIcon,
+  SearchIcon,
   SettingsIcon,
   ShieldIcon,
   SlidersHorizontalIcon,
@@ -21,7 +21,9 @@ import {
   WifiOffIcon,
   XIcon,
 } from "lucide-react";
+import { AccountBadge, AccountColorDot, AccountStatusBadge } from "@/components/account-badge";
 import { BRAND_CREDIT_URL, BrandCredit } from "@/components/brand-credit";
+import { CommandPalette } from "@/components/command-palette";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -33,7 +35,7 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
-import { ButtonGroup } from "@/components/ui/button-group";
+import { ButtonGroup, ButtonGroupSeparator } from "@/components/ui/button-group";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -68,20 +70,27 @@ import {
   SidebarTrigger,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { toast } from "@/components/ui/toast";
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { VazyMark } from "@/components/vazy-brand";
-import { getAccountColorDotClass } from "@/features/connections/account-colors";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatRelativeTime } from "@/i18n/formatters";
+import { formatNumber, formatRelativeTime } from "@/i18n/formatters";
 import { api, type Locale, type ZaloAccountDTO } from "@/lib/api";
+import { initialsFromName } from "@/lib/initials";
+import { sanitizeImageSrc } from "@/lib/media-url";
 import { prefetchRoute } from "@/lib/route-loaders";
 import { useColorScheme } from "@/lib/theme";
 import { type AppRoute, useSyncProgress, useWorkspace } from "@/lib/workspace-context";
+
+const IS_APPLE_PLATFORM =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+const SIDEBAR_SHORTCUT = IS_APPLE_PLATFORM ? "⌘B" : "Ctrl+B";
+const COMMAND_SHORTCUT = IS_APPLE_PLATFORM ? "⌘K" : "Ctrl+K";
 
 type NavGroupId = "workspace" | "manage";
 
@@ -105,12 +114,13 @@ function SidebarAccountSwitcher({
   navigate: (next: AppRoute) => void;
 }) {
   const { isMobile, setOpenMobile } = useSidebar();
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
 
   const activeAccount = React.useMemo(
     () => accounts.find((acc) => acc.id === activeAccountId) ?? null,
     [accounts, activeAccountId],
   );
+  const activeAvatarSrc = activeAccount ? sanitizeImageSrc(activeAccount.avatar_url) : undefined;
 
   const connectedCount = React.useMemo(
     () => accounts.filter((acc) => acc.status === "connected").length,
@@ -120,8 +130,10 @@ function SidebarAccountSwitcher({
   const sublabel = activeAccount
     ? t.connections.statusLabels[activeAccount.status]
     : accounts.length > 0
-      ? `${connectedCount}/${accounts.length} · ${t.connections.statusLabels.connected}`
+      ? `${formatNumber(connectedCount, locale)}/${formatNumber(accounts.length, locale)} · ${t.connections.statusLabels.connected}`
       : t.connections.noAccountsTitle;
+
+  const activeAccountDisplay = activeAccount ? activeAccount.label : t.common.allAccounts;
 
   return (
     <SidebarMenu>
@@ -131,22 +143,20 @@ function SidebarAccountSwitcher({
             render={
               <SidebarMenuButton
                 size="lg"
-                aria-label={t.nav.accountSwitcherLabel}
+                aria-label={`${t.nav.accountSwitcherLabel}: ${activeAccountDisplay}`}
                 className="data-open:bg-sidebar-accent data-open:text-sidebar-accent-foreground group-data-[collapsible=icon]:justify-center"
               />
             }
           >
             {activeAccount ? (
-              <Avatar className="size-8 shrink-0">
-                {activeAccount.avatar_url ? (
+              <Avatar>
+                {activeAvatarSrc ? (
                   <AvatarImage
-                    src={activeAccount.avatar_url}
+                    src={activeAvatarSrc}
                     alt={activeAccount.display_name || activeAccount.label}
                   />
                 ) : null}
-                <AvatarFallback>
-                  {activeAccount.label.slice(0, 2).toUpperCase()}
-                </AvatarFallback>
+                <AvatarFallback>{initialsFromName(activeAccount.label)}</AvatarFallback>
               </Avatar>
             ) : (
               <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-sidebar-accent text-sidebar-accent-foreground">
@@ -154,9 +164,7 @@ function SidebarAccountSwitcher({
               </div>
             )}
             <div className="grid min-w-0 flex-1 text-start text-sm leading-tight group-data-[collapsible=icon]:hidden">
-              <span className="truncate font-medium">
-                {activeAccount ? activeAccount.label : t.common.allAccounts}
-              </span>
+              <span className="truncate font-medium">{activeAccountDisplay}</span>
               <span className="truncate text-xs text-muted-foreground tabular-nums">
                 {sublabel}
               </span>
@@ -186,29 +194,26 @@ function SidebarAccountSwitcher({
                   <LayersIcon aria-hidden="true" />
                   <span className="truncate">{t.common.allAccounts}</span>
                 </DropdownMenuRadioItem>
-                {accounts.map((acc) => (
-                  <DropdownMenuRadioItem key={acc.id} value={acc.id}>
-                    <Avatar className="size-5 shrink-0">
-                      {acc.avatar_url ? <AvatarImage src={acc.avatar_url} alt="" /> : null}
-                      <AvatarFallback>{acc.label.slice(0, 2).toUpperCase()}</AvatarFallback>
-                    </Avatar>
-                    <div className="flex min-w-0 flex-1 flex-col">
-                      <span className="flex items-center gap-1.5 truncate">
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            "size-1.5 shrink-0 rounded-full",
-                            getAccountColorDotClass(acc.color_tag),
-                          )}
-                        />
-                        <span className="truncate">{acc.label}</span>
-                      </span>
-                      <span className="truncate text-xs text-muted-foreground">
-                        {t.connections.statusLabels[acc.status]}
-                      </span>
-                    </div>
-                  </DropdownMenuRadioItem>
-                ))}
+                {accounts.map((acc) => {
+                  const avatarSrc = sanitizeImageSrc(acc.avatar_url);
+                  return (
+                    <DropdownMenuRadioItem key={acc.id} value={acc.id}>
+                      <Avatar size="sm">
+                        {avatarSrc ? <AvatarImage src={avatarSrc} alt="" /> : null}
+                        <AvatarFallback>{initialsFromName(acc.label)}</AvatarFallback>
+                      </Avatar>
+                      <div className="flex min-w-0 flex-1 flex-col">
+                        <span className="flex items-center gap-1.5 truncate">
+                          <AccountColorDot colorTag={acc.color_tag} className="size-1.5" />
+                          <span className="truncate">{acc.label}</span>
+                        </span>
+                        <span className="truncate text-xs text-muted-foreground">
+                          {t.connections.statusLabels[acc.status]}
+                        </span>
+                      </div>
+                    </DropdownMenuRadioItem>
+                  );
+                })}
               </DropdownMenuRadioGroup>
             </DropdownMenuGroup>
 
@@ -242,16 +247,17 @@ function SidebarNavList({
   navigate: (next: AppRoute) => void;
 }) {
   const { isMobile, setOpenMobile } = useSidebar();
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
 
   return (
     <SidebarMenu>
       {navItems.map((item) => {
         const Icon = item.icon;
-        const tooltipLabel =
+        const pendingText =
           item.badge !== undefined
-            ? `${item.label} (${interpolate(t.nav.pendingBadge, { count: item.badge })})`
-            : item.label;
+            ? interpolate(t.nav.pendingBadge, { count: formatNumber(item.badge, locale) })
+            : null;
+        const tooltipLabel = pendingText !== null ? `${item.label} (${pendingText})` : item.label;
         return (
           <SidebarMenuItem key={item.id}>
             <SidebarMenuButton
@@ -268,13 +274,12 @@ function SidebarNavList({
               }}
             >
               <Icon aria-hidden={true} />
-              <span>{item.label}</span>
+              <span className="truncate">{item.label}</span>
+              {pendingText !== null ? <span className="sr-only"> ({pendingText})</span> : null}
             </SidebarMenuButton>
             {item.badge !== undefined ? (
-              <SidebarMenuBadge
-                aria-label={interpolate(t.nav.pendingBadge, { count: item.badge })}
-              >
-                {item.badge}
+              <SidebarMenuBadge aria-hidden="true">
+                {formatNumber(item.badge, locale)}
               </SidebarMenuBadge>
             ) : null}
           </SidebarMenuItem>
@@ -308,12 +313,12 @@ function SidebarUserMenu({
             render={
               <SidebarMenuButton
                 size="lg"
-                aria-label={t.nav.userMenuLabel}
+                aria-label={`${t.nav.userMenuLabel}: ${displayName}`}
                 className="data-open:bg-sidebar-accent data-open:text-sidebar-accent-foreground group-data-[collapsible=icon]:justify-center"
               />
             }
           >
-            <Avatar className="size-8 shrink-0 group-data-[collapsible=icon]:size-7">
+            <Avatar className="group-data-[collapsible=icon]:size-7">
               <AvatarFallback>{initials}</AvatarFallback>
             </Avatar>
             <div className="grid min-w-0 flex-1 text-start text-sm leading-tight group-data-[collapsible=icon]:hidden">
@@ -335,7 +340,7 @@ function SidebarUserMenu({
             <DropdownMenuGroup>
               <DropdownMenuLabel className="font-normal">
                 <div className="flex items-center gap-2.5 text-start text-sm">
-                  <Avatar className="size-8 shrink-0">
+                  <Avatar>
                     <AvatarFallback>{initials}</AvatarFallback>
                   </Avatar>
                   <div className="grid min-w-0 flex-1 leading-tight">
@@ -389,7 +394,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     signOut,
   } = useWorkspace();
   const { locale, setLocale, t } = useI18n();
-  const { isDark, toggle: toggleTheme } = useColorScheme();
+  const { isDark, preference, setPreference, toggle: toggleTheme } = useColorScheme();
+  const [commandOpen, setCommandOpen] = React.useState(false);
 
   const navItems = React.useMemo<NavItem[]>(
     () => [
@@ -446,18 +452,36 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     try {
       await api.auth.updateLocale(next);
     } catch {
-      // Preference still stored locally
+      toast.add({ title: t.common.errorGeneric, type: "warning" });
     }
   };
 
   const displayName = admin?.display_name || admin?.username || t.common.appName;
   const username = admin?.username || "admin";
-  const initials = displayName.slice(0, 2).toUpperCase();
+  const initials = initialsFromName(displayName);
+  const activeAccountAvatarSrc = activeAccount
+    ? sanitizeImageSrc(activeAccount.avatar_url)
+    : undefined;
+  const nextLocaleLabel = locale === "en" ? t.common.languageVi : t.common.languageEn;
+  const localeButtonLabel = `${t.common.languageLabel}: ${nextLocaleLabel}`;
+  const pendingApprovalsLabel = `${t.nav.approvals}: ${interpolate(t.nav.pendingBadge, { count: formatNumber(pendingCount, locale) })}`;
 
   return (
-    <TooltipProvider>
-      <SidebarProvider>
-        <a
+    <SidebarProvider>
+      <CommandPalette
+        open={commandOpen}
+        onOpenChange={setCommandOpen}
+        route={route}
+        accounts={accounts}
+        activeAccountId={activeAccountId}
+        pendingCount={pendingCount}
+        themePreference={preference}
+        onNavigate={navigate}
+        onSelectAccount={setActiveAccountId}
+        onSetTheme={setPreference}
+        onToggleLocale={() => void handleToggleLocale()}
+      />
+      <a
           href="#main-content"
           className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:start-4 focus:z-50 focus:rounded-xl focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-foreground focus:shadow-md focus:ring-2 focus:ring-ring focus:outline-none"
         >
@@ -472,7 +496,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   tooltip={t.common.appName}
                   onClick={() => navigate("inbox")}
                 >
-                  <VazyMark />
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex size-4 shrink-0 items-center justify-center [&>svg]:size-4"
+                  >
+                    <VazyMark />
+                  </span>
                   <span className="font-heading text-base font-semibold tracking-tight">
                     {t.common.appName}
                   </span>
@@ -525,14 +554,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         <SidebarInset>
           <header
-            data-floating-chrome=""
+            data-floating-chrome="header"
             className="sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur-md sm:px-6 md:rounded-t-2xl"
           >
             <Tooltip>
               <TooltipTrigger render={<SidebarTrigger />} />
               <TooltipContent side="bottom">
                 <span>{t.common.toggleSidebar}</span>
-                <Kbd>⌘B</Kbd>
+                <Kbd>{SIDEBAR_SHORTCUT}</Kbd>
               </TooltipContent>
             </Tooltip>
 
@@ -557,7 +586,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </BreadcrumbItem>
                 <BreadcrumbSeparator className="hidden sm:inline-flex" />
                 <BreadcrumbItem className="min-w-0">
-                  <BreadcrumbPage className="truncate font-medium">
+                  <BreadcrumbPage className="truncate">
                     {currentNav?.label}
                   </BreadcrumbPage>
                 </BreadcrumbItem>
@@ -565,86 +594,112 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </Breadcrumb>
 
             {activeAccount ? (
-              <ButtonGroup className="hidden md:inline-flex">
-                <HoverCard>
-                  <HoverCardTrigger
-                    render={
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="xs"
-                        className="max-w-44"
-                        onClick={() => navigate("connections")}
-                        aria-label={`${activeAccount.label} · ${t.nav.manageAccounts}`}
-                      />
-                    }
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "size-2 shrink-0 rounded-full",
-                        getAccountColorDotClass(activeAccount.color_tag),
-                      )}
-                    />
-                    <span className="truncate">{activeAccount.label}</span>
-                  </HoverCardTrigger>
-                  <HoverCardContent align="start" side="bottom" className="w-72">
-                    <div className="flex items-start gap-3">
-                      <Avatar className="size-10 shrink-0">
-                        {activeAccount.avatar_url ? (
-                          <AvatarImage
-                            src={activeAccount.avatar_url}
-                            alt={activeAccount.display_name || activeAccount.label}
-                          />
-                        ) : null}
-                        <AvatarFallback>
-                          {activeAccount.label.slice(0, 2).toUpperCase()}
-                        </AvatarFallback>
-                      </Avatar>
-                      <div className="flex min-w-0 flex-1 flex-col gap-1">
-                        <p className="truncate font-medium text-foreground">
-                          {activeAccount.label}
-                        </p>
-                        <p className="truncate text-xs text-muted-foreground">
-                          {activeAccount.display_name || activeAccount.zalo_uid || "—"}
-                        </p>
-                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                          <Badge
-                            variant={
-                              activeAccount.status === "connected" ? "secondary" : "outline"
-                            }
-                          >
-                            {t.connections.statusLabels[activeAccount.status]}
-                          </Badge>
-                          {activeAccount.has_proxy ? (
-                            <Badge variant="outline">
-                              <ShieldIcon data-icon="inline-start" aria-hidden="true" />
-                              <span>{t.connections.proxyConfigured}</span>
-                            </Badge>
+              <>
+                <ButtonGroup className="hidden md:inline-flex">
+                  <HoverCard>
+                    <HoverCardTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="xs"
+                          className="max-w-44"
+                          onClick={() => navigate("connections")}
+                          aria-label={`${activeAccount.label} · ${t.nav.manageAccounts}`}
+                        />
+                      }
+                    >
+                      <AccountColorDot colorTag={activeAccount.color_tag} />
+                      <span className="truncate">{activeAccount.label}</span>
+                    </HoverCardTrigger>
+                    <HoverCardContent align="start" side="bottom">
+                      <div className="flex items-start gap-3">
+                        <Avatar size="lg">
+                          {activeAccountAvatarSrc ? (
+                            <AvatarImage
+                              src={activeAccountAvatarSrc}
+                              alt={activeAccount.display_name || activeAccount.label}
+                            />
+                          ) : null}
+                          <AvatarFallback>{initialsFromName(activeAccount.label)}</AvatarFallback>
+                        </Avatar>
+                        <div className="flex min-w-0 flex-1 flex-col gap-1">
+                          <p className="truncate font-medium text-foreground">
+                            {activeAccount.label}
+                          </p>
+                          <p className="truncate text-xs text-muted-foreground">
+                            {activeAccount.display_name || activeAccount.zalo_uid || "—"}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                            <AccountStatusBadge status={activeAccount.status} />
+                            {activeAccount.has_proxy ? (
+                              <Badge variant="outline">
+                                <ShieldIcon data-icon="inline-start" aria-hidden="true" />
+                                <span>{t.connections.proxyConfigured}</span>
+                              </Badge>
+                            ) : null}
+                          </div>
+                          {activeAccount.last_connected_at > 0 ? (
+                            <p className="pt-0.5 text-xs text-muted-foreground tabular-nums">
+                              {formatRelativeTime(activeAccount.last_connected_at, locale)}
+                            </p>
                           ) : null}
                         </div>
-                        {activeAccount.last_connected_at > 0 ? (
-                          <p className="pt-0.5 text-xs text-muted-foreground tabular-nums">
-                            {formatRelativeTime(activeAccount.last_connected_at, locale)}
-                          </p>
-                        ) : null}
                       </div>
-                    </div>
-                  </HoverCardContent>
-                </HoverCard>
-                <Button
-                  type="button"
+                    </HoverCardContent>
+                  </HoverCard>
+                  <ButtonGroupSeparator />
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="icon-xs"
+                          aria-label={t.common.clearAccountFilter}
+                          onClick={() => setActiveAccountId(null)}
+                        />
+                      }
+                    >
+                      <XIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">{t.common.clearAccountFilter}</TooltipContent>
+                  </Tooltip>
+                </ButtonGroup>
+
+                <AccountBadge
+                  label={activeAccount.label}
+                  colorTag={activeAccount.color_tag}
                   variant="secondary"
-                  size="icon-xs"
-                  aria-label={t.common.allAccounts}
-                  onClick={() => setActiveAccountId(null)}
-                >
-                  <XIcon aria-hidden="true" />
-                </Button>
-              </ButtonGroup>
+                  className="max-w-28 md:hidden"
+                />
+              </>
             ) : null}
 
             <div className="ms-auto flex items-center gap-1.5 sm:gap-2">
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11 min-w-11 sm:min-h-8 sm:min-w-0"
+                      aria-label={t.nav.commandPaletteAction}
+                      onClick={() => setCommandOpen(true)}
+                    />
+                  }
+                >
+                  <SearchIcon data-icon="inline-start" aria-hidden="true" />
+                  <span className="hidden lg:inline">{t.nav.commandPaletteAction}</span>
+                  <Kbd className="hidden sm:inline-flex">{COMMAND_SHORTCUT}</Kbd>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  <span>{t.nav.commandPaletteTitle}</span>
+                  <Kbd>{COMMAND_SHORTCUT}</Kbd>
+                </TooltipContent>
+              </Tooltip>
+
               {activeSyncLabel ? (
                 <Badge variant="secondary" role="status" className="hidden sm:inline-flex">
                   <Spinner data-icon="inline-start" />
@@ -653,40 +708,42 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               ) : null}
 
               {pendingCount > 0 && route !== "approvals" ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => navigate("approvals")}
-                  aria-label={`${t.nav.approvals}: ${interpolate(t.nav.pendingBadge, { count: pendingCount })}`}
-                >
-                  <CheckCheckIcon data-icon="inline-start" aria-hidden="true" />
-                  <span className="tabular-nums">{pendingCount}</span>
-                </Button>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="min-h-11 min-w-11 sm:min-h-8 sm:min-w-0"
+                        onClick={() => navigate("approvals")}
+                        aria-label={pendingApprovalsLabel}
+                      />
+                    }
+                  >
+                    <CheckCheckIcon data-icon="inline-start" aria-hidden="true" />
+                    <span className="tabular-nums">{formatNumber(pendingCount, locale)}</span>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">{pendingApprovalsLabel}</TooltipContent>
+                </Tooltip>
               ) : null}
 
               <Tooltip>
                 <TooltipTrigger
                   render={
                     <Badge
-                      variant={wsConnected ? "secondary" : "outline"}
+                      variant={wsConnected ? "success" : "muted"}
                       data-status-indicator=""
+                      role="status"
+                      aria-atomic="true"
                       tabIndex={0}
                     />
                   }
                 >
                   {wsConnected ? (
-                    <WifiIcon
-                      data-icon="inline-start"
-                      className="text-status-live"
-                      aria-hidden="true"
-                    />
+                    <WifiIcon data-icon="inline-start" aria-hidden="true" />
                   ) : (
-                    <WifiOffIcon
-                      data-icon="inline-start"
-                      className="text-muted-foreground"
-                      aria-hidden="true"
-                    />
+                    <WifiOffIcon data-icon="inline-start" aria-hidden="true" />
                   )}
                   <span>{wsConnected ? t.common.live : t.common.offline}</span>
                 </TooltipTrigger>
@@ -695,16 +752,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </TooltipContent>
               </Tooltip>
 
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => void handleToggleLocale()}
-                aria-label={`${t.common.languageLabel} ${locale.toUpperCase()}`}
-              >
-                <GlobeIcon data-icon="inline-start" aria-hidden="true" />
-                <span>{locale.toUpperCase()}</span>
-              </Button>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="min-h-11 min-w-11 sm:min-h-8 sm:min-w-0"
+                      onClick={() => void handleToggleLocale()}
+                      aria-label={localeButtonLabel}
+                    />
+                  }
+                >
+                  <GlobeIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{locale.toUpperCase()}</span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{localeButtonLabel}</TooltipContent>
+              </Tooltip>
 
               <Tooltip>
                 <TooltipTrigger
@@ -751,6 +816,5 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </footer>
         </SidebarInset>
       </SidebarProvider>
-    </TooltipProvider>
   );
 }

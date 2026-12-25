@@ -183,17 +183,23 @@ export function useWsEvents(
 
         if (consecutiveHandshakeFailures === WS_AUTH_PROBE_THRESHOLD && !authProbedInStreak) {
           authProbedInStreak = true;
-          void handleHandshakeFailure().then((shouldContinue) => {
-            if (closed) return;
-            if (!shouldContinue) {
-              pausedForFailures = true;
-              clearTimers();
-              return;
-            }
-            if (!ws) {
-              scheduleReconnect();
-            }
-          });
+          void handleHandshakeFailure()
+            .then((shouldContinue) => {
+              if (closed) return;
+              if (!shouldContinue) {
+                pausedForFailures = true;
+                clearTimers();
+                return;
+              }
+              if (!ws) {
+                scheduleReconnect();
+              }
+            })
+            .catch(() => {
+              if (!closed && !ws) {
+                scheduleReconnect();
+              }
+            });
           return;
         }
 

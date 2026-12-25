@@ -229,6 +229,14 @@ func (s *Server) handleGetScope(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpdateScope(w http.ResponseWriter, r *http.Request) {
 	accountID := strings.TrimSpace(r.PathValue(paramAccountID))
 	threadID := strings.TrimSpace(r.PathValue(keyThreadID))
+	if accountID == "" || threadID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_scope", "account_id and thread_id are required")
+		return
+	}
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
 	var req policy.ScopeUpdate
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -270,10 +278,13 @@ func (s *Server) handleUpdateScope(w http.ResponseWriter, r *http.Request) {
 			AccountID: updated.AccountID,
 			Timestamp: time.Now().UTC().Unix(),
 			Payload: map[string]any{
-				paramAccountID:   updated.AccountID,
-				keyThreadID:      updated.ThreadID,
-				"mode":           string(updated.Mode),
-				keyTakeoverUntil: updated.TakeoverUntil,
+				paramAccountID:       updated.AccountID,
+				keyThreadID:          updated.ThreadID,
+				"mode":               string(updated.Mode),
+				keyTakeoverUntil:     updated.TakeoverUntil,
+				"allow_auto_task":    updated.AllowAutoTask,
+				"task_creation_mode": updated.TaskCreationMode,
+				keyScope:             updated,
 			},
 		})
 	}

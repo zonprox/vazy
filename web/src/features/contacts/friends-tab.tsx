@@ -1,5 +1,4 @@
 import * as React from "react";
-import { cn } from "cn";
 import {
   CheckIcon,
   ContactRoundIcon,
@@ -9,7 +8,6 @@ import {
   PencilIcon,
   SearchIcon,
   ShieldBanIcon,
-  StarIcon,
   TrashIcon,
   UserCheckIcon,
   UserIcon,
@@ -17,19 +15,13 @@ import {
   UsersIcon,
   XIcon,
 } from "lucide-react";
+import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
+import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
+import { OnlineStatusIndicator } from "@/components/online-status";
 import { SearchInput } from "@/components/search-input";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -39,6 +31,7 @@ import {
   CardContent,
   CardFooter,
   CardHeader,
+  CardTitle,
 } from "@/components/ui/card";
 import {
   DropdownMenu,
@@ -56,6 +49,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { Field, FieldLabel } from "@/components/ui/field";
 import {
   InputGroup,
   InputGroupAddon,
@@ -63,21 +57,20 @@ import {
   InputGroupInput,
 } from "@/components/ui/input-group";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import {
-  contactPrimaryName,
-  initialsFromName,
-  sanitizeImageSrc,
-} from "@/features/contacts/contact-helpers";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatRelativeTime } from "@/i18n/formatters";
+import { formatNumber } from "@/i18n/formatters";
 import { type ZaloContactDTO, zaloApi } from "@/lib/api-zalo";
+import { initialsFromName } from "@/lib/initials";
+import { sanitizeImageSrc } from "@/lib/media-url";
+import { contactLabel } from "./contact-helpers";
 
 type FriendFilter = "all" | "online" | "close";
+
+const FRIENDS_PAGE_SIZE = 24;
 
 export function FriendsTab({
   accountId,
@@ -104,22 +97,38 @@ export function FriendsTab({
 }) {
   const { locale, t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const aliasInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [query, setQuery] = React.useState("");
   const [filter, setFilter] = React.useState<FriendFilter>("all");
+  const [page, setPage] = React.useState(1);
   const [editingAliasUid, setEditingAliasUid] = React.useState<string | null>(null);
   const [aliasDraft, setAliasDraft] = React.useState("");
   const [savingAliasUid, setSavingAliasUid] = React.useState<string | null>(null);
   const [busyUid, setBusyUid] = React.useState<string | null>(null);
+  const [confirmBusy, setConfirmBusy] = React.useState(false);
   const [confirmAction, setConfirmAction] = React.useState<
     { kind: "block" | "unfriend"; contact: ZaloContactDTO } | null
   >(null);
 
   React.useEffect(() => {
+    setQuery("");
+    setFilter("all");
     setEditingAliasUid(null);
     setAliasDraft("");
     setConfirmAction(null);
+    setPage(1);
   }, [accountId]);
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [filter, query]);
+
+  React.useEffect(() => {
+    if (editingAliasUid) {
+      aliasInputRef.current?.focus();
+    }
+  }, [editingAliasUid]);
 
   const isContactOnline = React.useCallback(
     (c: ZaloContactDTO) => c.is_online || onlineIds.has(c.user_id),
@@ -158,6 +167,20 @@ export function FriendsTab({
       );
     });
   }, [friends, filter, deferredQuery, isContactOnline, isContactClose]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / FRIENDS_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+
+  React.useEffect(() => {
+    if (page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [page, totalPages]);
+
+  const paginatedFriends = React.useMemo(() => {
+    const start = (safePage - 1) * FRIENDS_PAGE_SIZE;
+    return filtered.slice(start, start + FRIENDS_PAGE_SIZE);
+  }, [filtered, safePage]);
 
   const startAliasEdit = (contact: ZaloContactDTO) => {
     setEditingAliasUid(contact.user_id);
@@ -245,9 +268,9 @@ export function FriendsTab({
   };
 
   const handleConfirmedAction = async () => {
-    if (!confirmAction) return;
+    if (!confirmAction || confirmBusy) return;
     const target = confirmAction;
-    setConfirmAction(null);
+    setConfirmBusy(true);
     setBusyUid(target.contact.user_id);
     try {
       if (target.kind === "block") {
@@ -257,6 +280,7 @@ export function FriendsTab({
         await zaloApi.contacts.removeFriend(accountId, target.contact.user_id);
         toast.add({ title: t.contacts.friendRemovedToast, type: "success" });
       }
+      setConfirmAction(null);
       await onReload();
     } catch (err) {
       toast.add({
@@ -264,6 +288,7 @@ export function FriendsTab({
         type: "error",
       });
     } finally {
+      setConfirmBusy(false);
       setBusyUid(null);
     }
   };
@@ -285,18 +310,20 @@ export function FriendsTab({
           aria-label={t.contacts.friendsTab}
           value={[filter]}
           onValueChange={(vals) => {
-            const next = vals[0] as FriendFilter | undefined;
-            if (next) setFilter(next);
+            const next = vals[0];
+            if (next === "all" || next === "online" || next === "close") {
+              setFilter(next);
+            }
           }}
         >
           <ToggleGroupItem value="all" className="tabular-nums">
-            {interpolate(t.contacts.filterAll, { count: counts.all })}
+            {interpolate(t.contacts.filterAll, { count: formatNumber(counts.all, locale) })}
           </ToggleGroupItem>
           <ToggleGroupItem value="online" className="tabular-nums">
-            {interpolate(t.contacts.filterOnline, { count: counts.online })}
+            {interpolate(t.contacts.filterOnline, { count: formatNumber(counts.online, locale) })}
           </ToggleGroupItem>
           <ToggleGroupItem value="close" className="tabular-nums">
-            {interpolate(t.contacts.filterClose, { count: counts.close })}
+            {interpolate(t.contacts.filterClose, { count: formatNumber(counts.close, locale) })}
           </ToggleGroupItem>
         </ToggleGroup>
       </div>
@@ -306,27 +333,9 @@ export function FriendsTab({
       ) : null}
 
       {loading && friends.length === 0 ? (
-        <div
-          role="status"
-          aria-label={t.common.loading}
-          className="grid gap-3 md:grid-cols-2 xl:grid-cols-3"
-        >
-          {[0, 1, 2, 3, 4, 5].map((idx) => (
-            <Card key={idx} size="sm">
-              <CardHeader>
-                <div className="flex items-center gap-3">
-                  <Skeleton className="size-10 shrink-0 rounded-full" />
-                  <div className="flex flex-1 flex-col gap-2">
-                    <Skeleton className="h-4 w-32" />
-                    <Skeleton className="h-3.5 w-24" />
-                  </div>
-                </div>
-              </CardHeader>
-            </Card>
-          ))}
-        </div>
+        <SectionLoadingSkeleton variant="grid" rows={6} />
       ) : friends.length === 0 && !loadError ? (
-        <Empty className="py-12">
+        <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <ContactRoundIcon aria-hidden="true" />
@@ -336,7 +345,7 @@ export function FriendsTab({
           </EmptyHeader>
         </Empty>
       ) : filtered.length === 0 ? (
-        <Empty className="py-10">
+        <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <SearchIcon aria-hidden="true" />
@@ -359,68 +368,50 @@ export function FriendsTab({
           </EmptyContent>
         </Empty>
       ) : (
+        <div className="flex flex-col gap-4">
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-          {filtered.map((contact) => {
-            const name = contactPrimaryName(contact);
+          {paginatedFriends.map((contact) => {
+            const name = contactLabel(contact);
             const online = isContactOnline(contact);
             const close = isContactClose(contact);
             const avatarSrc = sanitizeImageSrc(contact.avatar_url);
             const isEditingAlias = editingAliasUid === contact.user_id;
             const isSavingAlias = savingAliasUid === contact.user_id;
             const isBusy = busyUid === contact.user_id;
+            const aliasInputId = `friend-alias-${contact.user_id}`;
 
             return (
               <Card key={contact.user_id} size="sm" className="flex flex-col">
                 <CardHeader>
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
                     onClick={() => onViewProfile(contact)}
-                    className="flex min-w-0 cursor-pointer items-center gap-3 rounded-xl text-start focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    className="h-auto min-w-0 justify-start gap-3 p-1 text-start"
                   >
                     <Avatar className="size-10 shrink-0">
                       {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
                       <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
                     </Avatar>
                     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <div className="flex items-center gap-1.5">
+                      <CardTitle render={<h3 />} className="min-w-0 truncate text-sm">
                         <ContactName
                           displayName={contact.display_name}
                           alias={contact.alias}
                           originalName={contact.original_name}
                           zaloName={contact.zalo_name}
                           fallback={contact.user_id}
+                          showOriginalInline
+                          focusable={false}
                           primaryClassName="font-medium"
                         />
-                        {close ? (
-                          <StarIcon
-                            role="img"
-                            aria-label={t.contacts.closeFriendBadge}
-                            className="size-3.5 shrink-0 text-brand"
-                          />
-                        ) : null}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                        <span className="inline-flex items-center gap-1.5" data-status-indicator="">
-                          <span
-                            aria-hidden="true"
-                            className={cn(
-                              "size-2 shrink-0 rounded-full",
-                              online ? "bg-status-live" : "bg-muted-foreground/50",
-                            )}
-                          />
-                          <span>
-                            {online
-                              ? t.inbox.onlineNow
-                              : contact.last_online_at > 0
-                                ? interpolate(t.contacts.lastOnlineLabel, {
-                                    time: formatRelativeTime(contact.last_online_at, locale),
-                                  })
-                                : t.common.offline}
-                          </span>
-                        </span>
-                      </div>
+                      </CardTitle>
+                      <OnlineStatusIndicator
+                        online={online}
+                        lastOnlineAt={contact.last_online_at}
+                      />
                     </div>
-                  </button>
+                  </Button>
 
                   <CardAction>
                     <DropdownMenu>
@@ -431,7 +422,7 @@ export function FriendsTab({
                             variant="ghost"
                             size="icon-sm"
                             disabled={isBusy}
-                            aria-label={t.common.actions}
+                            aria-label={interpolate(t.common.actionsForAria, { name })}
                           />
                         }
                       >
@@ -491,15 +482,15 @@ export function FriendsTab({
                   </CardAction>
                 </CardHeader>
 
-                {contact.alias || contact.is_blocked || contact.phone_number || isEditingAlias ? (
+                {close || contact.alias || contact.is_blocked || contact.phone_number || isEditingAlias ? (
                   <CardContent className="flex flex-1 flex-col gap-3">
-                    {contact.alias || contact.is_blocked || contact.phone_number ? (
+                    {close || contact.alias || contact.is_blocked || contact.phone_number ? (
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {close ? (
+                          <Badge variant="outline">{t.contacts.closeFriendBadge}</Badge>
+                        ) : null}
                         {contact.alias ? (
-                          <Badge variant="secondary">
-                            {t.contacts.aliasBadge}
-                            {contact.zalo_name ? ` · ${contact.zalo_name}` : ""}
-                          </Badge>
+                          <Badge variant="secondary">{t.contacts.aliasBadge}</Badge>
                         ) : null}
                         {contact.is_blocked ? (
                           <Badge variant="destructive">{t.inbox.blockUserAction}</Badge>
@@ -513,52 +504,57 @@ export function FriendsTab({
                     ) : null}
 
                     {isEditingAlias ? (
-                      <InputGroup>
-                        <InputGroupInput
-                          aria-label={t.inbox.aliasLabel}
-                          placeholder={t.inbox.aliasPlaceholder}
-                          value={aliasDraft}
-                          autoFocus
-                          onCompositionEnd={onCompositionEnd}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !isImeComposing(e)) {
-                              e.preventDefault();
-                              void saveAlias(contact);
-                            } else if (e.key === "Escape") {
-                              cancelAliasEdit();
-                            }
-                          }}
-                          onChange={(e) => setAliasDraft(e.target.value)}
-                        />
-                        <InputGroupAddon align="inline-end" className="gap-0.5">
-                          <InputGroupButton
-                            size="icon-xs"
-                            disabled={isSavingAlias}
-                            aria-label={t.inbox.saveAliasAction}
-                            onClick={() => void saveAlias(contact)}
-                          >
-                            {isSavingAlias ? <Spinner /> : <CheckIcon aria-hidden="true" />}
-                          </InputGroupButton>
-                          {contact.alias ? (
+                      <Field>
+                        <FieldLabel htmlFor={aliasInputId} className="sr-only">
+                          {t.inbox.aliasLabel}
+                        </FieldLabel>
+                        <InputGroup>
+                          <InputGroupInput
+                            ref={aliasInputRef}
+                            id={aliasInputId}
+                            placeholder={t.inbox.aliasPlaceholder}
+                            value={aliasDraft}
+                            onCompositionEnd={onCompositionEnd}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !isImeComposing(e)) {
+                                e.preventDefault();
+                                void saveAlias(contact);
+                              } else if (e.key === "Escape") {
+                                cancelAliasEdit();
+                              }
+                            }}
+                            onChange={(e) => setAliasDraft(e.target.value)}
+                          />
+                          <InputGroupAddon align="inline-end" className="gap-0.5">
                             <InputGroupButton
                               size="icon-xs"
                               disabled={isSavingAlias}
-                              aria-label={t.inbox.clearAliasAction}
-                              onClick={() => void clearAlias(contact)}
+                              aria-label={t.inbox.saveAliasAction}
+                              onClick={() => void saveAlias(contact)}
                             >
-                              <TrashIcon aria-hidden="true" />
+                              {isSavingAlias ? <Spinner /> : <CheckIcon aria-hidden="true" />}
                             </InputGroupButton>
-                          ) : null}
-                          <InputGroupButton
-                            size="icon-xs"
-                            disabled={isSavingAlias}
-                            aria-label={t.common.cancel}
-                            onClick={cancelAliasEdit}
-                          >
-                            <XIcon aria-hidden="true" />
-                          </InputGroupButton>
-                        </InputGroupAddon>
-                      </InputGroup>
+                            {contact.alias ? (
+                              <InputGroupButton
+                                size="icon-xs"
+                                disabled={isSavingAlias}
+                                aria-label={t.inbox.clearAliasAction}
+                                onClick={() => void clearAlias(contact)}
+                              >
+                                <TrashIcon aria-hidden="true" />
+                              </InputGroupButton>
+                            ) : null}
+                            <InputGroupButton
+                              size="icon-xs"
+                              disabled={isSavingAlias}
+                              aria-label={t.common.cancel}
+                              onClick={cancelAliasEdit}
+                            >
+                              <XIcon aria-hidden="true" />
+                            </InputGroupButton>
+                          </InputGroupAddon>
+                        </InputGroup>
+                      </Field>
                     ) : null}
                   </CardContent>
                 ) : (
@@ -583,7 +579,7 @@ export function FriendsTab({
                     variant="ghost"
                     size="sm"
                     onClick={() => startAliasEdit(contact)}
-                    aria-label={`${t.inbox.aliasLabel}: ${name}`}
+                    aria-label={interpolate(t.common.editItemAria, { name })}
                   >
                     <PencilIcon data-icon="inline-start" aria-hidden="true" />
                     <span>{t.contacts.aliasBadge}</span>
@@ -593,45 +589,43 @@ export function FriendsTab({
             );
           })}
         </div>
+        <ListPagination
+          page={safePage}
+          pageSize={FRIENDS_PAGE_SIZE}
+          totalItems={filtered.length}
+          onPageChange={setPage}
+        />
+        </div>
       )}
 
-      <AlertDialog
+      <ConfirmAlertDialog
         open={confirmAction !== null}
         onOpenChange={(open) => {
           if (!open) setConfirmAction(null);
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {confirmAction
-                ? interpolate(
-                    confirmAction.kind === "block"
-                      ? t.inbox.confirmBlockUserTitle
-                      : t.inbox.confirmRemoveFriendTitle,
-                    { name: contactPrimaryName(confirmAction.contact) },
-                  )
-                : ""}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {confirmAction?.kind === "block"
-                ? t.inbox.confirmBlockUserDescription
-                : t.inbox.confirmRemoveFriendDescription}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t.common.cancel}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={() => void handleConfirmedAction()}
-            >
-              {confirmAction?.kind === "block"
-                ? t.inbox.blockUserAction
-                : t.contacts.removeFriendAction}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        title={
+          confirmAction
+            ? interpolate(
+                confirmAction.kind === "block"
+                  ? t.inbox.confirmBlockUserTitle
+                  : t.inbox.confirmRemoveFriendTitle,
+                { name: contactLabel(confirmAction.contact) },
+              )
+            : ""
+        }
+        description={
+          confirmAction?.kind === "block"
+            ? t.inbox.confirmBlockUserDescription
+            : t.inbox.confirmRemoveFriendDescription
+        }
+        confirmLabel={
+          confirmAction?.kind === "block"
+            ? t.inbox.blockUserAction
+            : t.contacts.removeFriendAction
+        }
+        busy={confirmBusy}
+        onConfirm={handleConfirmedAction}
+      />
     </div>
   );
 }

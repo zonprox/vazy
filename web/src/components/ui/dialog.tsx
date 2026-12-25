@@ -30,7 +30,7 @@ function DialogOverlay({
     <DialogPrimitive.Backdrop
       data-slot="dialog-overlay"
       className={cn(
-        "fixed inset-0 isolate z-50 bg-black/35 duration-100 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
+        "fixed inset-0 isolate z-50 bg-scrim duration-100 motion-reduce:animate-none data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
         className
       )}
       {...props}
@@ -43,10 +43,12 @@ function DialogContent({
   children,
   showCloseButton = true,
   closeLabel,
+  closeDisabled = false,
   ...props
 }: DialogPrimitive.Popup.Props & {
   showCloseButton?: boolean
   closeLabel?: string
+  closeDisabled?: boolean
 }) {
   const { t } = useOptionalI18n()
   const resolvedCloseLabel = closeLabel ?? t.common.close
@@ -55,6 +57,7 @@ function DialogContent({
       <DialogOverlay />
       <DialogPrimitive.Popup
         data-slot="dialog-content"
+        data-floating-chrome=""
         className={cn(
           "fixed top-1/2 left-1/2 z-50 flex max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col gap-6 overflow-y-auto overscroll-contain rounded-4xl border border-transparent bg-popover/92 p-6 text-sm text-popover-foreground shadow-xl ring-1 ring-foreground/5 backdrop-blur-xl backdrop-saturate-[180%] duration-100 motion-reduce:animate-none outline-none forced-colors:border-[CanvasText] sm:max-w-md dark:ring-foreground/10 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
           className
@@ -65,9 +68,12 @@ function DialogContent({
         {showCloseButton && (
           <DialogPrimitive.Close
             data-slot="dialog-close"
+            disabled={closeDisabled}
             render={
               <Button
+                type="button"
                 variant="ghost"
+                disabled={closeDisabled}
                 className="absolute top-4 end-4 size-11 bg-secondary sm:size-8"
                 size="icon-sm"
               />
@@ -96,11 +102,13 @@ function DialogFooter({
   className,
   showCloseButton = false,
   closeLabel,
+  closeDisabled = false,
   children,
   ...props
 }: React.ComponentProps<"div"> & {
   showCloseButton?: boolean
   closeLabel?: string
+  closeDisabled?: boolean
 }) {
   const { t } = useOptionalI18n()
   const resolvedCloseLabel = closeLabel ?? t.common.close
@@ -115,7 +123,10 @@ function DialogFooter({
     >
       {children}
       {showCloseButton && (
-        <DialogPrimitive.Close render={<Button variant="outline" />}>
+        <DialogPrimitive.Close
+          disabled={closeDisabled}
+          render={<Button type="button" variant="outline" disabled={closeDisabled} />}
+        >
           {resolvedCloseLabel}
         </DialogPrimitive.Close>
       )}

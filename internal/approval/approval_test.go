@@ -12,6 +12,7 @@ import (
 
 	"vazy/internal/policy"
 	"vazy/internal/storage"
+	"vazy/internal/task"
 	"vazy/internal/zalo"
 )
 
@@ -328,5 +329,57 @@ func TestNewActionTypesAndEditedApprovedRules(t *testing.T) {
 				t.Fatalf("unexpected reactions: %v", zMgr.reactions)
 			}
 		}
+	}
+}
+
+func TestActionCreateTaskForwardsSourceMsgID(t *testing.T) {
+	t.Parallel()
+
+	db, _, zMgr, acctID := setupApprovalTest(t)
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	taskSvc, err := task.NewService(db, nil, nil)
+	if err != nil {
+		t.Fatalf("task.NewService: %v", err)
+	}
+	q, err := NewQueue(db, zMgr, pol, taskSvc, nil)
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+
+	item, err := q.Enqueue(t.Context(), EnqueueInput{
+		AccountID:  acctID,
+		ThreadID:   "t1",
+		ActionType: ActionCreateTask,
+		Payload: map[string]any{
+			"thread_type":   "user",
+			"title":         "Send final quotation",
+			"description":   "Customer requested updated pricing",
+			"priority":      "high",
+			"requester_uid": "u-client-1",
+			"source_msg_id": "zm-quote-99",
+			"visibility":    "private",
+		},
+		Confidence:  0.9,
+		SourceQuote: "Gửi giúp em báo giá mới nhé",
+	})
+	if err != nil {
+		t.Fatalf("Enqueue ActionCreateTask: %v", err)
+	}
+
+	if _, err := q.Approve(t.Context(), item.ID, "webui:admin", ""); err != nil {
+		t.Fatalf("Approve ActionCreateTask: %v", err)
+	}
+
+	var title, sourceMsgID string
+	if err := db.SQL().QueryRowContext(t.Context(), `
+		SELECT title, source_msg_id FROM tasks WHERE account_id = ? AND source_thread_id = 't1'
+	`, acctID).Scan(&title, &sourceMsgID); err != nil {
+		t.Fatalf("query created task: %v", err)
+	}
+	if title != "Send final quotation" || sourceMsgID != "zm-quote-99" {
+		t.Fatalf("created task = (%q, %q), want ('Send final quotation', 'zm-quote-99')", title, sourceMsgID)
 	}
 }

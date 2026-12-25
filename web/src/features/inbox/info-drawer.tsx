@@ -5,8 +5,6 @@ import {
   CalendarClockIcon,
   CameraIcon,
   CheckIcon,
-  CopyIcon,
-  CrownIcon,
   DownloadIcon,
   ExternalLinkIcon,
   EyeOffIcon,
@@ -14,6 +12,7 @@ import {
   FlagIcon,
   ImageIcon,
   Link2Icon,
+  MoreHorizontalIcon,
   PinIcon,
   PlusIcon,
   ShieldBanIcon,
@@ -30,8 +29,23 @@ import {
   XIcon,
 } from "lucide-react";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
+import { CopyButton } from "@/components/copy-button";
+import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
+import { OnlineStatusIndicator } from "@/components/online-status";
 import { SearchInput } from "@/components/search-input";
+import { SearchableCombobox } from "@/components/searchable-combobox";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { AspectRatio } from "@/components/ui/aspect-ratio";
+import {
+  Attachment,
+  AttachmentAction,
+  AttachmentActions,
+  AttachmentContent,
+  AttachmentDescription,
+  AttachmentMedia,
+  AttachmentTitle,
+} from "@/components/ui/attachment";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -43,7 +57,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Field, FieldContent, FieldGroup, FieldLabel } from "@/components/ui/field";
 import {
   InputGroup,
@@ -75,6 +89,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
+import { Toggle } from "@/components/ui/toggle";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatDateTime, formatFileSize, formatNumber } from "@/i18n/formatters";
@@ -99,6 +115,8 @@ import {
   type ZaloGroupSettingsDTO,
   type ZaloReminderResponseDTO,
 } from "@/lib/api-zalo";
+import { initialsFromName } from "@/lib/initials";
+import { isSafeExternalUrl, sanitizeImageSrc } from "@/lib/media-url";
 import {
   AUTO_DELETE_TTL_OPTIONS,
   buildScopeDefaults,
@@ -117,12 +135,18 @@ interface InfoDrawerProps {
   contactDetail: ZaloContactDTO | null;
   mutualGroups: ZaloGroupDTO[];
   groupDetail: ZaloGroupDTO | null;
+  groupError: string | null;
+  isGroupAdmin: boolean;
+  isOnline: boolean;
   pendingMembers: ZaloGroupMemberDTO[];
   blockedMembers: ZaloGroupMemberDTO[];
   friends: ZaloContactDTO[];
   scope: ScopeDTO | null;
+  scopeLoadError?: string | null;
   loadingDetails: boolean;
   preserveRecalled?: boolean | undefined;
+  resignedUrls: Record<string, string>;
+  onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
   nowMs: number;
   onRefreshDetails: () => void;
   onSelectThread: (accountId: string, threadId: string) => void;
@@ -244,30 +268,130 @@ function SharedMediaTile({
           });
         }
       }}
-      className="relative aspect-square h-auto overflow-hidden rounded-xl bg-muted p-0"
+      className="h-auto w-full overflow-hidden rounded-xl p-0"
     >
-      {displayThumb && !failed ? (
-        <img
-          src={displayThumb}
-          alt={att.file_name || t.inbox.imageAlt}
-          loading="lazy"
-          decoding="async"
-          onError={() => void handleError()}
-          className="size-full object-cover"
-        />
-      ) : (
-        <ImageIcon aria-hidden="true" className="text-muted-foreground" />
-      )}
-      {isRecalled ? (
-        <Badge
-          variant="secondary"
-          className="pointer-events-none absolute right-1 bottom-1 max-w-[calc(100%-0.5rem)] gap-0.5 px-1.5 py-0 text-xs"
-        >
-          <Undo2Icon data-icon="inline-start" aria-hidden="true" />
-          <span className="sr-only">{t.inbox.recalledBadge}</span>
-        </Badge>
-      ) : null}
+      <AspectRatio
+        ratio="square"
+        className="flex items-center justify-center bg-muted"
+      >
+        {sanitizeImageSrc(displayThumb) && !failed ? (
+          <img
+            src={sanitizeImageSrc(displayThumb)}
+            alt={att.file_name || t.inbox.imageAlt}
+            loading="lazy"
+            decoding="async"
+            onError={() => void handleError()}
+            className="size-full object-cover"
+          />
+        ) : (
+          <ImageIcon aria-hidden="true" className="text-muted-foreground" />
+        )}
+        {isRecalled ? (
+          <Badge
+            variant="secondary"
+            className="pointer-events-none absolute end-1 bottom-1"
+          >
+            <Undo2Icon data-icon="inline-start" aria-hidden="true" />
+            <span className="sr-only">{t.inbox.recalledBadge}</span>
+          </Badge>
+        ) : null}
+      </AspectRatio>
     </Button>
+  );
+}
+
+function SharedFileAttachment({
+  accountId,
+  msgId,
+  att,
+  isRecalled,
+  resignedUrls,
+  onResignMediaUrl,
+}: {
+  accountId: string;
+  msgId: string;
+  att: MessageAttachmentDTO;
+  isRecalled: boolean;
+  resignedUrls: Record<string, string>;
+  onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
+}) {
+  const { locale, t } = useI18n();
+  const [downloading, setDownloading] = React.useState(false);
+
+  const rawUrl = att.url ?? "";
+  const effectiveUrl = rawUrl ? (resignedUrls[rawUrl] ?? rawUrl) : "";
+  const recalledUnavailable = Boolean(
+    isRecalled &&
+      (att.archive_status === "too_large" ||
+        att.archive_status === "failed" ||
+        att.archive_status === "evicted"),
+  );
+  const sizeOrMime = att.file_size
+    ? formatFileSize(att.file_size, locale)
+    : att.mime_type || t.inbox.fileLabel;
+
+  const handleDownload = async () => {
+    if (!rawUrl || downloading || recalledUnavailable) return;
+    setDownloading(true);
+    try {
+      const freshUrl = (await onResignMediaUrl(accountId, rawUrl, msgId)) ?? effectiveUrl;
+      if (!freshUrl) {
+        toast.add({ title: t.common.errorGeneric, type: "error" });
+        return;
+      }
+      const link = document.createElement("a");
+      link.href = freshUrl;
+      link.download = att.file_name || "";
+      link.rel = "noopener noreferrer";
+      link.click();
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  return (
+    <Attachment
+      size="sm"
+      state={recalledUnavailable ? "error" : "done"}
+      className="w-full"
+    >
+      <AttachmentMedia variant="icon">
+        <FileIcon aria-hidden="true" />
+      </AttachmentMedia>
+      <AttachmentContent>
+        <AttachmentTitle>{att.file_name || att.title || t.inbox.fileLabel}</AttachmentTitle>
+        <AttachmentDescription>
+          {recalledUnavailable
+            ? `${sizeOrMime} · ${t.inbox.recalledMediaUnavailable}`
+            : isRecalled
+              ? `${sizeOrMime} · ${t.inbox.recalledBadge}`
+              : sizeOrMime}
+        </AttachmentDescription>
+      </AttachmentContent>
+      {rawUrl && !recalledUnavailable ? (
+        <AttachmentActions>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <AttachmentAction
+                  aria-label={t.inbox.downloadAction}
+                  disabled={downloading}
+                  onClick={() => void handleDownload()}
+                />
+              }
+            >
+              {downloading ? <Spinner /> : <DownloadIcon aria-hidden="true" />}
+            </TooltipTrigger>
+            <TooltipContent>{t.inbox.downloadAction}</TooltipContent>
+          </Tooltip>
+        </AttachmentActions>
+      ) : null}
+    </Attachment>
   );
 }
 
@@ -278,12 +402,18 @@ export function InfoDrawer({
   contactDetail,
   mutualGroups,
   groupDetail,
+  groupError,
+  isGroupAdmin,
+  isOnline,
   pendingMembers,
   blockedMembers,
   friends,
   scope,
+  scopeLoadError = null,
   loadingDetails,
   preserveRecalled = true,
+  resignedUrls,
+  onResignMediaUrl,
   nowMs,
   onRefreshDetails,
   onSelectThread,
@@ -336,28 +466,56 @@ export function InfoDrawer({
   }, [thread.account_id, thread.thread_id]);
 
   const muted = isThreadMuted(thread.mute_until, nowMs);
-  const effectiveScope = React.useMemo(
+  const threadKey = `${thread.account_id}:${thread.thread_id}`;
+  const isScopeLoaded = scope !== null;
+  const hasScopeLoadError = !isScopeLoaded && Boolean(scopeLoadError);
+  const isScopeLoading = !isScopeLoaded && loadingDetails && !hasScopeLoadError;
+  const scopeFormDisabled = isScopeLoading || hasScopeLoadError;
+
+  const baselineScope = React.useMemo(
     () => normalizeScopeForEdit(scope ?? buildScopeDefaults(thread)),
     [scope, thread],
   );
-  const [scopeDraft, setScopeDraft] = React.useState<ScopeDTO>(effectiveScope);
+  const [scopeDraft, setScopeDraft] = React.useState<ScopeDTO>(baselineScope);
   const [savingScope, setSavingScope] = React.useState(false);
 
+  const loadedThreadKeyRef = React.useRef<string>(threadKey);
+  const currentThreadKeyRef = React.useRef<string>(threadKey);
+  currentThreadKeyRef.current = threadKey;
+  const prevBaselineRef = React.useRef<ScopeDTO>(baselineScope);
+
   React.useEffect(() => {
-    setScopeDraft(effectiveScope);
-  }, [effectiveScope]);
+    if (loadedThreadKeyRef.current !== threadKey) {
+      loadedThreadKeyRef.current = threadKey;
+      prevBaselineRef.current = baselineScope;
+      setScopeDraft(baselineScope);
+      return;
+    }
+
+    const prevBaseline = prevBaselineRef.current;
+    prevBaselineRef.current = baselineScope;
+    setScopeDraft((currentDraft) => {
+      const hadUserEdits =
+        JSON.stringify(buildScopeUpdatePayload(currentDraft, { includeLabels: false })) !==
+        JSON.stringify(buildScopeUpdatePayload(prevBaseline, { includeLabels: false }));
+      if (hadUserEdits) {
+        return currentDraft;
+      }
+      return baselineScope;
+    });
+  }, [threadKey, baselineScope]);
 
   const scopeDirty = React.useMemo(
     () =>
-      JSON.stringify(buildScopeUpdatePayload(scopeDraft)) !==
-      JSON.stringify(buildScopeUpdatePayload(effectiveScope)),
-    [scopeDraft, effectiveScope],
+      JSON.stringify(buildScopeUpdatePayload(scopeDraft, { includeLabels: isScopeLoaded })) !==
+      JSON.stringify(buildScopeUpdatePayload(baselineScope, { includeLabels: isScopeLoaded })),
+    [scopeDraft, baselineScope, isScopeLoaded],
   );
 
   // Extract Shared Media / Files / Links from loaded messages
   const sharedItems = React.useMemo(() => {
     const media: Array<{ id: string; msgId: string; att: MessageAttachmentDTO; isRecalled: boolean }> = [];
-    const files: Array<{ id: string; att: MessageAttachmentDTO; isRecalled: boolean }> = [];
+    const files: Array<{ id: string; msgId: string; att: MessageAttachmentDTO; isRecalled: boolean }> = [];
     const links: Array<{ id: string; att: MessageAttachmentDTO; isRecalled: boolean }> = [];
     for (const msg of messages) {
       if (msg.is_deleted_local || (msg.is_recalled && !preserveRecalled)) continue;
@@ -368,7 +526,7 @@ export function InfoDrawer({
         if (att.kind === "image" || att.kind === "video") {
           media.push({ id: key, msgId, att, isRecalled });
         } else if (att.kind === "file" || att.kind === "audio") {
-          files.push({ id: key, att, isRecalled });
+          files.push({ id: key, msgId, att, isRecalled });
         } else if (att.kind === "link") {
           links.push({ id: key, att, isRecalled });
         }
@@ -503,13 +661,26 @@ export function InfoDrawer({
 
   const handleSaveScopeDraft = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (savingScope) return;
+    if (savingScope || scopeFormDisabled) return;
+    const savedThreadKey = threadKey;
+    const savedAccountId = thread.account_id;
+    const savedThreadId = thread.thread_id;
     setSavingScope(true);
     try {
-      const payload = buildScopeUpdatePayload(scopeDraft);
-      const res = await api.scopes.update(thread.account_id, thread.thread_id, payload);
-      const normalized = normalizeScopeForEdit(res.scope);
-      setScopeDraft(normalized);
+      const payload = buildScopeUpdatePayload(scopeDraft, { includeLabels: isScopeLoaded });
+      const res = await api.scopes.update(savedAccountId, savedThreadId, payload);
+      const normalized = normalizeScopeForEdit({
+        ...res.scope,
+        account_id: res.scope.account_id || savedAccountId,
+        thread_id: res.scope.thread_id || savedThreadId,
+      });
+      if (
+        currentThreadKeyRef.current === savedThreadKey &&
+        loadedThreadKeyRef.current === savedThreadKey
+      ) {
+        prevBaselineRef.current = normalized;
+        setScopeDraft(normalized);
+      }
       onScopeUpdated(normalized);
       toast.add({ title: t.common.save, type: "success" });
     } catch (err) {
@@ -576,7 +747,9 @@ export function InfoDrawer({
     ? t.inbox.myCloudTitle
     : groupDetail?.name || contactDetail?.alias || contactDetail?.display_name || thread.display_name || thread.thread_id;
 
-  const avatarSrc = groupDetail?.avatar_url || contactDetail?.avatar_url || thread.avatar_url;
+  const avatarSrc = sanitizeImageSrc(
+    groupDetail?.avatar_url || contactDetail?.avatar_url || thread.avatar_url,
+  );
 
   return (
     <ScrollArea className="min-h-0 flex-1">
@@ -584,8 +757,9 @@ export function InfoDrawer({
         {/* Header Profile Summary */}
         <div className="flex flex-col items-center gap-2 text-center">
           <div className="relative">
-            <button
+            <Button
               type="button"
+              variant="ghost"
               disabled={!avatarSrc}
               onClick={() => {
                 if (avatarSrc) {
@@ -596,40 +770,49 @@ export function InfoDrawer({
                   });
                 }
               }}
-              className="rounded-full focus-visible:ring-3 focus-visible:ring-ring/40 focus-visible:outline-none disabled:cursor-default"
+              className="h-auto rounded-full p-0"
               aria-label={displayTitle}
             >
               <Avatar className="size-16">
                 {avatarSrc ? <AvatarImage src={avatarSrc} alt="" /> : null}
                 <AvatarFallback className="text-base">
-                  {displayTitle.slice(0, 2).toUpperCase()}
+                  {initialsFromName(displayTitle)}
                 </AvatarFallback>
               </Avatar>
-            </button>
+            </Button>
             {thread.thread_type === "group" ? (
               <>
                 <input
                   ref={groupAvatarInputRef}
                   type="file"
                   accept="image/jpeg,image/png,image/webp"
-                  className="hidden"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  className="sr-only"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (f) void handleGroupAvatarUpload(f);
                     e.target.value = "";
                   }}
                 />
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="icon-xs"
-                  aria-label={t.connections.zaloSettings.uploadAvatarAction}
-                  disabled={busyAction === "avatar"}
-                  onClick={() => groupAvatarInputRef.current?.click()}
-                  className="absolute -end-1 -bottom-1 rounded-full border border-border shadow-sm"
-                >
-                  {busyAction === "avatar" ? <Spinner /> : <CameraIcon aria-hidden="true" />}
-                </Button>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="icon-xs"
+                        aria-label={t.connections.zaloSettings.uploadAvatarAction}
+                        disabled={busyAction === "avatar"}
+                        onClick={() => groupAvatarInputRef.current?.click()}
+                        className="absolute -end-1 -bottom-1 rounded-full border border-border shadow-sm"
+                      />
+                    }
+                  >
+                    {busyAction === "avatar" ? <Spinner /> : <CameraIcon aria-hidden="true" />}
+                  </TooltipTrigger>
+                  <TooltipContent>{t.connections.zaloSettings.uploadAvatarAction}</TooltipContent>
+                </Tooltip>
               </>
             ) : null}
           </div>
@@ -651,19 +834,21 @@ export function InfoDrawer({
                 />
               )}
             </h3>
-            <p className="text-xs text-muted-foreground">
-              {thread.thread_type === "group"
-                ? interpolate(t.inbox.membersCount, {
-                    count: formatNumber(groupDetail?.total_members ?? members.length, locale),
-                  })
-                : contactDetail?.is_online
-                  ? t.inbox.onlineNow
-                  : contactDetail?.last_online_at
-                    ? interpolate(t.inbox.lastSeenAt, {
-                        time: formatDateTime(contactDetail.last_online_at, locale),
-                      })
-                    : thread.account_label}
-            </p>
+            {thread.thread_type === "group" ? (
+              <p className="text-xs text-muted-foreground tabular-nums">
+                {interpolate(t.inbox.membersCount, {
+                  count: formatNumber(groupDetail?.total_members ?? members.length, locale),
+                })}
+              </p>
+            ) : thread.is_my_cloud ? (
+              <p className="text-xs text-muted-foreground">{thread.account_label}</p>
+            ) : (
+              <OnlineStatusIndicator
+                online={isOnline || Boolean(contactDetail?.is_online)}
+                lastOnlineAt={contactDetail?.last_online_at}
+                className="justify-center"
+              />
+            )}
           </div>
 
           {loadingDetails ? (
@@ -675,26 +860,26 @@ export function InfoDrawer({
 
           {/* Quick Action Row */}
           <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
-            <Button
-              type="button"
-              variant={thread.is_pinned ? "secondary" : "outline"}
+            <Toggle
+              variant="outline"
               size="xs"
-              onClick={() => onPinToggle(thread)}
+              pressed={Boolean(thread.is_pinned)}
+              onPressedChange={() => onPinToggle(thread)}
             >
               <PinIcon data-icon="inline-start" aria-hidden="true" />
               <span>{thread.is_pinned ? t.inbox.unpinAction : t.inbox.pinAction}</span>
-            </Button>
+            </Toggle>
 
             {muted ? (
-              <Button
-                type="button"
-                variant="secondary"
+              <Toggle
+                variant="outline"
                 size="xs"
-                onClick={() => onMutePreset(thread, "unmute")}
+                pressed
+                onPressedChange={() => onMutePreset(thread, "unmute")}
               >
                 <BellOffIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{t.inbox.unmuteAction}</span>
-              </Button>
+              </Toggle>
             ) : (
               <DropdownMenu>
                 <DropdownMenuTrigger
@@ -722,11 +907,11 @@ export function InfoDrawer({
               </DropdownMenu>
             )}
 
-            <Button
-              type="button"
-              variant={resolveThreadBucket(thread) === "other" ? "secondary" : "outline"}
+            <Toggle
+              variant="outline"
               size="xs"
-              onClick={() => onArchiveToggle(thread)}
+              pressed={resolveThreadBucket(thread) === "other"}
+              onPressedChange={() => onArchiveToggle(thread)}
             >
               <ArchiveIcon data-icon="inline-start" aria-hidden="true" />
               <span>
@@ -734,17 +919,17 @@ export function InfoDrawer({
                   ? t.inbox.moveToPriorityAction
                   : t.inbox.moveToOtherAction}
               </span>
-            </Button>
+            </Toggle>
 
-            <Button
-              type="button"
-              variant={thread.is_hidden ? "secondary" : "outline"}
+            <Toggle
+              variant="outline"
               size="xs"
-              onClick={() => onHideToggle(thread)}
+              pressed={Boolean(thread.is_hidden)}
+              onPressedChange={() => onHideToggle(thread)}
             >
               <EyeOffIcon data-icon="inline-start" aria-hidden="true" />
               <span>{thread.is_hidden ? t.inbox.unhideAction : t.inbox.hideAction}</span>
-            </Button>
+            </Toggle>
           </div>
         </div>
 
@@ -757,12 +942,12 @@ export function InfoDrawer({
             setSectionTab(val as "overview" | "members" | "board" | "settings" | "ai")
           }
         >
-          <TabsList className="w-full">
-            <TabsTrigger value="overview">{t.inbox.sharedMediaTab}</TabsTrigger>
+          <TabsList className="w-full scroll-fade-x">
+            <TabsTrigger value="overview">{t.inbox.drawerOverviewTab}</TabsTrigger>
             {thread.thread_type === "group" ? (
               <TabsTrigger value="members">{t.inbox.groupMembersTab}</TabsTrigger>
             ) : null}
-            <TabsTrigger value="board">{t.inbox.boardTabNotes}</TabsTrigger>
+            <TabsTrigger value="board">{t.inbox.drawerBoardTab}</TabsTrigger>
             {thread.thread_type === "group" ? (
               <TabsTrigger value="settings">{t.inbox.groupSettingsTab}</TabsTrigger>
             ) : null}
@@ -807,7 +992,8 @@ export function InfoDrawer({
                         disabled={savingAlias}
                         onClick={() => void handleSaveAlias()}
                       >
-                        {savingAlias ? <Spinner /> : t.inbox.saveAliasAction}
+                        {savingAlias ? <Spinner data-icon="inline-start" /> : null}
+                        <span>{t.inbox.saveAliasAction}</span>
                       </InputGroupButton>
                     </InputGroupAddon>
                   </InputGroup>
@@ -840,7 +1026,8 @@ export function InfoDrawer({
                         disabled={savingGroupName || !groupNameDraft.trim()}
                         onClick={() => void handleSaveGroupName()}
                       >
-                        {savingGroupName ? <Spinner /> : t.common.save}
+                        {savingGroupName ? <Spinner data-icon="inline-start" /> : null}
+                        <span>{t.common.save}</span>
                       </InputGroupButton>
                     </InputGroupAddon>
                   </InputGroup>
@@ -885,38 +1072,48 @@ export function InfoDrawer({
                   {t.inbox.mutualGroupsTitle}
                 </p>
                 {mutualGroups.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">{t.inbox.noMutualGroups}</p>
+                  <Empty size="sm">
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        <UsersIcon aria-hidden="true" />
+                      </EmptyMedia>
+                      <EmptyTitle>{t.inbox.noMutualGroups}</EmptyTitle>
+                    </EmptyHeader>
+                  </Empty>
                 ) : (
                   <div className="flex flex-col gap-1">
-                    {mutualGroups.map((g) => (
-                      <Item
-                        key={g.group_id}
-                        size="xs"
-                        variant="outline"
-                        render={
-                          <button
-                            type="button"
-                            onClick={() => onSelectThread(thread.account_id, g.group_id)}
-                            className="w-full text-start hover:bg-muted/60"
-                          />
-                        }
-                      >
-                        <ItemMedia>
-                          <Avatar size="sm">
-                            {g.avatar_url ? <AvatarImage src={g.avatar_url} alt="" /> : null}
-                            <AvatarFallback>{g.name.slice(0, 2).toUpperCase()}</AvatarFallback>
-                          </Avatar>
-                        </ItemMedia>
-                        <ItemContent>
-                          <ItemTitle className="truncate">{g.name}</ItemTitle>
-                          <ItemDescription className="text-xs">
-                            {interpolate(t.inbox.membersCount, {
-                              count: formatNumber(g.total_members, locale),
-                            })}
-                          </ItemDescription>
-                        </ItemContent>
-                      </Item>
-                    ))}
+                    {mutualGroups.map((g) => {
+                      const safeGroupAvatar = sanitizeImageSrc(g.avatar_url);
+                      return (
+                        <Item
+                          key={g.group_id}
+                          size="xs"
+                          variant="outline"
+                          render={
+                            <button
+                              type="button"
+                              onClick={() => onSelectThread(thread.account_id, g.group_id)}
+                              className="w-full text-start hover:bg-muted/60"
+                            />
+                          }
+                        >
+                          <ItemMedia>
+                            <Avatar size="sm">
+                              {safeGroupAvatar ? <AvatarImage src={safeGroupAvatar} alt="" /> : null}
+                              <AvatarFallback>{initialsFromName(g.name)}</AvatarFallback>
+                            </Avatar>
+                          </ItemMedia>
+                          <ItemContent>
+                            <ItemTitle className="truncate">{g.name}</ItemTitle>
+                            <ItemDescription className="text-xs">
+                              {interpolate(t.inbox.membersCount, {
+                                count: formatNumber(g.total_members, locale),
+                              })}
+                            </ItemDescription>
+                          </ItemContent>
+                        </Item>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -941,7 +1138,15 @@ export function InfoDrawer({
 
               <TabsContent value="media" className="pt-2">
                 {sharedItems.media.length === 0 ? (
-                  <p className="py-3 text-center text-xs text-muted-foreground">—</p>
+                  <Empty size="sm">
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        <ImageIcon aria-hidden="true" />
+                      </EmptyMedia>
+                      <EmptyTitle>{t.inbox.sharedEmptyMedia}</EmptyTitle>
+                      <EmptyDescription>{t.inbox.noSharedMediaDescription}</EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
                 ) : (
                   <div className="grid grid-cols-3 gap-1.5">
                     {sharedItems.media.map(({ id, msgId, att, isRecalled }) => (
@@ -960,52 +1165,41 @@ export function InfoDrawer({
 
               <TabsContent value="files" className="flex flex-col gap-1.5 pt-2">
                 {sharedItems.files.length === 0 ? (
-                  <p className="py-3 text-center text-xs text-muted-foreground">—</p>
-                ) : (
-                  sharedItems.files.map(({ id, att, isRecalled }) => (
-                    <Item key={id} size="xs" variant="outline">
-                      <ItemMedia variant="icon">
+                  <Empty size="sm">
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
                         <FileIcon aria-hidden="true" />
-                      </ItemMedia>
-                      <ItemContent className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <ItemTitle className="min-w-0 flex-1 truncate">
-                            {att.file_name || att.title || t.inbox.fileLabel}
-                          </ItemTitle>
-                          {isRecalled ? (
-                            <Badge variant="outline" className="shrink-0 gap-1 text-xs text-muted-foreground">
-                              <Undo2Icon data-icon="inline-start" aria-hidden="true" />
-                              <span>{t.inbox.recalledBadge}</span>
-                            </Badge>
-                          ) : null}
-                        </div>
-                        <ItemDescription className="text-xs">
-                          {att.file_size ? formatFileSize(att.file_size, locale) : att.mime_type || "—"}
-                        </ItemDescription>
-                      </ItemContent>
-                      {att.url ? (
-                        <ItemActions>
-                          <Button
-                            render={
-                              <a href={att.url} download={att.file_name || true} rel="noopener noreferrer" />
-                            }
-                            nativeButton={false}
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label={t.inbox.downloadAction}
-                          >
-                            <DownloadIcon aria-hidden="true" />
-                          </Button>
-                        </ItemActions>
-                      ) : null}
-                    </Item>
+                      </EmptyMedia>
+                      <EmptyTitle>{t.inbox.sharedEmptyFiles}</EmptyTitle>
+                      <EmptyDescription>{t.inbox.noSharedFilesDescription}</EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
+                ) : (
+                  sharedItems.files.map(({ id, msgId, att, isRecalled }) => (
+                    <SharedFileAttachment
+                      key={id}
+                      accountId={thread.account_id}
+                      msgId={msgId}
+                      att={att}
+                      isRecalled={isRecalled}
+                      resignedUrls={resignedUrls}
+                      onResignMediaUrl={onResignMediaUrl}
+                    />
                   ))
                 )}
               </TabsContent>
 
               <TabsContent value="links" className="flex flex-col gap-1.5 pt-2">
                 {sharedItems.links.length === 0 ? (
-                  <p className="py-3 text-center text-xs text-muted-foreground">—</p>
+                  <Empty size="sm">
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        <Link2Icon aria-hidden="true" />
+                      </EmptyMedia>
+                      <EmptyTitle>{t.inbox.sharedEmptyLinks}</EmptyTitle>
+                      <EmptyDescription>{t.inbox.noSharedLinksDescription}</EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
                 ) : (
                   sharedItems.links.map(({ id, att, isRecalled }) => {
                     const href = att.href || att.url || "";
@@ -1020,7 +1214,7 @@ export function InfoDrawer({
                               {att.title || href}
                             </ItemTitle>
                             {isRecalled ? (
-                              <Badge variant="outline" className="shrink-0 gap-1 text-xs text-muted-foreground">
+                              <Badge variant="muted" className="shrink-0">
                                 <Undo2Icon data-icon="inline-start" aria-hidden="true" />
                                 <span>{t.inbox.recalledBadge}</span>
                               </Badge>
@@ -1028,17 +1222,24 @@ export function InfoDrawer({
                           </div>
                           <ItemDescription className="truncate text-xs">{href}</ItemDescription>
                         </ItemContent>
-                        {href.startsWith("https://") ? (
+                        {isSafeExternalUrl(href) ? (
                           <ItemActions>
-                            <Button
-                              render={<a href={href} target="_blank" rel="noopener noreferrer" />}
-                              nativeButton={false}
-                              variant="ghost"
-                              size="icon-xs"
-                              aria-label={t.inbox.linkPreviewLabel}
-                            >
-                              <ExternalLinkIcon aria-hidden="true" />
-                            </Button>
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <Button
+                                    render={<a href={href} target="_blank" rel="noopener noreferrer" />}
+                                    nativeButton={false}
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    aria-label={t.inbox.linkPreviewLabel}
+                                  />
+                                }
+                              >
+                                <ExternalLinkIcon aria-hidden="true" />
+                              </TooltipTrigger>
+                              <TooltipContent>{t.inbox.linkPreviewLabel}</TooltipContent>
+                            </Tooltip>
                           </ItemActions>
                         ) : null}
                       </Item>
@@ -1183,22 +1384,24 @@ export function InfoDrawer({
                     <UserMinusIcon data-icon="inline-start" aria-hidden="true" />
                     <span>{t.inbox.leaveGroupAction}</span>
                   </Button>
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    size="sm"
-                    onClick={() =>
-                      onOpenConfirm({
-                        kind: "disperse_group",
-                        accountId: thread.account_id,
-                        groupId: thread.thread_id,
-                        name: displayTitle,
-                      })
-                    }
-                  >
-                    <Trash2Icon data-icon="inline-start" aria-hidden="true" />
-                    <span>{t.inbox.disperseGroupAction}</span>
-                  </Button>
+                  {isGroupAdmin ? (
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      size="sm"
+                      onClick={() =>
+                        onOpenConfirm({
+                          kind: "disperse_group",
+                          accountId: thread.account_id,
+                          groupId: thread.thread_id,
+                          name: displayTitle,
+                        })
+                      }
+                    >
+                      <Trash2Icon data-icon="inline-start" aria-hidden="true" />
+                      <span>{t.inbox.disperseGroupAction}</span>
+                    </Button>
+                  ) : null}
                 </div>
               </>
             ) : null}
@@ -1207,13 +1410,19 @@ export function InfoDrawer({
           {/* GROUP MEMBERS TAB */}
           {thread.thread_type === "group" ? (
             <TabsContent value="members" className="flex flex-col gap-3 pt-3">
+              {!groupDetail && groupError ? (
+                <LoadErrorAlert message={groupError} onRetry={onRefreshDetails} />
+              ) : null}
+
               {/* Invite Link Card */}
               <Card variant="surface" size="sm">
                 <CardHeader>
-                  <CardTitle className="text-xs font-medium">{t.inbox.inviteLinkTitle}</CardTitle>
+                  <CardTitle render={<h3 />} className="text-xs font-medium">{t.inbox.inviteLinkTitle}</CardTitle>
                   <CardAction>
                     <Switch
+                      id="info-invite-link-switch"
                       checked={Boolean(groupDetail?.invite_link_enabled)}
+                      disabled={!isGroupAdmin}
                       aria-label={
                         groupDetail?.invite_link_enabled
                           ? t.inbox.disableLinkAction
@@ -1259,16 +1468,10 @@ export function InfoDrawer({
                         aria-label={t.inbox.inviteLinkTitle}
                       />
                       <InputGroupAddon align="inline-end">
-                        <InputGroupButton
-                          size="icon-xs"
-                          aria-label={t.inbox.copyLinkAction}
-                          onClick={async () => {
-                            await navigator.clipboard.writeText(groupDetail.invite_link);
-                            toast.add({ title: t.common.copied, type: "success" });
-                          }}
-                        >
-                          <CopyIcon aria-hidden="true" />
-                        </InputGroupButton>
+                        <CopyButton
+                          value={groupDetail.invite_link}
+                          label={t.inbox.copyLinkAction}
+                        />
                       </InputGroupAddon>
                     </InputGroup>
                   </CardContent>
@@ -1277,51 +1480,57 @@ export function InfoDrawer({
 
               {/* Add Member Picker */}
               {addableFriends.length > 0 ? (
-                <div className="flex items-center gap-1.5">
-                  <Select
-                    items={[{ value: null, label: t.inbox.addMemberAction }, ...addableFriends]}
-                    value={addMemberUid}
-                    onValueChange={(val) => setAddMemberUid(val)}
-                  >
-                    <SelectTrigger className="min-w-0 flex-1">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        {addableFriends.map((f) => (
-                          <SelectItem key={f.value} value={f.value}>
-                            {f.label}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon-sm"
-                    disabled={!addMemberUid}
-                    aria-label={t.inbox.addMemberAction}
-                    onClick={async () => {
-                      if (!addMemberUid) return;
-                      try {
-                        await zaloApi.groups.addMembers(thread.account_id, thread.thread_id, [
-                          addMemberUid,
-                        ]);
-                        setAddMemberUid(null);
-                        onRefreshDetails();
-                        toast.add({ title: t.common.save, type: "success" });
-                      } catch (err) {
-                        toast.add({
-                          title: err instanceof Error ? err.message : t.common.errorGeneric,
-                          type: "error",
-                        });
-                      }
-                    }}
-                  >
-                    <UserPlusIcon aria-hidden="true" />
-                  </Button>
-                </div>
+                <Field>
+                  <FieldLabel htmlFor="info-add-member-select" className="sr-only">
+                    {t.inbox.addMemberAction}
+                  </FieldLabel>
+                  <div className="flex items-center gap-1.5">
+                    <SearchableCombobox
+                      id="info-add-member-select"
+                      ariaLabel={t.inbox.addMemberAction}
+                      items={addableFriends}
+                      value={addMemberUid}
+                      placeholder={t.inbox.addMemberAction}
+                      onValueChange={(val) => setAddMemberUid(val)}
+                      className="min-w-0 flex-1"
+                    />
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="icon-sm"
+                            disabled={!addMemberUid}
+                            aria-label={t.inbox.addMemberAction}
+                            onClick={async () => {
+                              if (!addMemberUid) return;
+                              try {
+                                await zaloApi.groups.addMembers(
+                                  thread.account_id,
+                                  thread.thread_id,
+                                  [addMemberUid],
+                                );
+                                setAddMemberUid(null);
+                                onRefreshDetails();
+                                toast.add({ title: t.common.save, type: "success" });
+                              } catch (err) {
+                                toast.add({
+                                  title:
+                                    err instanceof Error ? err.message : t.common.errorGeneric,
+                                  type: "error",
+                                });
+                              }
+                            }}
+                          />
+                        }
+                      >
+                        <UserPlusIcon aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent>{t.inbox.addMemberAction}</TooltipContent>
+                    </Tooltip>
+                  </div>
+                </Field>
               ) : null}
 
               {/* Search Members */}
@@ -1334,138 +1543,151 @@ export function InfoDrawer({
 
               {/* Member List */}
               <ItemGroup className="gap-1.5">
-                {filteredMembers.map((m) => (
-                  <Item key={m.user_id} size="xs" variant="outline">
-                    <ItemMedia>
-                      <Avatar size="sm">
-                        {m.avatar_url ? <AvatarImage src={m.avatar_url} alt="" /> : null}
-                        <AvatarFallback>
-                          {(m.display_name || m.user_id).slice(0, 2).toUpperCase()}
-                        </AvatarFallback>
-                      </Avatar>
-                    </ItemMedia>
-                    <ItemContent className="min-w-0">
-                      <ItemTitle className="truncate">
-                        <ContactName
-                          displayName={m.display_name}
-                          alias={m.alias}
-                          originalName={m.original_name}
-                          fallback={m.user_id}
-                        />
-                      </ItemTitle>
-                      <ItemDescription className="text-xs">
-                        {m.role === "owner"
-                          ? t.inbox.roleOwner
-                          : m.role === "deputy"
-                            ? t.inbox.roleDeputy
-                            : t.inbox.roleMember}
-                      </ItemDescription>
-                    </ItemContent>
-                    {m.role !== "owner" ? (
-                      <ItemActions>
-                        <DropdownMenu>
-                          <DropdownMenuTrigger
-                            render={
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-xs"
-                                aria-label={t.common.actions}
-                              />
-                            }
-                          >
-                            <CrownIcon aria-hidden="true" />
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            <DropdownMenuGroup>
-                              {m.role === "deputy" ? (
+                {filteredMembers.map((m) => {
+                  const memberName = formatContactNameText({
+                    displayName: m.display_name,
+                    alias: m.alias,
+                    originalName: m.original_name,
+                    fallback: m.user_id,
+                  });
+                  const safeMemberAvatar = sanitizeImageSrc(m.avatar_url);
+                  return (
+                    <Item key={m.user_id} role="listitem" size="xs" variant="outline">
+                      <ItemMedia>
+                        <Avatar size="sm">
+                          {safeMemberAvatar ? <AvatarImage src={safeMemberAvatar} alt="" /> : null}
+                          <AvatarFallback>{initialsFromName(memberName)}</AvatarFallback>
+                        </Avatar>
+                      </ItemMedia>
+                      <ItemContent className="min-w-0">
+                        <ItemTitle className="truncate">
+                          <ContactName
+                            displayName={m.display_name}
+                            alias={m.alias}
+                            originalName={m.original_name}
+                            fallback={m.user_id}
+                          />
+                        </ItemTitle>
+                        <ItemDescription className="text-xs">
+                          {m.role === "owner"
+                            ? t.inbox.roleOwner
+                            : m.role === "deputy"
+                              ? t.inbox.roleDeputy
+                              : t.inbox.roleMember}
+                        </ItemDescription>
+                      </ItemContent>
+                      {isGroupAdmin && m.role !== "owner" ? (
+                        <ItemActions>
+                          <DropdownMenu>
+                            <DropdownMenuTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  aria-label={interpolate(t.common.actionsForAria, {
+                                    name: memberName,
+                                  })}
+                                />
+                              }
+                            >
+                              <MoreHorizontalIcon aria-hidden="true" />
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              <DropdownMenuGroup>
+                                {m.role === "deputy" ? (
+                                  <DropdownMenuItem
+                                    onClick={async () => {
+                                      try {
+                                        await zaloApi.groups.removeDeputy(
+                                          thread.account_id,
+                                          thread.thread_id,
+                                          m.user_id,
+                                        );
+                                        onRefreshDetails();
+                                      } catch (err) {
+                                        toast.add({
+                                          title:
+                                            err instanceof Error
+                                              ? err.message
+                                              : t.common.errorGeneric,
+                                          type: "error",
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    {t.inbox.demoteDeputyAction}
+                                  </DropdownMenuItem>
+                                ) : (
+                                  <DropdownMenuItem
+                                    onClick={async () => {
+                                      try {
+                                        await zaloApi.groups.addDeputy(
+                                          thread.account_id,
+                                          thread.thread_id,
+                                          m.user_id,
+                                        );
+                                        onRefreshDetails();
+                                      } catch (err) {
+                                        toast.add({
+                                          title:
+                                            err instanceof Error
+                                              ? err.message
+                                              : t.common.errorGeneric,
+                                          type: "error",
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    {t.inbox.promoteDeputyAction}
+                                  </DropdownMenuItem>
+                                )}
                                 <DropdownMenuItem
-                                  onClick={async () => {
-                                    try {
-                                      await zaloApi.groups.removeDeputy(
-                                        thread.account_id,
-                                        thread.thread_id,
-                                        m.user_id,
-                                      );
-                                      onRefreshDetails();
-                                    } catch (err) {
-                                      toast.add({
-                                        title:
-                                          err instanceof Error ? err.message : t.common.errorGeneric,
-                                        type: "error",
-                                      });
-                                    }
-                                  }}
+                                  onClick={() =>
+                                    onOpenConfirm({
+                                      kind: "transfer_owner",
+                                      accountId: thread.account_id,
+                                      groupId: thread.thread_id,
+                                      userId: m.user_id,
+                                      name: memberName,
+                                    })
+                                  }
                                 >
-                                  {t.inbox.demoteDeputyAction}
+                                  {t.inbox.transferOwnerAction}
                                 </DropdownMenuItem>
-                              ) : (
                                 <DropdownMenuItem
-                                  onClick={async () => {
-                                    try {
-                                      await zaloApi.groups.addDeputy(
-                                        thread.account_id,
-                                        thread.thread_id,
-                                        m.user_id,
-                                      );
-                                      onRefreshDetails();
-                                    } catch (err) {
-                                      toast.add({
-                                        title:
-                                          err instanceof Error ? err.message : t.common.errorGeneric,
-                                        type: "error",
-                                      });
-                                    }
-                                  }}
+                                  variant="destructive"
+                                  onClick={() =>
+                                    onOpenConfirm({
+                                      kind: "remove_member",
+                                      accountId: thread.account_id,
+                                      groupId: thread.thread_id,
+                                      userId: m.user_id,
+                                      name: memberName,
+                                    })
+                                  }
                                 >
-                                  {t.inbox.promoteDeputyAction}
+                                  {t.inbox.removeMemberAction}
                                 </DropdownMenuItem>
-                              )}
-                              <DropdownMenuItem
-                                onClick={() =>
-                                  onOpenConfirm({
-                                    kind: "transfer_owner",
-                                    accountId: thread.account_id,
-                                    groupId: thread.thread_id,
-                                    userId: m.user_id,
-                                    name: m.display_name || m.user_id,
-                                  })
-                                }
-                              >
-                                {t.inbox.transferOwnerAction}
-                              </DropdownMenuItem>
-                              <DropdownMenuItem
-                                variant="destructive"
-                                onClick={() =>
-                                  onOpenConfirm({
-                                    kind: "remove_member",
-                                    accountId: thread.account_id,
-                                    groupId: thread.thread_id,
-                                    userId: m.user_id,
-                                    name: m.display_name || m.user_id,
-                                  })
-                                }
-                              >
-                                {t.inbox.removeMemberAction}
-                              </DropdownMenuItem>
-                            </DropdownMenuGroup>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      </ItemActions>
-                    ) : null}
-                  </Item>
-                ))}
+                              </DropdownMenuGroup>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </ItemActions>
+                      ) : null}
+                    </Item>
+                  );
+                })}
               </ItemGroup>
 
               {/* Pending Requests */}
-              {pendingMembers.length > 0 ? (
+              {isGroupAdmin && pendingMembers.length > 0 ? (
                 <div className="flex flex-col gap-1.5 pt-2">
                   <p className="text-xs font-medium text-muted-foreground">
                     {t.inbox.pendingMembersTitle}
                   </p>
                   <ItemGroup className="gap-1.5">
                     {pendingMembers.map((pm) => (
-                      <Item key={pm.user_id} size="xs" variant="outline">
+                      <Item key={pm.user_id} role="listitem" size="xs" variant="outline">
                         <ItemContent className="min-w-0">
                           <ItemTitle className="truncate">
                             <ContactName
@@ -1529,14 +1751,14 @@ export function InfoDrawer({
               ) : null}
 
               {/* Blocked Members */}
-              {blockedMembers.length > 0 ? (
+              {isGroupAdmin && blockedMembers.length > 0 ? (
                 <div className="flex flex-col gap-1.5 pt-2">
                   <p className="text-xs font-medium text-muted-foreground">
                     {t.inbox.blockedMembersTitle}
                   </p>
                   <ItemGroup className="gap-1.5">
                     {blockedMembers.map((bm) => (
-                      <Item key={bm.user_id} size="xs" variant="outline">
+                      <Item key={bm.user_id} role="listitem" size="xs" variant="outline">
                         <ItemContent className="min-w-0">
                           <ItemTitle className="truncate">
                             <ContactName
@@ -1621,7 +1843,7 @@ export function InfoDrawer({
                 setBoardTab(val as "notes" | "polls" | "reminders" | "pinned")
               }
             >
-              <TabsList className="w-full">
+              <TabsList className="w-full scroll-fade-x">
                 <TabsTrigger value="notes" className="flex-1">
                   {t.inbox.boardTabNotes}
                 </TabsTrigger>
@@ -1638,10 +1860,13 @@ export function InfoDrawer({
 
               <TabsContent value="notes" className="flex flex-col gap-2 pt-2">
                 {boardNotes.length === 0 ? (
-                  <Empty className="py-4">
+                  <Empty size="sm">
                     <EmptyHeader>
-                      <EmptyTitle className="text-sm">{t.inbox.boardTabNotes}</EmptyTitle>
-                      <EmptyDescription>—</EmptyDescription>
+                      <EmptyMedia variant="icon">
+                        <StickyNoteIcon aria-hidden="true" />
+                      </EmptyMedia>
+                      <EmptyTitle>{t.inbox.boardTabNotes}</EmptyTitle>
+                      <EmptyDescription>{t.inbox.noBoardNotesDescription}</EmptyDescription>
                     </EmptyHeader>
                   </Empty>
                 ) : (
@@ -1663,10 +1888,13 @@ export function InfoDrawer({
 
               <TabsContent value="polls" className="flex flex-col gap-2 pt-2">
                 {boardPolls.length === 0 ? (
-                  <Empty className="py-4">
+                  <Empty size="sm">
                     <EmptyHeader>
-                      <EmptyTitle className="text-sm">{t.inbox.boardTabPolls}</EmptyTitle>
-                      <EmptyDescription>—</EmptyDescription>
+                      <EmptyMedia variant="icon">
+                        <VoteIcon aria-hidden="true" />
+                      </EmptyMedia>
+                      <EmptyTitle>{t.inbox.boardTabPolls}</EmptyTitle>
+                      <EmptyDescription>{t.inbox.noBoardPollsDescription}</EmptyDescription>
                     </EmptyHeader>
                   </Empty>
                 ) : (
@@ -1688,10 +1916,13 @@ export function InfoDrawer({
 
               <TabsContent value="reminders" className="flex flex-col gap-2 pt-2">
                 {boardReminders.length === 0 ? (
-                  <Empty className="py-4">
+                  <Empty size="sm">
                     <EmptyHeader>
-                      <EmptyTitle className="text-sm">{t.inbox.boardTabReminders}</EmptyTitle>
-                      <EmptyDescription>—</EmptyDescription>
+                      <EmptyMedia variant="icon">
+                        <CalendarClockIcon aria-hidden="true" />
+                      </EmptyMedia>
+                      <EmptyTitle>{t.inbox.boardTabReminders}</EmptyTitle>
+                      <EmptyDescription>{t.inbox.noBoardRemindersDescription}</EmptyDescription>
                     </EmptyHeader>
                   </Empty>
                 ) : (
@@ -1699,7 +1930,7 @@ export function InfoDrawer({
                     {boardReminders.map((rem) => {
                       const responses = rsvpByReminderId[rem.board_id];
                       return (
-                        <Item key={rem.board_id} variant="outline" size="sm">
+                        <Item key={rem.board_id} role="listitem" variant="outline" size="sm">
                           <ItemMedia variant="icon">
                             <CalendarClockIcon aria-hidden="true" className="text-brand" />
                           </ItemMedia>
@@ -1712,30 +1943,39 @@ export function InfoDrawer({
                             ) : null}
                           </ItemContent>
                           <ItemActions>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-xs"
-                              aria-label={t.common.delete}
-                              onClick={async () => {
-                                try {
-                                  await zaloApi.boards.removeReminder(
-                                    thread.account_id,
-                                    thread.thread_id,
-                                    rem.board_id,
-                                  );
-                                  onRefreshDetails();
-                                } catch (err) {
-                                  toast.add({
-                                    title:
-                                      err instanceof Error ? err.message : t.common.errorGeneric,
-                                    type: "error",
-                                  });
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    aria-label={t.common.delete}
+                                    onClick={async () => {
+                                      try {
+                                        await zaloApi.boards.removeReminder(
+                                          thread.account_id,
+                                          thread.thread_id,
+                                          rem.board_id,
+                                        );
+                                        onRefreshDetails();
+                                      } catch (err) {
+                                        toast.add({
+                                          title:
+                                            err instanceof Error
+                                              ? err.message
+                                              : t.common.errorGeneric,
+                                          type: "error",
+                                        });
+                                      }
+                                    }}
+                                  />
                                 }
-                              }}
-                            >
-                              <Trash2Icon aria-hidden="true" />
-                            </Button>
+                              >
+                                <Trash2Icon aria-hidden="true" />
+                              </TooltipTrigger>
+                              <TooltipContent>{t.common.delete}</TooltipContent>
+                            </Tooltip>
                           </ItemActions>
                           <ItemFooter className="flex-col items-start gap-1.5">
                             <Button
@@ -1770,10 +2010,13 @@ export function InfoDrawer({
 
               <TabsContent value="pinned" className="flex flex-col gap-2 pt-2">
                 {boardPinned.length === 0 ? (
-                  <Empty className="py-4">
+                  <Empty size="sm">
                     <EmptyHeader>
-                      <EmptyTitle className="text-sm">{t.inbox.boardTabPinned}</EmptyTitle>
-                      <EmptyDescription>—</EmptyDescription>
+                      <EmptyMedia variant="icon">
+                        <PinIcon aria-hidden="true" />
+                      </EmptyMedia>
+                      <EmptyTitle>{t.inbox.boardTabPinned}</EmptyTitle>
+                      <EmptyDescription>{t.inbox.noPinnedDescription}</EmptyDescription>
                     </EmptyHeader>
                   </Empty>
                 ) : (
@@ -1801,45 +2044,60 @@ export function InfoDrawer({
               {groupDetail ? (
                 <>
                   <FieldGroup className="gap-3">
-                    {GROUP_SETTING_KEYS.map(({ field, labelKey }) => (
-                      <Field key={field} orientation="horizontal">
-                        <FieldContent>
-                          <FieldLabel>{t.inbox.groupSettings[labelKey]}</FieldLabel>
-                        </FieldContent>
-                        <Switch
-                          checked={Boolean(groupDetail.settings[field])}
-                          onCheckedChange={(checked) => void handleToggleGroupSetting(field, checked)}
-                        />
-                      </Field>
-                    ))}
+                    {GROUP_SETTING_KEYS.map(({ field, labelKey }) => {
+                      const switchId = `group-setting-${field}`;
+                      return (
+                        <Field
+                          key={field}
+                          orientation="horizontal"
+                          data-disabled={!isGroupAdmin ? true : undefined}
+                        >
+                          <FieldContent>
+                            <FieldLabel htmlFor={switchId}>
+                              {t.inbox.groupSettings[labelKey]}
+                            </FieldLabel>
+                          </FieldContent>
+                          <Switch
+                            id={switchId}
+                            disabled={!isGroupAdmin}
+                            checked={Boolean(groupDetail.settings[field])}
+                            onCheckedChange={(checked) =>
+                              void handleToggleGroupSetting(field, checked)
+                            }
+                          />
+                        </Field>
+                      );
+                    })}
                   </FieldGroup>
 
                   <Separator />
 
                   {groupDetail.group_type !== 2 ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={async () => {
-                        try {
-                          await zaloApi.groups.upgradeToCommunity(
-                            thread.account_id,
-                            thread.thread_id,
-                          );
-                          onRefreshDetails();
-                          toast.add({ title: t.common.save, type: "success" });
-                        } catch (err) {
-                          toast.add({
-                            title: err instanceof Error ? err.message : t.common.errorGeneric,
-                            type: "error",
-                          });
-                        }
-                      }}
-                    >
-                      <UsersIcon data-icon="inline-start" aria-hidden="true" />
-                      <span>{t.inbox.upgradeCommunityAction}</span>
-                    </Button>
+                    isGroupAdmin ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={async () => {
+                          try {
+                            await zaloApi.groups.upgradeToCommunity(
+                              thread.account_id,
+                              thread.thread_id,
+                            );
+                            onRefreshDetails();
+                            toast.add({ title: t.common.save, type: "success" });
+                          } catch (err) {
+                            toast.add({
+                              title: err instanceof Error ? err.message : t.common.errorGeneric,
+                              type: "error",
+                            });
+                          }
+                        }}
+                      >
+                        <UsersIcon data-icon="inline-start" aria-hidden="true" />
+                        <span>{t.inbox.upgradeCommunityAction}</span>
+                      </Button>
+                    ) : null
                   ) : (
                     <Badge variant="secondary" className="self-start">
                       <CheckIcon data-icon="inline-start" aria-hidden="true" />
@@ -1847,10 +2105,10 @@ export function InfoDrawer({
                     </Badge>
                   )}
                 </>
+              ) : groupError ? (
+                <LoadErrorAlert message={groupError} onRetry={onRefreshDetails} />
               ) : (
-                <div className="flex justify-center py-6">
-                  <Spinner />
-                </div>
+                <SectionLoadingSkeleton variant="list" rows={3} />
               )}
             </TabsContent>
           ) : null}
@@ -1862,18 +2120,31 @@ export function InfoDrawer({
               <AlertDescription>{t.scopes.optInNotice}</AlertDescription>
             </Alert>
 
-            <form className="flex flex-col gap-4" onSubmit={(e) => void handleSaveScopeDraft(e)}>
+            {hasScopeLoadError && scopeLoadError ? (
+              <LoadErrorAlert message={scopeLoadError} onRetry={onRefreshDetails} />
+            ) : isScopeLoading ? (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Spinner />
+                <span>{t.common.loading}</span>
+              </div>
+            ) : null}
+
+            <form
+              noValidate
+              className="flex flex-col gap-4"
+              onSubmit={(e) => void handleSaveScopeDraft(e)}
+            >
               <ScopeReplyForm
                 value={scopeDraft}
                 onChange={setScopeDraft}
                 idPrefix="drawer-scope"
                 layout="drawer"
                 showMode
-                disabled={savingScope}
+                disabled={savingScope || scopeFormDisabled}
               />
 
               <div className="flex flex-col gap-2 pt-1">
-                {scopeDirty ? (
+                {scopeDirty && !scopeFormDisabled ? (
                   <p className="text-xs text-muted-foreground">{t.scopes.unsavedChangesHint}</p>
                 ) : null}
                 <div className="flex items-center gap-2">
@@ -1882,18 +2153,21 @@ export function InfoDrawer({
                     variant="brand"
                     size="sm"
                     className="flex-1"
-                    disabled={savingScope || !scopeDirty}
+                    disabled={savingScope || !scopeDirty || scopeFormDisabled}
                   >
                     {savingScope ? <Spinner data-icon="inline-start" /> : null}
                     <span>{t.scopes.saveReplySettingsAction}</span>
                   </Button>
-                  {scopeDirty ? (
+                  {scopeDirty && !scopeFormDisabled ? (
                     <Button
                       type="button"
                       variant="outline"
                       size="sm"
                       disabled={savingScope}
-                      onClick={() => setScopeDraft(effectiveScope)}
+                      onClick={() => {
+                        prevBaselineRef.current = baselineScope;
+                        setScopeDraft(baselineScope);
+                      }}
                     >
                       {t.common.cancel}
                     </Button>
@@ -1902,7 +2176,7 @@ export function InfoDrawer({
               </div>
             </form>
 
-            {effectiveScope.allow_status_query ? (
+            {baselineScope.allow_status_query ? (
               <Badge variant="outline" className="self-start">
                 <ShieldCheckIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{t.scopes.aclBadge}</span>

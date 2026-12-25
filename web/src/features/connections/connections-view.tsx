@@ -1,21 +1,26 @@
 import * as React from "react";
 import { KeyRoundIcon, PlusIcon, QrCodeIcon } from "lucide-react";
+import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { PageHeader } from "@/components/page-header";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { PersonalAccountsSection } from "@/features/connections/personal-accounts-section";
+import {
+  type WebhookDiagnostic,
+  ZaloBotsSection,
+} from "@/features/connections/zalo-bots-section";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { interpolate, useI18n } from "@/i18n/context";
+import {
+  ApiError,
+  api,
+  type QRStartResponse,
+  type ZaloAccountDTO,
+  type ZaloBotDTO,
+} from "@/lib/api";
+import { useWorkspace } from "@/lib/workspace-context";
 
 const AddBotDialog = React.lazy(() =>
   import("@/features/connections/add-bot-dialog").then((m) => ({ default: m.AddBotDialog })),
@@ -38,20 +43,6 @@ const ZaloAccountSettingsSheet = React.lazy(() =>
     default: m.ZaloAccountSettingsSheet,
   })),
 );
-import {
-  type WebhookDiagnostic,
-  ZaloBotsSection,
-} from "@/features/connections/zalo-bots-section";
-import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
-import { interpolate, useI18n } from "@/i18n/context";
-import {
-  ApiError,
-  api,
-  type QRStartResponse,
-  type ZaloAccountDTO,
-  type ZaloBotDTO,
-} from "@/lib/api";
-import { useWorkspace } from "@/lib/workspace-context";
 
 export default function ConnectionsView() {
   const {
@@ -72,14 +63,32 @@ export default function ConnectionsView() {
 
   const [activeTab, setActiveTab] = React.useState<"personal" | "bots">("personal");
   const [bots, setBots] = React.useState<ZaloBotDTO[]>([]);
+  const [botsLoading, setBotsLoading] = React.useState(true);
   const [botsError, setBotsError] = React.useState<string | null>(null);
-  const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [busyIds, setBusyIds] = React.useState<Set<string>>(() => new Set());
   const [editTarget, setEditTarget] = React.useState<ZaloAccountDTO | null>(null);
   const [settingsTarget, setSettingsTarget] = React.useState<ZaloAccountDTO | null>(null);
   const [logoutTarget, setLogoutTarget] = React.useState<ZaloAccountDTO | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<
     { kind: "account"; account: ZaloAccountDTO } | { kind: "bot"; bot: ZaloBotDTO } | null
   >(null);
+
+  const markBusy = React.useCallback((id: string) => {
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+
+  const unmarkBusy = React.useCallback((id: string) => {
+    setBusyIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  }, []);
 
   // QR dialog state
   const [qrOpen, setQrOpen] = React.useState(false);
@@ -111,18 +120,31 @@ export default function ConnectionsView() {
     };
   }, []);
 
+  const botsReqIdRef = React.useRef(0);
+
   const loadBots = React.useCallback(async () => {
+    const reqId = ++botsReqIdRef.current;
+    setBotsLoading(true);
     setBotsError(null);
     try {
       const list = await api.bots.list();
+      if (botsReqIdRef.current !== reqId) return;
       setBots(list);
     } catch (err) {
+      if (botsReqIdRef.current !== reqId) return;
       setBotsError(err instanceof Error ? err.message : t.common.errorGeneric);
+    } finally {
+      if (botsReqIdRef.current === reqId) {
+        setBotsLoading(false);
+      }
     }
   }, [t.common.errorGeneric]);
 
   React.useEffect(() => {
     void loadBots();
+    return () => {
+      botsReqIdRef.current += 1;
+    };
   }, [loadBots]);
 
   const qrSessionId = qrSession?.session_id ?? null;
@@ -136,8 +158,9 @@ export default function ConnectionsView() {
       avatar_url?: string;
       error_message?: string;
     }) => {
-      if (update.status) {
-        setQrStatus((prev) => (prev === update.status ? prev : update.status!));
+      const nextStatus = update.status;
+      if (nextStatus) {
+        setQrStatus((prev) => (prev === nextStatus ? prev : nextStatus));
       }
       setQrSession((prev) => {
         if (!prev) return prev;
@@ -177,6 +200,30 @@ export default function ConnectionsView() {
     [],
   );
 
+  const resetQrFormFields = React.useCallback(() => {
+    setQrLabel("");
+    setQrColor("blue");
+    setQrProxy("");
+  }, []);
+
+  const cleanupPendingQrAccount = React.useCallback(
+    (accountId: string) => {
+      void api.accounts
+        .remove(accountId)
+        .catch((err: unknown) => {
+          if (err instanceof ApiError && err.status === 404) return;
+          toast.add({
+            title: err instanceof Error ? err.message : t.common.errorGeneric,
+            type: "error",
+          });
+        })
+        .finally(() => {
+          void refreshAccounts();
+        });
+    },
+    [refreshAccounts, t.common.errorGeneric],
+  );
+
   const handleQrConfirmed = React.useCallback(
     (sessionId: string) => {
       if (confirmedSessionRef.current === sessionId) return;
@@ -184,10 +231,11 @@ export default function ConnectionsView() {
       setQrOpen(false);
       setQrSession(null);
       setQrIsRelink(false);
+      resetQrFormFields();
       toast.add({ title: t.connections.statusLabels.connected, type: "success" });
       void refreshAccounts();
     },
-    [refreshAccounts, t.connections.statusLabels.connected],
+    [refreshAccounts, resetQrFormFields, t.connections.statusLabels.connected],
   );
 
   React.useEffect(() => {
@@ -306,6 +354,7 @@ export default function ConnectionsView() {
     setQrIsRelink(false);
     setQrSession(null);
     setQrStatus("idle");
+    resetQrFormFields();
     setQrOpen(true);
   };
 
@@ -314,23 +363,25 @@ export default function ConnectionsView() {
       qrStartAbortRef.current?.abort();
       qrStartAbortRef.current = null;
       if (qrSession && !qrIsRelink && !isQrTerminal) {
-        const pendingAccountId = qrSession.account_id;
-        void api.accounts
-          .remove(pendingAccountId)
-          .catch(() => {})
-          .finally(() => {
-            void refreshAccounts();
-          });
+        cleanupPendingQrAccount(qrSession.account_id);
       }
       setQrSession(null);
       setQrStatus("idle");
       setQrIsRelink(false);
+      resetQrFormFields();
     }
     setQrOpen(open);
   };
 
-  const startNewQRSession = async () => {
-    if (!qrLabel.trim()) return;
+  const startNewQRSession = async (params?: {
+    label: string;
+    colorTag: string;
+    proxyUrl: string;
+  }) => {
+    const labelValue = (params?.label ?? qrLabel).trim();
+    const colorValue = params?.colorTag ?? qrColor;
+    const proxyValue = (params?.proxyUrl ?? qrProxy).trim();
+    if (!labelValue) return;
     qrStartAbortRef.current?.abort();
     const ctrl = new AbortController();
     qrStartAbortRef.current = ctrl;
@@ -339,19 +390,14 @@ export default function ConnectionsView() {
     try {
       const res = await api.accounts.startQR(
         {
-          label: qrLabel.trim(),
-          color_tag: qrColor,
-          ...(qrProxy.trim() ? { proxy_url: qrProxy.trim() } : {}),
+          label: labelValue,
+          color_tag: colorValue,
+          ...(proxyValue ? { proxy_url: proxyValue } : {}),
         },
         { signal: ctrl.signal },
       );
       if (ctrl.signal.aborted || !qrOpenRef.current) {
-        void api.accounts
-          .remove(res.account_id)
-          .catch(() => {})
-          .finally(() => {
-            void refreshAccounts();
-          });
+        cleanupPendingQrAccount(res.account_id);
         return;
       }
       const now = Math.floor(Date.now() / 1000);
@@ -377,11 +423,17 @@ export default function ConnectionsView() {
 
   const handleStartQR = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    await startNewQRSession();
+    await startNewQRSession({
+      label: qrLabel,
+      colorTag: qrColor,
+      proxyUrl: qrProxy,
+    });
   };
 
   const handleRestartQRForAccount = async (accountId: string) => {
     const existingAcc = accounts.find((a) => a.id === accountId);
+    const fallbackLabel = existingAcc ? existingAcc.label : qrLabel;
+    const fallbackColor = existingAcc ? existingAcc.color_tag || "blue" : qrColor || "blue";
     if (existingAcc) {
       setQrLabel(existingAcc.label);
       setQrColor(existingAcc.color_tag || "blue");
@@ -407,12 +459,17 @@ export default function ConnectionsView() {
       await refreshAccounts();
     } catch (err) {
       if (ctrl.signal.aborted) return;
-      if (err instanceof ApiError && err.status === 404 && qrLabel.trim()) {
-        await startNewQRSession();
+      if (err instanceof ApiError && err.status === 404 && fallbackLabel.trim()) {
+        await startNewQRSession({
+          label: fallbackLabel,
+          colorTag: fallbackColor,
+          proxyUrl: "",
+        });
         return;
       }
       setQrOpen(false);
       setQrIsRelink(false);
+      resetQrFormFields();
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
@@ -430,14 +487,18 @@ export default function ConnectionsView() {
       await handleRestartQRForAccount(qrSession.account_id);
       return;
     }
-    await startNewQRSession();
+    await startNewQRSession({
+      label: qrLabel,
+      colorTag: qrColor,
+      proxyUrl: qrProxy,
+    });
   };
 
   const handleAccountAction = async (
     account: ZaloAccountDTO,
     action: "reconnect" | "disconnect" | "sync",
   ) => {
-    setBusyId(account.id);
+    markBusy(account.id);
     try {
       if (action === "reconnect") {
         await api.accounts.reconnect(account.id);
@@ -455,12 +516,12 @@ export default function ConnectionsView() {
         type: "error",
       });
     } finally {
-      setBusyId(null);
+      unmarkBusy(account.id);
     }
   };
 
   const handleTestWebhook = async (bot: ZaloBotDTO) => {
-    setBusyId(bot.id);
+    markBusy(bot.id);
     try {
       const res = await api.bots.testWebhook(bot.id);
       setWebhookDiagnostic({
@@ -475,15 +536,16 @@ export default function ConnectionsView() {
         type: "error",
       });
     } finally {
-      setBusyId(null);
+      unmarkBusy(bot.id);
     }
   };
 
   const confirmLogout = async () => {
     if (!logoutTarget) return;
-    setBusyId(logoutTarget.id);
+    const targetId = logoutTarget.id;
+    markBusy(targetId);
     try {
-      await api.accounts.logout(logoutTarget.id);
+      await api.accounts.logout(targetId);
       toast.add({ title: t.connections.accountLoggedOutToast, type: "success" });
       await refreshAccounts();
     } catch (err) {
@@ -492,7 +554,7 @@ export default function ConnectionsView() {
         type: "error",
       });
     } finally {
-      setBusyId(null);
+      unmarkBusy(targetId);
       setLogoutTarget(null);
     }
   };
@@ -501,7 +563,7 @@ export default function ConnectionsView() {
     if (!deleteTarget) return;
     const targetId =
       deleteTarget.kind === "account" ? deleteTarget.account.id : deleteTarget.bot.id;
-    setBusyId(targetId);
+    markBusy(targetId);
     try {
       if (deleteTarget.kind === "account") {
         await api.accounts.remove(targetId);
@@ -518,7 +580,7 @@ export default function ConnectionsView() {
         type: "error",
       });
     } finally {
-      setBusyId(null);
+      unmarkBusy(targetId);
       setDeleteTarget(null);
     }
   };
@@ -587,7 +649,7 @@ export default function ConnectionsView() {
           <PersonalAccountsSection
             accounts={accounts}
             activeAccountId={activeAccountId}
-            busyId={busyId}
+            busyIds={busyIds}
             qrStarting={qrStarting}
             onSelectWorkspaceAccount={setActiveAccountId}
             onOpenNewQR={openNewQRDialog}
@@ -605,8 +667,9 @@ export default function ConnectionsView() {
           <ZaloBotsSection
             bots={bots}
             accounts={accounts}
+            loading={botsLoading}
             botsError={botsError}
-            busyId={busyId}
+            busyIds={busyIds}
             webhookDiagnostic={webhookDiagnostic}
             onRetryLoad={() => void loadBots()}
             onDismissDiagnostic={() => setWebhookDiagnostic(null)}
@@ -687,57 +750,44 @@ export default function ConnectionsView() {
         ) : null}
       </React.Suspense>
 
-      <AlertDialog
+      <ConfirmAlertDialog
         open={logoutTarget !== null}
         onOpenChange={(open) => !open && setLogoutTarget(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {logoutTarget
-                ? interpolate(t.connections.confirmLogoutTitle, { name: logoutTarget.label })
-                : t.connections.logoutAction}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t.connections.confirmLogoutDescription}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t.common.cancel}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => void confirmLogout()}>
-              {t.connections.logoutAction}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        title={
+          logoutTarget
+            ? interpolate(t.connections.confirmLogoutTitle, { name: logoutTarget.label })
+            : t.connections.logoutAction
+        }
+        description={t.connections.confirmLogoutDescription}
+        confirmLabel={t.connections.logoutAction}
+        busy={logoutTarget ? busyIds.has(logoutTarget.id) : false}
+        onConfirm={confirmLogout}
+      />
 
-      <AlertDialog
+      <ConfirmAlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {deleteTarget?.kind === "account"
-                ? interpolate(t.connections.confirmDeleteAccountTitle, {
-                    name: deleteTarget.account.label,
-                  })
-                : t.common.confirmDeleteTitle}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {deleteTarget?.kind === "account"
-                ? t.connections.confirmDeleteAccountDescription
-                : t.common.confirmDeleteDescription}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t.common.cancel}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => void confirmDelete()}>
-              {t.common.delete}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        title={
+          deleteTarget?.kind === "account"
+            ? interpolate(t.connections.confirmDeleteAccountTitle, {
+                name: deleteTarget.account.label,
+              })
+            : t.common.confirmDeleteTitle
+        }
+        description={
+          deleteTarget?.kind === "account"
+            ? t.connections.confirmDeleteAccountDescription
+            : t.common.confirmDeleteDescription
+        }
+        busy={
+          deleteTarget
+            ? busyIds.has(
+                deleteTarget.kind === "account" ? deleteTarget.account.id : deleteTarget.bot.id,
+              )
+            : false
+        }
+        onConfirm={confirmDelete}
+      />
     </div>
   );
 }

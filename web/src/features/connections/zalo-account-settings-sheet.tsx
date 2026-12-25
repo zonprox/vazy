@@ -1,6 +1,6 @@
 import * as React from "react";
-import { cn } from "cn";
-import { getAccountColorDotClass } from "@/features/connections/account-colors";
+import { AccountColorDot } from "@/components/account-badge";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import {
@@ -10,7 +10,6 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
-import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useI18n } from "@/i18n/context";
 import type { ZaloAccountDTO } from "@/lib/api";
@@ -70,21 +69,14 @@ export function ZaloAccountSettingsSheet({
     <Sheet open={account !== null} onOpenChange={onOpenChange}>
       <SheetContent
         side="right"
-        closeLabel={t.common.close}
-        className="flex w-full flex-col gap-0 overflow-hidden p-0 data-[side=right]:sm:max-w-2xl"
+        className="flex flex-col gap-0 overflow-hidden p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-2xl"
       >
         <SheetHeader className="px-6 py-4 pe-14">
           <SheetTitle>{t.connections.zaloSettings.title}</SheetTitle>
           <SheetDescription className="flex items-center gap-2">
             {account ? (
               <>
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "size-2 shrink-0 rounded-full",
-                    getAccountColorDotClass(account.color_tag),
-                  )}
-                />
+                <AccountColorDot colorTag={account.color_tag} />
                 <span className="truncate font-medium text-foreground">{account.label}</span>
                 {account.display_name || account.zalo_uid ? (
                   <span className="truncate">
@@ -117,23 +109,23 @@ export function ZaloAccountSettingsSheet({
             className="flex min-h-0 flex-1 flex-col gap-0"
           >
             <div className="px-6 py-2.5">
-              <TabsList className="w-full justify-start overflow-x-auto">
-                <TabsTrigger value="profile">
+              <TabsList className="w-full scroll-fade-x justify-start">
+                <TabsTrigger value="profile" className="shrink-0">
                   {t.connections.zaloSettings.profileTab}
                 </TabsTrigger>
-                <TabsTrigger value="privacy">
+                <TabsTrigger value="privacy" className="shrink-0">
                   {t.connections.zaloSettings.privacyTab}
                 </TabsTrigger>
-                <TabsTrigger value="devices">
+                <TabsTrigger value="devices" className="shrink-0">
                   {t.connections.zaloSettings.devicesTab}
                 </TabsTrigger>
-                <TabsTrigger value="labels">
+                <TabsTrigger value="labels" className="shrink-0">
                   {t.connections.zaloSettings.labelsTab}
                 </TabsTrigger>
-                <TabsTrigger value="quick_messages">
+                <TabsTrigger value="quick_messages" className="shrink-0">
                   {t.connections.zaloSettings.quickMessagesTab}
                 </TabsTrigger>
-                <TabsTrigger value="business">
+                <TabsTrigger value="business" className="shrink-0">
                   {t.connections.zaloSettings.businessTab}
                 </TabsTrigger>
               </TabsList>
@@ -141,19 +133,9 @@ export function ZaloAccountSettingsSheet({
             <Separator />
 
             <ScrollArea className="min-h-0 flex-1">
-              <div className="p-6">
-                <React.Suspense
-                  fallback={
-                    <div
-                      role="status"
-                      className="flex items-center gap-2 py-8 text-sm text-muted-foreground"
-                    >
-                      <Spinner />
-                      <span>{t.common.loading}</span>
-                    </div>
-                  }
-                >
-                  <TabsContent value="profile">
+              <div className="px-6 pb-6 pt-3">
+                <React.Suspense fallback={<SectionLoadingSkeleton variant="list" rows={3} />}>
+                  <TabsContent value="profile" className="pt-3">
                     {activeTab === "profile" ? (
                       <ZaloProfileTab
                         accountId={account.id}
@@ -164,15 +146,15 @@ export function ZaloAccountSettingsSheet({
                     ) : null}
                   </TabsContent>
 
-                  <TabsContent value="privacy">
+                  <TabsContent value="privacy" className="pt-3">
                     {activeTab === "privacy" ? <ZaloPrivacyTab accountId={account.id} /> : null}
                   </TabsContent>
 
-                  <TabsContent value="devices">
+                  <TabsContent value="devices" className="pt-3">
                     {activeTab === "devices" ? <ZaloDevicesTab accountId={account.id} /> : null}
                   </TabsContent>
 
-                  <TabsContent value="labels">
+                  <TabsContent value="labels" className="pt-3">
                     {activeTab === "labels" ? (
                       <ZaloLabelsTab
                         accountId={account.id}
@@ -182,7 +164,7 @@ export function ZaloAccountSettingsSheet({
                     ) : null}
                   </TabsContent>
 
-                  <TabsContent value="quick_messages">
+                  <TabsContent value="quick_messages" className="pt-3">
                     {activeTab === "quick_messages" ? (
                       <ZaloQuickMessagesTab
                         accountId={account.id}
@@ -192,7 +174,7 @@ export function ZaloAccountSettingsSheet({
                     ) : null}
                   </TabsContent>
 
-                  <TabsContent value="business">
+                  <TabsContent value="business" className="pt-3">
                     {activeTab === "business" ? (
                       <ZaloBusinessTab
                         accountId={account.id}

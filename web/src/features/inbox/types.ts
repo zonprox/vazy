@@ -13,8 +13,11 @@ import {
   type ZaloReactionSpec,
 } from "@/lib/api-zalo";
 import type { Messages } from "@/i18n/schema";
+import { normalizeEpochMs } from "@/i18n/formatters";
 
-export type ThreadFilter = "all" | "unread" | "groups" | "labels" | "archived" | "hidden";
+export { normalizeEpochMs };
+
+export type ThreadFilter = "all" | "unread" | "groups" | "labels" | "hidden";
 
 export type ThreadBucket = "priority" | "other";
 
@@ -123,11 +126,6 @@ export function buildMessageStylesForText(
   return [{ start: 0, len, st: codes.join(",") }];
 }
 
-export function normalizeEpochMs(ts: number | undefined | null): number {
-  if (!ts || !Number.isFinite(ts) || ts <= 0) return 0;
-  return ts < 1_000_000_000_000 ? ts * 1000 : ts;
-}
-
 export function computeMuteUntilEpochMs(preset: MutePreset): number {
   const now = Date.now();
   switch (preset) {
@@ -159,8 +157,8 @@ export function getReactionSpec(codeOrIcon: string): ZaloReactionSpec | undefine
 }
 
 export function getReactionLabel(spec: ZaloReactionSpec, t: Messages): string {
-  const map = t.inbox.reactions as Record<string, string>;
-  return map[spec.labelKey] ?? spec.code;
+  const entry = Object.entries(t.inbox.reactions).find(([key]) => key === spec.labelKey);
+  return entry ? entry[1] : spec.code;
 }
 
 export function buildScopeDefaults(thread: InboxThreadDTO): ScopeDTO {
@@ -170,11 +168,12 @@ export function buildScopeDefaults(thread: InboxThreadDTO): ScopeDTO {
     thread_type: thread.thread_type,
     display_name: thread.display_name,
     avatar_url: thread.avatar_url,
-    labels: thread.labels ?? [],
+    labels: [],
     mode: thread.mode,
     relation_role: "contact",
     pronouns_profile: "neutral",
     allow_auto_task: false,
+    task_creation_mode: "auto",
     allow_status_query: false,
     confidence_threshold: 0.85,
     takeover_until: thread.takeover_until,
@@ -220,20 +219,40 @@ export function resolveMentionPayload(
   text: string,
   candidates: Array<{ uid: string; label: string }>,
 ): MessageMentionDTO[] {
+  const sorted = [...candidates]
+    .filter((c) => c.label.length > 0)
+    .sort((a, b) => b.label.length - a.label.length);
+  const used = new Uint8Array(text.length);
   const mentions: MessageMentionDTO[] = [];
-  for (const candidate of candidates) {
+  for (const candidate of sorted) {
     const token = `@${candidate.label}`;
     let idx = text.indexOf(token);
     while (idx !== -1) {
-      mentions.push({
-        uid: candidate.uid,
-        pos: idx,
-        len: token.length,
-        type: candidate.uid === "-1" ? 1 : 0,
-      });
-      idx = text.indexOf(token, idx + token.length);
+      const end = idx + token.length;
+      let overlaps = false;
+      for (let i = idx; i < end; i += 1) {
+        if (used[i] === 1) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (!overlaps) {
+        for (let i = idx; i < end; i += 1) {
+          used[i] = 1;
+        }
+        mentions.push({
+          uid: candidate.uid,
+          pos: idx,
+          len: token.length,
+          type: candidate.uid === "-1" ? 1 : 0,
+        });
+        idx = text.indexOf(token, end);
+      } else {
+        idx = text.indexOf(token, idx + 1);
+      }
     }
   }
+  mentions.sort((a, b) => a.pos - b.pos);
   return mentions;
 }
 

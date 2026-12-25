@@ -16,6 +16,8 @@ export interface ContactNameProps extends ContactNameInput {
   primaryClassName?: string;
   secondaryClassName?: string;
   showOriginalInline?: boolean;
+  /** Set `false` when rendered inside a `<button>` or `<a>` to avoid nested interactive elements. */
+  focusable?: boolean;
 }
 
 export function ContactName({
@@ -28,6 +30,7 @@ export function ContactName({
   primaryClassName,
   secondaryClassName,
   showOriginalInline = false,
+  focusable = true,
 }: ContactNameProps) {
   const { t } = useI18n();
   const { primary, secondary } = resolveContactNames({
@@ -60,8 +63,11 @@ export function ContactName({
       <TooltipTrigger
         render={
           <span
+            tabIndex={focusable ? 0 : undefined}
             className={cn(
               "min-w-0 truncate underline decoration-muted-foreground/40 decoration-dotted underline-offset-2",
+              focusable &&
+                "rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/30",
               primaryClassName,
               className,
             )}

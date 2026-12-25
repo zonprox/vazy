@@ -1,5 +1,4 @@
 import * as React from "react";
-import { cn } from "cn";
 import {
   ArrowLeftIcon,
   BotIcon,
@@ -11,20 +10,24 @@ import {
   EyeOffIcon,
   HistoryIcon,
   MessageSquareIcon,
-  MessagesSquareIcon,
   PanelRightIcon,
   PinIcon,
   RefreshCwIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
 } from "lucide-react";
-import { ContactName } from "@/components/contact-name";
+import { AccountBadge } from "@/components/account-badge";
+import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
+import { OnlineStatusIndicator } from "@/components/online-status";
 import { PageHeader } from "@/components/page-header";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Avatar, AvatarBadge, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
+import { Item, ItemActions, ItemContent, ItemMedia } from "@/components/ui/item";
 import {
   Card,
   CardAction,
@@ -43,6 +46,7 @@ import {
 } from "@/components/ui/drawer";
 import {
   Empty,
+  EmptyContent,
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
@@ -54,6 +58,8 @@ import {
   FieldDescription,
   FieldGroup,
   FieldLabel,
+  FieldLegend,
+  FieldSet,
 } from "@/components/ui/field";
 import { Marker, MarkerContent } from "@/components/ui/marker";
 import { MessageGroup } from "@/components/ui/message";
@@ -66,6 +72,11 @@ import {
   MessageScrollerViewport,
 } from "@/components/ui/message-scroller";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  ResizableHandle,
+  ResizablePanel,
+  ResizablePanelGroup,
+} from "@/components/ui/resizable";
 import {
   Select,
   SelectContent,
@@ -82,14 +93,13 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
+import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
-  formatDateTime,
   formatDayDivider,
   formatNumber,
   formatShortTime,
@@ -116,6 +126,8 @@ import {
   type ZaloGroupMemberDTO,
   type ZaloLabelDTO,
 } from "@/lib/api-zalo";
+import { initialsFromName } from "@/lib/initials";
+import { sanitizeImageSrc } from "@/lib/media-url";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 import { ChatComposer } from "./chat-composer";
@@ -199,6 +211,8 @@ export default function InboxView() {
     subscribeEvents,
     startAccountSync,
   } = useWorkspace();
+  const accountsRef = React.useRef(accounts);
+  accountsRef.current = accounts;
   const syncProgressByAccount = useSyncProgress();
   const { locale, t } = useI18n();
   const isDesktopSplit = useBreakpointMatches(1024);
@@ -212,8 +226,10 @@ export default function InboxView() {
   const [threadQuery, setThreadQuery] = React.useState("");
   const [threadBucket, setThreadBucket] = React.useState<ThreadBucket>("priority");
   const [threadFilter, setThreadFilter] = React.useState<ThreadFilter>("all");
-  const [selectedLabelId, setSelectedLabelId] = React.useState<number | null>(null);
+  const [selectedLabelKey, setSelectedLabelKey] = React.useState<string | null>(null);
   const [labelsByAccount, setLabelsByAccount] = React.useState<Record<string, ZaloLabelDTO[]>>({});
+  const labelsByAccountRef = React.useRef(labelsByAccount);
+  labelsByAccountRef.current = labelsByAccount;
   const [friendsByAccount, setFriendsByAccount] = React.useState<Record<string, ZaloContactDTO[]>>(
     {},
   );
@@ -230,6 +246,8 @@ export default function InboxView() {
 
   // Memory-only Hidden Chat PIN (never persisted to localStorage, sessionStorage, or DB)
   const [hiddenPin, setHiddenPin] = React.useState<string | null>(null);
+  const hiddenPinRef = React.useRef<string | null>(null);
+  hiddenPinRef.current = hiddenPin;
   const [hiddenPinIntent, setHiddenPinIntent] = React.useState<HiddenPinIntent | null>(null);
   const [hiddenPinError, setHiddenPinError] = React.useState<string | null>(null);
 
@@ -253,8 +271,10 @@ export default function InboxView() {
   const [resignedUrls, setResignedUrls] = React.useState<Record<string, string>>({});
   const messagesAbortRef = React.useRef<AbortController | null>(null);
   const seenSentRef = React.useRef<Set<string>>(new Set());
+  const approvalsReqIdRef = React.useRef(0);
+  const historyReqIdRef = React.useRef(0);
 
-  // Composer State
+  // Composer State (per-thread persisted drafts in memory to prevent cross-thread contamination)
   const [draft, setDraft] = React.useState("");
   const [replyTo, setReplyTo] = React.useState<MessageDTO | null>(null);
   const [queuedAttachments, setQueuedAttachments] = React.useState<QueuedAttachment[]>([]);
@@ -264,8 +284,27 @@ export default function InboxView() {
   const [mentionSelections, setMentionSelections] = React.useState<
     Array<{ uid: string; label: string }>
   >([]);
-  const [sending, setSending] = React.useState(false);
+  const [sendingThreadKey, setSendingThreadKey] = React.useState<string | null>(null);
   const lastTypingSentRef = React.useRef<number>(0);
+  const draftsByThreadRef = React.useRef<
+    Map<
+      string,
+      {
+        draft: string;
+        styleState: DraftStyleState;
+        urgency: 0 | 1 | 2;
+        ttlMs: number;
+      }
+    >
+  >(new Map());
+  const prevThreadKeyRef = React.useRef<string | null>(null);
+  const composerStateRef = React.useRef({
+    draft,
+    styleState,
+    urgency,
+    ttlMs,
+  });
+  composerStateRef.current = { draft, styleState, urgency, ttlMs };
 
   // Pane 3 Info & Board State
   const [infoDrawerOpen, setInfoDrawerOpen] = React.useState(false);
@@ -274,9 +313,11 @@ export default function InboxView() {
   const [contactDetail, setContactDetail] = React.useState<ZaloContactDTO | null>(null);
   const [mutualGroups, setMutualGroups] = React.useState<ZaloGroupDTO[]>([]);
   const [groupDetail, setGroupDetail] = React.useState<ZaloGroupDTO | null>(null);
+  const [groupError, setGroupError] = React.useState<string | null>(null);
   const [pendingMembers, setPendingMembers] = React.useState<ZaloGroupMemberDTO[]>([]);
   const [blockedMembers, setBlockedMembers] = React.useState<ZaloGroupMemberDTO[]>([]);
   const [activeScope, setActiveScope] = React.useState<ScopeDTO | null>(null);
+  const [scopeError, setScopeError] = React.useState<string | null>(null);
   const scopeVersionRef = React.useRef(0);
   const [savingScopeMode, setSavingScopeMode] = React.useState(false);
   const [threadApprovals, setThreadApprovals] = React.useState<ApprovalDTO[]>([]);
@@ -362,6 +403,12 @@ export default function InboxView() {
   );
   const selectedAccountId = selectedThread?.account_id ?? null;
   const selectedThreadId = selectedThread?.thread_id ?? null;
+  const activeThreadKeyRef = React.useRef<string | null>(null);
+  activeThreadKeyRef.current =
+    selectedAccountId && selectedThreadId ? `${selectedAccountId}:${selectedThreadId}` : null;
+  const selectedThreadRef = React.useRef<InboxThreadDTO | null>(null);
+  selectedThreadRef.current = selectedThread;
+  const sending = selectedKey !== null && sendingThreadKey === selectedKey;
 
   // Only tick periodic clock when an active typing, mute, or takeover expiry timer exists.
   const hasActiveEphemeralTimer = React.useMemo(() => {
@@ -441,12 +488,21 @@ export default function InboxView() {
     }
   }, [activeAccountId, accounts, loadAccountMetadata]);
 
+  const parsedLabelFilter = React.useMemo(() => {
+    if (!selectedLabelKey) return null;
+    const sepIdx = selectedLabelKey.lastIndexOf(":");
+    if (sepIdx <= 0) return null;
+    const labelId = Number(selectedLabelKey.slice(sepIdx + 1));
+    if (!Number.isFinite(labelId)) return null;
+    return { accountId: selectedLabelKey.slice(0, sepIdx), labelId };
+  }, [selectedLabelKey]);
+
   // Load Threads (SWR cached for instant route transitions, silent background revalidation)
   const loadThreads = React.useCallback(
     async (overrideFilter?: ThreadFilter, overridePin?: string | null, silent = false) => {
       const effectiveFilter = overrideFilter ?? threadFilter;
       const effectivePin = overridePin !== undefined ? overridePin : hiddenPin;
-      const cacheKey = `inbox:threads:${activeAccountId ?? "all"}:${effectiveFilter}:${effectiveFilter === "labels" && selectedLabelId !== null ? selectedLabelId : ""}`;
+      const cacheKey = `inbox:threads:${activeAccountId ?? "all"}:${effectiveFilter}:${effectiveFilter === "labels" && selectedLabelKey ? selectedLabelKey : ""}`;
       const canCache = effectiveFilter !== "hidden";
       const cached = canCache ? getCached<InboxThreadDTO[]>(cacheKey) : null;
       if (cached && !silent) {
@@ -459,8 +515,8 @@ export default function InboxView() {
       try {
         const list = await zaloApi.inbox.listThreads(activeAccountId, {
           ...(effectiveFilter === "hidden" ? { filter: "hidden" as const } : {}),
-          ...(effectiveFilter === "labels" && selectedLabelId !== null
-            ? { labelId: selectedLabelId }
+          ...(effectiveFilter === "labels" && parsedLabelFilter
+            ? { labelId: parsedLabelFilter.labelId }
             : {}),
           ...(effectivePin ? { pin: effectivePin } : {}),
         });
@@ -487,7 +543,14 @@ export default function InboxView() {
         setLoadingThreads(false);
       }
     },
-    [activeAccountId, threadFilter, selectedLabelId, hiddenPin, t.common.errorGeneric],
+    [
+      activeAccountId,
+      threadFilter,
+      selectedLabelKey,
+      parsedLabelFilter,
+      hiddenPin,
+      t.common.errorGeneric,
+    ],
   );
 
   React.useEffect(() => {
@@ -501,6 +564,11 @@ export default function InboxView() {
     const targetKey = `${accountId}:${threadId}`;
     const existing = threads.find((th) => `${th.account_id}:${th.thread_id}` === targetKey);
     if (existing) {
+      setThreadBucket(resolveThreadBucket(existing));
+      if (!existing.is_hidden) {
+        setThreadFilter("all");
+        setSelectedLabelKey(null);
+      }
       setSelectedKey(targetKey);
       consumePendingInboxTarget();
       return;
@@ -526,6 +594,9 @@ export default function InboxView() {
           ...prev,
         ];
       });
+      setThreadBucket("priority");
+      setThreadFilter("all");
+      setSelectedLabelKey(null);
       setSelectedKey(targetKey);
       consumePendingInboxTarget();
     }
@@ -586,14 +657,44 @@ export default function InboxView() {
   }, []);
 
   React.useEffect(() => {
+    const nextKey =
+      selectedAccountId && selectedThreadId ? `${selectedAccountId}:${selectedThreadId}` : null;
+    const prevKey = prevThreadKeyRef.current;
+    if (prevKey && prevKey !== nextKey) {
+      const prevState = composerStateRef.current;
+      const hasCustomStyle =
+        prevState.styleState.bold ||
+        prevState.styleState.italic ||
+        prevState.styleState.underline ||
+        prevState.styleState.strike ||
+        prevState.styleState.size !== "normal" ||
+        prevState.styleState.colorCode !== null;
+      if (prevState.draft || prevState.urgency !== 0 || prevState.ttlMs !== 0 || hasCustomStyle) {
+        draftsByThreadRef.current.set(prevKey, { ...prevState });
+      } else {
+        draftsByThreadRef.current.delete(prevKey);
+      }
+    }
+    prevThreadKeyRef.current = nextKey;
+
+    historyReqIdRef.current += 1;
+    setLoadingHistory(false);
+    setReplyTo(null);
+    setQueuedAttachments([]);
+    setMentionSelections([]);
+    setGroupError(null);
+
+    const saved = nextKey ? draftsByThreadRef.current.get(nextKey) : undefined;
+    setDraft(saved?.draft ?? "");
+    setStyleState(saved?.styleState ?? DEFAULT_DRAFT_STYLE_STATE);
+    setUrgency(saved?.urgency ?? 0);
+    setTtlMs(saved?.ttlMs ?? 0);
+
     if (!selectedAccountId || !selectedThreadId) {
       messagesAbortRef.current?.abort();
       setMessages([]);
       return;
     }
-    setReplyTo(null);
-    setQueuedAttachments([]);
-    setMentionSelections([]);
     void loadMessages(selectedAccountId, selectedThreadId);
   }, [selectedAccountId, selectedThreadId, loadMessages]);
 
@@ -609,9 +710,11 @@ export default function InboxView() {
           setContactDetail(null);
           setMutualGroups([]);
           setGroupDetail(null);
+          setGroupError(null);
           setPendingMembers([]);
           setBlockedMembers([]);
           setActiveScope(null);
+          setScopeError(null);
         }
         return;
       }
@@ -635,10 +738,12 @@ export default function InboxView() {
         setBoards(cached.data.boards);
         if (scopeVersionRef.current === startedScopeVersion) {
           setActiveScope(cached.data.activeScope);
+          setScopeError(null);
         }
         setContactDetail(cached.data.contactDetail);
         setMutualGroups(cached.data.mutualGroups);
         setGroupDetail(cached.data.groupDetail);
+        setGroupError(null);
         setPendingMembers(cached.data.pendingMembers);
         setBlockedMembers(cached.data.blockedMembers);
         if (cached.fresh) {
@@ -646,34 +751,59 @@ export default function InboxView() {
           return;
         }
       } else {
+        if (!force) {
+          setActiveScope(null);
+        }
+        setScopeError(null);
         setLoadingDetails(true);
       }
 
       detailsAbortRef.current?.abort();
       const ctrl = new AbortController();
       detailsAbortRef.current = ctrl;
+      setGroupError(null);
       try {
-        const [boardsRes, scopeRes] = await Promise.allSettled([
-          zaloApi.boards.list(aid, tid),
-          api.scopes.getOne(aid, tid, { signal: ctrl.signal }),
+        const scopePromise = api.scopes
+          .getOne(aid, tid, { signal: ctrl.signal })
+          .then((res) => {
+            if (ctrl.signal.aborted) return null;
+            const nextScope = res.scope;
+            if (scopeVersionRef.current === startedScopeVersion) {
+              setActiveScope(nextScope);
+              setScopeError(null);
+            }
+            return { ok: true as const, scope: nextScope };
+          })
+          .catch((err) => {
+            if (ctrl.signal.aborted) return null;
+            const msg = err instanceof Error ? err.message : t.common.errorGeneric;
+            if (scopeVersionRef.current === startedScopeVersion) {
+              setScopeError(msg);
+            }
+            return { ok: false as const, error: msg };
+          });
+
+        const boardsPromise = zaloApi.boards.list(aid, tid);
+        const [boardsRes, scopeOutcome] = await Promise.all([
+          Promise.allSettled([boardsPromise]).then((r) => r[0]),
+          scopePromise,
         ]);
         if (ctrl.signal.aborted) return;
 
         const nextBoards = boardsRes.status === "fulfilled" ? boardsRes.value : [];
-        const nextScope = scopeRes.status === "fulfilled" ? scopeRes.value.scope : null;
+        const nextScope = scopeOutcome?.ok ? scopeOutcome.scope : null;
         setBoards(nextBoards);
-        if (scopeVersionRef.current === startedScopeVersion) {
-          setActiveScope(nextScope);
-        }
 
         let nextContact: ZaloContactDTO | null = null;
         let nextMutual: ZaloGroupDTO[] = [];
         let nextGroup: ZaloGroupDTO | null = null;
+        let nextGroupError: string | null = null;
         let nextPending: ZaloGroupMemberDTO[] = [];
         let nextBlocked: ZaloGroupMemberDTO[] = [];
 
         if (ttype === "user" && !isCloud) {
           setGroupDetail(null);
+          setGroupError(null);
           setPendingMembers([]);
           setBlockedMembers([]);
           try {
@@ -696,13 +826,16 @@ export default function InboxView() {
             if (ctrl.signal.aborted) return;
             nextGroup = grpRes.group;
             setGroupDetail(nextGroup);
-          } catch {
+            setGroupError(null);
+          } catch (err) {
             if (ctrl.signal.aborted) return;
+            nextGroupError = err instanceof Error ? err.message : t.common.errorGeneric;
             setGroupDetail(null);
+            setGroupError(nextGroupError);
           }
-          const acct = accounts.find((a) => a.id === aid);
+          const acct = accountsRef.current.find((a) => a.id === aid);
           const selfUid = acct?.zalo_uid ?? "";
-          const isGroupAdmin =
+          const isGroupAdminForFetch =
             Boolean(nextGroup) &&
             Boolean(selfUid) &&
             (nextGroup?.creator_uid === selfUid ||
@@ -710,7 +843,7 @@ export default function InboxView() {
               (nextGroup?.members ?? []).some(
                 (m) => m.user_id === selfUid && (m.role === "owner" || m.role === "deputy"),
               ));
-          if (isGroupAdmin) {
+          if (isGroupAdminForFetch) {
             const [pendRes, blkRes] = await Promise.allSettled([
               zaloApi.groups.listPending(aid, tid),
               zaloApi.groups.listBlocked(aid, tid),
@@ -728,9 +861,15 @@ export default function InboxView() {
           setContactDetail(null);
           setMutualGroups([]);
           setGroupDetail(null);
+          setGroupError(null);
         }
 
-        if (!ctrl.signal.aborted && scopeVersionRef.current === startedScopeVersion) {
+        if (
+          !ctrl.signal.aborted &&
+          !nextGroupError &&
+          scopeOutcome?.ok &&
+          scopeVersionRef.current === startedScopeVersion
+        ) {
           setCached<CachedDetails>(
             detailsKey,
             {
@@ -756,14 +895,26 @@ export default function InboxView() {
       selectedThreadId,
       selectedThreadType,
       selectedIsMyCloud,
-      accounts,
       isDetailsPaneVisible,
+      t.common.errorGeneric,
     ],
   );
 
-  React.useEffect(() => {
-    void loadThreadDetails();
+  const handleRefreshDetailsForce = React.useCallback(() => {
+    const cur = selectedThreadRef.current;
+    if (cur) {
+      invalidateCache(`inbox:details:${cur.account_id}:${cur.thread_id}`);
+    }
+    void loadThreadDetails(true);
   }, [loadThreadDetails]);
+
+  const handleMessageAppendedForce = React.useCallback(() => {
+    const cur = selectedThreadRef.current;
+    if (cur) {
+      invalidateCache(`inbox:messages:${cur.account_id}:${cur.thread_id}`);
+      void loadMessages(cur.account_id, cur.thread_id, true);
+    }
+  }, [loadMessages]);
 
   const scheduleLoadThreads = React.useCallback(() => {
     if (wsThreadsTimerRef.current !== undefined) clearTimeout(wsThreadsTimerRef.current);
@@ -785,8 +936,13 @@ export default function InboxView() {
   );
 
   const loadThreadApprovals = React.useCallback(async (aid: string, tid: string) => {
+    const expectedKey = `${aid}:${tid}`;
+    const reqId = ++approvalsReqIdRef.current;
     try {
       const list = await api.approvals.list(aid, "pending", { threadId: tid });
+      if (activeThreadKeyRef.current !== expectedKey || approvalsReqIdRef.current !== reqId) {
+        return;
+      }
       setThreadApprovals(list);
       setLinkedApproval((prev) => (prev && list.some((it) => it.id === prev.id) ? prev : null));
     } catch {
@@ -797,8 +953,10 @@ export default function InboxView() {
   React.useEffect(() => {
     aiDraftAbortRef.current?.abort();
     aiDraftAbortRef.current = null;
+    approvalsReqIdRef.current += 1;
     scopeVersionRef.current += 1;
     setActiveScope(null);
+    setScopeError(null);
     setAiDrafting(false);
     setAiSuggestions([]);
     setAiDraftTarget(null);
@@ -814,57 +972,79 @@ export default function InboxView() {
     void loadThreadApprovals(selectedAccountId, selectedThreadId);
   }, [selectedAccountId, selectedThreadId, loadThreadApprovals]);
 
-  const handleApproveInlineDraft = async (item: ApprovalDTO, editedText?: string) => {
-    setBusyApprovalId(item.id);
-    try {
-      await api.approvals.approve(item.id, editedText);
-      toast.add({ title: t.approvals.approvedToast, type: "success" });
-      setEditingApprovalId(null);
-      setEditingApprovalText("");
-      if (linkedApproval?.id === item.id) {
-        setLinkedApproval(null);
-      }
-      if (selectedAccountId && selectedThreadId) {
-        void loadThreadApprovals(selectedAccountId, selectedThreadId);
-        void loadMessages(selectedAccountId, selectedThreadId, true);
-      }
-      scheduleLoadThreads();
-    } catch (err) {
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    } finally {
-      setBusyApprovalId(null);
-    }
-  };
+  React.useEffect(() => {
+    void loadThreadDetails();
+  }, [loadThreadDetails]);
 
-  const handleRejectInlineDraft = async (item: ApprovalDTO) => {
-    setBusyApprovalId(item.id);
-    try {
-      await api.approvals.reject(item.id);
-      toast.add({ title: t.approvals.rejectedToast, type: "info" });
-      if (editingApprovalId === item.id) {
-        setEditingApprovalId(null);
-      }
-      if (linkedApproval?.id === item.id) {
-        setLinkedApproval(null);
-      }
-      if (selectedAccountId && selectedThreadId) {
-        void loadThreadApprovals(selectedAccountId, selectedThreadId);
-      }
-      scheduleLoadThreads();
-    } catch (err) {
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    } finally {
-      setBusyApprovalId(null);
-    }
-  };
-
-  const handleLoadApprovalToComposer = (item: ApprovalDTO) => {
+  const handleLoadApprovalToComposer = React.useCallback((item: ApprovalDTO) => {
     const draftText = extractApprovalDraftText(item);
     setDraft(draftText);
+    setReplyTo(null);
+    setQueuedAttachments([]);
     setLinkedApproval(item);
     setEditingApprovalId(null);
     setEditingApprovalText("");
     setComposerFocusNonce((n) => n + 1);
+  }, []);
+
+  const handleDismissSuggestions = React.useCallback(() => {
+    aiDraftAbortRef.current?.abort();
+    aiDraftAbortRef.current = null;
+    setAiDrafting(false);
+    setAiSuggestions([]);
+    setAiDraftTarget(null);
+    setAiInstruction("");
+  }, []);
+
+  const handleApproveInlineDraft = async (item: ApprovalDTO, editedText?: string) => {
+    const aid = selectedAccountId;
+    const tid = selectedThreadId;
+    const expectedKey = aid && tid ? `${aid}:${tid}` : null;
+    setBusyApprovalId(item.id);
+    try {
+      await api.approvals.approve(item.id, editedText);
+      toast.add({ title: t.approvals.approvedToast, type: "success" });
+      if (aid && tid) {
+        invalidateCache(`inbox:messages:${aid}:${tid}`);
+      }
+      if (expectedKey && activeThreadKeyRef.current === expectedKey) {
+        setEditingApprovalId((prev) => (prev === item.id ? null : prev));
+        setEditingApprovalText("");
+        setLinkedApproval((prev) => (prev?.id === item.id ? null : prev));
+        if (aid && tid) {
+          void loadThreadApprovals(aid, tid);
+          void loadMessages(aid, tid, true);
+        }
+      }
+      scheduleLoadThreads();
+    } catch (err) {
+      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
+    } finally {
+      setBusyApprovalId((prev) => (prev === item.id ? null : prev));
+    }
+  };
+
+  const handleRejectInlineDraft = async (item: ApprovalDTO) => {
+    const aid = selectedAccountId;
+    const tid = selectedThreadId;
+    const expectedKey = aid && tid ? `${aid}:${tid}` : null;
+    setBusyApprovalId(item.id);
+    try {
+      await api.approvals.reject(item.id);
+      toast.add({ title: t.approvals.rejectedToast, type: "info" });
+      if (expectedKey && activeThreadKeyRef.current === expectedKey) {
+        setEditingApprovalId((prev) => (prev === item.id ? null : prev));
+        setLinkedApproval((prev) => (prev?.id === item.id ? null : prev));
+        if (aid && tid) {
+          void loadThreadApprovals(aid, tid);
+        }
+      }
+      scheduleLoadThreads();
+    } catch (err) {
+      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
+    } finally {
+      setBusyApprovalId((prev) => (prev === item.id ? null : prev));
+    }
   };
 
   // Realtime WS Events Subscription (coalesced to prevent redundant refetch bursts)
@@ -969,51 +1149,84 @@ export default function InboxView() {
             void loadThreadDetails(true);
           }
           break;
+        case "zalo.scopes_updated": {
+          const payloadScope =
+            event.payload.scope && typeof event.payload.scope === "object"
+              ? (event.payload.scope as ScopeDTO)
+              : null;
+          const evMode =
+            typeof event.payload.mode === "string" ? (event.payload.mode as ThreadMode) : null;
+          const hasValidMode =
+            evMode === "ignore" ||
+            evMode === "observe" ||
+            evMode === "copilot" ||
+            evMode === "autonomous";
+          const evTakeoverUntil =
+            typeof event.payload.takeover_until === "number"
+              ? event.payload.takeover_until
+              : null;
+          const evAllowAutoTask =
+            typeof event.payload.allow_auto_task === "boolean"
+              ? event.payload.allow_auto_task
+              : null;
+          const evTaskCreationMode =
+            event.payload.task_creation_mode === "auto" ||
+            event.payload.task_creation_mode === "confirm"
+              ? event.payload.task_creation_mode
+              : null;
+
+          if (evAid && evTid && (payloadScope || hasValidMode || evTakeoverUntil !== null)) {
+            const nextMode = payloadScope?.mode ?? (hasValidMode ? evMode : undefined);
+            const nextTakeover =
+              payloadScope?.takeover_until ??
+              (evTakeoverUntil !== null ? evTakeoverUntil : undefined);
+            setThreads((prev) =>
+              prev.map((th) =>
+                th.account_id === evAid && th.thread_id === evTid
+                  ? {
+                      ...th,
+                      ...(nextMode !== undefined ? { mode: nextMode } : {}),
+                      ...(nextTakeover !== undefined ? { takeover_until: nextTakeover } : {}),
+                    }
+                  : th,
+              ),
+            );
+            if (evAid === selectedAccountId && evTid === selectedThreadId) {
+              scopeVersionRef.current += 1;
+              setActiveScope((prev) => {
+                if (payloadScope) {
+                  return {
+                    ...payloadScope,
+                    account_id: payloadScope.account_id || evAid,
+                    thread_id: payloadScope.thread_id || evTid,
+                  };
+                }
+                if (!prev) return prev;
+                return {
+                  ...prev,
+                  ...(hasValidMode ? { mode: evMode } : {}),
+                  ...(evTakeoverUntil !== null ? { takeover_until: evTakeoverUntil } : {}),
+                  ...(evAllowAutoTask !== null ? { allow_auto_task: evAllowAutoTask } : {}),
+                  ...(evTaskCreationMode !== null
+                    ? { task_creation_mode: evTaskCreationMode }
+                    : {}),
+                };
+              });
+              setScopeError(null);
+            }
+            if (nextTakeover !== undefined && nextTakeover > 0) {
+              setNowMs(Date.now());
+            }
+          }
+          if (evAid && evTid) {
+            invalidateCache(`inbox:details:${evAid}:${evTid}`);
+          }
+          scheduleLoadThreads();
+          break;
+        }
         case "zalo.group_event":
         case "zalo.friend_event":
-        case "zalo.scopes_updated":
           if (event.type === "zalo.friend_event") {
-            scheduleLoadThreads();
-          }
-          if (event.type === "zalo.scopes_updated") {
-            const evMode =
-              typeof event.payload.mode === "string" ? (event.payload.mode as ThreadMode) : null;
-            const hasValidMode =
-              evMode === "ignore" ||
-              evMode === "observe" ||
-              evMode === "copilot" ||
-              evMode === "autonomous";
-            const evTakeoverUntil =
-              typeof event.payload.takeover_until === "number"
-                ? event.payload.takeover_until
-                : null;
-            if (evAid && evTid && (hasValidMode || evTakeoverUntil !== null)) {
-              setThreads((prev) =>
-                prev.map((th) =>
-                  th.account_id === evAid && th.thread_id === evTid
-                    ? {
-                        ...th,
-                        ...(hasValidMode ? { mode: evMode } : {}),
-                        ...(evTakeoverUntil !== null ? { takeover_until: evTakeoverUntil } : {}),
-                      }
-                    : th,
-                ),
-              );
-              if (evAid === selectedAccountId && evTid === selectedThreadId) {
-                setActiveScope((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        ...(hasValidMode ? { mode: evMode } : {}),
-                        ...(evTakeoverUntil !== null ? { takeover_until: evTakeoverUntil } : {}),
-                      }
-                    : prev,
-                );
-              }
-              if (evTakeoverUntil !== null && evTakeoverUntil > 0) {
-                setNowMs(Date.now());
-              }
-            }
             scheduleLoadThreads();
           }
           if (selectedAccountId && evAid === selectedAccountId) {
@@ -1160,15 +1373,27 @@ export default function InboxView() {
     [],
   );
 
-  // Filter & Hidden PIN Handling
-  const handleFilterChange = (next: ThreadFilter) => {
-    if (next === "hidden" && !hiddenPin) {
+  // Filter & Hidden PIN Handling (memoized for ThreadRail React.memo stability)
+  const handleFilterChange = React.useCallback((next: ThreadFilter) => {
+    if (next === "hidden" && !hiddenPinRef.current) {
       setHiddenPinError(null);
       setHiddenPinIntent({ mode: "unlock_filter" });
       return;
     }
     setThreadFilter(next);
-  };
+  }, []);
+
+  const handleSelectThreadKey = React.useCallback((key: string) => {
+    setSelectedKey(key);
+    setMobileThreadsOpen(false);
+  }, []);
+
+  const handleRetryThreads = React.useCallback(() => {
+    void loadThreads();
+  }, [loadThreads]);
+
+  const handleOpenNewChat = React.useCallback(() => setNewChatOpen(true), []);
+  const handleOpenNewGroup = React.useCallback(() => setNewGroupOpen(true), []);
 
   const handleSubmitHiddenPin = async (intent: HiddenPinIntent, pin: string) => {
     setHiddenPinError(null);
@@ -1200,64 +1425,92 @@ export default function InboxView() {
     }
   };
 
-  // Conversation Actions
-  const handlePinToggle = async (th: InboxThreadDTO) => {
-    try {
-      await zaloApi.conversations.setPinned(th.account_id, th.thread_id, !th.is_pinned);
-      setThreads((prev) =>
-        prev.map((item) =>
-          item.account_id === th.account_id && item.thread_id === th.thread_id
-            ? { ...item, is_pinned: !th.is_pinned }
-            : item,
-        ),
-      );
-    } catch (err) {
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    }
-  };
+  // Conversation Actions (memoized to prevent ThreadRow re-renders on composer keystrokes)
+  const handlePinToggle = React.useCallback(
+    async (th: InboxThreadDTO) => {
+      try {
+        await zaloApi.conversations.setPinned(th.account_id, th.thread_id, !th.is_pinned);
+        setThreads((prev) =>
+          prev.map((item) =>
+            item.account_id === th.account_id && item.thread_id === th.thread_id
+              ? { ...item, is_pinned: !th.is_pinned }
+              : item,
+          ),
+        );
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
+    },
+    [t.common.errorGeneric],
+  );
 
-  const handleMutePreset = async (th: InboxThreadDTO, preset: MutePreset | "unmute") => {
-    const muteUntil = preset === "unmute" ? 0 : computeMuteUntilEpochMs(preset);
-    try {
-      await zaloApi.conversations.setMuted(th.account_id, th.thread_id, muteUntil);
-      setThreads((prev) =>
-        prev.map((item) =>
-          item.account_id === th.account_id && item.thread_id === th.thread_id
-            ? { ...item, mute_until: muteUntil }
-            : item,
-        ),
-      );
-    } catch (err) {
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    }
-  };
+  const handleMutePreset = React.useCallback(
+    async (th: InboxThreadDTO, preset: MutePreset | "unmute") => {
+      const muteUntil = preset === "unmute" ? 0 : computeMuteUntilEpochMs(preset);
+      try {
+        await zaloApi.conversations.setMuted(th.account_id, th.thread_id, muteUntil);
+        setThreads((prev) =>
+          prev.map((item) =>
+            item.account_id === th.account_id && item.thread_id === th.thread_id
+              ? { ...item, mute_until: muteUntil }
+              : item,
+          ),
+        );
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
+    },
+    [t.common.errorGeneric],
+  );
 
-  const handleUnreadToggle = async (th: InboxThreadDTO) => {
-    const currentlyUnread = Boolean(th.unread_marked || (th.unread_count ?? 0) > 0);
-    const nextUnread = !currentlyUnread;
-    try {
-      await zaloApi.conversations.setUnread(th.account_id, th.thread_id, nextUnread);
-      setThreads((prev) =>
-        prev.map((item) =>
-          item.account_id === th.account_id && item.thread_id === th.thread_id
-            ? { ...item, unread_marked: nextUnread, unread_count: nextUnread ? Math.max(1, item.unread_count ?? 0) : 0 }
-            : item,
-        ),
-      );
-    } catch (err) {
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    }
-  };
+  const handleUnreadToggle = React.useCallback(
+    async (th: InboxThreadDTO) => {
+      const currentlyUnread = Boolean(th.unread_marked || (th.unread_count ?? 0) > 0);
+      const nextUnread = !currentlyUnread;
+      try {
+        await zaloApi.conversations.setUnread(th.account_id, th.thread_id, nextUnread);
+        setThreads((prev) =>
+          prev.map((item) =>
+            item.account_id === th.account_id && item.thread_id === th.thread_id
+              ? {
+                  ...item,
+                  unread_marked: nextUnread,
+                  unread_count: nextUnread ? Math.max(1, item.unread_count ?? 0) : 0,
+                }
+              : item,
+          ),
+        );
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
+    },
+    [t.common.errorGeneric],
+  );
 
-  const handleArchiveToggle = async (th: InboxThreadDTO) => {
-    const moveToOther = resolveThreadBucket(th) !== "other";
-    try {
-      await zaloApi.conversations.setArchived(th.account_id, th.thread_id, moveToOther);
-      void loadThreads();
-    } catch (err) {
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    }
-  };
+  const handleArchiveToggle = React.useCallback(
+    async (th: InboxThreadDTO) => {
+      const moveToOther = resolveThreadBucket(th) !== "other";
+      try {
+        await zaloApi.conversations.setArchived(th.account_id, th.thread_id, moveToOther);
+        void loadThreads();
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
+    },
+    [loadThreads, t.common.errorGeneric],
+  );
 
   const syncableAccountIds = React.useMemo(() => {
     if (activeAccountId) {
@@ -1281,78 +1534,101 @@ export default function InboxView() {
     await startAccountSync(syncableAccountIds, "history");
   }, [syncingHistory, syncableAccountIds, startAccountSync]);
 
-  const handleHideToggle = async (th: InboxThreadDTO) => {
-    if (!hiddenPin) {
-      setHiddenPinError(null);
-      setHiddenPinIntent({
-        mode: th.is_hidden ? "unhide_thread" : "hide_thread",
-        accountId: th.account_id,
-        threadId: th.thread_id,
+  const handleHideToggle = React.useCallback(
+    async (th: InboxThreadDTO) => {
+      const curPin = hiddenPinRef.current;
+      if (!curPin) {
+        setHiddenPinError(null);
+        setHiddenPinIntent({
+          mode: th.is_hidden ? "unhide_thread" : "hide_thread",
+          accountId: th.account_id,
+          threadId: th.thread_id,
+        });
+        return;
+      }
+      try {
+        await zaloApi.conversations.setHidden(th.account_id, th.thread_id, !th.is_hidden, curPin);
+        void loadThreads();
+      } catch {
+        setHiddenPinError(null);
+        setHiddenPinIntent({
+          mode: th.is_hidden ? "unhide_thread" : "hide_thread",
+          accountId: th.account_id,
+          threadId: th.thread_id,
+        });
+      }
+    },
+    [loadThreads],
+  );
+
+  const handleAutoDeleteChange = React.useCallback(
+    async (th: InboxThreadDTO, nextTtlMs: number) => {
+      try {
+        await zaloApi.conversations.setAutoDelete(th.account_id, th.thread_id, nextTtlMs);
+        setThreads((prev) =>
+          prev.map((item) =>
+            item.account_id === th.account_id && item.thread_id === th.thread_id
+              ? { ...item, auto_delete_ttl_ms: nextTtlMs }
+              : item,
+          ),
+        );
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
+    },
+    [t.common.errorGeneric],
+  );
+
+  const handleToggleThreadLabel = React.useCallback(
+    async (th: InboxThreadDTO, label: ZaloLabelDTO) => {
+      const accountLabels = labelsByAccountRef.current[th.account_id] ?? [];
+      const hasLabel =
+        (th.labels ?? []).includes(String(label.id)) || label.conversations.includes(th.thread_id);
+      const updatedLabels = accountLabels.map((lbl) => {
+        if (lbl.id !== label.id) return lbl;
+        const nextConvs = hasLabel
+          ? lbl.conversations.filter((cid) => cid !== th.thread_id)
+          : [...new Set([...lbl.conversations, th.thread_id])];
+        return { ...lbl, conversations: nextConvs };
       });
-      return;
-    }
-    try {
-      await zaloApi.conversations.setHidden(th.account_id, th.thread_id, !th.is_hidden, hiddenPin);
-      void loadThreads();
-    } catch {
-      setHiddenPinError(null);
-      setHiddenPinIntent({
-        mode: th.is_hidden ? "unhide_thread" : "hide_thread",
-        accountId: th.account_id,
-        threadId: th.thread_id,
-      });
-    }
-  };
+      try {
+        const res = await zaloApi.conversations.updateLabels(th.account_id, updatedLabels);
+        setLabelsByAccount((prev) => ({ ...prev, [th.account_id]: res.labels }));
+        setThreads((prev) =>
+          prev.map((item) => {
+            if (item.account_id !== th.account_id || item.thread_id !== th.thread_id) return item;
+            const prevIds = new Set(item.labels ?? []);
+            if (hasLabel) prevIds.delete(String(label.id));
+            else prevIds.add(String(label.id));
+            return { ...item, labels: [...prevIds] };
+          }),
+        );
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
+    },
+    [t.common.errorGeneric],
+  );
 
-  const handleAutoDeleteChange = async (th: InboxThreadDTO, nextTtlMs: number) => {
-    try {
-      await zaloApi.conversations.setAutoDelete(th.account_id, th.thread_id, nextTtlMs);
-      setThreads((prev) =>
-        prev.map((item) =>
-          item.account_id === th.account_id && item.thread_id === th.thread_id
-            ? { ...item, auto_delete_ttl_ms: nextTtlMs }
-            : item,
-        ),
-      );
-    } catch (err) {
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    }
-  };
+  const handleDeleteChat = React.useCallback((th: InboxThreadDTO) => {
+    setConfirmAction({ kind: "delete_chat", thread: th });
+  }, []);
 
-  const handleToggleThreadLabel = async (th: InboxThreadDTO, label: ZaloLabelDTO) => {
-    const accountLabels = labelsByAccount[th.account_id] ?? [];
-    const hasLabel =
-      (th.labels ?? []).includes(String(label.id)) || label.conversations.includes(th.thread_id);
-    const updatedLabels = accountLabels.map((lbl) => {
-      if (lbl.id !== label.id) return lbl;
-      const nextConvs = hasLabel
-        ? lbl.conversations.filter((cid) => cid !== th.thread_id)
-        : [...new Set([...lbl.conversations, th.thread_id])];
-      return { ...lbl, conversations: nextConvs };
-    });
-    try {
-      const res = await zaloApi.conversations.updateLabels(th.account_id, updatedLabels);
-      setLabelsByAccount((prev) => ({ ...prev, [th.account_id]: res.labels }));
-      setThreads((prev) =>
-        prev.map((item) => {
-          if (item.account_id !== th.account_id || item.thread_id !== th.thread_id) return item;
-          const prevIds = new Set(item.labels ?? []);
-          if (hasLabel) prevIds.delete(String(label.id));
-          else prevIds.add(String(label.id));
-          return { ...item, labels: [...prevIds] };
-        }),
-      );
-    } catch (err) {
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    }
-  };
-
-  // Composer Upload & Sending
+  // Composer Upload & Sending (guarded against cross-thread race conditions)
   const handleUploadFiles = async (files: FileList | File[]) => {
     if (!selectedThread) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
+    const expectedKey = `${aid}:${tid}`;
+    setLinkedApproval(null);
     const list = Array.from(files);
     for (const file of list) {
+      if (activeThreadKeyRef.current !== expectedKey) break;
       const localId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       setQueuedAttachments((prev) => [
         ...prev,
@@ -1368,7 +1644,11 @@ export default function InboxView() {
         const form = new FormData();
         form.append("file", file);
         const uploaded = await zaloApi.inbox.uploadAttachment(aid, tid, form);
-        const kind = inferAttachmentKind(uploaded.mime_type || file.type, uploaded.file_name || file.name);
+        if (activeThreadKeyRef.current !== expectedKey) return;
+        const kind = inferAttachmentKind(
+          uploaded.mime_type || file.type,
+          uploaded.file_name || file.name,
+        );
         const att: MessageAttachmentDTO = {
           id: uploaded.file_id || localId,
           kind,
@@ -1385,6 +1665,7 @@ export default function InboxView() {
           prev.map((q) => (q.localId === localId ? { ...q, state: "done", attachment: att } : q)),
         );
       } catch (err) {
+        if (activeThreadKeyRef.current !== expectedKey) return;
         const msg = err instanceof Error ? err.message : t.common.errorGeneric;
         setQueuedAttachments((prev) =>
           prev.map((q) =>
@@ -1398,6 +1679,7 @@ export default function InboxView() {
   const handleSend = async () => {
     if (!selectedThread || sending) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
+    const expectedKey = `${aid}:${tid}`;
     const readyAtts = queuedAttachments
       .filter((q): q is QueuedAttachment & { attachment: MessageAttachmentDTO } =>
         q.state === "done" && Boolean(q.attachment),
@@ -1406,17 +1688,23 @@ export default function InboxView() {
     const trimmed = draft.trim();
     if (!trimmed && readyAtts.length === 0) return;
 
-    setSending(true);
+    setSendingThreadKey(expectedKey);
     try {
       if (linkedApproval && readyAtts.length === 0 && !replyTo && trimmed) {
         await api.approvals.approve(linkedApproval.id, trimmed);
+        draftsByThreadRef.current.delete(expectedKey);
+        invalidateCache(`inbox:messages:${aid}:${tid}`);
         toast.add({ title: t.approvals.approvedToast, type: "success" });
-        setDraft("");
-        setLinkedApproval(null);
-        setMentionSelections([]);
-        setStyleState(DEFAULT_DRAFT_STYLE_STATE);
-        void loadThreadApprovals(aid, tid);
-        void loadMessages(aid, tid, true);
+        if (activeThreadKeyRef.current === expectedKey) {
+          setDraft("");
+          setLinkedApproval(null);
+          setMentionSelections([]);
+          setStyleState(DEFAULT_DRAFT_STYLE_STATE);
+          setUrgency(0);
+          setTtlMs(0);
+          void loadThreadApprovals(aid, tid);
+          void loadMessages(aid, tid, true);
+        }
         scheduleLoadThreads();
         return;
       }
@@ -1431,15 +1719,8 @@ export default function InboxView() {
         ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
         ...(readyAtts.length > 0 ? { attachments: readyAtts } : {}),
       });
-      setDraft("");
-      setReplyTo(null);
-      setLinkedApproval(null);
-      setQueuedAttachments([]);
-      setMentionSelections([]);
-      setStyleState(DEFAULT_DRAFT_STYLE_STATE);
-      setMessages((prev) =>
-        prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
-      );
+      draftsByThreadRef.current.delete(expectedKey);
+      invalidateCache(`inbox:messages:${aid}:${tid}`);
       if (typeof res.takeover_until === "number") {
         setNowMs(Date.now());
         setThreads((prev) =>
@@ -1450,42 +1731,52 @@ export default function InboxView() {
           ),
         );
       }
+      if (activeThreadKeyRef.current === expectedKey) {
+        setDraft("");
+        setReplyTo(null);
+        setLinkedApproval(null);
+        setQueuedAttachments([]);
+        setMentionSelections([]);
+        setStyleState(DEFAULT_DRAFT_STYLE_STATE);
+        setUrgency(0);
+        setTtlMs(0);
+        setMessages((prev) =>
+          prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
+        );
+      }
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     } finally {
-      setSending(false);
+      setSendingThreadKey((prev) => (prev === expectedKey ? null : prev));
     }
   };
 
   const handleSendSticker = async (st: StickerItemDTO) => {
     if (!selectedThread) return;
+    const { account_id: aid, thread_id: tid } = selectedThread;
+    const expectedKey = `${aid}:${tid}`;
     try {
-      const res = await zaloApi.inbox.sendSticker(
-        selectedThread.account_id,
-        selectedThread.thread_id,
-        {
-          id: st.id,
-          cat_id: st.cat_id,
-          type: st.type,
-          ...(st.sticker_url ? { sticker_url: st.sticker_url } : {}),
-          ...(st.sticker_sprite_url ? { sticker_sprite_url: st.sticker_sprite_url } : {}),
-          ...(st.sticker_sprite_url || st.sticker_url
-            ? { thumb_url: st.sticker_sprite_url || st.sticker_url }
-            : {}),
-          ...(st.total_frames ? { total_frames: st.total_frames } : {}),
-          ...(st.duration ? { duration: st.duration } : {}),
-          ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
-        },
-      );
-      setMessages((prev) => {
-        const next = prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message];
-        setCached(
-          `inbox:messages:${selectedThread.account_id}:${selectedThread.thread_id}`,
-          next,
-          60_000,
-        );
-        return next;
+      const res = await zaloApi.inbox.sendSticker(aid, tid, {
+        id: st.id,
+        cat_id: st.cat_id,
+        type: st.type,
+        ...(st.sticker_url ? { sticker_url: st.sticker_url } : {}),
+        ...(st.sticker_sprite_url ? { sticker_sprite_url: st.sticker_sprite_url } : {}),
+        ...(st.sticker_sprite_url || st.sticker_url
+          ? { thumb_url: st.sticker_sprite_url || st.sticker_url }
+          : {}),
+        ...(st.total_frames ? { total_frames: st.total_frames } : {}),
+        ...(st.duration ? { duration: st.duration } : {}),
+        ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
       });
+      invalidateCache(`inbox:messages:${aid}:${tid}`);
+      if (activeThreadKeyRef.current === expectedKey) {
+        setMessages((prev) => {
+          const next = prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message];
+          setCached(`inbox:messages:${aid}:${tid}`, next, 60_000);
+          return next;
+        });
+      }
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     }
@@ -1493,28 +1784,29 @@ export default function InboxView() {
 
   const handleSendGif = async (gif: GiphyGifDTO) => {
     if (!selectedThread) return;
+    const { account_id: aid, thread_id: tid } = selectedThread;
+    const expectedKey = `${aid}:${tid}`;
     try {
-      const res = await zaloApi.inbox.sendRichMessage(
-        selectedThread.account_id,
-        selectedThread.thread_id,
-        {
-          text: "",
-          ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
-          attachments: [
-            {
-              kind: "gif",
-              url: gif.url,
-              thumb_url: gif.preview_url,
-              width: gif.width,
-              height: gif.height,
-              title: gif.title,
-            },
-          ],
-        },
-      );
-      setMessages((prev) =>
-        prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
-      );
+      const res = await zaloApi.inbox.sendRichMessage(aid, tid, {
+        text: "",
+        ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
+        attachments: [
+          {
+            kind: "gif",
+            url: gif.url,
+            thumb_url: gif.preview_url,
+            width: gif.width,
+            height: gif.height,
+            title: gif.title,
+          },
+        ],
+      });
+      invalidateCache(`inbox:messages:${aid}:${tid}`);
+      if (activeThreadKeyRef.current === expectedKey) {
+        setMessages((prev) =>
+          prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
+        );
+      }
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     }
@@ -1523,6 +1815,7 @@ export default function InboxView() {
   const handleSendVoiceBlob = async (blob: Blob, fileName: string, durationMs: number) => {
     if (!selectedThread) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
+    const expectedKey = `${aid}:${tid}`;
     try {
       const form = new FormData();
       form.append("file", new File([blob], fileName, { type: blob.type || "audio/webm" }));
@@ -1533,40 +1826,48 @@ export default function InboxView() {
         duration_ms: durationMs,
         ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
       });
-      setMessages((prev) =>
-        prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
-      );
+      invalidateCache(`inbox:messages:${aid}:${tid}`);
+      if (activeThreadKeyRef.current === expectedKey) {
+        setMessages((prev) =>
+          prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
+        );
+      }
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     }
   };
 
   const handleNotifyTyping = React.useCallback(() => {
-    if (!selectedThread || chatSettingsRef.current.block_typing) return;
+    const cur = selectedThreadRef.current;
+    if (!cur || chatSettingsRef.current.block_typing) return;
     const now = Date.now();
     if (now - lastTypingSentRef.current < 4_000) return;
     lastTypingSentRef.current = now;
-    void zaloApi.inbox.sendTyping(selectedThread.account_id, selectedThread.thread_id).catch(() => {});
-  }, [selectedThread]);
+    void zaloApi.inbox.sendTyping(cur.account_id, cur.thread_id).catch(() => {});
+  }, []);
 
-  // History Loading
+  // History Loading (guarded with monotonic reqId + activeThreadKeyRef)
   const handleLoadHistory = async (source: "older" | "cloud") => {
     if (!selectedThread || loadingHistory) return;
+    const { account_id: aid, thread_id: tid } = selectedThread;
+    const expectedKey = `${aid}:${tid}`;
+    const reqId = ++historyReqIdRef.current;
     setLoadingHistory(true);
     try {
       const oldest = messages[0];
       const res =
         source === "cloud"
-          ? await zaloApi.inbox.fetchCloudHistory(
-              selectedThread.account_id,
-              selectedThread.thread_id,
-              { ...(oldest?.zalo_msg_id ? { global_msg_id: oldest.zalo_msg_id } : {}), count: 50 },
-            )
-          : await zaloApi.inbox.fetchOlderHistory(
-              selectedThread.account_id,
-              selectedThread.thread_id,
-              { ...(oldest?.zalo_msg_id ? { last_msg_id: oldest.zalo_msg_id } : {}), count: 50 },
-            );
+          ? await zaloApi.inbox.fetchCloudHistory(aid, tid, {
+              ...(oldest?.zalo_msg_id ? { global_msg_id: oldest.zalo_msg_id } : {}),
+              count: 50,
+            })
+          : await zaloApi.inbox.fetchOlderHistory(aid, tid, {
+              ...(oldest?.zalo_msg_id ? { last_msg_id: oldest.zalo_msg_id } : {}),
+              count: 50,
+            });
+      if (activeThreadKeyRef.current !== expectedKey || historyReqIdRef.current !== reqId) {
+        return;
+      }
       setHasMoreOlder(res.has_more);
       if (res.messages.length > 0) {
         setMessages((prev) => {
@@ -1577,28 +1878,51 @@ export default function InboxView() {
         });
       }
     } catch (err) {
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
+      if (activeThreadKeyRef.current === expectedKey && historyReqIdRef.current === reqId) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
     } finally {
-      setLoadingHistory(false);
+      if (historyReqIdRef.current === reqId) {
+        setLoadingHistory(false);
+      }
     }
   };
 
-  // Message Row Actions
-  const handleReactMessage = async (msg: MessageDTO, reactionCode: string) => {
-    if (!selectedThread) return;
-    try {
-      await zaloApi.inbox.addReaction(selectedThread.account_id, msg.zalo_msg_id || msg.id, {
-        thread_id: selectedThread.thread_id,
-        thread_type: selectedThread.thread_type,
-        icon: reactionCode,
-      });
-      void loadMessages(selectedThread.account_id, selectedThread.thread_id);
-    } catch (err) {
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    }
-  };
+  // Message Row Actions (memoized to avoid re-rendering every RichMessageRow on composer typing)
+  const handleReplyMessage = React.useCallback((m: MessageDTO) => {
+    setReplyTo(m);
+    setLinkedApproval(null);
+  }, []);
 
-  const handleJumpToMessage = (zaloMsgId: string) => {
+  const handleReactMessage = React.useCallback(
+    async (msg: MessageDTO, reactionCode: string) => {
+      const cur = selectedThreadRef.current;
+      if (!cur) return;
+      const { account_id: aid, thread_id: tid, thread_type: ttype } = cur;
+      try {
+        await zaloApi.inbox.addReaction(aid, msg.zalo_msg_id || msg.id, {
+          thread_id: tid,
+          thread_type: ttype,
+          icon: reactionCode,
+        });
+        invalidateCache(`inbox:messages:${aid}:${tid}`);
+        if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+          void loadMessages(aid, tid, true);
+        }
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
+    },
+    [loadMessages, t.common.errorGeneric],
+  );
+
+  const handleJumpToMessage = React.useCallback((zaloMsgId: string) => {
     const el = document.getElementById(`msg-${zaloMsgId}`);
     if (el) {
       const reducedMotion =
@@ -1614,81 +1938,213 @@ export default function InboxView() {
         setHighlightedMsgId((prev) => (prev === zaloMsgId ? null : prev));
       }, 2_000);
     }
-  };
+  }, []);
 
-  const handleTogglePinMessage = async (msg: MessageDTO, nextPinned: boolean) => {
-    if (!selectedThread) return;
-    const targetId = msg.zalo_msg_id || msg.id;
-    try {
-      await zaloApi.boards.setMessagePinned(
-        selectedThread.account_id,
-        selectedThread.thread_id,
-        targetId,
-        nextPinned,
-      );
-      setMessages((prev) =>
-        prev.map((m) => (m.id === msg.id ? { ...m, is_pinned: nextPinned } : m)),
-      );
-      invalidateCache(`inbox:details:${selectedThread.account_id}:${selectedThread.thread_id}`);
-      invalidateCache(`inbox:messages:${selectedThread.account_id}:${selectedThread.thread_id}`);
-      void loadThreadDetails(true);
-      toast.add({
-        title: nextPinned ? t.inbox.pinnedMessageToast : t.inbox.unpinnedMessageToast,
-        type: "success",
-      });
-    } catch (err) {
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    }
-  };
+  const handleForwardMessage = React.useCallback((m: MessageDTO) => {
+    setComposerModal({ kind: "forward", message: m });
+  }, []);
 
-  const handleRequestAiDraft = async (opts?: {
-    targetMsg?: MessageDTO | null;
-    instruction?: string;
-  }) => {
-    if (!selectedThread) return;
-    const { account_id: aid, thread_id: tid } = selectedThread;
-    const nextTarget = opts && "targetMsg" in opts ? (opts.targetMsg ?? null) : aiDraftTarget;
-    const nextInstruction =
-      opts && "instruction" in opts ? (opts.instruction ?? "") : aiInstruction;
+  const handleCreateReminderFromMsg = React.useCallback((m: MessageDTO) => {
+    setComposerModal({ kind: "reminder", initialText: m.content_text });
+  }, []);
 
-    aiDraftAbortRef.current?.abort();
-    const ac = new AbortController();
-    aiDraftAbortRef.current = ac;
+  const handleCreateTaskFromMsg = React.useCallback((m: MessageDTO) => {
+    const cur = selectedThreadRef.current;
+    if (!cur) return;
+    setComposerModal({
+      kind: "task",
+      initialText: m.content_text,
+      sourceThreadId: cur.thread_id,
+    });
+  }, []);
 
-    setAiDraftTarget(nextTarget);
-    setAiDrafting(true);
-    try {
-      const payload: { target_msg_id?: string; instruction?: string; count?: number } = {
-        count: 3,
-      };
-      const targetId = nextTarget ? nextTarget.zalo_msg_id || nextTarget.id : "";
-      if (targetId) payload.target_msg_id = targetId;
-      if (nextInstruction.trim()) payload.instruction = nextInstruction.trim();
+  const handleUndoMessage = React.useCallback((m: MessageDTO) => {
+    setConfirmAction({ kind: "undo_message", message: m });
+  }, []);
 
-      const res = await api.inbox.draftReplies(aid, tid, payload, { signal: ac.signal });
-      if (ac.signal.aborted) return;
-      setAiSuggestions(res.suggestions);
-      if (res.suggestions.length === 0) {
-        toast.add({ title: t.inbox.aiSuggestionsEmpty, type: "info" });
+  const handleDeleteMessage = React.useCallback((m: MessageDTO, onlyMe: boolean) => {
+    setConfirmAction({ kind: "delete_message", message: m, onlyMe });
+  }, []);
+
+  const handleTogglePinMessage = React.useCallback(
+    async (msg: MessageDTO, nextPinned: boolean) => {
+      const cur = selectedThreadRef.current;
+      if (!cur) return;
+      const { account_id: aid, thread_id: tid } = cur;
+      const targetId = msg.zalo_msg_id || msg.id;
+      try {
+        await zaloApi.boards.setMessagePinned(aid, tid, targetId, nextPinned);
+        if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === msg.id ? { ...m, is_pinned: nextPinned } : m)),
+          );
+        }
+        invalidateCache(`inbox:details:${aid}:${tid}`);
+        invalidateCache(`inbox:messages:${aid}:${tid}`);
+        void loadThreadDetails(true);
+        toast.add({
+          title: nextPinned ? t.inbox.pinnedMessageToast : t.inbox.unpinnedMessageToast,
+          type: "success",
+        });
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
       }
-    } catch (err) {
-      if (ac.signal.aborted) return;
-      toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    } finally {
-      if (aiDraftAbortRef.current === ac) {
-        aiDraftAbortRef.current = null;
-        setAiDrafting(false);
-      }
-    }
-  };
+    },
+    [
+      loadThreadDetails,
+      t.inbox.pinnedMessageToast,
+      t.inbox.unpinnedMessageToast,
+      t.common.errorGeneric,
+    ],
+  );
 
-  const handleAiDraftReply = (msg: MessageDTO) => {
-    if (!selectedThread || msg.is_encrypted || msg.msg_type === "e2ee" || !msg.content_text.trim()) {
-      return;
-    }
-    setAiInstruction("");
-    void handleRequestAiDraft({ targetMsg: msg, instruction: "" });
-  };
+  const handleVotePoll = React.useCallback(
+    async (pollId: number, optionIds: number[]) => {
+      const cur = selectedThreadRef.current;
+      if (!cur) return null;
+      try {
+        const res = await zaloApi.boards.votePoll(cur.account_id, pollId, optionIds);
+        invalidateCache(`inbox:details:${cur.account_id}:${cur.thread_id}`);
+        return res.poll;
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+        return null;
+      }
+    },
+    [t.common.errorGeneric],
+  );
+
+  const handleAddPollOption = React.useCallback(
+    async (pollId: number, optionText: string) => {
+      const cur = selectedThreadRef.current;
+      if (!cur) return null;
+      try {
+        const res = await zaloApi.boards.addPollOptions(cur.account_id, pollId, [optionText]);
+        invalidateCache(`inbox:details:${cur.account_id}:${cur.thread_id}`);
+        return res.poll;
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+        return null;
+      }
+    },
+    [t.common.errorGeneric],
+  );
+
+  const handleLockPoll = React.useCallback(
+    async (pollId: number) => {
+      const cur = selectedThreadRef.current;
+      if (!cur) return null;
+      try {
+        const res = await zaloApi.boards.lockPoll(cur.account_id, pollId);
+        invalidateCache(`inbox:details:${cur.account_id}:${cur.thread_id}`);
+        return res.poll;
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+        return null;
+      }
+    },
+    [t.common.errorGeneric],
+  );
+
+  const handleSharePoll = React.useCallback(
+    async (pollId: number) => {
+      const cur = selectedThreadRef.current;
+      if (!cur) return;
+      try {
+        await zaloApi.boards.sharePoll(cur.account_id, pollId);
+        toast.add({
+          title: t.inbox.sharePollAction,
+          type: "success",
+        });
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
+    },
+    [t.inbox.sharePollAction, t.common.errorGeneric],
+  );
+
+  const aiDraftTargetRef = React.useRef<MessageDTO | null>(null);
+  aiDraftTargetRef.current = aiDraftTarget;
+  const aiInstructionRef = React.useRef("");
+  aiInstructionRef.current = aiInstruction;
+
+  const handleRequestAiDraft = React.useCallback(
+    async (opts?: { targetMsg?: MessageDTO | null; instruction?: string }) => {
+      const cur = selectedThreadRef.current;
+      if (!cur) return;
+      const { account_id: aid, thread_id: tid } = cur;
+      const expectedKey = `${aid}:${tid}`;
+      const nextTarget =
+        opts && "targetMsg" in opts ? (opts.targetMsg ?? null) : aiDraftTargetRef.current;
+      const nextInstruction =
+        opts && "instruction" in opts ? (opts.instruction ?? "") : aiInstructionRef.current;
+
+      aiDraftAbortRef.current?.abort();
+      const ac = new AbortController();
+      aiDraftAbortRef.current = ac;
+
+      setAiDraftTarget(nextTarget);
+      setAiDrafting(true);
+      try {
+        const payload: { target_msg_id?: string; instruction?: string; count?: number } = {
+          count: 3,
+        };
+        const targetId = nextTarget ? nextTarget.zalo_msg_id || nextTarget.id : "";
+        if (targetId) payload.target_msg_id = targetId;
+        if (nextInstruction.trim()) payload.instruction = nextInstruction.trim();
+
+        const res = await api.inbox.draftReplies(aid, tid, payload, { signal: ac.signal });
+        if (ac.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+        setAiSuggestions(res.suggestions);
+        if (res.suggestions.length === 0) {
+          toast.add({ title: t.inbox.aiSuggestionsEmpty, type: "info" });
+        }
+      } catch (err) {
+        if (ac.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      } finally {
+        if (aiDraftAbortRef.current === ac) {
+          aiDraftAbortRef.current = null;
+          setAiDrafting(false);
+        }
+      }
+    },
+    [t.inbox.aiSuggestionsEmpty, t.common.errorGeneric],
+  );
+
+  const handleAiDraftReply = React.useCallback(
+    (msg: MessageDTO) => {
+      if (
+        !selectedThreadRef.current ||
+        msg.is_encrypted ||
+        msg.msg_type === "e2ee" ||
+        !msg.content_text.trim()
+      ) {
+        return;
+      }
+      setAiInstruction("");
+      void handleRequestAiDraft({ targetMsg: msg, instruction: "" });
+    },
+    [handleRequestAiDraft],
+  );
 
   const handleUseAiSuggestion = (suggestion: ReplySuggestionDTO) => {
     setDraft(suggestion.text);
@@ -1702,6 +2158,7 @@ export default function InboxView() {
   const handleSendAiSuggestion = async (suggestion: ReplySuggestionDTO) => {
     if (!selectedThread || sendingSuggestionId) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
+    const expectedKey = `${aid}:${tid}`;
     const trimmed = suggestion.text.trim();
     if (!trimmed) return;
 
@@ -1712,9 +2169,7 @@ export default function InboxView() {
         text: trimmed,
         ...(quoteId ? { quote_msg_id: quoteId } : {}),
       });
-      setMessages((prev) =>
-        prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
-      );
+      invalidateCache(`inbox:messages:${aid}:${tid}`);
       if (typeof res.takeover_until === "number") {
         setNowMs(Date.now());
         setThreads((prev) =>
@@ -1725,20 +2180,29 @@ export default function InboxView() {
           ),
         );
       }
-      setAiSuggestions([]);
-      setAiDraftTarget(null);
-      setAiInstruction("");
+      if (activeThreadKeyRef.current === expectedKey) {
+        setMessages((prev) =>
+          prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
+        );
+        setAiSuggestions([]);
+        setAiDraftTarget(null);
+        setAiInstruction("");
+      }
       scheduleLoadThreads();
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     } finally {
-      setSendingSuggestionId(null);
+      setSendingSuggestionId((prev) => (prev === suggestion.id ? null : prev));
     }
   };
 
   const handleScopeSynced = React.useCallback((nextScope: ScopeDTO) => {
-    scopeVersionRef.current += 1;
-    setActiveScope(nextScope);
+    const targetKey = `${nextScope.account_id}:${nextScope.thread_id}`;
+    if (activeThreadKeyRef.current === targetKey) {
+      scopeVersionRef.current += 1;
+      setActiveScope(nextScope);
+      setScopeError(null);
+    }
     setThreads((prev) =>
       prev.map((th) =>
         th.account_id === nextScope.account_id && th.thread_id === nextScope.thread_id
@@ -1746,23 +2210,29 @@ export default function InboxView() {
           : th,
       ),
     );
+    invalidateCache("scopes:");
     invalidateCache(`inbox:details:${nextScope.account_id}:${nextScope.thread_id}`);
   }, []);
 
   const handleChangeThreadMode = async (nextMode: ThreadMode) => {
-    if (!selectedThread || savingScopeMode) return;
-    const currentMode = activeScope?.mode ?? selectedThread.mode;
+    const targetThread = selectedThread;
+    if (!targetThread || savingScopeMode) return;
+    const currentMode = activeScope?.mode ?? targetThread.mode;
     if (nextMode === currentMode) return;
-    const baseScope = activeScope ?? buildScopeDefaults(selectedThread);
+    const baseScope = activeScope ?? buildScopeDefaults(targetThread);
     const optimistic: ScopeDTO = { ...baseScope, mode: nextMode };
     setSavingScopeMode(true);
     handleScopeSynced(optimistic);
     try {
-      const res = await api.scopes.update(selectedThread.account_id, selectedThread.thread_id, {
+      const res = await api.scopes.update(targetThread.account_id, targetThread.thread_id, {
         mode: nextMode,
-        thread_type: selectedThread.thread_type,
+        thread_type: targetThread.thread_type,
       });
-      handleScopeSynced(res.scope);
+      handleScopeSynced({
+        ...res.scope,
+        account_id: res.scope.account_id || targetThread.account_id,
+        thread_id: res.scope.thread_id || targetThread.thread_id,
+      });
       toast.add({
         title: interpolate(t.inbox.aiModeUpdatedToast, { mode: modeLabel(res.scope.mode) }),
         type: "success",
@@ -1783,35 +2253,42 @@ export default function InboxView() {
         setSelectedKey(null);
         void loadThreads();
         break;
-      case "undo_message":
+      case "undo_message": {
         if (!selectedThread) return;
-        await zaloApi.inbox.undoMessage(
-          selectedThread.account_id,
-          state.message.zalo_msg_id || state.message.id,
-          {
-            thread_id: selectedThread.thread_id,
-            thread_type: selectedThread.thread_type,
-            ...(state.message.zalo_cli_msg_id ? { cli_msg_id: state.message.zalo_cli_msg_id } : {}),
-          },
-        );
-        void loadMessages(selectedThread.account_id, selectedThread.thread_id);
+        const { account_id: aid, thread_id: tid, thread_type: ttype } = selectedThread;
+        await zaloApi.inbox.undoMessage(aid, state.message.zalo_msg_id || state.message.id, {
+          thread_id: tid,
+          thread_type: ttype,
+          ...(state.message.zalo_cli_msg_id ? { cli_msg_id: state.message.zalo_cli_msg_id } : {}),
+        });
+        invalidateCache(`inbox:messages:${aid}:${tid}`);
+        if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+          void loadMessages(aid, tid, true);
+        }
         break;
-      case "delete_message":
+      }
+      case "delete_message": {
         if (!selectedThread) return;
-        await zaloApi.inbox.deleteMessage(
-          selectedThread.account_id,
-          state.message.zalo_msg_id || state.message.id,
-          { thread_id: selectedThread.thread_id, only_me: state.onlyMe },
-        );
-        setMessages((prev) => prev.filter((m) => m.id !== state.message.id));
+        const { account_id: aid, thread_id: tid } = selectedThread;
+        await zaloApi.inbox.deleteMessage(aid, state.message.zalo_msg_id || state.message.id, {
+          thread_id: tid,
+          only_me: state.onlyMe,
+        });
+        invalidateCache(`inbox:messages:${aid}:${tid}`);
+        if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+          setMessages((prev) => prev.filter((m) => m.id !== state.message.id));
+        }
         break;
+      }
       case "block_user":
         await zaloApi.contacts.blockUser(state.accountId, state.userId);
-        void loadThreadDetails();
+        invalidateCache(`inbox:details:${state.accountId}:${state.userId}`);
+        void loadThreadDetails(true);
         break;
       case "remove_friend":
         await zaloApi.contacts.removeFriend(state.accountId, state.userId);
-        void loadThreadDetails();
+        invalidateCache(`inbox:details:${state.accountId}:${state.userId}`);
+        void loadThreadDetails(true);
         break;
       case "leave_group":
         await zaloApi.groups.leave(state.accountId, state.groupId);
@@ -1825,11 +2302,13 @@ export default function InboxView() {
         break;
       case "transfer_owner":
         await zaloApi.groups.transferOwner(state.accountId, state.groupId, state.userId);
-        void loadThreadDetails();
+        invalidateCache(`inbox:details:${state.accountId}:${state.groupId}`);
+        void loadThreadDetails(true);
         break;
       case "remove_member":
         await zaloApi.groups.removeMember(state.accountId, state.groupId, state.userId);
-        void loadThreadDetails();
+        invalidateCache(`inbox:details:${state.accountId}:${state.groupId}`);
+        void loadThreadDetails(true);
         break;
       case "reset_hidden_pin":
         await zaloApi.conversations.resetHiddenPin(state.accountId);
@@ -1953,11 +2432,52 @@ export default function InboxView() {
       ? Boolean(onlineByAccountUser[`${selectedThread.account_id}:${selectedThread.thread_id}`])
       : false;
 
+  const isGroupAdmin = React.useMemo(() => {
+    if (!selectedThread || selectedThread.thread_type !== "group" || !groupDetail) return false;
+    const acct = accounts.find((a) => a.id === selectedThread.account_id);
+    const selfUid = acct?.zalo_uid ?? "";
+    if (!selfUid) return false;
+    return (
+      groupDetail.creator_uid === selfUid ||
+      (groupDetail.admin_uids ?? []).includes(selfUid) ||
+      (groupDetail.members ?? []).some(
+        (m) => m.user_id === selfUid && (m.role === "owner" || m.role === "deputy"),
+      )
+    );
+  }, [selectedThread, groupDetail, accounts]);
+
+  const memberNameById = React.useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const f of selectedFriends) {
+      map[f.user_id] = formatContactNameText({
+        displayName: f.display_name,
+        alias: f.alias,
+        originalName: f.original_name,
+        zaloName: f.zalo_name,
+        fallback: f.user_id,
+      });
+    }
+    for (const m of groupDetail?.members ?? []) {
+      map[m.user_id] = formatContactNameText({
+        displayName: m.display_name,
+        alias: m.alias,
+        originalName: m.original_name,
+        fallback: m.user_id,
+      });
+    }
+    return map;
+  }, [selectedFriends, groupDetail?.members]);
+
   const threadTitle = selectedThread
     ? selectedThread.is_my_cloud
       ? t.inbox.myCloudTitle
       : contactDetail?.alias || groupDetail?.name || selectedThread.display_name || selectedThread.thread_id
     : "";
+
+  const accountColorById = React.useMemo(
+    () => Object.fromEntries(accounts.map((a) => [a.id, a.color_tag])),
+    [accounts],
+  );
 
   const threadRailNode = (
     <ThreadRail
@@ -1967,9 +2487,10 @@ export default function InboxView() {
       selectedKey={selectedKey}
       bucket={threadBucket}
       filter={threadFilter}
-      selectedLabelId={selectedLabelId}
+      selectedLabelKey={selectedLabelKey}
       query={threadQuery}
       labelsByAccount={labelsByAccount}
+      accountColorById={accountColorById}
       onlineByAccountUser={onlineByAccountUser}
       typingByThreadKey={typingByThreadKey}
       hiddenUnlocked={Boolean(hiddenPin)}
@@ -1980,36 +2501,50 @@ export default function InboxView() {
       onQueryChange={setThreadQuery}
       onBucketChange={setThreadBucket}
       onFilterChange={handleFilterChange}
-      onSelectLabelFilter={setSelectedLabelId}
-      onSelectThread={(key) => {
-        setSelectedKey(key);
-        setMobileThreadsOpen(false);
-      }}
-      onRetry={() => void loadThreads()}
-      onSyncOldMessages={() => void handleSyncOldMessages()}
-      onOpenNewChat={() => setNewChatOpen(true)}
-      onOpenNewGroup={() => setNewGroupOpen(true)}
-      onPinToggle={(th) => void handlePinToggle(th)}
-      onMutePreset={(th, preset) => void handleMutePreset(th, preset)}
-      onUnreadToggle={(th) => void handleUnreadToggle(th)}
-      onArchiveToggle={(th) => void handleArchiveToggle(th)}
-      onHideToggle={(th) => void handleHideToggle(th)}
-      onAutoDeleteChange={(th, ttl) => void handleAutoDeleteChange(th, ttl)}
-      onToggleThreadLabel={(th, lbl) => void handleToggleThreadLabel(th, lbl)}
-      onDeleteChat={(th) => setConfirmAction({ kind: "delete_chat", thread: th })}
+      onSelectLabelFilter={setSelectedLabelKey}
+      onSelectThread={handleSelectThreadKey}
+      onRetry={handleRetryThreads}
+      onSyncOldMessages={handleSyncOldMessages}
+      onOpenNewChat={handleOpenNewChat}
+      onOpenNewGroup={handleOpenNewGroup}
+      onPinToggle={handlePinToggle}
+      onMutePreset={handleMutePreset}
+      onUnreadToggle={handleUnreadToggle}
+      onArchiveToggle={handleArchiveToggle}
+      onHideToggle={handleHideToggle}
+      onAutoDeleteChange={handleAutoDeleteChange}
+      onToggleThreadLabel={handleToggleThreadLabel}
+      onDeleteChat={handleDeleteChat}
     />
   );
 
   const shouldRenderInfoDrawer = Boolean(selectedThread) && (showDesktopInfoPane || infoDrawerOpen);
+  const threadImageGallery = React.useMemo<MediaLightboxItem[]>(() => {
+    if (!selectedThread) return [];
+    const seen = new Set<string>();
+    const items: MediaLightboxItem[] = [];
+    for (const msg of messages) {
+      if (msg.is_recalled && !chatSettings.preserve_recalled) continue;
+      for (const att of msg.attachments ?? []) {
+        if (att.kind !== "image") continue;
+        const raw = att.url || att.thumb_url || "";
+        if (!raw) continue;
+        const resolved = resignedUrls[raw] ?? raw;
+        if (seen.has(resolved)) continue;
+        seen.add(resolved);
+        items.push({
+          accountId: msg.account_id,
+          url: resolved,
+          title: att.file_name || att.title || t.inbox.imageAlt,
+        });
+      }
+    }
+    return items;
+  }, [chatSettings.preserve_recalled, messages, resignedUrls, selectedThread, t.inbox.imageAlt]);
+
   const infoDrawerNode =
     shouldRenderInfoDrawer && selectedThread ? (
-      <React.Suspense
-        fallback={
-          <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
-            <Spinner />
-          </div>
-        }
-      >
+      <React.Suspense fallback={<SectionLoadingSkeleton variant="panel" rows={4} />}>
         <InfoDrawer
           thread={selectedThread}
           messages={messages}
@@ -2017,24 +2552,37 @@ export default function InboxView() {
           contactDetail={contactDetail}
           mutualGroups={mutualGroups}
           groupDetail={groupDetail}
+          groupError={groupError}
+          isGroupAdmin={isGroupAdmin}
+          isOnline={selectedOnline}
           pendingMembers={pendingMembers}
           blockedMembers={blockedMembers}
           friends={selectedFriends}
-          scope={activeScope}
+          scope={
+            activeScope &&
+            selectedThread &&
+            activeScope.account_id === selectedThread.account_id &&
+            activeScope.thread_id === selectedThread.thread_id
+              ? activeScope
+              : null
+          }
+          scopeLoadError={scopeError}
           loadingDetails={loadingDetails}
           preserveRecalled={chatSettings.preserve_recalled}
+          resignedUrls={resignedUrls}
+          onResignMediaUrl={handleResignMediaUrl}
           nowMs={nowMs}
-          onRefreshDetails={() => void loadThreadDetails()}
+          onRefreshDetails={handleRefreshDetailsForce}
           onSelectThread={(aid, tid) => {
             setSelectedKey(`${aid}:${tid}`);
             if (!isDesktopThreePane) setInfoDrawerOpen(false);
           }}
           onOpenLightbox={setLightboxItem}
-          onPinToggle={(th) => void handlePinToggle(th)}
-          onMutePreset={(th, preset) => void handleMutePreset(th, preset)}
-          onArchiveToggle={(th) => void handleArchiveToggle(th)}
-          onHideToggle={(th) => void handleHideToggle(th)}
-          onAutoDeleteChange={(th, ttl) => void handleAutoDeleteChange(th, ttl)}
+          onPinToggle={handlePinToggle}
+          onMutePreset={handleMutePreset}
+          onArchiveToggle={handleArchiveToggle}
+          onHideToggle={handleHideToggle}
+          onAutoDeleteChange={handleAutoDeleteChange}
           onOpenConfirm={setConfirmAction}
           onOpenComposerModal={setComposerModal}
           onScopeUpdated={handleScopeSynced}
@@ -2044,78 +2592,38 @@ export default function InboxView() {
       </React.Suspense>
     ) : null;
 
-  return (
-    <div className="flex flex-col gap-5">
-      <PageHeader
-        eyebrow={t.inbox.eyebrow}
-        title={t.inbox.title}
-        subtitle={t.inbox.subtitle}
-        actions={
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={syncableAccountIds.length === 0 || syncingHistory}
-              onClick={() => void handleSyncOldMessages()}
-            >
-              {syncingHistory ? (
-                <Spinner data-icon="inline-start" />
-              ) : (
-                <HistoryIcon data-icon="inline-start" aria-hidden="true" />
-              )}
-              <span>
-                {syncingHistory ? t.inbox.syncingHistory : t.inbox.syncOldMessagesAction}
-              </span>
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={loadingThreads}
-              onClick={() => void loadThreads()}
-            >
-              {loadingThreads ? (
-                <Spinner data-icon="inline-start" />
-              ) : (
-                <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
-              )}
-              <span>{t.common.refresh}</span>
-            </Button>
-          </div>
-        }
-      />
+  const threadPaneCard = (
+    <Card size="sm" className="flex min-h-0 flex-1">
+      <CardHeader>
+        <CardTitle render={<h2 />} className="text-sm">
+          {t.inbox.threadsHeading}
+        </CardTitle>
+        <CardAction>
+          <Badge variant="outline" className="tabular-nums">
+            {formatNumber(threads.length, locale)}
+          </Badge>
+        </CardAction>
+      </CardHeader>
+      <CardContent className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {threadRailNode}
+      </CardContent>
+    </Card>
+  );
 
-      <div
-        className={cn(
-          "grid min-h-[36rem] gap-4 lg:h-[calc(100dvh-14.5rem)]",
-          showDesktopInfoPane
-            ? "lg:grid-cols-[20rem_minmax(0,1fr)] xl:grid-cols-[20rem_minmax(0,1fr)_21rem]"
-            : "lg:grid-cols-[20rem_minmax(0,1fr)]",
-        )}
-      >
-        {/* PANE 1: THREAD RAIL */}
-        {showThreadListPane ? (
-          <Card size="sm" className="flex min-h-0 overflow-hidden">
-            <CardHeader>
-              <CardTitle render={<h2 />} className="text-sm">
-                {t.inbox.threadsHeading}
-              </CardTitle>
-              <CardAction>
-                <Badge variant="outline" className="tabular-nums">
-                  {formatNumber(threads.length, locale)}
-                </Badge>
-              </CardAction>
-            </CardHeader>
-            <CardContent className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              {threadRailNode}
-            </CardContent>
-          </Card>
-        ) : null}
+  const desktopInfoPaneCard = (
+    <Card size="sm" className="flex min-h-0 flex-1 gap-0 py-0">
+      <CardHeader className="py-3">
+        <CardTitle render={<h2 />} className="text-sm">
+          {t.inbox.infoDrawerTitle}
+        </CardTitle>
+      </CardHeader>
+      <Separator />
+      {infoDrawerNode}
+    </Card>
+  );
 
-        {/* PANE 2: RICH CHAT CANVAS & COMPOSER */}
-        {showActiveChatPane ? (
-          <Card size="sm" className="flex min-h-0 gap-0 overflow-hidden py-0">
+  const chatPaneCard = (
+    <Card size="sm" className="flex min-h-0 flex-1 gap-0 py-0">
             {!selectedThread ? (
               <CardContent className="flex flex-1 items-center justify-center py-10">
                 <Empty>
@@ -2131,29 +2639,36 @@ export default function InboxView() {
             ) : (
               <>
                 {/* Thread Header */}
-                <CardHeader className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justify-between">
+                <CardHeader className="flex flex-col gap-3 py-3 @lg/card-header:flex-row @lg/card-header:items-center @lg/card-header:justify-between">
                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
                     {!isDesktopSplit ? (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label={t.inbox.conversationsAction}
-                        onClick={() => setSelectedKey(null)}
-                      >
-                        <ArrowLeftIcon aria-hidden="true" />
-                      </Button>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={t.inbox.conversationsAction}
+                              onClick={() => setMobileThreadsOpen(true)}
+                            />
+                          }
+                        >
+                          <ArrowLeftIcon aria-hidden="true" />
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">{t.inbox.conversationsAction}</TooltipContent>
+                      </Tooltip>
                     ) : null}
 
                     <Avatar className="size-10 shrink-0">
-                      {selectedThread.avatar_url ? (
-                        <AvatarImage src={selectedThread.avatar_url} alt="" />
+                      {sanitizeImageSrc(selectedThread.avatar_url) ? (
+                        <AvatarImage src={sanitizeImageSrc(selectedThread.avatar_url)} alt="" />
                       ) : null}
                       <AvatarFallback>
                         {selectedThread.is_my_cloud ? (
                           <CloudIcon aria-hidden="true" />
                         ) : (
-                          threadTitle.slice(0, 2).toUpperCase()
+                          initialsFromName(threadTitle)
                         )}
                       </AvatarFallback>
                       {selectedOnline ? (
@@ -2179,22 +2694,21 @@ export default function InboxView() {
                         )}
                       </CardTitle>
                       <CardDescription className="flex flex-wrap items-center gap-1.5 text-xs">
-                        <span>{selectedThread.account_label}</span>
-                        <span aria-hidden="true">·</span>
+                        <AccountBadge
+                          label={selectedThread.account_label}
+                          colorTag={accountColorById[selectedThread.account_id]}
+                        />
                         {selectedThread.thread_type === "group" && groupDetail ? (
                           <span>
                             {interpolate(t.inbox.membersCount, {
                               count: formatNumber(groupDetail.total_members, locale),
                             })}
                           </span>
-                        ) : selectedOnline ? (
-                          <span className="text-status-live">{t.inbox.onlineNow}</span>
-                        ) : contactDetail?.last_online_at ? (
-                          <span>
-                            {interpolate(t.inbox.lastSeenAt, {
-                              time: formatDateTime(contactDetail.last_online_at, locale),
-                            })}
-                          </span>
+                        ) : selectedOnline || contactDetail?.last_online_at ? (
+                          <OnlineStatusIndicator
+                            online={selectedOnline}
+                            lastOnlineAt={contactDetail?.last_online_at}
+                          />
                         ) : (
                           <span>{modeLabel(selectedThread.mode)}</span>
                         )}
@@ -2205,17 +2719,7 @@ export default function InboxView() {
                     </div>
                   </div>
 
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="lg:hidden"
-                      onClick={() => setMobileThreadsOpen(true)}
-                    >
-                      <MessagesSquareIcon data-icon="inline-start" aria-hidden="true" />
-                      <span>{t.inbox.conversationsAction}</span>
-                    </Button>
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 @lg/card-header:shrink-0">
                     <Popover>
                       <Tooltip>
                         <TooltipTrigger
@@ -2252,93 +2756,118 @@ export default function InboxView() {
                             </p>
                           </div>
                           <Separator />
-                          <FieldGroup className="gap-3.5">
-                            <Field orientation="horizontal" className="items-start justify-between gap-3">
-                              <FieldContent>
-                                <FieldLabel htmlFor="inbox-quick-block-seen" className="text-xs">
-                                  {t.settings.blockSeenLabel}
-                                </FieldLabel>
-                                <FieldDescription className="text-xs">
-                                  {t.settings.blockSeenHint}
-                                </FieldDescription>
-                              </FieldContent>
-                              <Switch
-                                id="inbox-quick-block-seen"
-                                checked={chatSettings.block_seen}
-                                disabled={savingChatSetting}
-                                onCheckedChange={(checked) =>
-                                  void handleToggleChatSetting("block_seen", checked)
-                                }
-                              />
-                            </Field>
-                            <Field orientation="horizontal" className="items-start justify-between gap-3">
-                              <FieldContent>
-                                <FieldLabel htmlFor="inbox-quick-block-typing" className="text-xs">
-                                  {t.settings.blockTypingLabel}
-                                </FieldLabel>
-                                <FieldDescription className="text-xs">
-                                  {t.settings.blockTypingHint}
-                                </FieldDescription>
-                              </FieldContent>
-                              <Switch
-                                id="inbox-quick-block-typing"
-                                checked={chatSettings.block_typing}
-                                disabled={savingChatSetting}
-                                onCheckedChange={(checked) =>
-                                  void handleToggleChatSetting("block_typing", checked)
-                                }
-                              />
-                            </Field>
-                            <Field orientation="horizontal" className="items-start justify-between gap-3">
-                              <FieldContent>
-                                <FieldLabel htmlFor="inbox-quick-block-delivered" className="text-xs">
-                                  {t.settings.blockDeliveredLabel}
-                                </FieldLabel>
-                                <FieldDescription className="text-xs">
-                                  {t.settings.blockDeliveredHint}
-                                </FieldDescription>
-                              </FieldContent>
-                              <Switch
-                                id="inbox-quick-block-delivered"
-                                checked={chatSettings.block_delivered}
-                                disabled={savingChatSetting}
-                                onCheckedChange={(checked) =>
-                                  void handleToggleChatSetting("block_delivered", checked)
-                                }
-                              />
-                            </Field>
-                            <Separator />
-                            <Field orientation="horizontal" className="items-start justify-between gap-3">
-                              <FieldContent>
-                                <FieldLabel htmlFor="inbox-quick-preserve-recalled" className="text-xs">
-                                  {t.settings.preserveRecalledLabel}
-                                </FieldLabel>
-                              </FieldContent>
-                              <Switch
-                                id="inbox-quick-preserve-recalled"
-                                checked={chatSettings.preserve_recalled}
-                                disabled={savingChatSetting}
-                                onCheckedChange={(checked) =>
-                                  void handleToggleChatSetting("preserve_recalled", checked)
-                                }
-                              />
-                            </Field>
-                            <Field orientation="horizontal" className="items-start justify-between gap-3">
-                              <FieldContent>
-                                <FieldLabel htmlFor="inbox-quick-enter-send" className="text-xs">
-                                  {t.settings.enterToSendLabel}
-                                </FieldLabel>
-                              </FieldContent>
-                              <Switch
-                                id="inbox-quick-enter-send"
-                                checked={chatSettings.enter_to_send}
-                                disabled={savingChatSetting}
-                                onCheckedChange={(checked) =>
-                                  void handleToggleChatSetting("enter_to_send", checked)
-                                }
-                              />
-                            </Field>
-                          </FieldGroup>
+                          <FieldSet>
+                            <FieldLegend variant="label" className="sr-only">
+                              {t.settings.chatPrivacyTitle}
+                            </FieldLegend>
+                            <FieldGroup className="gap-3.5">
+                              <Field
+                                orientation="horizontal"
+                                data-disabled={savingChatSetting || undefined}
+                                className="items-start justify-between gap-3"
+                              >
+                                <FieldContent>
+                                  <FieldLabel htmlFor="inbox-quick-block-seen" className="text-xs">
+                                    {t.settings.blockSeenLabel}
+                                  </FieldLabel>
+                                  <FieldDescription className="text-xs">
+                                    {t.settings.blockSeenHint}
+                                  </FieldDescription>
+                                </FieldContent>
+                                <Switch
+                                  id="inbox-quick-block-seen"
+                                  checked={chatSettings.block_seen}
+                                  disabled={savingChatSetting}
+                                  onCheckedChange={(checked) =>
+                                    void handleToggleChatSetting("block_seen", checked)
+                                  }
+                                />
+                              </Field>
+                              <Field
+                                orientation="horizontal"
+                                data-disabled={savingChatSetting || undefined}
+                                className="items-start justify-between gap-3"
+                              >
+                                <FieldContent>
+                                  <FieldLabel htmlFor="inbox-quick-block-typing" className="text-xs">
+                                    {t.settings.blockTypingLabel}
+                                  </FieldLabel>
+                                  <FieldDescription className="text-xs">
+                                    {t.settings.blockTypingHint}
+                                  </FieldDescription>
+                                </FieldContent>
+                                <Switch
+                                  id="inbox-quick-block-typing"
+                                  checked={chatSettings.block_typing}
+                                  disabled={savingChatSetting}
+                                  onCheckedChange={(checked) =>
+                                    void handleToggleChatSetting("block_typing", checked)
+                                  }
+                                />
+                              </Field>
+                              <Field
+                                orientation="horizontal"
+                                data-disabled={savingChatSetting || undefined}
+                                className="items-start justify-between gap-3"
+                              >
+                                <FieldContent>
+                                  <FieldLabel htmlFor="inbox-quick-block-delivered" className="text-xs">
+                                    {t.settings.blockDeliveredLabel}
+                                  </FieldLabel>
+                                  <FieldDescription className="text-xs">
+                                    {t.settings.blockDeliveredHint}
+                                  </FieldDescription>
+                                </FieldContent>
+                                <Switch
+                                  id="inbox-quick-block-delivered"
+                                  checked={chatSettings.block_delivered}
+                                  disabled={savingChatSetting}
+                                  onCheckedChange={(checked) =>
+                                    void handleToggleChatSetting("block_delivered", checked)
+                                  }
+                                />
+                              </Field>
+                              <Separator />
+                              <Field
+                                orientation="horizontal"
+                                data-disabled={savingChatSetting || undefined}
+                                className="items-start justify-between gap-3"
+                              >
+                                <FieldContent>
+                                  <FieldLabel htmlFor="inbox-quick-preserve-recalled" className="text-xs">
+                                    {t.settings.preserveRecalledLabel}
+                                  </FieldLabel>
+                                </FieldContent>
+                                <Switch
+                                  id="inbox-quick-preserve-recalled"
+                                  checked={chatSettings.preserve_recalled}
+                                  disabled={savingChatSetting}
+                                  onCheckedChange={(checked) =>
+                                    void handleToggleChatSetting("preserve_recalled", checked)
+                                  }
+                                />
+                              </Field>
+                              <Field
+                                orientation="horizontal"
+                                data-disabled={savingChatSetting || undefined}
+                                className="items-start justify-between gap-3"
+                              >
+                                <FieldContent>
+                                  <FieldLabel htmlFor="inbox-quick-enter-send" className="text-xs">
+                                    {t.settings.enterToSendLabel}
+                                  </FieldLabel>
+                                </FieldContent>
+                                <Switch
+                                  id="inbox-quick-enter-send"
+                                  checked={chatSettings.enter_to_send}
+                                  disabled={savingChatSetting}
+                                  onCheckedChange={(checked) =>
+                                    void handleToggleChatSetting("enter_to_send", checked)
+                                  }
+                                />
+                              </Field>
+                            </FieldGroup>
+                          </FieldSet>
                         </div>
                       </PopoverContent>
                     </Popover>
@@ -2387,12 +2916,12 @@ export default function InboxView() {
                     </Select>
 
                     {showPauseAiControl ? (
-                      <Button
-                        type="button"
-                        variant={takeoverActive ? "secondary" : "outline"}
+                      <Toggle
+                        variant="outline"
                         size="sm"
+                        pressed={takeoverActive}
                         disabled={isTogglingCurrentPause}
-                        onClick={() => void handleToggleAiPause()}
+                        onPressedChange={() => void handleToggleAiPause()}
                       >
                         {isTogglingCurrentPause ? (
                           <Spinner data-icon="inline-start" />
@@ -2402,18 +2931,17 @@ export default function InboxView() {
                           <CirclePauseIcon data-icon="inline-start" aria-hidden="true" />
                         )}
                         <span>{takeoverActive ? t.inbox.resumeAiAction : t.inbox.pauseAiAction}</span>
-                      </Button>
+                      </Toggle>
                     ) : null}
                     <Tooltip>
                       <TooltipTrigger
                         render={
-                          <Button
-                            type="button"
-                            variant={infoDrawerOpen ? "secondary" : "outline"}
+                          <Toggle
+                            variant="outline"
                             size="icon-sm"
+                            pressed={infoDrawerOpen}
                             aria-label={t.inbox.infoDrawerToggle}
-                            aria-pressed={infoDrawerOpen}
-                            onClick={() => setInfoDrawerOpen((prev) => !prev)}
+                            onPressedChange={setInfoDrawerOpen}
                           />
                         }
                       >
@@ -2428,36 +2956,46 @@ export default function InboxView() {
                 {/* Pinned Message / Note Notice Bar */}
                 {pinnedBoards.length > 0 ? (
                   <>
-                    <div className="flex items-center justify-between gap-2 bg-surface px-4 py-2 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (firstPinnedJumpId) {
-                            handleJumpToMessage(firstPinnedJumpId);
-                          } else {
-                            setInfoDrawerOpen(true);
-                          }
-                        }}
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-start hover:opacity-85"
-                      >
-                        <PinIcon aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
-                        <span className="shrink-0 font-medium text-foreground">
-                          {interpolate(t.inbox.pinnedCount, {
-                            count: formatNumber(pinnedBoards.length, locale),
-                          })}
-                        </span>
-                        <span className="truncate text-muted-foreground">
-                          {pinnedBoards[0]?.title}
-                        </span>
-                      </button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => setInfoDrawerOpen(true)}
-                      >
-                        {t.inbox.pinnedNoticeTitle}
-                      </Button>
+                    <div className="px-2 py-1.5">
+                      <Item size="xs" variant="muted" className="py-1.5">
+                        <ItemMedia variant="icon" className="text-brand">
+                          <PinIcon aria-hidden="true" />
+                        </ItemMedia>
+                        <ItemContent className="min-w-0">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            className="h-auto w-full justify-start gap-1.5 px-1 py-0.5 text-start font-normal"
+                            onClick={() => {
+                              if (firstPinnedJumpId) {
+                                handleJumpToMessage(firstPinnedJumpId);
+                              } else {
+                                setInfoDrawerOpen(true);
+                              }
+                            }}
+                          >
+                            <span className="shrink-0 text-xs font-medium">
+                              {interpolate(t.inbox.pinnedCount, {
+                                count: formatNumber(pinnedBoards.length, locale),
+                              })}
+                            </span>
+                            <span className="truncate text-xs text-muted-foreground">
+                              {pinnedBoards[0]?.title}
+                            </span>
+                          </Button>
+                        </ItemContent>
+                        <ItemActions>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => setInfoDrawerOpen(true)}
+                          >
+                            {t.inbox.pinnedNoticeTitle}
+                          </Button>
+                        </ItemActions>
+                      </Item>
                     </div>
                     <Separator />
                   </>
@@ -2505,15 +3043,7 @@ export default function InboxView() {
                   ) : null}
 
                   {loadingMessages && messages.length === 0 ? (
-                    <div
-                      role="status"
-                      aria-label={t.common.loading}
-                      className="flex flex-col gap-3 py-2"
-                    >
-                      <Skeleton className="h-12 w-3/5 rounded-2xl" />
-                      <Skeleton className="ms-auto h-12 w-1/2 rounded-2xl" />
-                      <Skeleton className="h-12 w-2/3 rounded-2xl" />
-                    </div>
+                    <SectionLoadingSkeleton variant="messages" rows={4} />
                   ) : messages.length === 0 && !messagesError ? (
                     <Empty>
                       <EmptyHeader>
@@ -2523,7 +3053,7 @@ export default function InboxView() {
                         <EmptyTitle>{t.inbox.noMessagesTitle}</EmptyTitle>
                         <EmptyDescription>{t.inbox.noMessagesDescription}</EmptyDescription>
                       </EmptyHeader>
-                      <div className="flex flex-wrap justify-center gap-2 pt-3">
+                      <EmptyContent>
                         <Button
                           type="button"
                           variant="outline"
@@ -2534,12 +3064,12 @@ export default function InboxView() {
                           <CloudIcon data-icon="inline-start" aria-hidden="true" />
                           <span>{t.inbox.loadCloudAction}</span>
                         </Button>
-                      </div>
+                      </EmptyContent>
                     </Empty>
                   ) : (
                     <MessageScrollerProvider key={selectedKey ?? "none"} autoScroll>
                       <MessageScroller className="min-h-[22rem] max-h-[58dvh] flex-1 lg:min-h-0 lg:max-h-none">
-                        <MessageScrollerViewport>
+                        <MessageScrollerViewport aria-label={threadTitle || t.inbox.eyebrow}>
                           <MessageScrollerContent className="gap-4 px-1">
                             {/* Load Older / Cloud History Controls */}
                             <MessageScrollerItem messageId="history-controls">
@@ -2590,11 +3120,10 @@ export default function InboxView() {
                                 {section.groups.map((group) => {
                                   const first = group[0];
                                   if (!first) return null;
-                                  const last = group[group.length - 1] ?? first;
                                   return (
                                     <MessageScrollerItem
                                       key={first.id}
-                                      messageId={last.id}
+                                      messageId={first.id}
                                       scrollAnchor={first.is_self}
                                     >
                                       <MessageGroup>
@@ -2622,76 +3151,25 @@ export default function InboxView() {
                                               isPinned={msgPinned}
                                               preserveRecalled={chatSettings.preserve_recalled}
                                               showLinkPreviews={chatSettings.show_link_previews}
+                                              memberNameById={memberNameById}
                                               resignedUrls={resignedUrls}
                                               onResignMediaUrl={handleResignMediaUrl}
                                               onOpenLightbox={setLightboxItem}
                                               onJumpToMessage={handleJumpToMessage}
-                                              onReply={(m) => setReplyTo(m)}
-                                              onReact={(m, code) => void handleReactMessage(m, code)}
-                                              onForward={(m) =>
-                                                setComposerModal({ kind: "forward", message: m })
-                                              }
-                                              onTogglePinMessage={(m, nextPinned) =>
-                                                void handleTogglePinMessage(m, nextPinned)
-                                              }
-                                            onCreateReminder={(m) =>
-                                              setComposerModal({
-                                                kind: "reminder",
-                                                initialText: m.content_text,
-                                              })
-                                            }
-                                            onCreateTask={(m) =>
-                                              setComposerModal({
-                                                kind: "task",
-                                                initialText: m.content_text,
-                                                sourceThreadId: selectedThread.thread_id,
-                                              })
-                                            }
-                                            onAiDraftReply={(m) => void handleAiDraftReply(m)}
-                                            onUndo={(m) =>
-                                              setConfirmAction({ kind: "undo_message", message: m })
-                                            }
-                                            onDelete={(m, onlyMe) =>
-                                              setConfirmAction({
-                                                kind: "delete_message",
-                                                message: m,
-                                                onlyMe,
-                                              })
-                                            }
-                                            onVotePoll={async (pollId, optionIds) => {
-                                              const res = await zaloApi.boards.votePoll(
-                                                selectedThread.account_id,
-                                                pollId,
-                                                optionIds,
-                                              );
-                                              return res.poll;
-                                            }}
-                                            onAddPollOption={async (pollId, optionText) => {
-                                              const res = await zaloApi.boards.addPollOptions(
-                                                selectedThread.account_id,
-                                                pollId,
-                                                [optionText],
-                                              );
-                                              return res.poll;
-                                            }}
-                                            onLockPoll={async (pollId) => {
-                                              const res = await zaloApi.boards.lockPoll(
-                                                selectedThread.account_id,
-                                                pollId,
-                                              );
-                                              return res.poll;
-                                            }}
-                                            onSharePoll={async (pollId) => {
-                                              await zaloApi.boards.sharePoll(
-                                                selectedThread.account_id,
-                                                pollId,
-                                              );
-                                              toast.add({
-                                                title: t.inbox.sharePollAction,
-                                                type: "success",
-                                              });
-                                            }}
-                                          />
+                                              onReply={handleReplyMessage}
+                                              onReact={handleReactMessage}
+                                              onForward={handleForwardMessage}
+                                              onTogglePinMessage={handleTogglePinMessage}
+                                              onCreateReminder={handleCreateReminderFromMsg}
+                                              onCreateTask={handleCreateTaskFromMsg}
+                                              onAiDraftReply={handleAiDraftReply}
+                                              onUndo={handleUndoMessage}
+                                              onDelete={handleDeleteMessage}
+                                              onVotePoll={handleVotePoll}
+                                              onAddPollOption={handleAddPollOption}
+                                              onLockPoll={handleLockPoll}
+                                              onSharePoll={handleSharePoll}
+                                            />
                                           );
                                         })}
                                       </MessageGroup>
@@ -2708,7 +3186,11 @@ export default function InboxView() {
                   )}
 
                   {activeTyping ? (
-                    <p className="pt-1 text-xs font-medium text-brand">
+                    <p
+                      role="status"
+                      aria-live="polite"
+                      className="pt-1 text-xs font-medium text-brand"
+                    >
                       {activeTyping.senderName
                         ? `${activeTyping.senderName}: ${t.inbox.typingNotice}`
                         : t.inbox.typingNotice}
@@ -2740,14 +3222,7 @@ export default function InboxView() {
                   onInstructionChange={setAiInstruction}
                   sendingSuggestionId={sendingSuggestionId}
                   onRegenerateSuggestions={() => void handleRequestAiDraft()}
-                  onDismissSuggestions={() => {
-                    aiDraftAbortRef.current?.abort();
-                    aiDraftAbortRef.current = null;
-                    setAiDrafting(false);
-                    setAiSuggestions([]);
-                    setAiDraftTarget(null);
-                    setAiInstruction("");
-                  }}
+                  onDismissSuggestions={handleDismissSuggestions}
                   onUseSuggestion={handleUseAiSuggestion}
                   onSendSuggestion={(s) => void handleSendAiSuggestion(s)}
                 />
@@ -2768,6 +3243,7 @@ export default function InboxView() {
                     onRequestAiDraft={() =>
                       void handleRequestAiDraft({ targetMsg: replyTo ?? null })
                     }
+                    onDismissSuggestions={handleDismissSuggestions}
                     focusNonce={composerFocusNonce}
                     queuedAttachments={queuedAttachments}
                     onUploadFiles={(files) => void handleUploadFiles(files)}
@@ -2802,26 +3278,113 @@ export default function InboxView() {
               </>
             )}
           </Card>
-        ) : null}
+  );
 
-        {/* PANE 3: DESKTOP INFO & BOARD DRAWER */}
-        {showDesktopInfoPane ? (
-          <Card size="sm" className="flex min-h-0 gap-0 overflow-hidden py-0">
-            <CardHeader className="py-3">
-              <CardTitle render={<h2 />} className="text-sm">
-                {t.inbox.infoDrawerTitle}
-              </CardTitle>
-            </CardHeader>
-            <Separator />
-            {infoDrawerNode}
-          </Card>
-        ) : null}
-      </div>
+  return (
+    <div className="flex flex-col gap-6">
+      <PageHeader
+        eyebrow={t.inbox.eyebrow}
+        title={t.inbox.title}
+        subtitle={t.inbox.subtitle}
+        actions={
+          <ButtonGroup>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={syncableAccountIds.length === 0 || syncingHistory}
+              onClick={() => void handleSyncOldMessages()}
+            >
+              {syncingHistory ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <HistoryIcon data-icon="inline-start" aria-hidden="true" />
+              )}
+              <span>
+                {syncingHistory ? t.inbox.syncingHistory : t.inbox.syncOldMessagesAction}
+              </span>
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loadingThreads}
+              onClick={() => void loadThreads()}
+            >
+              {loadingThreads ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+              )}
+              <span>{t.common.refresh}</span>
+            </Button>
+          </ButtonGroup>
+        }
+      />
+
+      {isDesktopSplit ? (
+        <div className="h-[calc(100dvh-14.75rem)] min-h-[36rem]">
+          <ResizablePanelGroup
+            key={showDesktopInfoPane ? "inbox-three-pane" : "inbox-two-pane"}
+            orientation="horizontal"
+            className="size-full"
+          >
+            <ResizablePanel
+              id="inbox-threads"
+              defaultSize={showDesktopInfoPane ? "24%" : "28%"}
+              minSize={240}
+              maxSize="42%"
+              className="flex min-h-0 flex-col"
+            >
+              {threadPaneCard}
+            </ResizablePanel>
+            <ResizableHandle
+              withHandle
+              aria-label={t.common.resizePanel}
+              className="mx-1.5 bg-transparent hover:bg-transparent"
+            />
+            <ResizablePanel
+              id="inbox-chat"
+              defaultSize={showDesktopInfoPane ? "50%" : "72%"}
+              minSize={360}
+              className="flex min-h-0 flex-col"
+            >
+              {chatPaneCard}
+            </ResizablePanel>
+            {showDesktopInfoPane ? (
+              <>
+                <ResizableHandle
+                  withHandle
+                  aria-label={t.common.resizePanel}
+                  className="mx-1.5 bg-transparent hover:bg-transparent"
+                />
+                <ResizablePanel
+                  id="inbox-info"
+                  defaultSize="26%"
+                  minSize={260}
+                  maxSize="40%"
+                  className="flex min-h-0 flex-col"
+                >
+                  {desktopInfoPaneCard}
+                </ResizablePanel>
+              </>
+            ) : null}
+          </ResizablePanelGroup>
+        </div>
+      ) : (
+        <div className="grid min-h-[36rem] gap-4">
+          {showThreadListPane ? threadPaneCard : null}
+          {showActiveChatPane ? chatPaneCard : null}
+        </div>
+      )}
 
       {/* Mobile / Tablet Info & Board Sheet */}
       {!isDesktopThreePane ? (
         <Sheet open={infoDrawerOpen && Boolean(selectedThread)} onOpenChange={setInfoDrawerOpen}>
-          <SheetContent side="right" className="flex w-full flex-col p-0 sm:max-w-md">
+          <SheetContent
+            side="right"
+            className="flex flex-col p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-md"
+          >
             <SheetHeader className="px-4 py-3 pe-14">
               <SheetTitle>{t.inbox.infoDrawerTitle}</SheetTitle>
               <SheetDescription>{threadTitle}</SheetDescription>
@@ -2833,17 +3396,19 @@ export default function InboxView() {
       ) : null}
 
       {/* Mobile Conversation Switcher Drawer */}
-      <Drawer open={mobileThreadsOpen} onOpenChange={setMobileThreadsOpen} showSwipeHandle>
-        <DrawerContent className="h-[82dvh]">
-          <DrawerHeader className="px-5 pt-3 pb-2 text-start">
-            <DrawerTitle>{t.inbox.threadsHeading}</DrawerTitle>
-            <DrawerDescription>{t.inbox.noThreadSelectedDescription}</DrawerDescription>
-          </DrawerHeader>
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-5 pt-2 pb-5">
-            {threadRailNode}
-          </div>
-        </DrawerContent>
-      </Drawer>
+      {!isDesktopSplit ? (
+        <Drawer open={mobileThreadsOpen} onOpenChange={setMobileThreadsOpen} showSwipeHandle>
+          <DrawerContent showCloseButton className="h-[82dvh]">
+            <DrawerHeader className="px-5 pt-3 pb-2 pe-14 text-start">
+              <DrawerTitle>{t.inbox.threadsHeading}</DrawerTitle>
+              <DrawerDescription>{t.inbox.noThreadSelectedDescription}</DrawerDescription>
+            </DrawerHeader>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-5 pt-2 pb-5">
+              {threadRailNode}
+            </div>
+          </DrawerContent>
+        </Drawer>
+      ) : null}
 
       {/* Lazy-mounted Inbox Modals (loaded only when opened) */}
       <React.Suspense fallback={null}>
@@ -2899,6 +3464,11 @@ export default function InboxView() {
                   ...prev,
                 ]);
               }
+              setThreadBucket(existing ? resolveThreadBucket(existing) : "priority");
+              if (!existing?.is_hidden) {
+                setThreadFilter("all");
+                setSelectedLabelKey(null);
+              }
               setSelectedKey(key);
             }}
           />
@@ -2912,7 +3482,10 @@ export default function InboxView() {
             friendsByAccount={friendsByAccount}
             onClose={() => setNewGroupOpen(false)}
             onGroupCreated={(aid, gid) => {
-              void loadThreads().then(() => {
+              setThreadBucket("priority");
+              setThreadFilter("all");
+              setSelectedLabelKey(null);
+              void loadThreads("all").then(() => {
                 setSelectedKey(`${aid}:${gid}`);
               });
             }}
@@ -2926,18 +3499,15 @@ export default function InboxView() {
             threads={threads}
             friends={selectedFriends}
             onClose={() => setComposerModal(null)}
-            onSuccessRefresh={() => void loadThreadDetails()}
-            onMessageAppended={() => {
-              if (selectedThread) {
-                void loadMessages(selectedThread.account_id, selectedThread.thread_id);
-              }
-            }}
+            onSuccessRefresh={handleRefreshDetailsForce}
+            onMessageAppended={handleMessageAppendedForce}
           />
         ) : null}
 
         {lightboxItem !== null ? (
           <MediaLightboxDialog
             item={lightboxItem}
+            gallery={threadImageGallery}
             resignedUrls={resignedUrls}
             onResignMediaUrl={handleResignMediaUrl}
             onClose={() => setLightboxItem(null)}

@@ -1,5 +1,6 @@
 export interface LabelColorToken {
   readonly id: string;
+  readonly wireHex: string;
   readonly badgeClass: string;
   readonly dotClass: string;
   readonly ringClass: string;
@@ -8,48 +9,56 @@ export interface LabelColorToken {
 export const LABEL_COLOR_PALETTE: readonly LabelColorToken[] = [
   {
     id: "blue",
-    badgeClass: "border-brand/30 bg-brand/12 text-brand",
+    wireHex: "0068ff",
+    badgeClass: "border-brand/35 bg-brand/12 text-foreground",
     dotClass: "bg-brand",
     ringClass: "ring-brand/40",
   },
   {
     id: "teal",
-    badgeClass: "border-chart-2/30 bg-chart-2/12 text-chart-2",
+    wireHex: "00a8a8",
+    badgeClass: "border-chart-2/35 bg-chart-2/12 text-foreground",
     dotClass: "bg-chart-2",
     ringClass: "ring-chart-2/40",
   },
   {
     id: "amber",
-    badgeClass: "border-chart-3/30 bg-chart-3/12 text-chart-3",
+    wireHex: "f27806",
+    badgeClass: "border-chart-3/35 bg-chart-3/12 text-foreground",
     dotClass: "bg-chart-3",
     ringClass: "ring-chart-3/40",
   },
   {
     id: "violet",
-    badgeClass: "border-chart-4/30 bg-chart-4/12 text-chart-4",
+    wireHex: "7b5cf5",
+    badgeClass: "border-chart-4/35 bg-chart-4/12 text-foreground",
     dotClass: "bg-chart-4",
     ringClass: "ring-chart-4/40",
   },
   {
     id: "rose",
-    badgeClass: "border-chart-5/30 bg-chart-5/12 text-chart-5",
+    wireHex: "e84c88",
+    badgeClass: "border-chart-5/35 bg-chart-5/12 text-foreground",
     dotClass: "bg-chart-5",
     ringClass: "ring-chart-5/40",
   },
   {
     id: "green",
-    badgeClass: "border-status-live/30 bg-status-live/12 text-status-live",
+    wireHex: "15a85f",
+    badgeClass: "border-status-live/35 bg-status-live/12 text-foreground",
     dotClass: "bg-status-live",
     ringClass: "ring-status-live/40",
   },
   {
     id: "red",
-    badgeClass: "border-destructive/30 bg-destructive/12 text-destructive-text",
+    wireHex: "db342e",
+    badgeClass: "border-destructive/35 bg-destructive/12 text-foreground",
     dotClass: "bg-destructive",
     ringClass: "ring-destructive/40",
   },
   {
     id: "neutral",
+    wireHex: "7589a3",
     badgeClass: "border-border bg-muted text-foreground",
     dotClass: "bg-muted-foreground",
     ringClass: "ring-ring/40",
@@ -117,4 +126,8 @@ export function getLabelBadgeClass(rawColor: string | undefined | null): string 
 
 export function getLabelDotClass(rawColor: string | undefined | null): string {
   return resolveLabelColorToken(rawColor).dotClass;
+}
+
+export function getLabelWireHex(rawColor: string | undefined | null): string {
+  return `#${resolveLabelColorToken(rawColor).wireHex}`;
 }

@@ -4,8 +4,10 @@ import (
 	"context"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"uuid"
 
@@ -365,4 +367,197 @@ func TestTwoWayBoardTaskSync(t *testing.T) {
 	if zm.removed != 1 {
 		t.Fatalf("expected 1 RemoveReminder call, got %d", zm.removed)
 	}
+}
+
+type stubNoOutreachZaloMgr struct {
+	zalo.AccountManager
+	mu        sync.Mutex
+	sentTexts int
+	sentMsgs  int
+}
+
+func (s *stubNoOutreachZaloMgr) SendText(_ context.Context, _ string, _ zalo.SendTextRequest) (string, error) {
+	s.mu.Lock()
+	s.sentTexts++
+	s.mu.Unlock()
+	return "err", nil
+}
+
+func (s *stubNoOutreachZaloMgr) SendMessage(_ context.Context, _ string, _ zalo.SendMessageRequest) (zalo.SendMessageResult, error) {
+	s.mu.Lock()
+	s.sentMsgs++
+	s.mu.Unlock()
+	return zalo.SendMessageResult{}, nil
+}
+
+func TestSchedulerOwnerFollowupsAndZeroContactOutreachSynctest(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "followup.db"))
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		acct1 := uuid.NewV7().String()
+		now := time.Now()
+		nowSec := now.Unix()
+		if _, err := db.SQL().ExecContext(t.Context(), `
+			INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
+			VALUES (?, 'Work', 'imei-fu', 'ua-fu', ?, ?)
+		`, acct1, nowSec, nowSec); err != nil {
+			t.Fatalf("insert account: %v", err)
+		}
+
+		zm := &stubNoOutreachZaloMgr{}
+		svc, err := NewService(db, zm, time.Now)
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+
+		// 1. Stale task (updated 30h ago).
+		staleTask, err := svc.CreateTask(t.Context(), CreateInput{
+			AccountID:      acct1,
+			Title:          "Send revised contract",
+			SourceThreadID: "contact-123",
+			SourceThreadTy: "user",
+		})
+		if err != nil {
+			t.Fatalf("create stale task: %v", err)
+		}
+		if _, err := db.SQL().ExecContext(t.Context(), `UPDATE tasks SET updated_at = ? WHERE id = ?`, now.Add(-30*time.Hour).Unix(), staleTask.ID); err != nil {
+			t.Fatalf("backdate stale task: %v", err)
+		}
+
+		// 2. Upcoming due task (due in 36h, recently created, within 48h due window).
+		upcomingTask, err := svc.CreateTask(t.Context(), CreateInput{
+			AccountID:      acct1,
+			Title:          "Confirm delivery schedule",
+			SourceThreadID: "contact-456",
+			SourceThreadTy: "user",
+			DueAt:          now.Add(36 * time.Hour).Unix(),
+		})
+		if err != nil {
+			t.Fatalf("create upcoming task: %v", err)
+		}
+
+		// 3. Done task (even if old, must NEVER trigger follow-up).
+		doneTask, err := svc.CreateTask(t.Context(), CreateInput{
+			AccountID: acct1,
+			Title:     "Completed task",
+		})
+		if err != nil {
+			t.Fatalf("create done task: %v", err)
+		}
+		doneStatus := "done"
+		if _, err := svc.UpdateTask(t.Context(), doneTask.ID, UpdateInput{Status: &doneStatus}); err != nil {
+			t.Fatalf("mark done: %v", err)
+		}
+		if _, err := db.SQL().ExecContext(t.Context(), `UPDATE tasks SET updated_at = ? WHERE id = ?`, now.Add(-48*time.Hour).Unix(), doneTask.ID); err != nil {
+			t.Fatalf("backdate done task: %v", err)
+		}
+
+		notifier := &mockNotifier{}
+		var fuMu sync.Mutex
+		var wsFollowups []Task
+		sched, err := NewScheduler(svc, notifier, SchedulerConfig{
+			Timezone:           "UTC",
+			MorningTime:        "23:59",
+			EODTime:            "23:59",
+			TickInterval:       1 * time.Hour,
+			StaleTaskThreshold: 24 * time.Hour,
+			FollowupCooldown:   24 * time.Hour,
+			FollowupDueWindow:  48 * time.Hour,
+			OnFollowup: func(_ context.Context, tk Task, _ string) {
+				fuMu.Lock()
+				wsFollowups = append(wsFollowups, tk)
+				fuMu.Unlock()
+			},
+		}, slog.New(slog.DiscardHandler), time.Now)
+		if err != nil {
+			t.Fatalf("NewScheduler: %v", err)
+		}
+
+		runCtx, cancel := context.WithCancel(t.Context())
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			sched.Run(runCtx)
+		}()
+
+		// Advance 1h -> first tick triggers owner follow-ups for stale + upcoming tasks.
+		time.Sleep(1*time.Hour + time.Millisecond)
+		synctest.Wait()
+
+		notifier.mu.Lock()
+		botCount1 := len(notifier.msgs)
+		botMsgs1 := append([]string(nil), notifier.msgs...)
+		notifier.mu.Unlock()
+		fuMu.Lock()
+		wsCount1 := len(wsFollowups)
+		fuMu.Unlock()
+		if botCount1 != 2 || wsCount1 != 2 {
+			t.Fatalf("expected 2 bot + 2 ws followups on first pass, got bot=%d ws=%d (%v)", botCount1, wsCount1, botMsgs1)
+		}
+		joined := strings.Join(botMsgs1, "\n")
+		if !strings.Contains(joined, "Send revised contract") || !strings.Contains(joined, "Confirm delivery schedule") || strings.Contains(joined, "Completed task") {
+			t.Fatalf("unexpected followup messages: %q", joined)
+		}
+
+		gotStale, err := svc.GetTask(t.Context(), staleTask.ID)
+		if err != nil {
+			t.Fatalf("GetTask stale: %v", err)
+		}
+		if gotStale.FollowupCount != 1 || gotStale.LastFollowupAt == 0 {
+			t.Fatalf("expected followup_count=1 and non-zero last_followup_at, got %+v", gotStale)
+		}
+
+		// Advance 5h (still within 24h FollowupCooldown) -> zero additional follow-ups.
+		time.Sleep(5 * time.Hour)
+		synctest.Wait()
+		notifier.mu.Lock()
+		botCount2 := len(notifier.msgs)
+		notifier.mu.Unlock()
+		if botCount2 != 2 {
+			t.Fatalf("expected cooldown to suppress followups within 24h, got %d messages", botCount2)
+		}
+
+		// Advance 20h more (total 25h since first follow-up -> past 24h cooldown) -> follow-ups fire again.
+		time.Sleep(20 * time.Hour)
+		synctest.Wait()
+		notifier.mu.Lock()
+		botCount3 := len(notifier.msgs)
+		notifier.mu.Unlock()
+		if botCount3 <= 2 {
+			t.Fatalf("expected followups to resume after 24h cooldown, got %d messages", botCount3)
+		}
+
+		gotStale, err = svc.GetTask(t.Context(), staleTask.ID)
+		if err != nil {
+			t.Fatalf("GetTask stale after cooldown: %v", err)
+		}
+		if gotStale.FollowupCount < 2 {
+			t.Fatalf("expected staleTask followup_count >= 2, got %d", gotStale.FollowupCount)
+		}
+		gotUpcoming, err := svc.GetTask(t.Context(), upcomingTask.ID)
+		if err != nil {
+			t.Fatalf("GetTask upcoming: %v", err)
+		}
+		if gotUpcoming.FollowupCount < 2 {
+			t.Fatalf("expected upcomingTask followup_count >= 2, got %d", gotUpcoming.FollowupCount)
+		}
+
+		// Zero outbound Personal Zalo messages to contacts!
+		zm.mu.Lock()
+		sentTexts := zm.sentTexts
+		sentMsgs := zm.sentMsgs
+		zm.mu.Unlock()
+		if sentTexts != 0 || sentMsgs != 0 {
+			t.Fatalf("task follow-up must NEVER contact external Zalo threads, got sentTexts=%d sentMsgs=%d", sentTexts, sentMsgs)
+		}
+
+		cancel()
+		<-doneCh
+	})
 }

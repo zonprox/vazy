@@ -378,7 +378,7 @@ func TestDetailedReplySettingsCustomPromptAndTakeoverCooldown(t *testing.T) {
 	if def.ReplyTone != ReplyToneNatural || def.ReplyLanguage != ReplyLanguageAuto ||
 		def.ReplyLength != ReplyLengthMedium || !def.QuoteReply ||
 		def.GroupReplyPolicy != GroupReplyAll || def.TakeoverCooldownMinutes != DefaultTakeoverCooldownMinutes ||
-		def.CustomPrompt != "" {
+		def.TaskCreationMode != TaskCreationAuto || def.CustomPrompt != "" {
 		t.Fatalf("unexpected default detailed reply settings: %+v", def)
 	}
 
@@ -391,6 +391,7 @@ func TestDetailedReplySettingsCustomPromptAndTakeoverCooldown(t *testing.T) {
 	quote := false
 	gp := GroupReplyMentionsOnly
 	cooldown := 15
+	taskMode := TaskCreationConfirm
 	prompt := "  Nhóm kỹ thuật.\r\nChỉ báo trạng thái deploy.\x00\x07\tGiữ ngắn gọn.  "
 
 	saved, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{
@@ -403,6 +404,7 @@ func TestDetailedReplySettingsCustomPromptAndTakeoverCooldown(t *testing.T) {
 		QuoteReply:              &quote,
 		GroupReplyPolicy:        &gp,
 		TakeoverCooldownMinutes: &cooldown,
+		TaskCreationMode:        &taskMode,
 	})
 	if err != nil {
 		t.Fatalf("UpsertScope detailed: %v", err)
@@ -411,8 +413,13 @@ func TestDetailedReplySettingsCustomPromptAndTakeoverCooldown(t *testing.T) {
 	if saved.CustomPrompt != wantPrompt || saved.ReplyTone != ReplyToneConcise ||
 		saved.ReplyLanguage != ReplyLanguageVI || saved.ReplyLength != ReplyLengthShort ||
 		saved.QuoteReply || saved.GroupReplyPolicy != GroupReplyMentionsOnly ||
-		saved.TakeoverCooldownMinutes != 15 {
+		saved.TakeoverCooldownMinutes != 15 || saved.TaskCreationMode != TaskCreationConfirm {
 		t.Fatalf("unexpected saved scope: %+v", saved)
+	}
+	// Verify ListScopes also returns task_creation_mode.
+	listed, err := eng.ListScopes(t.Context(), acctID)
+	if err != nil || len(listed) != 1 || listed[0].TaskCreationMode != TaskCreationConfirm {
+		t.Fatalf("ListScopes task_creation_mode = (%+v, %v), want confirm", listed, err)
 	}
 
 	// Owner manual reply pauses autonomous mode for custom 15m cooldown (not hardcoded 30m).
@@ -497,5 +504,9 @@ func TestDetailedReplySettingsCustomPromptAndTakeoverCooldown(t *testing.T) {
 	hugePrompt := strings.Repeat("a", MaxCustomPromptRunes+1)
 	if _, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{CustomPrompt: &hugePrompt}); !errors.Is(err, ErrInvalidScope) {
 		t.Fatalf("expected ErrInvalidScope for oversized custom_prompt, got %v", err)
+	}
+	badTaskMode := "manual_only"
+	if _, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{TaskCreationMode: &badTaskMode}); !errors.Is(err, ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope for bad task_creation_mode, got %v", err)
 	}
 }

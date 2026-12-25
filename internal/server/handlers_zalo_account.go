@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -585,9 +586,22 @@ func (s *Server) handleUpdateBankAccount(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	bankName := strings.TrimSpace(req.BankName)
+	if bankName == "" && s.db != nil {
+		var existingBin, existingName string
+		if err := s.db.SQL().QueryRowContext(
+			r.Context(),
+			`SELECT bin, bank_name FROM zalo_bank_accounts WHERE account_id = ? AND bank_account_id = ?`,
+			accountID, baID,
+		).Scan(&existingBin, &existingName); err == nil {
+			if strings.TrimSpace(existingBin) == strings.TrimSpace(req.BIN) && strings.TrimSpace(existingName) != "" {
+				bankName = existingName
+			}
+		}
+	}
 	if err := s.zaloMgr.UpdateBankAccount(r.Context(), accountID, baID, zalo.BankAccountRequest{
 		BIN:        req.BIN,
-		BankName:   req.BankName,
+		BankName:   bankName,
 		BankNumber: req.BankNumber,
 		HolderName: req.HolderName,
 		IsDefault:  req.IsDefault,
@@ -599,7 +613,7 @@ func (s *Server) handleUpdateBankAccount(w http.ResponseWriter, r *http.Request)
 		"bank_account": zalo.BankAccount{
 			ID:         baID,
 			BIN:        req.BIN,
-			BankName:   req.BankName,
+			BankName:   bankName,
 			BankNumber: req.BankNumber,
 			HolderName: req.HolderName,
 			IsDefault:  req.IsDefault,
@@ -737,8 +751,13 @@ func (s *Server) handleUpdateAutoReply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	content := strings.TrimSpace(req.Content)
+	if content == "" {
+		writeError(w, http.StatusBadRequest, "invalid_content", "Auto-reply content is required")
+		return
+	}
 	if err := s.zaloMgr.UpdateAutoReply(r.Context(), accountID, arID, zalo.AutoReplyRequest{
-		Content:   req.Content,
+		Content:   content,
 		StartTime: req.StartTime,
 		EndTime:   req.EndTime,
 		Scope:     req.Scope,
@@ -751,7 +770,7 @@ func (s *Server) handleUpdateAutoReply(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"auto_reply": toAutoReplyDTO(zalo.AutoReplyRule{
 			ID:        arID,
-			Content:   req.Content,
+			Content:   content,
 			StartTime: req.StartTime,
 			EndTime:   req.EndTime,
 			Scope:     req.Scope,
@@ -833,18 +852,42 @@ func (s *Server) handleUpdateCatalog(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "invalid_name", "Catalog name is required")
+		return
+	}
 	if err := s.zaloMgr.UpdateCatalog(r.Context(), accountID, catID, zalo.CatalogRequest{
-		Name:        req.Name,
+		Name:        name,
 		Description: req.Description,
 	}); err != nil {
 		s.writeZaloDomainError(w, "update_catalog_failed", err)
 		return
 	}
+	totalProducts := 0
+	if s.db != nil {
+		var catalogsRaw string
+		if err := s.db.SQL().QueryRowContext(
+			r.Context(),
+			`SELECT catalogs_json FROM zalo_account_state WHERE account_id = ?`,
+			accountID,
+		).Scan(&catalogsRaw); err == nil && strings.TrimSpace(catalogsRaw) != "" {
+			var cached []zalo.CatalogItem
+			if uErr := json.Unmarshal([]byte(catalogsRaw), &cached); uErr == nil {
+				for _, c := range cached {
+					if c.ID == catID {
+						totalProducts = c.TotalItems
+						break
+					}
+				}
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"catalog": map[string]any{
 			"id":             catID,
-			keyName:          req.Name,
-			keyTotalProducts: 0,
+			keyName:          name,
+			keyTotalProducts: totalProducts,
 		},
 	})
 }

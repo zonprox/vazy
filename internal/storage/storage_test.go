@@ -16,6 +16,11 @@ import (
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/driver"
+	"github.com/ncruces/go-sqlite3/ext/fts5"
+	"github.com/ncruces/go-sqlite3/ext/vec1"
 )
 
 func testMasterKey() []byte {
@@ -376,8 +381,8 @@ func TestSchemaV1DefaultsConstraintsIndexesAndCascades(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 1 {
-		t.Fatalf("schema version = %d, want 1", version)
+	if version != 2 {
+		t.Fatalf("schema version = %d, want 2", version)
 	}
 
 	now := time.Now().Unix()
@@ -399,17 +404,22 @@ func TestSchemaV1DefaultsConstraintsIndexesAndCascades(t *testing.T) {
 	}
 
 	// Verify per-thread reply configuration defaults.
-	var customPrompt, replyTone, replyLang, replyLen, groupPolicy string
+	var customPrompt, replyTone, replyLang, replyLen, groupPolicy, taskCreationMode string
 	var quoteReply, takeoverCooldown int
 	if err := db.SQL().QueryRowContext(ctx, `
-		SELECT custom_prompt, reply_tone, reply_language, reply_length, quote_reply, group_reply_policy, takeover_cooldown_minutes
+		SELECT custom_prompt, reply_tone, reply_language, reply_length, quote_reply, group_reply_policy, takeover_cooldown_minutes, task_creation_mode
 		FROM thread_policies WHERE account_id = ? AND thread_id = 't-1'
-	`, acctID).Scan(&customPrompt, &replyTone, &replyLang, &replyLen, &quoteReply, &groupPolicy, &takeoverCooldown); err != nil {
+	`, acctID).Scan(&customPrompt, &replyTone, &replyLang, &replyLen, &quoteReply, &groupPolicy, &takeoverCooldown, &taskCreationMode); err != nil {
 		t.Fatalf("query thread_policies defaults: %v", err)
 	}
-	if customPrompt != "" || replyTone != "natural" || replyLang != "auto" || replyLen != "medium" || quoteReply != 1 || groupPolicy != "all" || takeoverCooldown != 30 {
-		t.Fatalf("unexpected thread_policies defaults: %q/%q/%q/%q/%d/%q/%d",
-			customPrompt, replyTone, replyLang, replyLen, quoteReply, groupPolicy, takeoverCooldown)
+	if customPrompt != "" || replyTone != "natural" || replyLang != "auto" || replyLen != "medium" || quoteReply != 1 || groupPolicy != "all" || takeoverCooldown != 30 || taskCreationMode != "auto" {
+		t.Fatalf("unexpected thread_policies defaults: %q/%q/%q/%q/%d/%q/%d/%q",
+			customPrompt, replyTone, replyLang, replyLen, quoteReply, groupPolicy, takeoverCooldown, taskCreationMode)
+	}
+	if _, err := db.SQL().ExecContext(ctx, `
+		UPDATE thread_policies SET task_creation_mode = 'invalid_mode' WHERE account_id = ? AND thread_id = 't-1'
+	`, acctID); err == nil {
+		t.Fatal("expected CHECK constraint error for invalid task_creation_mode")
 	}
 
 	// Verify singleton governance & privacy defaults.
@@ -474,6 +484,7 @@ func TestSchemaV1DefaultsConstraintsIndexesAndCascades(t *testing.T) {
 			'idx_messages_real_msg_id',
 			'idx_messages_recalled',
 			'idx_tasks_due_active',
+			'idx_tasks_followup',
 			'idx_tasks_reminder',
 			'idx_tasks_thread',
 			'idx_approvals_pending',
@@ -492,8 +503,8 @@ func TestSchemaV1DefaultsConstraintsIndexesAndCascades(t *testing.T) {
 	`).Scan(&perfIdxCount); err != nil {
 		t.Fatalf("query indexes: %v", err)
 	}
-	if perfIdxCount != 22 {
-		t.Fatalf("performance index count = %d, want 22", perfIdxCount)
+	if perfIdxCount != 23 {
+		t.Fatalf("performance index count = %d, want 23", perfIdxCount)
 	}
 
 	// Verify message defaults, media_blobs, message_media, pending_recalls.
@@ -636,5 +647,101 @@ func assertNoForbiddenColumns(ctx context.Context, t *testing.T, db *DB, tbl str
 		if strings.EqualFold(ctype, "BLOB") {
 			t.Fatalf("forbidden binary BLOB column %q found in %s", cname, tbl)
 		}
+	}
+}
+
+func TestMigrationV2TaskCreationModeAndFollowupColumns(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "v1_to_v2.db")
+
+	// Seed a v1-only SQLite file first.
+	rawDB, err := driver.Open(buildDSN(dbPath), func(conn *sqlite3.Conn) error {
+		return errors.Join(fts5.Register(conn), vec1.Register(conn))
+	})
+	if err != nil {
+		t.Fatalf("driver.Open v1: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, migrations[0].sql); err != nil {
+		t.Fatalf("apply v1 sql: %v", err)
+	}
+	now := time.Now().Unix()
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(1, ?)`, now); err != nil {
+		t.Fatalf("record v1 migration: %v", err)
+	}
+	acctID := uuid.NewV7().String()
+	taskID := uuid.NewV7().String()
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
+		VALUES (?, 'Work', 'imei-mig', 'ua-mig', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO thread_policies (account_id, thread_id, thread_type, mode, updated_at)
+		VALUES (?, 'thread-v1', 'user', 'copilot', ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("insert v1 thread_policy: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO tasks (id, account_id, title, status, created_at, updated_at)
+		VALUES (?, ?, 'Existing v1 task', 'in_progress', ?, ?)
+	`, taskID, acctID, now, now); err != nil {
+		t.Fatalf("insert v1 task: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw v1 db: %v", err)
+	}
+
+	// Open with v2 migration runner.
+	db, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open upgrade v1->v2: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var version int
+	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatalf("query version: %v", err)
+	}
+	if version != 2 {
+		t.Fatalf("version = %d, want 2", version)
+	}
+
+	var mode, taskMode string
+	if err := db.SQL().QueryRowContext(ctx, `
+		SELECT mode, task_creation_mode FROM thread_policies WHERE account_id = ? AND thread_id = 'thread-v1'
+	`, acctID).Scan(&mode, &taskMode); err != nil {
+		t.Fatalf("query upgraded thread_policy: %v", err)
+	}
+	if mode != "copilot" || taskMode != "auto" {
+		t.Fatalf("upgraded thread_policy = (%q, %q), want ('copilot', 'auto')", mode, taskMode)
+	}
+
+	if _, err := db.SQL().ExecContext(ctx, `
+		UPDATE thread_policies SET task_creation_mode = 'confirm' WHERE account_id = ? AND thread_id = 'thread-v1'
+	`, acctID); err != nil {
+		t.Fatalf("set task_creation_mode=confirm: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(ctx, `
+		UPDATE thread_policies SET task_creation_mode = 'bogus' WHERE account_id = ? AND thread_id = 'thread-v1'
+	`, acctID); err == nil {
+		t.Fatal("expected CHECK failure for task_creation_mode='bogus'")
+	}
+
+	var title string
+	var lastFollowup int64
+	var followupCount int
+	if err := db.SQL().QueryRowContext(ctx, `
+		SELECT title, last_followup_at, followup_count FROM tasks WHERE id = ?
+	`, taskID).Scan(&title, &lastFollowup, &followupCount); err != nil {
+		t.Fatalf("query upgraded task: %v", err)
+	}
+	if title != "Existing v1 task" || lastFollowup != 0 || followupCount != 0 {
+		t.Fatalf("upgraded task = (%q, %d, %d), want ('Existing v1 task', 0, 0)", title, lastFollowup, followupCount)
 	}
 }

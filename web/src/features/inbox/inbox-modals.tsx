@@ -2,6 +2,9 @@ import * as React from "react";
 import {
   CheckIcon,
   DownloadIcon,
+  EyeIcon,
+  EyeOffIcon,
+  ImageOffIcon,
   Link2Icon,
   LockIcon,
   PlusIcon,
@@ -11,6 +14,13 @@ import {
   ShieldCheckIcon,
   Trash2Icon,
 } from "lucide-react";
+import { AccountColorDot } from "@/components/account-badge";
+import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import {
+  DateTimePicker,
+  localDateTimeInputToEpochSec,
+} from "@/components/date-picker";
+import { LoadErrorAlert } from "@/components/load-error-alert";
 import {
   ResponsiveDialog,
   ResponsiveDialogBody,
@@ -20,28 +30,32 @@ import {
   ResponsiveDialogHeader,
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+  SearchableCombobox,
+  type SearchableComboboxOption,
+} from "@/components/searchable-combobox";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Carousel,
+  type CarouselApi,
+  CarouselContent,
+  CarouselItem,
+  CarouselNext,
+  CarouselPrevious,
+} from "@/components/ui/carousel";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
   Field,
   FieldContent,
@@ -58,7 +72,15 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "@/components/ui/input-group";
+import {
+  InputOTP,
+  InputOTPGroup,
+  InputOTPSlot,
+  REGEXP_ONLY_DIGITS,
+} from "@/components/ui/input-otp";
 import { Item, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Select,
@@ -73,6 +95,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SearchInput } from "@/components/search-input";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
@@ -85,6 +108,9 @@ import {
   type ZaloBankInfoDTO,
   type ZaloContactDTO,
 } from "@/lib/api-zalo";
+import { initialsFromName } from "@/lib/initials";
+import { sanitizeImageSrc } from "@/lib/media-url";
+import { invalidateCache } from "@/lib/swr-cache";
 import {
   contactDisplayName,
   type ComposerModalKind,
@@ -113,11 +139,13 @@ export function HiddenPinDialog({
   const { t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
   const [pinValue, setPinValue] = React.useState("");
+  const [showPin, setShowPin] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
 
   React.useEffect(() => {
     if (!intent) {
       setPinValue("");
+      setShowPin(false);
     }
   }, [intent]);
 
@@ -134,7 +162,11 @@ export function HiddenPinDialog({
   };
 
   return (
-    <ResponsiveDialog open={intent !== null} onOpenChange={(open) => !open && onClose()}>
+    <ResponsiveDialog
+      open={intent !== null}
+      busy={submitting}
+      onOpenChange={(open) => !open && onClose()}
+    >
       <ResponsiveDialogContent className="sm:max-w-sm">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle className="flex items-center gap-2">
@@ -144,26 +176,65 @@ export function HiddenPinDialog({
           <ResponsiveDialogDescription>{t.inbox.hiddenPinDescription}</ResponsiveDialogDescription>
         </ResponsiveDialogHeader>
         <ResponsiveDialogBody>
-          <form id="hidden-chat-pin-form" onSubmit={(e) => void handleSubmit(e)}>
+          <form id="hidden-chat-pin-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
             <FieldGroup>
-              <Field data-invalid={errorText ? true : undefined}>
+              <Field
+                data-invalid={errorText ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="hidden-chat-pin-input">{t.inbox.hiddenPinTitle}</FieldLabel>
-                <Input
-                  id="hidden-chat-pin-input"
-                  type="password"
-                  inputMode="numeric"
-                  autoComplete="off"
-                  maxLength={12}
-                  placeholder={t.inbox.hiddenPinPlaceholder}
-                  value={pinValue}
-                  aria-invalid={Boolean(errorText)}
-                  onChange={(e) => setPinValue(e.target.value)}
-                  onCompositionEnd={onCompositionEnd}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
-                  }}
-                />
-                {errorText ? <FieldError>{errorText}</FieldError> : null}
+                <div className="flex items-center gap-2">
+                  <InputOTP
+                    id="hidden-chat-pin-input"
+                    maxLength={4}
+                    pattern={REGEXP_ONLY_DIGITS}
+                    type={showPin ? "text" : "password"}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    disabled={submitting}
+                    placeholder={t.inbox.hiddenPinPlaceholder}
+                    value={pinValue}
+                    aria-invalid={Boolean(errorText)}
+                    aria-describedby={errorText ? "hidden-chat-pin-error" : undefined}
+                    onChange={setPinValue}
+                    onCompositionEnd={onCompositionEnd}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
+                    }}
+                  >
+                    <InputOTPGroup>
+                      <InputOTPSlot index={0} masked={!showPin} />
+                      <InputOTPSlot index={1} masked={!showPin} />
+                      <InputOTPSlot index={2} masked={!showPin} />
+                      <InputOTPSlot index={3} masked={!showPin} />
+                    </InputOTPGroup>
+                  </InputOTP>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={submitting}
+                          aria-label={showPin ? t.common.hideValue : t.common.showValue}
+                          aria-pressed={showPin}
+                          onClick={() => setShowPin((v) => !v)}
+                        />
+                      }
+                    >
+                      {showPin ? (
+                        <EyeOffIcon aria-hidden="true" />
+                      ) : (
+                        <EyeIcon aria-hidden="true" />
+                      )}
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {showPin ? t.common.hideValue : t.common.showValue}
+                    </TooltipContent>
+                  </Tooltip>
+                </div>
+                {errorText ? <FieldError id="hidden-chat-pin-error">{errorText}</FieldError> : null}
               </Field>
             </FieldGroup>
           </form>
@@ -223,9 +294,12 @@ export function NewChatDialog({
   const [query, setQuery] = React.useState("");
   const [remoteResults, setRemoteResults] = React.useState<ZaloContactDTO[]>([]);
   const [searching, setSearching] = React.useState(false);
+  const prevOpenRef = React.useRef(false);
 
   React.useEffect(() => {
-    if (open) {
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (justOpened) {
       setAccountId(defaultAccountId ?? accounts[0]?.id ?? "");
       setQuery("");
       setRemoteResults([]);
@@ -283,7 +357,7 @@ export function NewChatDialog({
         <ResponsiveDialogBody className="flex flex-col gap-3 py-3">
           {accounts.length > 1 ? (
             <Field>
-              <FieldLabel>{t.tasks.accountField}</FieldLabel>
+              <FieldLabel htmlFor="new-chat-account-select">{t.tasks.accountField}</FieldLabel>
               <Select
                 items={accountItems}
                 value={accountId}
@@ -291,14 +365,15 @@ export function NewChatDialog({
                   if (val) setAccountId(val);
                 }}
               >
-                <SelectTrigger className="w-full">
+                <SelectTrigger id="new-chat-account-select" className="w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectGroup>
-                    {accountItems.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {item.label}
+                    {accounts.map((acc) => (
+                      <SelectItem key={acc.id} value={acc.id}>
+                        <AccountColorDot colorTag={acc.color_tag} />
+                        <span className="truncate">{acc.label || acc.display_name || acc.id}</span>
                       </SelectItem>
                     ))}
                   </SelectGroup>
@@ -330,42 +405,58 @@ export function NewChatDialog({
             }
           />
 
-          <div className="flex max-h-64 flex-col gap-1.5 overflow-y-auto overscroll-contain">
-            {listToRender.map((contact) => (
-              <Item
-                key={contact.user_id}
-                size="xs"
-                variant="outline"
-                render={
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onStartChat(accountId, contact);
-                      onClose();
-                    }}
-                    className="w-full text-start hover:bg-muted/70"
-                  />
-                }
-              >
-                <ItemMedia>
-                  <Avatar size="sm">
-                    {contact.avatar_url ? <AvatarImage src={contact.avatar_url} alt="" /> : null}
-                    <AvatarFallback>
-                      {contactDisplayName(contact).slice(0, 2).toUpperCase()}
-                    </AvatarFallback>
-                  </Avatar>
-                </ItemMedia>
-                <ItemContent>
-                  <ItemTitle className="truncate">{contactDisplayName(contact)}</ItemTitle>
-                  {contact.phone_number ? (
-                    <ItemDescription className="text-xs tabular-nums">
-                      {contact.phone_number}
-                    </ItemDescription>
-                  ) : null}
-                </ItemContent>
-              </Item>
-            ))}
-          </div>
+          <ScrollArea className="max-h-64">
+            {listToRender.length === 0 ? (
+              <Empty size="sm">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <SearchIcon aria-hidden="true" />
+                  </EmptyMedia>
+                  <EmptyTitle>{t.inbox.noMatchesTitle}</EmptyTitle>
+                  <EmptyDescription>{t.inbox.noMatchesDescription}</EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : (
+              <div className="flex flex-col gap-1.5 pe-1">
+                {listToRender.map((contact) => {
+                  const safeAvatar = sanitizeImageSrc(contact.avatar_url);
+                  const displayName = contactDisplayName(contact);
+                  return (
+                    <Item
+                      key={contact.user_id}
+                      size="xs"
+                      variant="outline"
+                      render={
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onStartChat(accountId, contact);
+                            onClose();
+                          }}
+                          className="w-full text-start hover:bg-muted/70"
+                        />
+                      }
+                    >
+                      <ItemMedia>
+                        <Avatar size="sm">
+                          {safeAvatar ? <AvatarImage src={safeAvatar} alt="" /> : null}
+                          <AvatarFallback>{initialsFromName(displayName)}</AvatarFallback>
+                        </Avatar>
+                      </ItemMedia>
+                      <ItemContent>
+                        <ItemTitle className="truncate">{displayName}</ItemTitle>
+                        {contact.phone_number ? (
+                          <ItemDescription className="text-xs tabular-nums">
+                            {contact.phone_number}
+                          </ItemDescription>
+                        ) : null}
+                      </ItemContent>
+                    </Item>
+                  );
+                })}
+              </div>
+            )}
+          </ScrollArea>
         </ResponsiveDialogBody>
         <ResponsiveDialogFooter showCloseButton />
       </ResponsiveDialogContent>
@@ -395,9 +486,12 @@ export function NewGroupDialog({
   const [search, setSearch] = React.useState("");
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(new Set());
   const [creating, setCreating] = React.useState(false);
+  const prevOpenRef = React.useRef(false);
 
   React.useEffect(() => {
-    if (open) {
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (justOpened) {
       setAccountId(defaultAccountId ?? accounts[0]?.id ?? "");
       setName("");
       setSearch("");
@@ -449,7 +543,7 @@ export function NewGroupDialog({
   };
 
   return (
-    <ResponsiveDialog open={open} onOpenChange={(v) => !v && onClose()}>
+    <ResponsiveDialog open={open} busy={creating} onOpenChange={(v) => !v && onClose()}>
       <ResponsiveDialogContent className="sm:max-w-md">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.inbox.newGroupTitle}</ResponsiveDialogTitle>
@@ -458,15 +552,17 @@ export function NewGroupDialog({
         <ResponsiveDialogBody>
           <form
             id="inbox-new-group-form"
+            noValidate
             onSubmit={(e) => void handleCreate(e)}
             className="flex flex-col gap-4"
           >
             <FieldGroup className="gap-4">
               {accounts.length > 1 ? (
-                <Field>
-                  <FieldLabel>{t.tasks.accountField}</FieldLabel>
+                <Field data-disabled={creating || undefined}>
+                  <FieldLabel htmlFor="new-group-account-select">{t.tasks.accountField}</FieldLabel>
                   <Select
                     items={accountItems}
+                    disabled={creating}
                     value={accountId}
                     onValueChange={(val) => {
                       if (val) {
@@ -475,14 +571,15 @@ export function NewGroupDialog({
                       }
                     }}
                   >
-                    <SelectTrigger className="w-full">
+                    <SelectTrigger id="new-group-account-select" className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectGroup>
-                        {accountItems.map((item) => (
-                          <SelectItem key={item.value} value={item.value}>
-                            {item.label}
+                        {accounts.map((acc) => (
+                          <SelectItem key={acc.id} value={acc.id}>
+                            <AccountColorDot colorTag={acc.color_tag} />
+                            <span className="truncate">{acc.label || acc.display_name || acc.id}</span>
                           </SelectItem>
                         ))}
                       </SelectGroup>
@@ -491,10 +588,11 @@ export function NewGroupDialog({
                 </Field>
               ) : null}
 
-              <Field>
+              <Field data-disabled={creating || undefined}>
                 <FieldLabel htmlFor="new-group-name">{t.inbox.groupNameLabel}</FieldLabel>
                 <Input
                   id="new-group-name"
+                  disabled={creating}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   onCompositionEnd={onCompositionEnd}
@@ -521,19 +619,21 @@ export function NewGroupDialog({
                       <Field
                         key={f.user_id}
                         orientation="horizontal"
+                        data-disabled={creating || undefined}
                         className="items-center rounded-2xl border border-border/75 bg-surface px-3 py-2"
                       >
                         <FieldLabel htmlFor={cid} className="min-w-0 flex-1 font-normal">
                           <Checkbox
                             id={cid}
+                            disabled={creating}
                             checked={checked}
                             onCheckedChange={() => toggleMember(f.user_id)}
                           />
                           <Avatar size="sm" className="shrink-0">
-                            {f.avatar_url ? <AvatarImage src={f.avatar_url} alt="" /> : null}
-                            <AvatarFallback>
-                              {contactDisplayName(f).slice(0, 2).toUpperCase()}
-                            </AvatarFallback>
+                            {sanitizeImageSrc(f.avatar_url) ? (
+                              <AvatarImage src={sanitizeImageSrc(f.avatar_url)} alt="" />
+                            ) : null}
+                            <AvatarFallback>{initialsFromName(contactDisplayName(f))}</AvatarFallback>
                           </Avatar>
                           <span className="truncate text-sm">{contactDisplayName(f)}</span>
                         </FieldLabel>
@@ -602,15 +702,20 @@ export function ComposerToolsDialog({
   // Bank / VietQR state
   const [banks, setBanks] = React.useState<ZaloBankInfoDTO[]>([]);
   const [savedBankAccounts, setSavedBankAccounts] = React.useState<ZaloBankAccountDTO[]>([]);
+  const [banksError, setBanksError] = React.useState<string | null>(null);
   const [selectedBin, setSelectedBin] = React.useState<string | null>(null);
   const [bankNumber, setBankNumber] = React.useState("");
   const [bankHolder, setBankHolder] = React.useState("");
   const [bankAmount, setBankAmount] = React.useState("");
   const [bankNote, setBankNote] = React.useState("");
 
-  // Poll state
+  // Poll state (stable option IDs)
+  const pollOptionIdRef = React.useRef(2);
   const [pollQuestion, setPollQuestion] = React.useState("");
-  const [pollOptions, setPollOptions] = React.useState(["", ""]);
+  const [pollOptions, setPollOptions] = React.useState<Array<{ id: string; text: string }>>([
+    { id: "opt-1", text: "" },
+    { id: "opt-2", text: "" },
+  ]);
   const [pollMulti, setPollMulti] = React.useState(true);
   const [pollAllowAdd, setPollAllowAdd] = React.useState(true);
   const [pollAnonymous, setPollAnonymous] = React.useState(false);
@@ -627,6 +732,7 @@ export function ComposerToolsDialog({
   // Task state
   const [taskTitle, setTaskTitle] = React.useState("");
   const [taskPriority, setTaskPriority] = React.useState<TaskPriority>("medium");
+  const [taskDueAt, setTaskDueAt] = React.useState("");
 
   // Report state
   const [reportReason, setReportReason] = React.useState("1");
@@ -634,6 +740,7 @@ export function ComposerToolsDialog({
 
   React.useEffect(() => {
     if (!modal) return;
+    let cancelled = false;
     setSubmitting(false);
     setForwardTargets(new Set());
     setForwardNote("");
@@ -641,8 +748,21 @@ export function ComposerToolsDialog({
     setLinkPreview(null);
     setLinkScan(null);
     setCardUserId(null);
+    setBanksError(null);
+    setSelectedBin(null);
+    setBankNumber("");
+    setBankHolder("");
+    setBankAmount("");
+    setBankNote("");
     setPollQuestion("");
-    setPollOptions(["", ""]);
+    pollOptionIdRef.current += 2;
+    setPollOptions([
+      { id: `opt-${pollOptionIdRef.current - 1}`, text: "" },
+      { id: `opt-${pollOptionIdRef.current}`, text: "" },
+    ]);
+    setPollMulti(true);
+    setPollAllowAdd(true);
+    setPollAnonymous(false);
     setNoteTitle("");
     setNotePin(true);
     setReminderTitle(modal.kind === "reminder" ? (modal.initialText ?? "") : "");
@@ -650,6 +770,7 @@ export function ComposerToolsDialog({
     setReminderRepeat("0");
     setTaskTitle(modal.kind === "task" ? (modal.initialText ?? "") : "");
     setTaskPriority("medium");
+    setTaskDueAt("");
     setReportReason("1");
     setReportContent("");
 
@@ -657,6 +778,7 @@ export function ComposerToolsDialog({
       void zaloApi.account
         .listBanks(thread.account_id)
         .then((res) => {
+          if (cancelled) return;
           setBanks(res.banks);
           setSavedBankAccounts(res.accounts);
           const def = res.accounts.find((a) => a.is_default) ?? res.accounts[0];
@@ -666,9 +788,18 @@ export function ComposerToolsDialog({
             setBankHolder(def.holder_name);
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (cancelled) return;
+          const message = err instanceof Error ? err.message : t.common.errorGeneric;
+          setBanksError(message);
+          toast.add({ title: message, type: "error" });
+        });
     }
-  }, [modal, thread]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [modal, thread, t.common.errorGeneric]);
 
   if (!modal || !thread) return null;
 
@@ -755,7 +886,7 @@ export function ComposerToolsDialog({
           break;
         }
         case "poll": {
-          const validOpts = pollOptions.map((o) => o.trim()).filter(Boolean);
+          const validOpts = pollOptions.map((o) => o.text.trim()).filter(Boolean);
           if (!pollQuestion.trim() || validOpts.length < 2) return;
           await zaloApi.boards.createPoll(thread.account_id, thread.thread_id, {
             question: pollQuestion.trim(),
@@ -796,13 +927,16 @@ export function ComposerToolsDialog({
         }
         case "task": {
           if (!taskTitle.trim()) return;
+          const dueAtEpoch = localDateTimeInputToEpochSec(taskDueAt);
           await api.tasks.create({
             account_id: thread.account_id,
             title: taskTitle.trim(),
             priority: taskPriority,
             source_thread_id: modal.sourceThreadId,
+            ...(dueAtEpoch > 0 ? { due_at: dueAtEpoch } : {}),
           });
-          toast.add({ title: t.common.create, type: "success" });
+          invalidateCache("tasks:");
+          toast.add({ title: t.tasks.createdToast, type: "success" });
           onClose();
           break;
         }
@@ -811,7 +945,7 @@ export function ComposerToolsDialog({
             reason: Number(reportReason) || 1,
             ...(reportContent.trim() ? { content: reportContent.trim() } : {}),
           });
-          toast.add({ title: t.common.save, type: "success" });
+          toast.add({ title: t.common.savedToast, type: "success" });
           onClose();
           break;
         }
@@ -838,14 +972,17 @@ export function ComposerToolsDialog({
     report: `${t.inbox.reportUserAction}: ${modal.kind === "report" ? modal.name : ""}`,
   };
 
-  const friendItems = friends.map((f) => ({
+  const friendItems: SearchableComboboxOption[] = friends.map((f) => ({
     value: f.user_id,
     label: contactDisplayName(f),
+    keywords: `${f.alias ?? ""} ${f.display_name ?? ""} ${f.zalo_name ?? ""} ${f.phone_number ?? ""}`,
   }));
 
-  const bankItems = banks.map((b) => ({
+  const bankItems: SearchableComboboxOption[] = banks.map((b) => ({
     value: b.bin,
     label: `${b.short_name || b.code} · ${b.name}`,
+    description: `BIN ${b.bin}`,
+    keywords: `${b.short_name ?? ""} ${b.code ?? ""} ${b.name} ${b.bin}`,
   }));
 
   const repeatItems = [
@@ -862,8 +999,53 @@ export function ComposerToolsDialog({
     { value: "urgent", label: t.tasks.priorities.urgent },
   ];
 
+  const reportReasonItems = [
+    { value: "1", label: t.inbox.reportReasons.spam },
+    { value: "2", label: t.inbox.reportReasons.scam },
+    { value: "3", label: t.inbox.reportReasons.harassment },
+    { value: "4", label: t.inbox.reportReasons.other },
+  ];
+
+  const submitLabelMap: Record<ComposerModalKind["kind"], string> = {
+    forward: t.inbox.forwardAction,
+    link: t.inbox.sendAction,
+    card: t.inbox.sendCardAction,
+    bank_card: t.inbox.sendBankCardAction,
+    poll: t.common.create,
+    note: t.common.create,
+    reminder: t.common.create,
+    task: t.common.create,
+    report: t.inbox.reportUserAction,
+  };
+
+  const canSubmit = (() => {
+    switch (modal.kind) {
+      case "forward":
+        return forwardTargets.size > 0;
+      case "link":
+        return linkUrl.trim().length > 0;
+      case "card":
+        return Boolean(cardUserId);
+      case "bank_card":
+        return Boolean(selectedBin && bankNumber.trim() && bankHolder.trim());
+      case "poll":
+        return (
+          pollQuestion.trim().length > 0 &&
+          pollOptions.filter((o) => o.text.trim().length > 0).length >= 2
+        );
+      case "note":
+        return noteTitle.trim().length > 0;
+      case "reminder":
+        return reminderTitle.trim().length > 0;
+      case "task":
+        return taskTitle.trim().length > 0;
+      case "report":
+        return Boolean(reportReason);
+    }
+  })();
+
   return (
-    <ResponsiveDialog open onOpenChange={(v) => !v && onClose()}>
+    <ResponsiveDialog open busy={submitting} onOpenChange={(v) => !v && onClose()}>
       <ResponsiveDialogContent className="sm:max-w-md">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{titleMap[modal.kind]}</ResponsiveDialogTitle>
@@ -873,6 +1055,7 @@ export function ComposerToolsDialog({
         <ResponsiveDialogBody>
           <form
             id="composer-tools-form"
+            noValidate
             onSubmit={(e) => void handleSubmit(e)}
             className="flex flex-col gap-4"
           >
@@ -969,7 +1152,7 @@ export function ComposerToolsDialog({
                   </InputGroup>
                 </Field>
                 {linkScan && linkScan.risk_level !== "unknown" ? (
-                  <Badge variant={linkScan.safe ? "secondary" : "destructive"} className="self-start">
+                  <Badge variant={linkScan.safe ? "success" : "destructive"} className="self-start">
                     {linkScan.safe ? (
                       <ShieldCheckIcon data-icon="inline-start" aria-hidden="true" />
                     ) : (
@@ -981,47 +1164,45 @@ export function ComposerToolsDialog({
                   </Badge>
                 ) : null}
                 {linkPreview ? (
-                  <Alert>
-                    <AlertDescription className="flex flex-col gap-1">
-                      <span className="font-medium">{linkPreview.title}</span>
-                      <span className="text-xs text-muted-foreground">{linkPreview.description}</span>
-                    </AlertDescription>
-                  </Alert>
+                  <Card variant="surface" size="sm">
+                    <CardHeader>
+                      <CardTitle className="text-sm">
+                        {linkPreview.title || linkPreview.href}
+                      </CardTitle>
+                      {linkPreview.description ? (
+                        <CardDescription className="text-xs">
+                          {linkPreview.description}
+                        </CardDescription>
+                      ) : null}
+                    </CardHeader>
+                  </Card>
                 ) : null}
               </FieldGroup>
             ) : null}
 
             {modal.kind === "card" ? (
-              <Field>
-                <FieldLabel>{t.inbox.selectContactsLabel}</FieldLabel>
-                <Select
-                  items={[{ value: null, label: t.inbox.selectContactsLabel }, ...friendItems]}
+              <Field data-disabled={submitting || undefined}>
+                <FieldLabel htmlFor="card-contact-select">{t.inbox.selectContactsLabel}</FieldLabel>
+                <SearchableCombobox
+                  id="card-contact-select"
+                  items={friendItems}
                   value={cardUserId}
+                  disabled={submitting}
+                  placeholder={t.inbox.selectContactsLabel}
                   onValueChange={(val) => setCardUserId(val)}
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      {friendItems.map((item) => (
-                        <SelectItem key={item.value} value={item.value}>
-                          {item.label}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
+                />
               </Field>
             ) : null}
 
             {modal.kind === "bank_card" ? (
               <FieldGroup className="gap-3">
+                {banksError ? <LoadErrorAlert message={banksError} /> : null}
                 {savedBankAccounts.length > 0 ? (
                   <ToggleGroup
                     size="sm"
                     variant="outline"
                     spacing={1}
+                    disabled={submitting}
                     aria-label={t.inbox.bankSelectLabel}
                     className="flex-wrap"
                     value={bankNumber ? [bankNumber] : []}
@@ -1035,48 +1216,45 @@ export function ComposerToolsDialog({
                       }
                     }}
                   >
-                    {savedBankAccounts.map((acct) => (
-                      <ToggleGroupItem key={acct.id} value={acct.bank_number}>
-                        <CheckIcon aria-hidden="true" />
-                        <span>{acct.bank_name}</span>
-                      </ToggleGroupItem>
-                    ))}
+                    {savedBankAccounts.map((acct) => {
+                      const selected = bankNumber === acct.bank_number;
+                      return (
+                        <ToggleGroupItem key={acct.id} value={acct.bank_number}>
+                          {selected ? (
+                            <CheckIcon data-icon="inline-start" aria-hidden="true" />
+                          ) : null}
+                          <span>{acct.bank_name}</span>
+                        </ToggleGroupItem>
+                      );
+                    })}
                   </ToggleGroup>
                 ) : null}
-                <Field>
-                  <FieldLabel>{t.inbox.bankSelectLabel}</FieldLabel>
-                  <Select
-                    items={[{ value: null, label: t.inbox.bankSelectLabel }, ...bankItems]}
+                <Field data-disabled={submitting || undefined}>
+                  <FieldLabel htmlFor="bank-select">{t.inbox.bankSelectLabel}</FieldLabel>
+                  <SearchableCombobox
+                    id="bank-select"
+                    items={bankItems}
                     value={selectedBin}
+                    disabled={submitting}
+                    placeholder={t.inbox.bankSelectLabel}
                     onValueChange={(val) => setSelectedBin(val)}
-                  >
-                    <SelectTrigger className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        {bankItems.map((item) => (
-                          <SelectItem key={item.value} value={item.value}>
-                            {item.label}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
+                  />
                 </Field>
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="bank-number-input">{t.inbox.bankNumberLabel}</FieldLabel>
                   <Input
                     id="bank-number-input"
+                    disabled={submitting}
                     inputMode="numeric"
                     value={bankNumber}
                     onChange={(e) => setBankNumber(e.target.value)}
                   />
                 </Field>
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="bank-holder-input">{t.inbox.bankHolderLabel}</FieldLabel>
                   <Input
                     id="bank-holder-input"
+                    disabled={submitting}
                     value={bankHolder}
                     onChange={(e) => setBankHolder(e.target.value)}
                     onCompositionEnd={onCompositionEnd}
@@ -1085,19 +1263,21 @@ export function ComposerToolsDialog({
                     }}
                   />
                 </Field>
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="bank-amount-input">{t.inbox.amountLabel}</FieldLabel>
                   <Input
                     id="bank-amount-input"
+                    disabled={submitting}
                     inputMode="numeric"
                     value={bankAmount}
                     onChange={(e) => setBankAmount(e.target.value)}
                   />
                 </Field>
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="bank-note-input">{t.inbox.transferNoteLabel}</FieldLabel>
                   <Input
                     id="bank-note-input"
+                    disabled={submitting}
                     value={bankNote}
                     onChange={(e) => setBankNote(e.target.value)}
                     onCompositionEnd={onCompositionEnd}
@@ -1123,66 +1303,95 @@ export function ComposerToolsDialog({
                     }}
                   />
                 </Field>
-                {pollOptions.map((opt, idx) => (
-                  <Field key={idx}>
-                    <FieldLabel>
-                      {interpolate(t.inbox.pollOptionLabel, { count: idx + 1 })}
-                    </FieldLabel>
-                    <div className="flex items-center gap-1.5">
-                      <Input
-                        value={opt}
-                        onChange={(e) =>
-                          setPollOptions((prev) =>
-                            prev.map((v, i) => (i === idx ? e.target.value : v)),
-                          )
-                        }
-                        onCompositionEnd={onCompositionEnd}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
-                        }}
-                      />
-                      {pollOptions.length > 2 ? (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={t.common.delete}
-                          onClick={() =>
-                            setPollOptions((prev) => prev.filter((_, i) => i !== idx))
+                {pollOptions.map((opt, idx) => {
+                  const inputId = `poll-option-input-${opt.id}`;
+                  return (
+                    <Field key={opt.id}>
+                      <FieldLabel htmlFor={inputId}>
+                        {interpolate(t.inbox.pollOptionLabel, { count: idx + 1 })}
+                      </FieldLabel>
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          id={inputId}
+                          value={opt.text}
+                          onChange={(e) =>
+                            setPollOptions((prev) =>
+                              prev.map((item) =>
+                                item.id === opt.id ? { ...item, text: e.target.value } : item,
+                              ),
+                            )
                           }
-                        >
-                          <Trash2Icon aria-hidden="true" />
-                        </Button>
-                      ) : null}
-                    </div>
-                  </Field>
-                ))}
+                          onCompositionEnd={onCompositionEnd}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
+                          }}
+                        />
+                        {pollOptions.length > 2 ? (
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  aria-label={t.common.delete}
+                                  onClick={() =>
+                                    setPollOptions((prev) =>
+                                      prev.filter((item) => item.id !== opt.id),
+                                    )
+                                  }
+                                />
+                              }
+                            >
+                              <Trash2Icon aria-hidden="true" />
+                            </TooltipTrigger>
+                            <TooltipContent>{t.common.delete}</TooltipContent>
+                          </Tooltip>
+                        ) : null}
+                      </div>
+                    </Field>
+                  );
+                })}
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => setPollOptions((prev) => [...prev, ""])}
+                  onClick={() => {
+                    pollOptionIdRef.current += 1;
+                    const nextId = `opt-${pollOptionIdRef.current}`;
+                    setPollOptions((prev) => [...prev, { id: nextId, text: "" }]);
+                  }}
                 >
                   <PlusIcon data-icon="inline-start" aria-hidden="true" />
                   <span>{t.inbox.addPollOption}</span>
                 </Button>
                 <Field orientation="horizontal">
                   <FieldContent>
-                    <FieldLabel>{t.inbox.pollMultiChoice}</FieldLabel>
+                    <FieldLabel htmlFor="poll-multi-switch">{t.inbox.pollMultiChoice}</FieldLabel>
                   </FieldContent>
-                  <Switch checked={pollMulti} onCheckedChange={setPollMulti} />
+                  <Switch id="poll-multi-switch" checked={pollMulti} onCheckedChange={setPollMulti} />
                 </Field>
                 <Field orientation="horizontal">
                   <FieldContent>
-                    <FieldLabel>{t.inbox.pollAllowAddOption}</FieldLabel>
+                    <FieldLabel htmlFor="poll-allow-add-switch">
+                      {t.inbox.pollAllowAddOption}
+                    </FieldLabel>
                   </FieldContent>
-                  <Switch checked={pollAllowAdd} onCheckedChange={setPollAllowAdd} />
+                  <Switch
+                    id="poll-allow-add-switch"
+                    checked={pollAllowAdd}
+                    onCheckedChange={setPollAllowAdd}
+                  />
                 </Field>
                 <Field orientation="horizontal">
                   <FieldContent>
-                    <FieldLabel>{t.inbox.pollAnonymous}</FieldLabel>
+                    <FieldLabel htmlFor="poll-anonymous-switch">{t.inbox.pollAnonymous}</FieldLabel>
                   </FieldContent>
-                  <Switch checked={pollAnonymous} onCheckedChange={setPollAnonymous} />
+                  <Switch
+                    id="poll-anonymous-switch"
+                    checked={pollAnonymous}
+                    onCheckedChange={setPollAnonymous}
+                  />
                 </Field>
               </FieldGroup>
             ) : null}
@@ -1204,9 +1413,9 @@ export function ComposerToolsDialog({
                 </Field>
                 <Field orientation="horizontal">
                   <FieldContent>
-                    <FieldLabel>{t.inbox.pinNoteLabel}</FieldLabel>
+                    <FieldLabel htmlFor="note-pin-switch">{t.inbox.pinNoteLabel}</FieldLabel>
                   </FieldContent>
-                  <Switch checked={notePin} onCheckedChange={setNotePin} />
+                  <Switch id="note-pin-switch" checked={notePin} onCheckedChange={setNotePin} />
                 </Field>
               </FieldGroup>
             ) : null}
@@ -1227,17 +1436,19 @@ export function ComposerToolsDialog({
                     }}
                   />
                 </Field>
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="reminder-time-input">{t.inbox.reminderTimeLabel}</FieldLabel>
-                  <Input
+                  <DateTimePicker
                     id="reminder-time-input"
-                    type="datetime-local"
                     value={reminderTime}
-                    onChange={(e) => setReminderTime(e.target.value)}
+                    onValueChange={setReminderTime}
+                    disabled={submitting}
                   />
                 </Field>
                 <Field>
-                  <FieldLabel>{t.inbox.reminderRepeatLabel}</FieldLabel>
+                  <FieldLabel htmlFor="reminder-repeat-select">
+                    {t.inbox.reminderRepeatLabel}
+                  </FieldLabel>
                   <Select
                     items={repeatItems}
                     value={reminderRepeat}
@@ -1245,7 +1456,7 @@ export function ComposerToolsDialog({
                       if (val) setReminderRepeat(val);
                     }}
                   >
-                    <SelectTrigger className="w-full">
+                    <SelectTrigger id="reminder-repeat-select" className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -1258,6 +1469,15 @@ export function ComposerToolsDialog({
                       </SelectGroup>
                     </SelectContent>
                   </Select>
+                </Field>
+                <Field data-disabled={submitting || undefined}>
+                  <FieldLabel htmlFor="inbox-task-due-at">{t.tasks.dueDateField}</FieldLabel>
+                  <DateTimePicker
+                    id="inbox-task-due-at"
+                    value={taskDueAt}
+                    onValueChange={setTaskDueAt}
+                    disabled={submitting}
+                  />
                 </Field>
               </FieldGroup>
             ) : null}
@@ -1277,15 +1497,17 @@ export function ComposerToolsDialog({
                   />
                 </Field>
                 <Field>
-                  <FieldLabel>{t.tasks.priorityField}</FieldLabel>
+                  <FieldLabel htmlFor="task-priority-select">{t.tasks.priorityField}</FieldLabel>
                   <Select
                     items={priorityItems}
                     value={taskPriority}
                     onValueChange={(val) => {
-                      if (val) setTaskPriority(val as TaskPriority);
+                      if (val === "low" || val === "medium" || val === "high" || val === "urgent") {
+                        setTaskPriority(val);
+                      }
                     }}
                   >
-                    <SelectTrigger className="w-full">
+                    <SelectTrigger id="task-priority-select" className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -1299,17 +1521,55 @@ export function ComposerToolsDialog({
                     </SelectContent>
                   </Select>
                 </Field>
+                <Field data-disabled={submitting || undefined}>
+                  <FieldLabel htmlFor="inbox-task-due-at">{t.tasks.dueDateField}</FieldLabel>
+                  <DateTimePicker
+                    id="inbox-task-due-at"
+                    value={taskDueAt}
+                    onValueChange={setTaskDueAt}
+                    disabled={submitting}
+                  />
+                </Field>
               </FieldGroup>
             ) : null}
 
             {modal.kind === "report" ? (
-              <FieldGroup className="gap-3">
-                <Field>
+              <FieldGroup className="gap-4">
+                <FieldSet className="gap-2.5" disabled={submitting}>
+                  <FieldLegend variant="label">{t.inbox.reportReasonField}</FieldLegend>
+                  <RadioGroup
+                    value={reportReason}
+                    disabled={submitting}
+                    onValueChange={(val) => {
+                      if (typeof val === "string") setReportReason(val);
+                    }}
+                    className="gap-2"
+                  >
+                    {reportReasonItems.map((item) => {
+                      const radioId = `report-reason-${item.value}`;
+                      return (
+                        <Field
+                          key={item.value}
+                          orientation="horizontal"
+                          data-disabled={submitting || undefined}
+                          className="items-center rounded-2xl border border-border/75 bg-surface px-3 py-2.5"
+                        >
+                          <RadioGroupItem id={radioId} value={item.value} />
+                          <FieldLabel htmlFor={radioId} className="min-w-0 flex-1 font-normal">
+                            {item.label}
+                          </FieldLabel>
+                        </Field>
+                      );
+                    })}
+                  </RadioGroup>
+                </FieldSet>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="report-content-input">
                     {t.inbox.reportReasonLabel}
                   </FieldLabel>
                   <Textarea
                     id="report-content-input"
+                    disabled={submitting}
                     rows={3}
                     value={reportContent}
                     onChange={(e) => setReportContent(e.target.value)}
@@ -1325,9 +1585,14 @@ export function ComposerToolsDialog({
         </ResponsiveDialogBody>
 
         <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
-          <Button type="submit" form="composer-tools-form" variant="brand" disabled={submitting}>
+          <Button
+            type="submit"
+            form="composer-tools-form"
+            variant="brand"
+            disabled={submitting || !canSubmit}
+          >
             {submitting ? <Spinner data-icon="inline-start" /> : null}
-            <span>{t.common.save}</span>
+            <span>{submitLabelMap[modal.kind]}</span>
           </Button>
         </ResponsiveDialogFooter>
       </ResponsiveDialogContent>
@@ -1336,48 +1601,201 @@ export function ComposerToolsDialog({
 }
 
 // ============================================================================
-// Image Lightbox Dialog (with 15m Media Proxy Resign support)
+// Image Lightbox Dialog (Carousel gallery + 15m Media Proxy Resign support)
 // ============================================================================
+
+function LightboxSlideImage({
+  slide,
+  resignedUrl,
+  onResignMediaUrl,
+  onResigningChange,
+}: {
+  slide: MediaLightboxItem;
+  resignedUrl: string | undefined;
+  onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
+  onResigningChange: (busy: boolean) => void;
+}) {
+  const { t } = useI18n();
+  const [loadFailed, setLoadFailed] = React.useState(false);
+  const triedResignRef = React.useRef<string | null>(null);
+
+  const effectiveUrl = resignedUrl ?? slide.url;
+  const safeEffectiveUrl = sanitizeImageSrc(effectiveUrl);
+
+  React.useEffect(() => {
+    setLoadFailed(false);
+    triedResignRef.current = null;
+  }, [slide.url, resignedUrl]);
+
+  if (loadFailed || !safeEffectiveUrl) {
+    return (
+      <Empty size="sm">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <ImageOffIcon aria-hidden="true" />
+          </EmptyMedia>
+          <EmptyTitle>{slide.title || t.inbox.imageAlt}</EmptyTitle>
+          <EmptyDescription>{t.inbox.resignMediaAction}</EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    );
+  }
+
+  return (
+    <img
+      src={safeEffectiveUrl}
+      alt={slide.title || t.inbox.imageAlt}
+      className="max-h-[68dvh] w-auto rounded-2xl object-contain"
+      onError={async () => {
+        if (triedResignRef.current === slide.url) {
+          setLoadFailed(true);
+          return;
+        }
+        triedResignRef.current = slide.url;
+        onResigningChange(true);
+        try {
+          const next = await onResignMediaUrl(slide.accountId, slide.url, "");
+          if (!next) {
+            setLoadFailed(true);
+          }
+        } finally {
+          onResigningChange(false);
+        }
+      }}
+    />
+  );
+}
 
 export function MediaLightboxDialog({
   item,
+  gallery,
   resignedUrls,
   onResignMediaUrl,
   onClose,
 }: {
   item: MediaLightboxItem | null;
+  gallery?: MediaLightboxItem[] | undefined;
   resignedUrls: Record<string, string>;
   onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
   onClose: () => void;
 }) {
   const { t } = useI18n();
   const [resigning, setResigning] = React.useState(false);
+  const [carouselApi, setCarouselApi] = React.useState<CarouselApi | undefined>(undefined);
 
-  const effectiveUrl = item ? (resignedUrls[item.url] ?? item.url) : "";
+  const { slides, initialIndex } = React.useMemo(() => {
+    if (!item) return { slides: [] as MediaLightboxItem[], initialIndex: 0 };
+    if (gallery && gallery.length > 1) {
+      const idx = gallery.findIndex((g) => g.url === item.url);
+      if (idx >= 0) {
+        return { slides: gallery, initialIndex: idx };
+      }
+    }
+    return { slides: [item], initialIndex: 0 };
+  }, [gallery, item]);
+
+  const [activeIndex, setActiveIndex] = React.useState(initialIndex);
+
+  React.useEffect(() => {
+    setActiveIndex(initialIndex);
+  }, [initialIndex, item?.url]);
+
+  React.useEffect(() => {
+    if (!carouselApi) return;
+    const handleSelect = () => {
+      setActiveIndex(carouselApi.selectedScrollSnap());
+    };
+    handleSelect();
+    carouselApi.on("select", handleSelect);
+    carouselApi.on("reInit", handleSelect);
+    return () => {
+      carouselApi.off("select", handleSelect);
+      carouselApi.off("reInit", handleSelect);
+    };
+  }, [carouselApi]);
+
+  React.useEffect(() => {
+    if (!item || slides.length <= 1 || !carouselApi) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        carouselApi.scrollPrev();
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        carouselApi.scrollNext();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [carouselApi, item, slides.length]);
+
+  const activeSlide = slides[activeIndex] ?? item;
+  const effectiveUrl = activeSlide ? (resignedUrls[activeSlide.url] ?? activeSlide.url) : "";
+  const safeEffectiveUrl = sanitizeImageSrc(effectiveUrl);
 
   return (
     <Dialog open={item !== null} onOpenChange={(v) => !v && onClose()}>
       <DialogContent className="sm:max-w-3xl">
-        <DialogHeader>
-          <DialogTitle className="truncate">{item?.title || t.inbox.imageAlt}</DialogTitle>
+        <DialogHeader className="pe-12">
+          <div className="flex min-w-0 items-center gap-2">
+            <DialogTitle className="min-w-0 truncate">
+              {activeSlide?.title || t.inbox.imageAlt}
+            </DialogTitle>
+            {slides.length > 1 ? (
+              <Badge variant="secondary" className="shrink-0 tabular-nums">
+                {interpolate(t.common.slidePosition, {
+                  current: activeIndex + 1,
+                  total: slides.length,
+                })}
+              </Badge>
+            ) : null}
+          </div>
           <DialogDescription className="sr-only">{t.inbox.imageAlt}</DialogDescription>
         </DialogHeader>
-        {item ? (
-          <div className="flex flex-col items-center gap-3">
-            <img
-              src={effectiveUrl}
-              alt={item.title || t.inbox.imageAlt}
-              className="max-h-[70dvh] w-auto rounded-2xl object-contain"
-              onError={async () => {
-                setResigning(true);
-                try {
-                  await onResignMediaUrl(item.accountId, item.url, "");
-                } finally {
-                  setResigning(false);
-                }
-              }}
-            />
-            <div className="flex flex-wrap items-center gap-2">
+        {activeSlide ? (
+          <>
+            {slides.length > 1 ? (
+              <Carousel
+                key={item?.url ?? "lightbox"}
+                opts={{ startIndex: initialIndex }}
+                setApi={setCarouselApi}
+                className="w-full px-10"
+              >
+                <CarouselContent>
+                  {slides.map((slide, idx) => (
+                    <CarouselItem
+                      key={`${slide.url}-${idx}`}
+                      className="flex items-center justify-center"
+                    >
+                      <LightboxSlideImage
+                        slide={slide}
+                        resignedUrl={resignedUrls[slide.url]}
+                        onResignMediaUrl={onResignMediaUrl}
+                        onResigningChange={setResigning}
+                      />
+                    </CarouselItem>
+                  ))}
+                </CarouselContent>
+                <CarouselPrevious className="left-0" />
+                <CarouselNext className="right-0" />
+              </Carousel>
+            ) : (
+              <div className="flex flex-col items-center">
+                <LightboxSlideImage
+                  slide={activeSlide}
+                  resignedUrl={resignedUrls[activeSlide.url]}
+                  onResignMediaUrl={onResignMediaUrl}
+                  onResigningChange={setResigning}
+                />
+              </div>
+            )}
+            <DialogFooter showCloseButton>
+              {slides.length > 1 ? (
+                <KbdGroup className="hidden items-center gap-1 sm:me-auto sm:inline-flex">
+                  <Kbd>←</Kbd>
+                  <Kbd>→</Kbd>
+                </KbdGroup>
+              ) : null}
               <Button
                 type="button"
                 variant="outline"
@@ -1386,7 +1804,7 @@ export function MediaLightboxDialog({
                 onClick={async () => {
                   setResigning(true);
                   try {
-                    await onResignMediaUrl(item.accountId, item.url, "");
+                    await onResignMediaUrl(activeSlide.accountId, activeSlide.url, "");
                   } finally {
                     setResigning(false);
                   }
@@ -1399,17 +1817,19 @@ export function MediaLightboxDialog({
                 )}
                 <span>{t.inbox.resignMediaAction}</span>
               </Button>
-              <Button
-                render={<a href={effectiveUrl} download rel="noopener noreferrer" />}
-                nativeButton={false}
-                variant="brand"
-                size="sm"
-              >
-                <DownloadIcon data-icon="inline-start" aria-hidden="true" />
-                <span>{t.inbox.downloadAction}</span>
-              </Button>
-            </div>
-          </div>
+              {safeEffectiveUrl ? (
+                <Button
+                  render={<a href={safeEffectiveUrl} download rel="noopener noreferrer" />}
+                  nativeButton={false}
+                  variant="brand"
+                  size="sm"
+                >
+                  <DownloadIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.inbox.downloadAction}</span>
+                </Button>
+              ) : null}
+            </DialogFooter>
+          </>
         ) : null}
       </DialogContent>
     </Dialog>
@@ -1494,37 +1914,27 @@ export function ConfirmActionDialog({
   }
 
   return (
-    <AlertDialog open onOpenChange={(v) => !v && onClose()}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription>{description}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={busy}>{t.common.cancel}</AlertDialogCancel>
-          <AlertDialogAction
-            variant="destructive"
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await onConfirm(state);
-                onClose();
-              } catch (err) {
-                toast.add({
-                  title: err instanceof Error ? err.message : t.common.errorGeneric,
-                  type: "error",
-                });
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            {busy ? <Spinner data-icon="inline-start" /> : null}
-            <span>{confirmLabel}</span>
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <ConfirmAlertDialog
+      open
+      onOpenChange={(v) => !v && onClose()}
+      title={title}
+      description={description}
+      confirmLabel={confirmLabel}
+      busy={busy}
+      onConfirm={async () => {
+        setBusy(true);
+        try {
+          await onConfirm(state);
+          onClose();
+        } catch (err) {
+          toast.add({
+            title: err instanceof Error ? err.message : t.common.errorGeneric,
+            type: "error",
+          });
+        } finally {
+          setBusy(false);
+        }
+      }}
+    />
   );
 }

@@ -57,6 +57,17 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
       { name: "External Google Fonts CDN", pattern: /fonts\.(?:googleapis|gstatic)\.com/ },
       { name: "dist-registry exposure", pattern: /dist-registry/ },
       { name: "unsafe-inline / unsafe-eval", pattern: /unsafe-inline|unsafe-eval/ },
+      {
+        name: "Raw Tailwind palette color utility",
+        pattern:
+          /\b(?:bg|text|border|ring|fill|stroke)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|white|black)(?:-\d{2,3})?(?:\/\d+)?\b/,
+      },
+      { name: "Radix SelectValue placeholder prop", pattern: /<SelectValue\b[^>]*\bplaceholder=/ },
+      { name: "Radix ToggleGroup type prop", pattern: /<ToggleGroup\b[^>]*\btype=/ },
+      { name: "Radix Accordion type prop", pattern: /<Accordion\b[^>]*\btype=/ },
+      { name: "Dead Radix data-[state=delayed-open] selector", pattern: /data-\[state=delayed-open\]/ },
+      { name: "Unscoped transition-all utility", pattern: /\btransition-all\b/ },
+      { name: "Inline style object (violates strict style-src 'self' CSP)", pattern: /\bstyle=\{\{/ },
     ];
 
     for (const file of sourceFiles) {

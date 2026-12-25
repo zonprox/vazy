@@ -74,6 +74,8 @@ type Task struct {
 	ZaloReminderID           string       `json:"zalo_reminder_id"`
 	DueAt                    int64        `json:"due_at"`
 	UpdatedAt                int64        `json:"updated_at"`
+	LastFollowupAt           int64        `json:"last_followup_at"`
+	FollowupCount            int          `json:"followup_count"`
 	Updates                  []TaskUpdate `json:"updates,omitempty"`
 }
 
@@ -91,7 +93,7 @@ const taskSelectFrom = `
 	       ),
 	       CASE WHEN zg.group_id IS NULL THEN COALESCE(NULLIF(NULLIF(TRIM(zc.alias), ''), t.source_thread_id), '') ELSE '' END,
 	       CASE WHEN zg.group_id IS NULL THEN COALESCE(NULLIF(NULLIF(TRIM(zc.zalo_name), ''), t.source_thread_id), '') ELSE '' END,
-	       t.visibility, t.zalo_reminder_id, t.due_at, t.updated_at
+	       t.visibility, t.zalo_reminder_id, t.due_at, t.updated_at, t.last_followup_at, t.followup_count
 	FROM tasks t
 	LEFT JOIN zalo_accounts a ON a.id = t.account_id
 	LEFT JOIN zalo_groups zg ON zg.account_id = t.account_id AND zg.group_id = t.source_thread_id AND t.source_thread_id != ''
@@ -322,7 +324,7 @@ func (s *Service) GetTask(ctx context.Context, taskID string) (Task, error) {
 		&t.ID, &t.AccountID, &t.AccountLabel, &t.Title, &t.Description, &t.Status, &t.ProgressPct,
 		&t.Priority, &t.RequesterUID, &t.AssigneeUID, &t.SourceThreadID,
 		&t.SourceThreadName, &t.SourceThreadAlias, &t.SourceThreadOriginalName,
-		&t.Visibility, &t.ZaloReminderID, &t.DueAt, &t.UpdatedAt,
+		&t.Visibility, &t.ZaloReminderID, &t.DueAt, &t.UpdatedAt, &t.LastFollowupAt, &t.FollowupCount,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Task{}, ErrTaskNotFound
@@ -818,6 +820,59 @@ func (s *Service) queryOverdueIDs(ctx context.Context, nowUnix int64) ([]string,
 	return ids, rows.Err()
 }
 
+// QueryTasksNeedingFollowup returns open/overdue tasks eligible for an owner-only progress check-in:
+// tasks un-updated for at least staleAfter OR upcoming due within dueWithin (with due_at > nowUnix
+// to avoid colliding with newly overdue tasks), while respecting the per-task follow-up cooldown.
+func (s *Service) QueryTasksNeedingFollowup(
+	ctx context.Context,
+	nowUnix int64,
+	staleAfter time.Duration,
+	cooldown time.Duration,
+	dueWithin time.Duration,
+) ([]Task, error) {
+	staleSec := max(int64(staleAfter.Seconds()), 0)
+	cooldownSec := max(int64(cooldown.Seconds()), 0)
+	dueSec := max(int64(dueWithin.Seconds()), 0)
+
+	staleCutoff := nowUnix - staleSec
+	dueWindowEnd := nowUnix + dueSec
+
+	query := taskSelectFrom + `
+		WHERE t.status IN ('new', 'in_progress', 'waiting', 'overdue')
+		  AND (t.last_followup_at = 0 OR (? - t.last_followup_at) >= ?)
+		  AND (t.updated_at <= ? OR (t.due_at > ? AND t.due_at <= ?))
+		ORDER BY CASE WHEN t.due_at > 0 THEN 0 ELSE 1 END ASC, t.due_at ASC, t.updated_at ASC
+		LIMIT 10
+	`
+	return s.scanTaskList(ctx, query, nowUnix, cooldownSec, staleCutoff, nowUnix, dueWindowEnd)
+}
+
+// MarkFollowupSent persists last_followup_at and increments followup_count after an owner follow-up.
+func (s *Service) MarkFollowupSent(ctx context.Context, taskID string, nowUnix int64) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return ErrTaskNotFound
+	}
+	res, err := s.db.SQL().ExecContext(ctx, `
+		UPDATE tasks
+		SET last_followup_at = ?, followup_count = followup_count + 1
+		WHERE id = ?
+	`, nowUnix, taskID)
+	if err != nil {
+		return fmt.Errorf("mark followup sent: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrTaskNotFound
+	}
+	s.db.MarkDirty()
+	return nil
+}
+
+// TitlesSemanticallyMatch reports whether two task titles refer to the same underlying deliverable.
+func TitlesSemanticallyMatch(a, b string) bool {
+	return titlesSemanticallyMatch(a, b)
+}
+
 func (s *Service) scanTaskList(ctx context.Context, query string, args ...any) ([]Task, error) {
 	rows, err := s.db.SQL().QueryContext(ctx, query, args...)
 	if err != nil {
@@ -832,7 +887,7 @@ func (s *Service) scanTaskList(ctx context.Context, query string, args ...any) (
 			&t.ID, &t.AccountID, &t.AccountLabel, &t.Title, &t.Description, &t.Status, &t.ProgressPct,
 			&t.Priority, &t.RequesterUID, &t.AssigneeUID, &t.SourceThreadID,
 			&t.SourceThreadName, &t.SourceThreadAlias, &t.SourceThreadOriginalName,
-			&t.Visibility, &t.ZaloReminderID, &t.DueAt, &t.UpdatedAt,
+			&t.Visibility, &t.ZaloReminderID, &t.DueAt, &t.UpdatedAt, &t.LastFollowupAt, &t.FollowupCount,
 		); err != nil {
 			return nil, fmt.Errorf("scan task: %w", err)
 		}

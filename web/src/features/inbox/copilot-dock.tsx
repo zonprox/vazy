@@ -24,12 +24,15 @@ import {
   ItemGroup,
   ItemHeader,
 } from "@/components/ui/item";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Trace, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatNumber } from "@/i18n/formatters";
+import { formatNumber, formatPercent } from "@/i18n/formatters";
 import type { ApprovalDTO, MessageDTO, ReplySuggestionDTO } from "@/lib/api";
 
 interface CopilotDockProps {
@@ -91,7 +94,8 @@ export function CopilotDock({
 
   return (
     <>
-      <div className="flex max-h-52 shrink-0 flex-col gap-3 overflow-y-auto bg-surface px-4 py-3">
+      <ScrollArea className="max-h-52 shrink-0 bg-surface">
+        <div className="flex flex-col gap-3 px-4 py-3">
         {/* Section 1: Pending Copilot Approval Drafts */}
         {hasApprovals ? (
           <div className="flex flex-col gap-2">
@@ -121,11 +125,11 @@ export function CopilotDock({
                     role="listitem"
                     variant="outline"
                     size="sm"
-                    className="flex-col items-stretch gap-2 bg-card"
+                    className="flex-col items-stretch gap-2"
                   >
                     <ItemHeader>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge variant="outline" className="font-mono text-xs">
+                        <Badge variant="outline" className="font-mono">
                           {item.short_code}
                         </Badge>
                         <Badge variant="secondary">
@@ -133,7 +137,7 @@ export function CopilotDock({
                         </Badge>
                       </div>
                       <span className="text-xs text-muted-foreground tabular-nums">
-                        {Math.round(item.confidence * 100)}%
+                        {formatPercent(item.confidence, locale)}
                       </span>
                     </ItemHeader>
 
@@ -175,6 +179,7 @@ export function CopilotDock({
                             </Button>
                             <Button
                               type="button"
+                              variant="brand"
                               size="xs"
                               disabled={isBusy || !editingApprovalText.trim()}
                               onClick={() => onApproveDraft(item, editingApprovalText.trim())}
@@ -228,6 +233,7 @@ export function CopilotDock({
                             ) : null}
                             <Button
                               type="button"
+                              variant="brand"
                               size="xs"
                               disabled={isBusy}
                               onClick={() => onApproveDraft(item)}
@@ -269,15 +275,22 @@ export function CopilotDock({
               </div>
 
               <div className="flex shrink-0 items-center gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={t.inbox.aiDismissSuggestions}
-                  onClick={onDismissSuggestions}
-                >
-                  <XIcon aria-hidden="true" />
-                </Button>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={t.inbox.aiDismissSuggestions}
+                        onClick={onDismissSuggestions}
+                      />
+                    }
+                  >
+                    <XIcon aria-hidden="true" />
+                  </TooltipTrigger>
+                  <TooltipContent>{t.inbox.aiDismissSuggestions}</TooltipContent>
+                </Tooltip>
               </div>
             </div>
 
@@ -290,14 +303,14 @@ export function CopilotDock({
             ) : null}
 
             {drafting ? (
-              <div
-                role="status"
-                aria-live="polite"
-                className="flex items-center gap-2 rounded-2xl border border-border bg-card px-3.5 py-3 text-sm"
-              >
-                <Spinner />
-                <span className="shimmer text-muted-foreground">{t.inbox.aiDraftingNotice}</span>
-              </div>
+              <Trace role="status" aria-live="polite">
+                <TraceLine status="running">
+                  <TraceIcon>
+                    <SparklesIcon aria-hidden="true" />
+                  </TraceIcon>
+                  <TraceTitle>{t.inbox.aiDraftingNotice}</TraceTitle>
+                </TraceLine>
+              </Trace>
             ) : suggestions.length > 0 ? (
               <ItemGroup className="gap-2">
                 {suggestions.map((suggestion) => {
@@ -309,7 +322,7 @@ export function CopilotDock({
                       role="listitem"
                       variant="outline"
                       size="sm"
-                      className="flex-col items-stretch gap-2 bg-card"
+                      className="flex-col items-stretch gap-2"
                     >
                       <ItemContent className="min-w-0 gap-1.5">
                         {suggestion.label ? (
@@ -356,7 +369,7 @@ export function CopilotDock({
             ) : null}
 
             {/* Refine & Regenerate Bar */}
-            <InputGroup className="bg-card">
+            <InputGroup>
               <InputGroupInput
                 value={instruction}
                 onChange={(e) => onInstructionChange(e.target.value)}
@@ -390,7 +403,8 @@ export function CopilotDock({
             </InputGroup>
           </div>
         ) : null}
-      </div>
+        </div>
+      </ScrollArea>
       <Separator />
     </>
   );

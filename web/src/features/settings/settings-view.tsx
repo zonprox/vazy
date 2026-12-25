@@ -8,7 +8,9 @@ import {
   ShieldCheckIcon,
   SunIcon,
 } from "lucide-react";
+import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { PageHeader } from "@/components/page-header";
 import { PasswordInput } from "@/components/password-input";
 import { SearchInput } from "@/components/search-input";
@@ -39,7 +41,6 @@ import {
   FieldTitle,
 } from "@/components/ui/field";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import {
   Table,
@@ -67,6 +68,8 @@ import {
 } from "@/lib/api";
 import { type ThemePreference, useColorScheme } from "@/lib/theme";
 
+const AUDIT_PAGE_SIZE = 20;
+
 interface PasswordFieldErrors {
   currentPassword?: string;
   newPassword?: string;
@@ -83,7 +86,12 @@ export default function SettingsView() {
   };
 
   const [providers, setProviders] = React.useState<AIProviderDTO[]>([]);
+  const [loadingProviders, setLoadingProviders] = React.useState(true);
+  const [providersError, setProvidersError] = React.useState<string | null>(null);
+
   const [chatSettings, setChatSettings] = React.useState<ChatSettingsDTO | null>(null);
+  const [loadingChat, setLoadingChat] = React.useState(true);
+  const [chatError, setChatError] = React.useState<string | null>(null);
 
   const [currentPassword, setCurrentPassword] = React.useState("");
   const [newPassword, setNewPassword] = React.useState("");
@@ -94,40 +102,75 @@ export default function SettingsView() {
 
   const [logs, setLogs] = React.useState<AuditLogDTO[]>([]);
   const [auditQuery, setAuditQuery] = React.useState("");
-  const [loadingAll, setLoadingAll] = React.useState(true);
-  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [auditPage, setAuditPage] = React.useState(1);
+  const [loadingAudit, setLoadingAudit] = React.useState(true);
+  const [refreshingAudit, setRefreshingAudit] = React.useState(false);
+  const [auditError, setAuditError] = React.useState<string | null>(null);
 
-  const loadAll = React.useCallback(async () => {
-    setLoadingAll(true);
-    setLoadError(null);
+  const loadProviders = React.useCallback(async () => {
+    setLoadingProviders(true);
+    setProvidersError(null);
     try {
-      const [providerList, auditList, chatRes] = await Promise.all([
-        api.settings.listProviders(),
-        api.settings.listAuditLogs(),
-        api.settings.getChatSettings(),
-      ]);
+      const providerList = await api.settings.listProviders();
       setProviders(providerList);
-      setLogs(auditList);
-      if (chatRes && typeof chatRes === "object" && "settings" in chatRes && chatRes.settings) {
-        setChatSettings(chatRes.settings);
-      }
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
+      setProvidersError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setLoadingAll(false);
+      setLoadingProviders(false);
     }
   }, [t.common.errorGeneric]);
 
+  const loadChatSettings = React.useCallback(async () => {
+    setLoadingChat(true);
+    setChatError(null);
+    try {
+      const chatRes = await api.settings.getChatSettings();
+      if (chatRes && typeof chatRes === "object" && "settings" in chatRes && chatRes.settings) {
+        setChatSettings(chatRes.settings);
+      } else {
+        throw new Error(t.common.errorGeneric);
+      }
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : t.common.errorGeneric);
+    } finally {
+      setLoadingChat(false);
+    }
+  }, [t.common.errorGeneric]);
+
+  const loadAuditLogs = React.useCallback(
+    async (opts?: { refresh?: boolean }) => {
+      if (opts?.refresh) {
+        setRefreshingAudit(true);
+      } else {
+        setLoadingAudit(true);
+      }
+      setAuditError(null);
+      try {
+        const auditList = await api.settings.listAuditLogs();
+        setLogs(auditList);
+      } catch (err) {
+        setAuditError(err instanceof Error ? err.message : t.common.errorGeneric);
+      } finally {
+        setLoadingAudit(false);
+        setRefreshingAudit(false);
+      }
+    },
+    [t.common.errorGeneric],
+  );
+
   React.useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    void Promise.allSettled([loadProviders(), loadChatSettings(), loadAuditLogs()]);
+  }, [loadProviders, loadChatSettings, loadAuditLogs]);
 
   const handleLocaleSelect = async (next: Locale) => {
     setLocale(next);
     try {
       await api.auth.updateLocale(next);
-    } catch {
-      // Preference still stored locally
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "warning",
+      });
     }
   };
 
@@ -153,6 +196,7 @@ export default function SettingsView() {
       setCurrentPassword("");
       setNewPassword("");
       toast.add({ title: t.settings.passwordUpdatedToast, type: "success" });
+      void loadAuditLogs({ refresh: true });
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
@@ -174,6 +218,18 @@ export default function SettingsView() {
     );
   }, [logs, auditQuery]);
 
+  React.useEffect(() => {
+    setAuditPage(1);
+  }, [auditQuery]);
+
+  const totalAuditPages = Math.max(1, Math.ceil(filteredLogs.length / AUDIT_PAGE_SIZE));
+  const safeAuditPage = Math.min(auditPage, totalAuditPages);
+
+  const paginatedLogs = React.useMemo(() => {
+    const start = (safeAuditPage - 1) * AUDIT_PAGE_SIZE;
+    return filteredLogs.slice(start, start + AUDIT_PAGE_SIZE);
+  }, [filteredLogs, safeAuditPage]);
+
   const systemModeLabel = systemDark ? t.nav.themeDark : t.nav.themeLight;
 
   return (
@@ -184,25 +240,33 @@ export default function SettingsView() {
         subtitle={t.settings.subtitle}
       />
 
-      {loadError ? (
-        <LoadErrorAlert message={loadError} onRetry={() => void loadAll()} />
-      ) : null}
-
-      <Tabs defaultValue="providers">
-        <TabsList className="flex-wrap rounded-2xl group-data-horizontal/tabs:h-auto lg:flex-nowrap lg:rounded-full lg:group-data-horizontal/tabs:h-9">
-          <TabsTrigger value="providers" className="flex-none lg:flex-1">{t.settings.aiProvidersTab}</TabsTrigger>
-          <TabsTrigger value="chat" className="flex-none lg:flex-1">{t.settings.chatTab}</TabsTrigger>
-          <TabsTrigger value="storage" className="flex-none lg:flex-1">{t.settings.tabs.storage}</TabsTrigger>
-          <TabsTrigger value="appearance" className="flex-none lg:flex-1">{t.settings.appearanceTab}</TabsTrigger>
-          <TabsTrigger value="security" className="flex-none lg:flex-1">{t.settings.securityTab}</TabsTrigger>
-          <TabsTrigger value="audit" className="flex-none lg:flex-1">{t.settings.auditTab}</TabsTrigger>
+      <Tabs
+        defaultValue="providers"
+        onValueChange={(val) => {
+          if (val === "audit") {
+            void loadAuditLogs({ refresh: true });
+          }
+        }}
+      >
+        <TabsList className="scroll-fade-x">
+          <TabsTrigger value="providers">{t.settings.aiProvidersTab}</TabsTrigger>
+          <TabsTrigger value="chat">{t.settings.chatTab}</TabsTrigger>
+          <TabsTrigger value="storage">{t.settings.tabs.storage}</TabsTrigger>
+          <TabsTrigger value="appearance">{t.settings.appearanceTab}</TabsTrigger>
+          <TabsTrigger value="security">{t.settings.securityTab}</TabsTrigger>
+          <TabsTrigger value="audit">{t.settings.auditTab}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="providers" className="pt-4">
           <AIProvidersSection
             providers={providers}
-            loading={loadingAll}
-            onReload={loadAll}
+            loading={loadingProviders}
+            loadError={providersError}
+            onRetry={() => void loadProviders()}
+            onReload={async () => {
+              await loadProviders();
+              void loadAuditLogs({ refresh: true });
+            }}
             onCompositionEnd={onCompositionEnd}
             blockImeEnter={blockImeEnter}
           />
@@ -211,7 +275,9 @@ export default function SettingsView() {
         <TabsContent value="chat" className="pt-4">
           <ChatSettingsSection
             settings={chatSettings}
-            loading={loadingAll}
+            loading={loadingChat}
+            error={chatError}
+            onRetry={() => void loadChatSettings()}
             onChange={setChatSettings}
           />
         </TabsContent>
@@ -221,9 +287,9 @@ export default function SettingsView() {
         </TabsContent>
 
         <TabsContent value="appearance" className="pt-4">
-          <Card className="max-w-lg">
+          <Card className="max-w-2xl">
             <CardHeader>
-              <CardTitle>{t.settings.appearanceSectionTitle}</CardTitle>
+              <CardTitle render={<h2 />}>{t.settings.appearanceSectionTitle}</CardTitle>
               <CardDescription>{t.settings.appearanceSectionDescription}</CardDescription>
             </CardHeader>
             <CardContent>
@@ -233,7 +299,8 @@ export default function SettingsView() {
                   <ToggleGroup
                     size="sm"
                     variant="outline"
-                    spacing={0}
+                    spacing={1}
+                    className="flex-wrap"
                     aria-labelledby="settings-theme-label"
                     value={[preference]}
                     onValueChange={(vals) => {
@@ -244,17 +311,17 @@ export default function SettingsView() {
                     }}
                   >
                     <ToggleGroupItem value="system">
-                      <MonitorIcon aria-hidden="true" />
+                      <MonitorIcon data-icon="inline-start" aria-hidden="true" />
                       <span>
                         {interpolate(t.nav.themeSystemCurrent, { mode: systemModeLabel })}
                       </span>
                     </ToggleGroupItem>
                     <ToggleGroupItem value="light">
-                      <SunIcon aria-hidden="true" />
+                      <SunIcon data-icon="inline-start" aria-hidden="true" />
                       <span>{t.nav.themeLight}</span>
                     </ToggleGroupItem>
                     <ToggleGroupItem value="dark">
-                      <MoonIcon aria-hidden="true" />
+                      <MoonIcon data-icon="inline-start" aria-hidden="true" />
                       <span>{t.nav.themeDark}</span>
                     </ToggleGroupItem>
                   </ToggleGroup>
@@ -277,8 +344,12 @@ export default function SettingsView() {
                       }
                     }}
                   >
-                    <ToggleGroupItem value="en">English</ToggleGroupItem>
-                    <ToggleGroupItem value="vi">Tiếng Việt</ToggleGroupItem>
+                    <ToggleGroupItem value="en" lang="en">
+                      {t.common.languageEn}
+                    </ToggleGroupItem>
+                    <ToggleGroupItem value="vi" lang="vi">
+                      {t.common.languageVi}
+                    </ToggleGroupItem>
                   </ToggleGroup>
                 </Field>
               </FieldGroup>
@@ -287,9 +358,9 @@ export default function SettingsView() {
         </TabsContent>
 
         <TabsContent value="security" className="pt-4">
-          <Card className="max-w-lg">
+          <Card className="max-w-2xl">
             <CardHeader>
-              <CardTitle>{t.settings.passwordSectionTitle}</CardTitle>
+              <CardTitle render={<h2 />}>{t.settings.passwordSectionTitle}</CardTitle>
               <CardDescription>{t.settings.passwordSectionDescription}</CardDescription>
             </CardHeader>
             <form
@@ -299,7 +370,10 @@ export default function SettingsView() {
             >
               <CardContent>
                 <FieldGroup>
-                  <Field data-invalid={passwordErrors.currentPassword ? true : undefined}>
+                  <Field
+                    data-invalid={passwordErrors.currentPassword ? true : undefined}
+                    data-disabled={updatingPassword || undefined}
+                  >
                     <FieldLabel htmlFor="sec-cur-pass">
                       {t.settings.currentPasswordField}
                     </FieldLabel>
@@ -308,6 +382,7 @@ export default function SettingsView() {
                       id="sec-cur-pass"
                       autoComplete="current-password"
                       required
+                      disabled={updatingPassword}
                       value={currentPassword}
                       aria-invalid={Boolean(passwordErrors.currentPassword)}
                       aria-describedby={
@@ -325,6 +400,14 @@ export default function SettingsView() {
                           });
                         }
                       }}
+                      onBlur={() => {
+                        if (currentPassword.length === 0) {
+                          setPasswordErrors((prev) => ({
+                            ...prev,
+                            currentPassword: t.settings.currentPasswordRequired,
+                          }));
+                        }
+                      }}
                     />
                     {passwordErrors.currentPassword ? (
                       <FieldError id="sec-cur-pass-error">
@@ -333,7 +416,10 @@ export default function SettingsView() {
                     ) : null}
                   </Field>
 
-                  <Field data-invalid={passwordErrors.newPassword ? true : undefined}>
+                  <Field
+                    data-invalid={passwordErrors.newPassword ? true : undefined}
+                    data-disabled={updatingPassword || undefined}
+                  >
                     <FieldLabel htmlFor="sec-new-pass">{t.settings.newPasswordField}</FieldLabel>
                     <PasswordInput
                       ref={newPassRef}
@@ -341,6 +427,7 @@ export default function SettingsView() {
                       autoComplete="new-password"
                       required
                       minLength={12}
+                      disabled={updatingPassword}
                       value={newPassword}
                       aria-invalid={Boolean(passwordErrors.newPassword)}
                       aria-describedby={[
@@ -397,7 +484,7 @@ export default function SettingsView() {
         </TabsContent>
 
         <TabsContent value="audit" className="flex flex-col gap-4 pt-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {logs.length > 0 ? (
               <SearchInput
                 value={auditQuery}
@@ -405,17 +492,16 @@ export default function SettingsView() {
                 placeholder={t.settings.auditSearchPlaceholder}
                 className="w-full sm:max-w-sm"
               />
-            ) : (
-              <span />
-            )}
+            ) : null}
             <Button
               type="button"
               variant="outline"
               size="sm"
-              disabled={loadingAll}
-              onClick={() => void loadAll()}
+              className="ms-auto"
+              disabled={loadingAudit || refreshingAudit}
+              onClick={() => void loadAuditLogs({ refresh: true })}
             >
-              {loadingAll ? (
+              {loadingAudit || refreshingAudit ? (
                 <Spinner data-icon="inline-start" />
               ) : (
                 <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
@@ -424,15 +510,13 @@ export default function SettingsView() {
             </Button>
           </div>
 
-          {loadingAll && logs.length === 0 ? (
-            <Card role="status" aria-label={t.common.loading}>
-              <CardContent className="flex flex-col gap-3">
-                {[0, 1, 2, 3].map((idx) => (
-                  <Skeleton key={idx} className="h-9 w-full rounded-xl" />
-                ))}
-              </CardContent>
-            </Card>
-          ) : logs.length === 0 && !loadError ? (
+          {auditError ? (
+            <LoadErrorAlert message={auditError} onRetry={() => void loadAuditLogs()} />
+          ) : null}
+
+          {loadingAudit && logs.length === 0 ? (
+            <SectionLoadingSkeleton variant="table" rows={4} />
+          ) : auditError && logs.length === 0 ? null : logs.length === 0 ? (
             <Empty>
               <EmptyHeader>
                 <EmptyMedia variant="icon">
@@ -458,34 +542,42 @@ export default function SettingsView() {
               </EmptyContent>
             </Empty>
           ) : (
-            <Card className="overflow-hidden py-0">
-              <Table className="density-compact">
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>{t.settings.auditColTime}</TableHead>
-                    <TableHead>{t.settings.auditColEvent}</TableHead>
-                    <TableHead>{t.settings.auditColActor}</TableHead>
-                    <TableHead>{t.settings.auditColSummary}</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {filteredLogs.map((entry) => (
-                    <TableRow key={entry.id}>
-                      <TableCell className="whitespace-nowrap tabular-nums">
-                        {formatDateTime(entry.created_at, locale)}
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant="outline" className="font-mono">
-                          {entry.event_type}
-                        </Badge>
-                      </TableCell>
-                      <TableCell>{entry.actor}</TableCell>
-                      <TableCell>{entry.summary}</TableCell>
+            <>
+              <Card className="py-0">
+                <Table aria-label={t.settings.auditTab} className="density-compact">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t.settings.auditColTime}</TableHead>
+                      <TableHead>{t.settings.auditColEvent}</TableHead>
+                      <TableHead>{t.settings.auditColActor}</TableHead>
+                      <TableHead>{t.settings.auditColSummary}</TableHead>
                     </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </Card>
+                  </TableHeader>
+                  <TableBody>
+                    {paginatedLogs.map((entry) => (
+                      <TableRow key={entry.id}>
+                        <TableCell className="whitespace-nowrap tabular-nums">
+                          {formatDateTime(entry.created_at, locale)}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="outline" className="font-mono">
+                            {entry.event_type}
+                          </Badge>
+                        </TableCell>
+                        <TableCell>{entry.actor}</TableCell>
+                        <TableCell>{entry.summary}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </Card>
+              <ListPagination
+                page={safeAuditPage}
+                pageSize={AUDIT_PAGE_SIZE}
+                totalItems={filteredLogs.length}
+                onPageChange={setAuditPage}
+              />
+            </>
           )}
         </TabsContent>
       </Tabs>

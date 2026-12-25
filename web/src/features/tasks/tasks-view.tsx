@@ -9,11 +9,21 @@ import {
   MoreHorizontalIcon,
   PencilIcon,
   PlusIcon,
+  RefreshCwIcon,
   SearchIcon,
   TrashIcon,
 } from "lucide-react";
+import { AccountBadge, AccountColorDot } from "@/components/account-badge";
+import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
+import {
+  DateTimePicker,
+  epochToLocalDateTimeInput,
+  localDateTimeInputToEpochSec,
+} from "@/components/date-picker";
+import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { PageHeader } from "@/components/page-header";
 import {
   ResponsiveDialog,
@@ -25,16 +35,6 @@ import {
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -64,9 +64,11 @@ import {
 import { Input } from "@/components/ui/input";
 import {
   Item,
+  ItemActions,
   ItemContent,
   ItemDescription,
   ItemGroup,
+  ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
 import { Progress } from "@/components/ui/progress";
@@ -79,7 +81,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -96,17 +97,39 @@ import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatDateTime } from "@/i18n/formatters";
+import {
+  formatDateTime,
+  formatNumber,
+  formatPercent,
+  toIsoDateTime,
+} from "@/i18n/formatters";
 import { api, type TaskDTO, type TaskPriority, type TaskStatus } from "@/lib/api";
-import { getCached, setCached } from "@/lib/swr-cache";
+import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useWorkspace } from "@/lib/workspace-context";
 
-const BOARD_STATUSES: TaskStatus[] = ["new", "in_progress", "waiting", "done", "overdue"];
+type TaskViewMode = "board" | "table";
 
-function priorityBadgeVariant(priority: TaskPriority): "destructive" | "secondary" | "outline" {
+const BOARD_STATUSES: TaskStatus[] = ["new", "in_progress", "waiting", "done", "overdue"];
+const TABLE_PAGE_SIZE = 20;
+
+function priorityBadgeVariant(
+  priority: TaskPriority,
+): "destructive" | "warning" | "secondary" | "outline" {
   if (priority === "urgent") return "destructive";
-  if (priority === "high") return "secondary";
+  if (priority === "high") return "warning";
+  if (priority === "medium") return "secondary";
   return "outline";
+}
+
+function statusBadgeVariant(
+  status: TaskStatus,
+): "destructive" | "success" | "brand" | "warning" | "secondary" | "outline" {
+  if (status === "overdue") return "destructive";
+  if (status === "done") return "success";
+  if (status === "in_progress") return "brand";
+  if (status === "waiting") return "warning";
+  if (status === "archived") return "outline";
+  return "secondary";
 }
 
 export default function TasksView() {
@@ -124,15 +147,30 @@ export default function TasksView() {
   const [tasks, setTasks] = React.useState<TaskDTO[]>(
     () => getCached<TaskDTO[]>(tasksCacheKey)?.data ?? [],
   );
+  const [viewMode, setViewMode] = React.useState<TaskViewMode>("board");
   const [query, setQuery] = React.useState("");
   const [priorityFilter, setPriorityFilter] = React.useState<TaskPriority | null>(null);
+  const [statusFilter, setStatusFilter] = React.useState<TaskStatus | null>(null);
+  const [page, setPage] = React.useState(1);
   const [loading, setLoading] = React.useState(() => getCached<TaskDTO[]>(tasksCacheKey) === null);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<TaskDTO | null>(null);
   const [deleteId, setDeleteId] = React.useState<string | null>(null);
+  const [deleting, setDeleting] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
-  const [titleError, setTitleError] = React.useState<string | null>(null);
+  const [busyTaskIds, setBusyTaskIds] = React.useState<Set<string>>(() => new Set());
+  const [followupTaskIds, setFollowupTaskIds] = React.useState<Set<string>>(() => new Set());
+  const [titleError, setTitleError] = React.useState(false);
+  const [titleTouched, setTitleTouched] = React.useState(false);
+
+  const reqIdRef = React.useRef(0);
+  const busyTaskIdsRef = React.useRef(new Set<string>());
+
+  const accountColorMap = React.useMemo(
+    () => new Map(accounts.map((a) => [a.id, a.color_tag])),
+    [accounts],
+  );
 
   // Form fields
   const [accountId, setAccountId] = React.useState("");
@@ -142,26 +180,33 @@ export default function TasksView() {
   const [priority, setPriority] = React.useState<TaskPriority>("medium");
   const [progressPct, setProgressPct] = React.useState(0);
   const [visibility, setVisibility] = React.useState<"private" | "shared">("private");
+  const [dueAtInput, setDueAtInput] = React.useState("");
   const [note, setNote] = React.useState("");
 
   const loadTasks = React.useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     const key = `tasks:${activeAccountId ?? "all"}`;
     const cached = getCached<TaskDTO[]>(key);
     if (cached) {
       setTasks(cached.data);
       setLoading(false);
     } else {
+      setTasks([]);
       setLoading(true);
     }
     setLoadError(null);
     try {
       const list = await api.tasks.list(activeAccountId);
+      if (reqId !== reqIdRef.current) return;
       setCached(key, list, 30_000);
       setTasks(list);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [activeAccountId, t.common.errorGeneric]);
 
@@ -171,6 +216,26 @@ export default function TasksView() {
 
   React.useEffect(() => {
     return subscribeEvents((event) => {
+      if (event.type === "task.followup") {
+        const rawTask = event.payload.task;
+        if (
+          rawTask &&
+          typeof rawTask === "object" &&
+          "id" in rawTask &&
+          typeof rawTask.id === "string" &&
+          rawTask.id
+        ) {
+          const followedId = rawTask.id;
+          setFollowupTaskIds((prev) => {
+            const next = new Set(prev);
+            next.add(followedId);
+            return next;
+          });
+        }
+        invalidateCache("tasks:");
+        void loadTasks();
+        return;
+      }
       if (event.type === "task.upserted" || event.type === "zalo.board_updated") {
         void loadTasks();
       }
@@ -193,6 +258,7 @@ export default function TasksView() {
   const filteredTasks = React.useMemo(() => {
     const q = deferredQuery.trim().toLowerCase();
     return tasks.filter((item) => {
+      if (statusFilter && item.status !== statusFilter) return false;
       if (priorityFilter && item.priority !== priorityFilter) return false;
       if (!q) return true;
       return (
@@ -204,7 +270,23 @@ export default function TasksView() {
         (item.source_thread_original_name ?? "").toLowerCase().includes(q)
       );
     });
-  }, [tasks, deferredQuery, priorityFilter]);
+  }, [tasks, deferredQuery, priorityFilter, statusFilter]);
+
+  const archivedCount = React.useMemo(
+    () => filteredTasks.filter((item) => item.status === "archived").length,
+    [filteredTasks],
+  );
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [deferredQuery, priorityFilter, statusFilter, activeAccountId]);
+
+  const totalTablePages = Math.max(1, Math.ceil(filteredTasks.length / TABLE_PAGE_SIZE));
+  const safePage = Math.min(page, totalTablePages);
+  const pagedTableTasks = React.useMemo(
+    () => filteredTasks.slice((safePage - 1) * TABLE_PAGE_SIZE, safePage * TABLE_PAGE_SIZE),
+    [filteredTasks, safePage],
+  );
 
   const openCreate = () => {
     setEditing(null);
@@ -215,8 +297,10 @@ export default function TasksView() {
     setPriority("medium");
     setProgressPct(0);
     setVisibility("private");
+    setDueAtInput("");
     setNote("");
-    setTitleError(null);
+    setTitleError(false);
+    setTitleTouched(false);
     setDialogOpen(true);
   };
 
@@ -229,21 +313,26 @@ export default function TasksView() {
     setPriority(task.priority);
     setProgressPct(task.progress_pct);
     setVisibility(task.visibility);
+    setDueAtInput(epochToLocalDateTimeInput(task.due_at));
     setNote("");
-    setTitleError(null);
+    setTitleError(false);
+    setTitleTouched(false);
     setDialogOpen(true);
   };
 
   const handleSave = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (saving) return;
     if (!title.trim()) {
-      setTitleError(t.tasks.titleRequiredError);
+      setTitleTouched(true);
+      setTitleError(true);
       titleInputRef.current?.focus();
       return;
     }
-    setTitleError(null);
+    setTitleError(false);
     setSaving(true);
     try {
+      const dueAtEpoch = localDateTimeInputToEpochSec(dueAtInput);
       if (editing) {
         await api.tasks.update(editing.id, {
           title: title.trim(),
@@ -252,18 +341,26 @@ export default function TasksView() {
           priority,
           progress_pct: progressPct,
           visibility,
+          due_at: dueAtEpoch,
           ...(note.trim() ? { note: note.trim() } : {}),
         });
+        invalidateCache("tasks:");
         toast.add({ title: t.tasks.savedToast, type: "success" });
       } else {
-        if (!accountId) return;
+        const targetAccountId = accountId || accounts[0]?.id || "";
+        if (!targetAccountId) {
+          toast.add({ title: t.connections.noAccountsTitle, type: "error" });
+          return;
+        }
         await api.tasks.create({
-          account_id: accountId,
+          account_id: targetAccountId,
           title: title.trim(),
           description: description.trim(),
           priority,
           visibility,
+          ...(dueAtEpoch > 0 ? { due_at: dueAtEpoch } : {}),
         });
+        invalidateCache("tasks:");
         toast.add({ title: t.tasks.createdToast, type: "success" });
       }
       setDialogOpen(false);
@@ -278,39 +375,71 @@ export default function TasksView() {
     }
   };
 
-  const handleMarkDone = async (task: TaskDTO) => {
+  const handleQuickProgress = async (task: TaskDTO, nextPct: number) => {
+    if (busyTaskIdsRef.current.has(task.id)) return;
+    busyTaskIdsRef.current.add(task.id);
+    setBusyTaskIds((prev) => new Set(prev).add(task.id));
     try {
+      const nextStatus: TaskStatus =
+        nextPct >= 100 ? "done" : task.status === "new" ? "in_progress" : task.status;
       await api.tasks.update(task.id, {
         title: task.title,
         description: task.description,
-        status: "done",
+        status: nextStatus,
         priority: task.priority,
-        progress_pct: 100,
+        progress_pct: nextPct,
         visibility: task.visibility,
       });
-      toast.add({ title: t.tasks.markedDoneToast, type: "success" });
+      invalidateCache("tasks:");
+      setFollowupTaskIds((prev) => {
+        if (!prev.has(task.id)) return prev;
+        const next = new Set(prev);
+        next.delete(task.id);
+        return next;
+      });
+      toast.add({
+        title:
+          nextPct >= 100
+            ? t.tasks.markedDoneToast
+            : interpolate(t.tasks.progressUpdatedToast, {
+                percent: formatPercent(nextPct / 100, locale),
+              }),
+        type: "success",
+      });
       await loadTasks();
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
+    } finally {
+      busyTaskIdsRef.current.delete(task.id);
+      setBusyTaskIds((prev) => {
+        const next = new Set(prev);
+        next.delete(task.id);
+        return next;
+      });
     }
   };
 
+  const handleMarkDone = async (task: TaskDTO) => handleQuickProgress(task, 100);
+
   const confirmDelete = async () => {
-    if (!deleteId) return;
+    if (!deleteId || deleting) return;
+    setDeleting(true);
     try {
       await api.tasks.remove(deleteId);
+      invalidateCache("tasks:");
       setTasks((prev) => prev.filter((item) => item.id !== deleteId));
       toast.add({ title: t.tasks.deletedToast, type: "success" });
+      setDeleteId(null);
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setDeleteId(null);
+      setDeleting(false);
     }
   };
 
@@ -328,6 +457,17 @@ export default function TasksView() {
     [t],
   );
 
+  const statusFilterItems = React.useMemo(
+    () => [
+      { value: null as TaskStatus | null, label: t.tasks.allStatuses },
+      ...(["new", "in_progress", "waiting", "done", "overdue", "archived"] as const).map((s) => ({
+        value: s as TaskStatus | null,
+        label: t.tasks.statuses[s],
+      })),
+    ],
+    [t],
+  );
+
   const priorityFilterItems = React.useMemo(
     () => [
       { value: null as TaskPriority | null, label: t.tasks.allPriorities },
@@ -339,7 +479,97 @@ export default function TasksView() {
     [t],
   );
 
-  const hasActiveFilters = query.trim().length > 0 || priorityFilter !== null;
+  const renderTaskActionsMenu = (task: TaskDTO) => {
+    const isTaskBusy = busyTaskIds.has(task.id);
+    return (
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              disabled={isTaskBusy}
+              aria-label={interpolate(t.common.actionsForAria, { name: task.title })}
+            />
+          }
+        >
+          {isTaskBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          <DropdownMenuGroup>
+            <DropdownMenuItem onClick={() => openEdit(task)}>
+              <PencilIcon aria-hidden="true" />
+              <span>{t.tasks.editTaskAction}</span>
+            </DropdownMenuItem>
+            {task.source_thread_id ? (
+              <DropdownMenuItem
+                onClick={() => openInboxThread(task.account_id, task.source_thread_id)}
+              >
+                <MessageSquareIcon aria-hidden="true" />
+                <span>{t.tasks.openThreadAction}</span>
+              </DropdownMenuItem>
+            ) : null}
+            {task.status !== "done" ? (
+              <>
+                <DropdownMenuSeparator />
+                {([25, 50, 75] as const).map((pct) => (
+                  <DropdownMenuItem
+                    key={pct}
+                    disabled={isTaskBusy}
+                    onClick={() => void handleQuickProgress(task, pct)}
+                  >
+                    <RefreshCwIcon aria-hidden="true" />
+                    <span>
+                      {t.tasks.quickProgressLabel}: {formatPercent(pct / 100, locale)}
+                    </span>
+                  </DropdownMenuItem>
+                ))}
+                <DropdownMenuItem disabled={isTaskBusy} onClick={() => void handleMarkDone(task)}>
+                  <CircleCheckIcon aria-hidden="true" />
+                  <span>{t.tasks.markDoneAction}</span>
+                </DropdownMenuItem>
+              </>
+            ) : null}
+          </DropdownMenuGroup>
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuItem variant="destructive" onClick={() => setDeleteId(task.id)}>
+              <TrashIcon aria-hidden="true" />
+              <span>{t.common.delete}</span>
+            </DropdownMenuItem>
+          </DropdownMenuGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    );
+  };
+
+  const hasActiveFilters =
+    query.trim().length > 0 || priorityFilter !== null || statusFilter !== null;
+
+  const clearAllFilters = () => {
+    setQuery("");
+    setPriorityFilter(null);
+    setStatusFilter(null);
+    setPage(1);
+  };
+
+  const renderNoFilterMatches = () => (
+    <Empty>
+      <EmptyHeader>
+        <EmptyMedia variant="icon">
+          <SearchIcon aria-hidden="true" />
+        </EmptyMedia>
+        <EmptyTitle>{t.tasks.noFilterMatchesTitle}</EmptyTitle>
+        <EmptyDescription>{t.tasks.noFilterMatchesDescription}</EmptyDescription>
+      </EmptyHeader>
+      <EmptyContent>
+        <Button type="button" variant="outline" size="sm" onClick={clearAllFilters}>
+          {t.common.clearFilters}
+        </Button>
+      </EmptyContent>
+    </Empty>
+  );
 
   return (
     <div className="flex flex-col gap-6">
@@ -350,23 +580,44 @@ export default function TasksView() {
         actions={
           <>
             {tasks.length > 0 ? (
-              <div className="hidden items-center gap-1.5 sm:flex">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <Badge variant="secondary" className="tabular-nums">
-                  {interpolate(t.tasks.summaryActive, { count: summary.active })}
+                  {interpolate(t.tasks.summaryActive, {
+                    count: formatNumber(summary.active, locale),
+                  })}
                 </Badge>
                 {summary.overdue > 0 ? (
                   <Badge variant="destructive" className="tabular-nums">
-                    {interpolate(t.tasks.summaryOverdue, { count: summary.overdue })}
+                    {interpolate(t.tasks.summaryOverdue, {
+                      count: formatNumber(summary.overdue, locale),
+                    })}
                   </Badge>
                 ) : null}
                 <Badge variant="outline" className="tabular-nums">
-                  {interpolate(t.tasks.summaryDone, { count: summary.done })}
+                  {interpolate(t.tasks.summaryDone, {
+                    count: formatNumber(summary.done, locale),
+                  })}
                 </Badge>
               </div>
             ) : null}
             <Button
               type="button"
+              variant="outline"
+              size="sm"
+              disabled={loading}
+              onClick={() => void loadTasks()}
+            >
+              {loading ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+              )}
+              <span>{t.common.refresh}</span>
+            </Button>
+            <Button
+              type="button"
               variant="brand"
+              size="sm"
               disabled={accounts.length === 0}
               onClick={openCreate}
             >
@@ -381,26 +632,81 @@ export default function TasksView() {
         <LoadErrorAlert message={loadError} onRetry={() => void loadTasks()} />
       ) : null}
 
-      <Tabs defaultValue="board">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <TabsList>
-            <TabsTrigger value="board">{t.tasks.boardView}</TabsTrigger>
-            <TabsTrigger value="table">{t.tasks.tableView}</TabsTrigger>
-          </TabsList>
+      {loading && tasks.length === 0 ? (
+        <SectionLoadingSkeleton variant={viewMode === "table" ? "table" : "board"} rows={5} />
+      ) : loadError && tasks.length === 0 ? null : tasks.length === 0 ? (
+        <Empty>
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <ListTodoIcon aria-hidden="true" />
+            </EmptyMedia>
+            <EmptyTitle>{t.tasks.noTasksTitle}</EmptyTitle>
+            <EmptyDescription>{t.tasks.noTasksDescription}</EmptyDescription>
+          </EmptyHeader>
+          {accounts.length > 0 ? (
+            <EmptyContent>
+              <Button type="button" variant="brand" onClick={openCreate}>
+                <PlusIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.tasks.newTaskAction}</span>
+              </Button>
+            </EmptyContent>
+          ) : null}
+        </Empty>
+      ) : (
+        <Tabs
+          value={viewMode}
+          onValueChange={(val) => {
+            if (val === "board" || val === "table") {
+              setViewMode(val);
+            }
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <TabsList>
+              <TabsTrigger value="board">{t.tasks.boardView}</TabsTrigger>
+              <TabsTrigger value="table">{t.tasks.tableView}</TabsTrigger>
+            </TabsList>
 
-          {tasks.length > 0 ? (
             <div className="flex flex-wrap items-center gap-2">
               <SearchInput
                 value={query}
-                onValueChange={setQuery}
+                onValueChange={(next) => {
+                  setQuery(next);
+                  setPage(1);
+                }}
                 placeholder={t.tasks.searchPlaceholder}
                 className="w-full sm:w-64"
               />
 
               <Select
+                items={statusFilterItems}
+                value={statusFilter}
+                onValueChange={(val) => {
+                  setStatusFilter((val ?? null) as TaskStatus | null);
+                  setPage(1);
+                }}
+              >
+                <SelectTrigger aria-label={t.tasks.statusField} className="w-40">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {statusFilterItems.map((item) => (
+                      <SelectItem key={item.value ?? "__all"} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+
+              <Select
                 items={priorityFilterItems}
                 value={priorityFilter}
-                onValueChange={(val) => setPriorityFilter((val ?? null) as TaskPriority | null)}
+                onValueChange={(val) => {
+                  setPriorityFilter((val ?? null) as TaskPriority | null);
+                  setPage(1);
+                }}
               >
                 <SelectTrigger aria-label={t.tasks.priorityField} className="w-40">
                   <SelectValue />
@@ -416,320 +722,328 @@ export default function TasksView() {
                 </SelectContent>
               </Select>
             </div>
-          ) : null}
-        </div>
+          </div>
 
-        {loading && tasks.length === 0 ? (
-          <div
-            role="status"
-            aria-label={t.common.loading}
-            className="grid gap-4 pt-4 md:grid-cols-2 xl:grid-cols-4"
-          >
-            {[0, 1, 2, 3].map((idx) => (
-              <Card key={idx} size="sm" variant="surface">
-                <CardHeader>
-                  <Skeleton className="h-4 w-24" />
-                </CardHeader>
-                <CardContent className="flex flex-col gap-2.5">
-                  <Skeleton className="h-24 w-full rounded-3xl" />
-                  <Skeleton className="h-24 w-full rounded-3xl" />
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        ) : tasks.length === 0 && !loadError ? (
-          <div className="pt-4">
-            <Empty>
-              <EmptyHeader>
-                <EmptyMedia variant="icon">
-                  <ListTodoIcon aria-hidden="true" />
-                </EmptyMedia>
-                <EmptyTitle>{t.tasks.noTasksTitle}</EmptyTitle>
-                <EmptyDescription>{t.tasks.noTasksDescription}</EmptyDescription>
-              </EmptyHeader>
-              {accounts.length > 0 ? (
-                <EmptyContent>
-                  <Button type="button" variant="brand" onClick={openCreate}>
-                    <PlusIcon data-icon="inline-start" aria-hidden="true" />
-                    <span>{t.tasks.newTaskAction}</span>
-                  </Button>
-                </EmptyContent>
-              ) : null}
-            </Empty>
-          </div>
-        ) : filteredTasks.length === 0 && hasActiveFilters ? (
-          <div className="pt-4">
-            <Empty>
-              <EmptyHeader>
-                <EmptyMedia variant="icon">
-                  <SearchIcon aria-hidden="true" />
-                </EmptyMedia>
-                <EmptyTitle>{t.tasks.noTasksTitle}</EmptyTitle>
-                <EmptyDescription>{t.tasks.noTasksDescription}</EmptyDescription>
-              </EmptyHeader>
-              <EmptyContent>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    setQuery("");
-                    setPriorityFilter(null);
-                  }}
-                >
-                  {t.common.clearFilters}
-                </Button>
-              </EmptyContent>
-            </Empty>
-          </div>
-        ) : (
-          <>
-            <TabsContent value="board" className="pt-4">
-              <div className="grid grid-flow-col auto-cols-[minmax(16.5rem,1fr)] gap-4 overflow-x-auto overscroll-x-contain pb-2">
-                {BOARD_STATUSES.map((colStatus) => {
-                  const colTasks = filteredTasks.filter((item) => item.status === colStatus);
-                  return (
-                    <Card key={colStatus} variant="surface" size="sm" className="min-w-0">
-                      <CardHeader>
-                        <CardTitle render={<h2 />} className="text-sm">
-                          {t.tasks.statuses[colStatus]}
-                        </CardTitle>
-                        <CardAction>
-                          <Badge
-                            variant={
-                              colStatus === "overdue" && colTasks.length > 0
-                                ? "destructive"
-                                : "outline"
-                            }
-                            className="tabular-nums"
-                          >
-                            {colTasks.length}
-                          </Badge>
-                        </CardAction>
-                      </CardHeader>
-                      <CardContent className="flex flex-1 flex-col gap-2.5">
-                        {colTasks.length === 0 ? (
-                          <Empty className="border border-border/75 p-6">
-                            <EmptyHeader>
-                              <EmptyDescription className="text-xs">
-                                {t.tasks.emptyColumn}
-                              </EmptyDescription>
-                            </EmptyHeader>
-                          </Empty>
-                        ) : (
-                          colTasks.map((task) => (
-                            <Card key={task.id} size="sm">
-                              <CardHeader>
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <Badge variant="outline">{task.account_label}</Badge>
-                                  <Badge variant={priorityBadgeVariant(task.priority)}>
-                                    {t.tasks.priorities[task.priority]}
-                                  </Badge>
-                                  {task.source_thread_id && (task.source_thread_name || task.source_thread_alias) ? (
-                                    <Badge variant="outline" className="max-w-52">
-                                      <ContactName
-                                        displayName={task.source_thread_name}
-                                        alias={task.source_thread_alias}
-                                        originalName={task.source_thread_original_name}
-                                        fallback={task.source_thread_id}
-                                      />
-                                    </Badge>
-                                  ) : null}
-                                  {task.zalo_reminder_id ? (
-                                    <Badge variant="secondary">
-                                      <BellRingIcon data-icon="inline-start" aria-hidden="true" />
-                                      <span>{t.tasks.linkedReminderBadge}</span>
-                                    </Badge>
-                                  ) : null}
-                                </div>
-                                <CardTitle className="text-sm leading-snug">
-                                  <Button
-                                    type="button"
-                                    variant="link"
-                                    size="xs"
-                                    onClick={() => openEdit(task)}
-                                    className="h-auto p-0 text-start text-sm font-medium whitespace-normal text-foreground"
-                                  >
-                                    {task.title}
-                                  </Button>
-                                </CardTitle>
-                              </CardHeader>
-                              <CardContent className="flex flex-col gap-2.5">
-                                <Progress
-                                  value={task.progress_pct}
-                                  aria-label={t.tasks.progressField}
-                                  className="gap-1.5"
-                                />
-                                <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                                  <Badge variant="outline">
-                                    {task.visibility === "private" ? (
-                                      <LockIcon data-icon="inline-start" aria-hidden="true" />
-                                    ) : (
-                                      <EyeIcon data-icon="inline-start" aria-hidden="true" />
-                                    )}
-                                    <span>{t.tasks.visibilityLabels[task.visibility]}</span>
-                                  </Badge>
-                                  <span className="tabular-nums">{task.progress_pct}%</span>
-                                </div>
-                                {task.due_at > 0 ? (
-                                  <time className="text-xs text-muted-foreground tabular-nums">
-                                    {formatDateTime(task.due_at, locale)}
-                                  </time>
-                                ) : null}
-                              </CardContent>
-                            </Card>
-                          ))
-                        )}
-                      </CardContent>
-                    </Card>
-                  );
-                })}
-              </div>
-            </TabsContent>
+          <TabsContent value="board" className="flex flex-col gap-4 pt-4">
+            {filteredTasks.length === 0 && hasActiveFilters ? (
+              renderNoFilterMatches()
+            ) : (
+              <>
+                {archivedCount > 0 ? (
+                  <Item variant="muted" size="sm">
+                    <ItemContent>
+                      <ItemDescription className="tabular-nums">
+                        {interpolate(t.tasks.archivedHiddenNotice, {
+                          count: formatNumber(archivedCount, locale),
+                        })}
+                      </ItemDescription>
+                    </ItemContent>
+                    <ItemActions>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => setViewMode("table")}
+                      >
+                        {t.tasks.viewInTableAction}
+                      </Button>
+                    </ItemActions>
+                  </Item>
+                ) : null}
 
-            <TabsContent value="table" className="pt-4">
-              <Card className="overflow-hidden py-0">
-                <Table className="density-compact">
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>{t.tasks.titleField}</TableHead>
-                      <TableHead>{t.tasks.accountField}</TableHead>
-                      <TableHead>{t.tasks.statusField}</TableHead>
-                      <TableHead>{t.tasks.priorityField}</TableHead>
-                      <TableHead>{t.tasks.progressField}</TableHead>
-                      <TableHead>{t.tasks.visibilityField}</TableHead>
-                      <TableHead className="text-end">{t.common.actions}</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filteredTasks.map((task) => (
-                      <TableRow key={task.id}>
-                        <TableCell>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Button
-                              type="button"
-                              variant="link"
-                              size="xs"
-                              onClick={() => openEdit(task)}
-                              className="h-auto p-0 text-start text-sm font-medium text-foreground"
+                <div className="grid grid-flow-col auto-cols-[minmax(16.5rem,1fr)] gap-4 overflow-x-auto overscroll-x-contain pb-2">
+                  {BOARD_STATUSES.map((colStatus) => {
+                    const colTasks = filteredTasks.filter((item) => item.status === colStatus);
+                    return (
+                      <Card key={colStatus} variant="surface" size="sm" className="min-w-0">
+                        <CardHeader>
+                          <CardTitle render={<h2 />} className="text-sm">
+                            {t.tasks.statuses[colStatus]}
+                          </CardTitle>
+                          <CardAction>
+                            <Badge
+                              variant={
+                                colStatus === "overdue" && colTasks.length > 0
+                                  ? "destructive"
+                                  : "outline"
+                              }
+                              className="tabular-nums"
                             >
-                              {task.title}
-                            </Button>
-                            {task.source_thread_id && (task.source_thread_name || task.source_thread_alias) ? (
-                              <Badge variant="outline" className="max-w-52">
-                                <ContactName
-                                  displayName={task.source_thread_name}
-                                  alias={task.source_thread_alias}
-                                  originalName={task.source_thread_original_name}
-                                  fallback={task.source_thread_id}
-                                />
-                              </Badge>
-                            ) : null}
-                            {task.zalo_reminder_id ? (
-                              <Badge variant="secondary">
-                                <BellRingIcon data-icon="inline-start" aria-hidden="true" />
-                                <span>{t.tasks.linkedReminderBadge}</span>
-                              </Badge>
-                            ) : null}
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant="outline">{task.account_label}</Badge>
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant={task.status === "overdue" ? "destructive" : "secondary"}>
-                            {t.tasks.statuses[task.status]}
-                          </Badge>
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant={priorityBadgeVariant(task.priority)}>
-                            {t.tasks.priorities[task.priority]}
-                          </Badge>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex min-w-28 items-center gap-2">
-                            <Progress
-                              value={task.progress_pct}
-                              aria-label={t.tasks.progressField}
-                              className="flex-1"
-                            />
-                            <span className="text-xs text-muted-foreground tabular-nums">
-                              {task.progress_pct}%
-                            </span>
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant="outline">
-                            {task.visibility === "private" ? (
-                              <LockIcon data-icon="inline-start" aria-hidden="true" />
-                            ) : (
-                              <EyeIcon data-icon="inline-start" aria-hidden="true" />
-                            )}
-                            <span>{t.tasks.visibilityLabels[task.visibility]}</span>
-                          </Badge>
-                        </TableCell>
-                        <TableCell className="text-end">
-                          <DropdownMenu>
-                            <DropdownMenuTrigger
-                              render={
+                              {formatNumber(colTasks.length, locale)}
+                            </Badge>
+                          </CardAction>
+                        </CardHeader>
+                        <CardContent className="flex flex-1 flex-col gap-2.5">
+                          {colTasks.length === 0 ? (
+                            <Empty variant="outline" size="sm">
+                              <EmptyHeader>
+                                <EmptyMedia variant="icon">
+                                  <ListTodoIcon aria-hidden="true" />
+                                </EmptyMedia>
+                                <EmptyTitle className="sr-only">
+                                  {t.tasks.statuses[colStatus]}
+                                </EmptyTitle>
+                                <EmptyDescription>{t.tasks.emptyColumn}</EmptyDescription>
+                              </EmptyHeader>
+                            </Empty>
+                          ) : (
+                            colTasks.map((task) => {
+                              const hasSourceThreadLabel = Boolean(
+                                task.source_thread_id &&
+                                  (task.source_thread_name ||
+                                    task.source_thread_alias ||
+                                    task.source_thread_original_name),
+                              );
+                              const followupCount = task.followup_count ?? 0;
+                              const hasFollowup = followupCount > 0 || followupTaskIds.has(task.id);
+                              return (
+                                <Card key={task.id} size="sm">
+                                  <CardHeader>
+                                    <CardTitle render={<h3 />} className="min-w-0 text-sm leading-snug">
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="sm"
+                                        onClick={() => openEdit(task)}
+                                        className="h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0"
+                                      >
+                                        {task.title}
+                                      </Button>
+                                    </CardTitle>
+                                    <CardAction>{renderTaskActionsMenu(task)}</CardAction>
+                                  </CardHeader>
+                                  <CardContent className="flex flex-col gap-2.5">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <AccountBadge
+                                        label={task.account_label}
+                                        colorTag={accountColorMap.get(task.account_id)}
+                                      />
+                                      <Badge variant={priorityBadgeVariant(task.priority)}>
+                                        {t.tasks.priorities[task.priority]}
+                                      </Badge>
+                                      {hasFollowup && task.status !== "done" ? (
+                                        <Badge variant="warning" className="tabular-nums">
+                                          <BellRingIcon data-icon="inline-start" aria-hidden="true" />
+                                          <span>
+                                            {followupCount > 0
+                                              ? interpolate(t.tasks.followupCountBadge, {
+                                                  count: formatNumber(followupCount, locale),
+                                                })
+                                              : t.tasks.followupBadge}
+                                          </span>
+                                        </Badge>
+                                      ) : null}
+                                      {hasSourceThreadLabel ? (
+                                        <Badge variant="outline" className="max-w-52">
+                                          <ContactName
+                                            displayName={task.source_thread_name}
+                                            alias={task.source_thread_alias}
+                                            originalName={task.source_thread_original_name}
+                                            fallback={task.source_thread_id}
+                                          />
+                                        </Badge>
+                                      ) : null}
+                                      {task.zalo_reminder_id ? (
+                                        <Badge variant="secondary">
+                                          <BellRingIcon data-icon="inline-start" aria-hidden="true" />
+                                          <span>{t.tasks.linkedReminderBadge}</span>
+                                        </Badge>
+                                      ) : null}
+                                    </div>
+                                    <Progress
+                                      value={task.progress_pct}
+                                      aria-label={t.tasks.progressField}
+                                      className="gap-1.5"
+                                    />
+                                    <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                                      <Badge variant="outline">
+                                        {task.visibility === "private" ? (
+                                          <LockIcon data-icon="inline-start" aria-hidden="true" />
+                                        ) : (
+                                          <EyeIcon data-icon="inline-start" aria-hidden="true" />
+                                        )}
+                                        <span>{t.tasks.visibilityLabels[task.visibility]}</span>
+                                      </Badge>
+                                      <span className="tabular-nums">
+                                        {formatPercent(task.progress_pct / 100, locale)}
+                                      </span>
+                                    </div>
+                                    {hasFollowup && task.status !== "done" ? (
+                                      <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="xs"
+                                        onClick={() => openEdit(task)}
+                                      >
+                                        <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                                        <span>{t.tasks.followupQuickUpdateAction}</span>
+                                      </Button>
+                                    ) : null}
+                                    {task.due_at > 0 ? (
+                                      <time
+                                        dateTime={toIsoDateTime(task.due_at)}
+                                        className="text-xs text-muted-foreground tabular-nums"
+                                      >
+                                        {formatDateTime(task.due_at, locale)}
+                                      </time>
+                                    ) : null}
+                                  </CardContent>
+                                </Card>
+                              );
+                            })
+                          )}
+                        </CardContent>
+                      </Card>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </TabsContent>
+
+          <TabsContent value="table" className="flex flex-col gap-4 pt-4">
+            {filteredTasks.length === 0 && hasActiveFilters ? (
+              renderNoFilterMatches()
+            ) : (
+              <>
+                <Card className="py-0">
+                  <Table aria-label={t.tasks.title} className="density-compact">
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>{t.tasks.titleField}</TableHead>
+                        <TableHead>{t.tasks.accountField}</TableHead>
+                        <TableHead>{t.tasks.statusField}</TableHead>
+                        <TableHead>{t.tasks.priorityField}</TableHead>
+                        <TableHead>{t.tasks.dueDateField}</TableHead>
+                        <TableHead>{t.tasks.progressField}</TableHead>
+                        <TableHead>{t.tasks.visibilityField}</TableHead>
+                        <TableHead className="text-end">{t.common.actions}</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {pagedTableTasks.map((task) => {
+                        const hasSourceThreadLabel = Boolean(
+                          task.source_thread_id &&
+                            (task.source_thread_name ||
+                              task.source_thread_alias ||
+                              task.source_thread_original_name),
+                        );
+                        const followupCount = task.followup_count ?? 0;
+                        const hasFollowup = followupCount > 0 || followupTaskIds.has(task.id);
+                        return (
+                          <TableRow key={task.id}>
+                            <TableCell>
+                              <div className="flex flex-wrap items-center gap-2">
                                 <Button
                                   type="button"
                                   variant="ghost"
-                                  size="icon-sm"
-                                  aria-label={t.common.actions}
-                                />
-                              }
-                            >
-                              <MoreHorizontalIcon aria-hidden="true" />
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
-                              <DropdownMenuGroup>
-                                <DropdownMenuItem onClick={() => openEdit(task)}>
-                                  <PencilIcon aria-hidden="true" />
-                                  <span>{t.tasks.editTaskAction}</span>
-                                </DropdownMenuItem>
-                                {task.source_thread_id ? (
-                                  <DropdownMenuItem
-                                    onClick={() =>
-                                      openInboxThread(task.account_id, task.source_thread_id)
-                                    }
-                                  >
-                                    <MessageSquareIcon aria-hidden="true" />
-                                    <span>{t.tasks.openThreadAction}</span>
-                                  </DropdownMenuItem>
-                                ) : null}
-                                {task.status !== "done" ? (
-                                  <DropdownMenuItem onClick={() => void handleMarkDone(task)}>
-                                    <CircleCheckIcon aria-hidden="true" />
-                                    <span>{t.tasks.markDoneAction}</span>
-                                  </DropdownMenuItem>
-                                ) : null}
-                              </DropdownMenuGroup>
-                              <DropdownMenuSeparator />
-                              <DropdownMenuGroup>
-                                <DropdownMenuItem
-                                  variant="destructive"
-                                  onClick={() => setDeleteId(task.id)}
+                                  size="sm"
+                                  onClick={() => openEdit(task)}
+                                  className="h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0"
                                 >
-                                  <TrashIcon aria-hidden="true" />
-                                  <span>{t.common.delete}</span>
-                                </DropdownMenuItem>
-                              </DropdownMenuGroup>
-                            </DropdownMenuContent>
-                          </DropdownMenu>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </Card>
-            </TabsContent>
-          </>
-        )}
-      </Tabs>
+                                  {task.title}
+                                </Button>
+                                {hasFollowup && task.status !== "done" ? (
+                                  <Badge variant="warning" className="tabular-nums">
+                                    <BellRingIcon data-icon="inline-start" aria-hidden="true" />
+                                    <span>
+                                      {followupCount > 0
+                                        ? interpolate(t.tasks.followupCountBadge, {
+                                            count: formatNumber(followupCount, locale),
+                                          })
+                                        : t.tasks.followupBadge}
+                                    </span>
+                                  </Badge>
+                                ) : null}
+                                {hasSourceThreadLabel ? (
+                                  <Badge variant="outline" className="max-w-52">
+                                    <ContactName
+                                      displayName={task.source_thread_name}
+                                      alias={task.source_thread_alias}
+                                      originalName={task.source_thread_original_name}
+                                      fallback={task.source_thread_id}
+                                    />
+                                  </Badge>
+                                ) : null}
+                                {task.zalo_reminder_id ? (
+                                  <Badge variant="secondary">
+                                    <BellRingIcon data-icon="inline-start" aria-hidden="true" />
+                                    <span>{t.tasks.linkedReminderBadge}</span>
+                                  </Badge>
+                                ) : null}
+                              </div>
+                            </TableCell>
+                            <TableCell>
+                              <AccountBadge
+                                label={task.account_label}
+                                colorTag={accountColorMap.get(task.account_id)}
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant={statusBadgeVariant(task.status)}>
+                                {t.tasks.statuses[task.status]}
+                              </Badge>
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant={priorityBadgeVariant(task.priority)}>
+                                {t.tasks.priorities[task.priority]}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
+                              {task.due_at > 0 ? (
+                                <time dateTime={toIsoDateTime(task.due_at)}>
+                                  {formatDateTime(task.due_at, locale)}
+                                </time>
+                              ) : (
+                                "—"
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              <div className="flex min-w-28 items-center gap-2">
+                                <Progress
+                                  value={task.progress_pct}
+                                  aria-label={t.tasks.progressField}
+                                  className="flex-1"
+                                />
+                                <span className="text-xs text-muted-foreground tabular-nums">
+                                  {formatPercent(task.progress_pct / 100, locale)}
+                                </span>
+                              </div>
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant="outline">
+                                {task.visibility === "private" ? (
+                                  <LockIcon data-icon="inline-start" aria-hidden="true" />
+                                ) : (
+                                  <EyeIcon data-icon="inline-start" aria-hidden="true" />
+                                )}
+                                <span>{t.tasks.visibilityLabels[task.visibility]}</span>
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="text-end">
+                              {renderTaskActionsMenu(task)}
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </Card>
 
-      <ResponsiveDialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <ResponsiveDialogContent closeLabel={t.common.close} className="sm:max-w-lg">
+                <ListPagination
+                  page={safePage}
+                  pageSize={TABLE_PAGE_SIZE}
+                  totalItems={filteredTasks.length}
+                  onPageChange={setPage}
+                />
+              </>
+            )}
+          </TabsContent>
+        </Tabs>
+      )}
+
+      <ResponsiveDialog open={dialogOpen} busy={saving} onOpenChange={setDialogOpen}>
+        <ResponsiveDialogContent className="sm:max-w-lg">
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>
               {editing ? t.tasks.taskDialogEditTitle : t.tasks.taskDialogCreateTitle}
@@ -742,10 +1056,11 @@ export default function TasksView() {
             <form id="task-form" onSubmit={handleSave} noValidate className="flex flex-col gap-5">
               <FieldGroup>
                 {!editing ? (
-                  <Field>
+                  <Field data-disabled={saving || undefined}>
                     <FieldLabel htmlFor="task-account">{t.tasks.accountField}</FieldLabel>
                     <Select
                       items={accountItems}
+                      disabled={saving}
                       value={accountId}
                       onValueChange={(v) => v && setAccountId(v)}
                     >
@@ -754,9 +1069,10 @@ export default function TasksView() {
                       </SelectTrigger>
                       <SelectContent>
                         <SelectGroup>
-                          {accountItems.map((item) => (
-                            <SelectItem key={item.value} value={item.value}>
-                              {item.label}
+                          {accounts.map((acc) => (
+                            <SelectItem key={acc.id} value={acc.id}>
+                              <AccountColorDot colorTag={acc.color_tag} />
+                              <span className="truncate">{acc.label}</span>
                             </SelectItem>
                           ))}
                         </SelectGroup>
@@ -765,33 +1081,42 @@ export default function TasksView() {
                   </Field>
                 ) : null}
 
-                <Field data-invalid={titleError ? true : undefined}>
+                <Field
+                  data-invalid={titleError ? true : undefined}
+                  data-disabled={saving || undefined}
+                >
                   <FieldLabel htmlFor="task-title">{t.tasks.titleField}</FieldLabel>
                   <Input
                     ref={titleInputRef}
                     id="task-title"
                     required
+                    disabled={saving}
                     value={title}
-                    aria-invalid={Boolean(titleError)}
+                    aria-invalid={titleError}
                     aria-describedby={titleError ? "task-title-error" : undefined}
                     onCompositionEnd={onCompositionEnd}
                     onKeyDown={blockImeEnter}
                     onChange={(e) => {
-                      setTitle(e.target.value);
-                      if (titleError && e.target.value.trim()) setTitleError(null);
+                      const next = e.target.value;
+                      setTitle(next);
+                      setTitleTouched(true);
+                      if (titleError && next.trim()) setTitleError(false);
                     }}
                     onBlur={() => {
-                      if (!title.trim()) setTitleError(t.tasks.titleRequiredError);
+                      if (titleTouched && !title.trim()) setTitleError(true);
                     }}
                   />
-                  {titleError ? <FieldError id="task-title-error">{titleError}</FieldError> : null}
+                  {titleError ? (
+                    <FieldError id="task-title-error">{t.tasks.titleRequiredError}</FieldError>
+                  ) : null}
                 </Field>
 
-                <Field>
+                <Field data-disabled={saving || undefined}>
                   <FieldLabel htmlFor="task-desc">{t.tasks.descriptionField}</FieldLabel>
                   <Textarea
                     id="task-desc"
                     rows={3}
+                    disabled={saving}
                     value={description}
                     onCompositionEnd={onCompositionEnd}
                     onChange={(e) => setDescription(e.target.value)}
@@ -799,10 +1124,11 @@ export default function TasksView() {
                 </Field>
 
                 {editing ? (
-                  <Field>
+                  <Field data-disabled={saving || undefined}>
                     <FieldLabel htmlFor="task-status">{t.tasks.statusField}</FieldLabel>
                     <Select
                       items={statusItems}
+                      disabled={saving}
                       value={status}
                       onValueChange={(v) => v && setStatus(v as TaskStatus)}
                     >
@@ -822,12 +1148,14 @@ export default function TasksView() {
                   </Field>
                 ) : null}
 
-                <Field>
+                <Field data-disabled={saving || undefined}>
                   <FieldTitle id="task-priority-label">{t.tasks.priorityField}</FieldTitle>
                   <ToggleGroup
                     size="sm"
                     variant="outline"
-                    spacing={0}
+                    spacing={1}
+                    disabled={saving}
+                    className="flex-wrap"
                     aria-labelledby="task-priority-label"
                     value={[priority]}
                     onValueChange={(vals) => {
@@ -844,15 +1172,16 @@ export default function TasksView() {
                 </Field>
 
                 {editing ? (
-                  <Field>
+                  <Field data-disabled={saving || undefined}>
                     <div className="flex items-center justify-between gap-2">
                       <FieldTitle id="task-progress-label">{t.tasks.progressField}</FieldTitle>
                       <Badge variant="secondary" className="tabular-nums">
-                        {progressPct}%
+                        {formatPercent(progressPct / 100, locale)}
                       </Badge>
                     </div>
                     <Slider
                       aria-labelledby="task-progress-label"
+                      disabled={saving}
                       min={0}
                       max={100}
                       step={5}
@@ -864,12 +1193,24 @@ export default function TasksView() {
                   </Field>
                 ) : null}
 
-                <Field>
+                <Field data-disabled={saving || undefined}>
+                  <FieldLabel htmlFor="task-due-at">{t.tasks.dueDateField}</FieldLabel>
+                  <DateTimePicker
+                    id="task-due-at"
+                    value={dueAtInput}
+                    onValueChange={setDueAtInput}
+                    disabled={saving}
+                  />
+                </Field>
+
+                <Field data-disabled={saving || undefined}>
                   <FieldTitle id="task-visibility-label">{t.tasks.visibilityField}</FieldTitle>
                   <ToggleGroup
                     size="sm"
                     variant="outline"
-                    spacing={0}
+                    spacing={1}
+                    disabled={saving}
+                    className="flex-wrap"
                     aria-labelledby="task-visibility-label"
                     value={[visibility]}
                     onValueChange={(vals) => {
@@ -878,21 +1219,22 @@ export default function TasksView() {
                     }}
                   >
                     <ToggleGroupItem value="private">
-                      <LockIcon aria-hidden="true" />
+                      <LockIcon data-icon="inline-start" aria-hidden="true" />
                       <span>{t.tasks.visibilityLabels.private}</span>
                     </ToggleGroupItem>
                     <ToggleGroupItem value="shared">
-                      <EyeIcon aria-hidden="true" />
+                      <EyeIcon data-icon="inline-start" aria-hidden="true" />
                       <span>{t.tasks.visibilityLabels.shared}</span>
                     </ToggleGroupItem>
                   </ToggleGroup>
                 </Field>
 
                 {editing ? (
-                  <Field>
+                  <Field data-disabled={saving || undefined}>
                     <FieldLabel htmlFor="task-note">{t.tasks.updateNoteField}</FieldLabel>
                     <Input
                       id="task-note"
+                      disabled={saving}
                       value={note}
                       onCompositionEnd={onCompositionEnd}
                       onKeyDown={blockImeEnter}
@@ -902,46 +1244,48 @@ export default function TasksView() {
                 ) : null}
               </FieldGroup>
 
-              {editing?.zalo_reminder_id || editing?.source_thread_id || (editing?.due_at ?? 0) > 0 ? (
+              {editing && (editing.zalo_reminder_id || editing.source_thread_id || editing.due_at > 0) ? (
                 <Item variant="muted" size="xs">
+                  {editing.zalo_reminder_id ? (
+                    <ItemMedia variant="icon" className="text-muted-foreground">
+                      <BellRingIcon aria-hidden="true" />
+                    </ItemMedia>
+                  ) : null}
                   <ItemContent>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <ItemTitle className="flex items-center gap-1.5 text-xs">
-                        {editing?.zalo_reminder_id ? (
-                          <>
-                            <BellRingIcon aria-hidden="true" />
-                            <span>{t.tasks.linkedReminderBadge}</span>
-                          </>
-                        ) : (
-                          <span>{t.tasks.dueDateField}</span>
-                        )}
-                      </ItemTitle>
-                      {editing?.source_thread_id ? (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="xs"
-                          onClick={() => {
-                            setDialogOpen(false);
-                            openInboxThread(editing.account_id, editing.source_thread_id);
-                          }}
-                        >
-                          <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
-                          <span>{t.tasks.openThreadAction}</span>
-                        </Button>
-                      ) : null}
-                    </div>
-                    {editing?.zalo_reminder_id ? (
-                      <ItemDescription className="text-xs">
-                        {t.tasks.syncReminderHint}
-                      </ItemDescription>
+                    <ItemTitle>
+                      {editing.zalo_reminder_id
+                        ? t.tasks.linkedReminderBadge
+                        : t.tasks.dueDateField}
+                    </ItemTitle>
+                    {editing.zalo_reminder_id ? (
+                      <ItemDescription>{t.tasks.syncReminderHint}</ItemDescription>
                     ) : null}
-                    {(editing?.due_at ?? 0) > 0 ? (
-                      <time className="text-xs text-muted-foreground tabular-nums">
-                        {formatDateTime(editing!.due_at, locale)}
+                    {editing.due_at > 0 ? (
+                      <time
+                        dateTime={toIsoDateTime(editing.due_at)}
+                        className="text-xs text-muted-foreground tabular-nums"
+                      >
+                        {formatDateTime(editing.due_at, locale)}
                       </time>
                     ) : null}
                   </ItemContent>
+                  {editing.source_thread_id ? (
+                    <ItemActions>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        disabled={saving}
+                        onClick={() => {
+                          setDialogOpen(false);
+                          openInboxThread(editing.account_id, editing.source_thread_id);
+                        }}
+                      >
+                        <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
+                        <span>{t.tasks.openThreadAction}</span>
+                      </Button>
+                    </ItemActions>
+                  ) : null}
                 </Item>
               ) : null}
 
@@ -949,25 +1293,32 @@ export default function TasksView() {
                 <>
                   <Separator />
                   <div className="flex flex-col gap-2">
-                    <p className="text-xs font-medium text-foreground">{t.tasks.historyHeading}</p>
+                    <h3 className="text-xs font-medium text-foreground">
+                      {t.tasks.historyHeading}
+                    </h3>
                     <ItemGroup className="gap-1.5">
-                      {editing.updates.map((upd) => (
-                        <Item key={upd.id} role="listitem" variant="muted" size="xs">
-                          <ItemContent>
-                            <div className="flex w-full items-center justify-between gap-2">
-                              <ItemTitle className="text-xs">
-                                {t.tasks.authorRoles[upd.author_role]}
-                              </ItemTitle>
-                              <time className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                                {formatDateTime(upd.created_at, locale)}
-                              </time>
-                            </div>
-                            <ItemDescription className="text-xs">
-                              {upd.note} ({upd.progress_pct}%)
-                            </ItemDescription>
-                          </ItemContent>
-                        </Item>
-                      ))}
+                      {editing.updates.map((upd) => {
+                        const pctText = formatPercent(upd.progress_pct / 100, locale);
+                        const trimmedNote = upd.note.trim();
+                        return (
+                          <Item key={upd.id} role="listitem" variant="muted" size="xs">
+                            <ItemContent>
+                              <div className="flex w-full items-center justify-between gap-2">
+                                <ItemTitle>{t.tasks.authorRoles[upd.author_role]}</ItemTitle>
+                                <time
+                                  dateTime={toIsoDateTime(upd.created_at)}
+                                  className="shrink-0 text-xs text-muted-foreground tabular-nums"
+                                >
+                                  {formatDateTime(upd.created_at, locale)}
+                                </time>
+                              </div>
+                              <ItemDescription>
+                                {trimmedNote ? `${trimmedNote} (${pctText})` : pctText}
+                              </ItemDescription>
+                            </ItemContent>
+                          </Item>
+                        );
+                      })}
                     </ItemGroup>
                   </div>
                 </>
@@ -979,6 +1330,7 @@ export default function TasksView() {
               <Button
                 type="button"
                 variant="destructive"
+                disabled={saving}
                 className="sm:me-auto"
                 onClick={() => {
                   setDialogOpen(false);
@@ -996,20 +1348,14 @@ export default function TasksView() {
         </ResponsiveDialogContent>
       </ResponsiveDialog>
 
-      <AlertDialog open={deleteId !== null} onOpenChange={(open) => !open && setDeleteId(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t.common.confirmDeleteTitle}</AlertDialogTitle>
-            <AlertDialogDescription>{t.common.confirmDeleteDescription}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t.common.cancel}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => void confirmDelete()}>
-              {t.common.delete}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmAlertDialog
+        open={deleteId !== null}
+        onOpenChange={(open) => !open && setDeleteId(null)}
+        title={t.common.confirmDeleteTitle}
+        description={t.common.confirmDeleteDescription}
+        busy={deleting}
+        onConfirm={confirmDelete}
+      />
     </div>
   );
 }

@@ -31,6 +31,7 @@ import {
   ZapIcon,
 } from "lucide-react";
 import { SearchInput } from "@/components/search-input";
+import { AspectRatio } from "@/components/ui/aspect-ratio";
 import {
   Attachment,
   AttachmentAction,
@@ -51,6 +52,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
   InputGroup,
   InputGroupAddon,
@@ -71,6 +73,7 @@ import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
+import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
@@ -89,6 +92,7 @@ import {
   type ZaloGroupMemberDTO,
   type ZaloQuickMessageDTO,
 } from "@/lib/api-zalo";
+import { sanitizeImageSrc } from "@/lib/media-url";
 import {
   getRecentStickers,
   recordRecentSticker,
@@ -118,6 +122,7 @@ interface ChatComposerProps {
   aiDrafting?: boolean;
   aiSuggestionsOpen?: boolean;
   onRequestAiDraft?: () => void;
+  onDismissSuggestions?: () => void;
   focusNonce?: number;
   queuedAttachments: QueuedAttachment[];
   onUploadFiles: (files: FileList | File[]) => void;
@@ -153,6 +158,7 @@ export function ChatComposer({
   aiDrafting = false,
   aiSuggestionsOpen = false,
   onRequestAiDraft,
+  onDismissSuggestions,
   focusNonce = 0,
   queuedAttachments,
   onUploadFiles,
@@ -219,6 +225,19 @@ export function ChatComposer({
   const mediaStreamRef = React.useRef<MediaStream | null>(null);
   const recordingChunksRef = React.useRef<Blob[]>([]);
   const recordingStartRef = React.useRef<number>(0);
+  const abortRecordingRef = React.useRef(false);
+
+  const cancelRecording = React.useCallback(() => {
+    abortRecordingRef.current = true;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    mediaStreamRef.current = null;
+    recordingChunksRef.current = [];
+    setRecording(false);
+    setRecordingMs(0);
+  }, []);
 
   React.useEffect(() => {
     if (!recording) return;
@@ -229,7 +248,12 @@ export function ChatComposer({
   }, [recording]);
 
   React.useEffect(() => {
+    cancelRecording();
+  }, [thread.account_id, thread.thread_id, cancelRecording]);
+
+  React.useEffect(() => {
     return () => {
+      abortRecordingRef.current = true;
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
         mediaRecorderRef.current.stop();
       }
@@ -599,6 +623,7 @@ export function ChatComposer({
   const handleToggleVoiceRecord = async () => {
     if (!allowMicRecording) return;
     if (recording) {
+      abortRecordingRef.current = false;
       mediaRecorderRef.current?.stop();
       setRecording(false);
       return;
@@ -607,8 +632,13 @@ export function ChatComposer({
       toast.add({ title: t.inbox.micUnsupported, type: "warning" });
       return;
     }
+    abortRecordingRef.current = false;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (abortRecordingRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
       mediaStreamRef.current = stream;
       const mimeType = MediaRecorder.isTypeSupported("audio/webm")
         ? "audio/webm"
@@ -628,10 +658,15 @@ export function ChatComposer({
       recorder.onstop = () => {
         stream.getTracks().forEach((tr) => tr.stop());
         mediaStreamRef.current = null;
+        if (abortRecordingRef.current) {
+          recordingChunksRef.current = [];
+          return;
+        }
         const elapsed = Math.max(500, Date.now() - recordingStartRef.current);
         const blob = new Blob(recordingChunksRef.current, {
           type: recorder.mimeType || "audio/webm",
         });
+        recordingChunksRef.current = [];
         const ext = (recorder.mimeType || "").includes("mp4") ? "m4a" : "webm";
         if (blob.size > 0) {
           void onSendVoiceBlob(blob, `voice-${Date.now()}.${ext}`, elapsed);
@@ -690,7 +725,10 @@ export function ChatComposer({
         e.preventDefault();
         setDragging(true);
       }}
-      onDragLeave={() => setDragging(false)}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setDragging(false);
+      }}
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
@@ -702,7 +740,7 @@ export function ChatComposer({
       {/* @Mention Popup */}
       {mentionCandidates.length > 0 ? (
         <div
-          role="listbox"
+          role="region"
           aria-label={t.inbox.mentionHint}
           className="flex flex-wrap items-center gap-1 rounded-2xl border border-border bg-popover p-2 shadow-md"
         >
@@ -727,7 +765,7 @@ export function ChatComposer({
       {/* '/' Quick Messages Popup */}
       {slashMatch !== null ? (
         <div
-          role="listbox"
+          role="region"
           aria-label={t.inbox.quickMsgHint}
           className="flex flex-col gap-1 rounded-2xl border border-border bg-popover p-2 shadow-md"
         >
@@ -736,7 +774,14 @@ export function ChatComposer({
             <span>{t.inbox.quickMsgHint}</span>
           </div>
           {filteredQuickMessages.length === 0 ? (
-            <p className="px-2 py-1 text-xs text-muted-foreground">{t.inbox.noQuickMessages}</p>
+            <Empty size="sm">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <ZapIcon aria-hidden="true" />
+                </EmptyMedia>
+                <EmptyTitle>{t.inbox.noQuickMessages}</EmptyTitle>
+              </EmptyHeader>
+            </Empty>
           ) : (
             <ScrollArea className="max-h-40">
               <div className="flex flex-col gap-1 pe-1">
@@ -753,7 +798,7 @@ export function ChatComposer({
                     }
                   >
                     <ItemContent className="flex-row items-center gap-2">
-                      <Badge variant="outline" className="shrink-0 font-mono text-brand">
+                      <Badge variant="brand" className="shrink-0 font-mono">
                         /{qm.keyword}
                       </Badge>
                       <span className="min-w-0 flex-1 truncate text-xs text-foreground">
@@ -788,15 +833,22 @@ export function ChatComposer({
           </ItemContent>
           {onCancelLinkedApproval ? (
             <ItemActions>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={t.inbox.aiCancelLinkedDraft}
-                onClick={onCancelLinkedApproval}
-              >
-                <XIcon aria-hidden="true" />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={t.inbox.aiCancelLinkedDraft}
+                      onClick={onCancelLinkedApproval}
+                    />
+                  }
+                >
+                  <XIcon aria-hidden="true" />
+                </TooltipTrigger>
+                <TooltipContent>{t.inbox.aiCancelLinkedDraft}</TooltipContent>
+              </Tooltip>
             </ItemActions>
           ) : null}
         </Item>
@@ -823,15 +875,22 @@ export function ChatComposer({
             </ItemDescription>
           </ItemContent>
           <ItemActions>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label={t.inbox.cancelReply}
-              onClick={onCancelReply}
-            >
-              <XIcon aria-hidden="true" />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={t.inbox.cancelReply}
+                    onClick={onCancelReply}
+                  />
+                }
+              >
+                <XIcon aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent>{t.inbox.cancelReply}</TooltipContent>
+            </Tooltip>
           </ItemActions>
         </Item>
       ) : null}
@@ -865,7 +924,11 @@ export function ChatComposer({
 
       {/* Active Formatting / Urgency / TTL Toolbar */}
       {formattingOpen ? (
-        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-border bg-surface px-2.5 py-2">
+        <div
+          role="toolbar"
+          aria-label={t.inbox.formattingAction}
+          className="flex flex-wrap items-center gap-2 rounded-2xl border border-border bg-surface px-2.5 py-2"
+        >
           <ToggleGroup
             multiple
             size="sm"
@@ -906,7 +969,7 @@ export function ChatComposer({
             size="sm"
             variant="outline"
             spacing={0}
-            aria-label={t.inbox.formattingAction}
+            aria-label={`${t.inbox.styleBig} / ${t.inbox.styleSmall}`}
             value={styleState.size === "normal" ? [] : [styleState.size]}
             onValueChange={(vals) => {
               const next = vals[0];
@@ -980,7 +1043,9 @@ export function ChatComposer({
         ref={fileInputRef}
         type="file"
         multiple
-        className="hidden"
+        tabIndex={-1}
+        aria-hidden="true"
+        className="sr-only"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
             onUploadFiles(e.target.files);
@@ -992,7 +1057,9 @@ export function ChatComposer({
         ref={audioInputRef}
         type="file"
         accept="audio/*"
-        className="hidden"
+        tabIndex={-1}
+        aria-hidden="true"
+        className="sr-only"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
             onUploadFiles(e.target.files);
@@ -1042,14 +1109,19 @@ export function ChatComposer({
               <Tooltip>
                 <TooltipTrigger
                   render={
-                    <Button
-                      type="button"
-                      variant={aiSuggestionsOpen ? "secondary" : "ghost"}
+                    <Toggle
+                      variant="default"
                       size="sm"
                       aria-label={t.inbox.aiDraftReplyAction}
-                      aria-pressed={aiSuggestionsOpen}
+                      pressed={aiSuggestionsOpen}
                       disabled={aiDrafting}
-                      onClick={onRequestAiDraft}
+                      onPressedChange={(next) => {
+                        if (next) {
+                          onRequestAiDraft();
+                        } else {
+                          onDismissSuggestions?.();
+                        }
+                      }}
                     />
                   }
                 >
@@ -1162,33 +1234,36 @@ export function ChatComposer({
                         >
                           {recentStickers.length > 0 ? (
                             <ToggleGroupItem value="recent" aria-label={t.inbox.recentStickersTab}>
-                              <ClockIcon aria-hidden="true" />
+                              <ClockIcon data-icon="inline-start" aria-hidden="true" />
                               <span>{t.inbox.recentStickersTab}</span>
                             </ToggleGroupItem>
                           ) : null}
-                          {stickerCategories.map((cat) => (
-                            <ToggleGroupItem
-                              key={cat.id}
-                              value={String(cat.id)}
-                              aria-label={cat.name || `#${cat.id}`}
-                              className="gap-1.5"
-                            >
-                              {cat.icon_url ? (
-                                <img
-                                  src={cat.icon_url}
-                                  alt=""
-                                  width={16}
-                                  height={16}
-                                  loading="lazy"
-                                  decoding="async"
-                                  className="size-4 shrink-0 rounded-sm object-contain"
-                                />
-                              ) : null}
-                              <span className="max-w-24 truncate">
-                                {cat.name || `#${cat.id}`}
-                              </span>
-                            </ToggleGroupItem>
-                          ))}
+                          {stickerCategories.map((cat) => {
+                            const safeIcon = sanitizeImageSrc(cat.icon_url);
+                            return (
+                              <ToggleGroupItem
+                                key={cat.id}
+                                value={String(cat.id)}
+                                aria-label={cat.name || `#${cat.id}`}
+                                className="gap-1.5"
+                              >
+                                {safeIcon ? (
+                                  <img
+                                    src={safeIcon}
+                                    alt=""
+                                    width={16}
+                                    height={16}
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="size-4 shrink-0 rounded-sm object-contain"
+                                  />
+                                ) : null}
+                                <span className="max-w-24 truncate">
+                                  {cat.name || `#${cat.id}`}
+                                </span>
+                              </ToggleGroupItem>
+                            );
+                          })}
                         </ToggleGroup>
                       </ScrollArea>
                     ) : null}
@@ -1198,35 +1273,51 @@ export function ChatComposer({
                         <Spinner />
                       </div>
                     ) : stickers.length === 0 ? (
-                      <p className="py-6 text-center text-xs text-muted-foreground">
-                        {t.inbox.noStickersFound}
-                      </p>
+                      <Empty size="sm">
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon">
+                            <SmileIcon aria-hidden="true" />
+                          </EmptyMedia>
+                          <EmptyTitle>{t.inbox.noStickersFound}</EmptyTitle>
+                        </EmptyHeader>
+                      </Empty>
                     ) : (
                       <ScrollArea className="max-h-56">
                         <div className="grid grid-cols-4 gap-1.5 pe-1">
-                          {stickers.map((st) => (
-                            <Button
-                              key={`${st.cat_id}-${st.id}`}
-                              type="button"
-                              variant="ghost"
-                              onClick={() => handlePickSticker(st)}
-                              className="aspect-square h-auto rounded-xl p-1"
-                              aria-label={st.text || t.inbox.stickerLabel}
-                            >
-                              <img
-                                src={resolveStickerDisplayUrl(
-                                  st.sticker_sprite_url || st.sticker_url,
-                                  prefersReducedMotion,
-                                )}
-                                alt={st.text || t.inbox.stickerLabel}
-                                width={64}
-                                height={64}
-                                loading="lazy"
-                                decoding="async"
-                                className="size-full object-contain motion-safe:transition-transform motion-safe:duration-150 motion-safe:hover:scale-105"
-                              />
-                            </Button>
-                          ))}
+                          {stickers.map((st) => {
+                            const safeStickerUrl = sanitizeImageSrc(
+                              resolveStickerDisplayUrl(
+                                st.sticker_sprite_url || st.sticker_url,
+                                prefersReducedMotion,
+                              ),
+                            );
+                            return (
+                              <Button
+                                key={`${st.cat_id}-${st.id}`}
+                                type="button"
+                                variant="ghost"
+                                onClick={() => handlePickSticker(st)}
+                                className="h-auto w-full rounded-xl p-1"
+                                aria-label={st.text || t.inbox.stickerLabel}
+                              >
+                                <AspectRatio ratio="square" className="flex items-center justify-center">
+                                  {safeStickerUrl ? (
+                                    <img
+                                      src={safeStickerUrl}
+                                      alt={st.text || t.inbox.stickerLabel}
+                                      width={64}
+                                      height={64}
+                                      loading="lazy"
+                                      decoding="async"
+                                      className="size-full object-contain motion-safe:transition-transform motion-safe:duration-150 motion-safe:hover:scale-105"
+                                    />
+                                  ) : (
+                                    <SmileIcon aria-hidden="true" className="text-muted-foreground" />
+                                  )}
+                                </AspectRatio>
+                              </Button>
+                            );
+                          })}
                         </div>
                       </ScrollArea>
                     )}
@@ -1246,32 +1337,46 @@ export function ChatComposer({
                       <div className="flex items-center justify-center py-6">
                         <Spinner />
                       </div>
+                    ) : gifs.length === 0 ? (
+                      <Empty size="sm">
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon">
+                            <SearchIcon aria-hidden="true" />
+                          </EmptyMedia>
+                          <EmptyTitle>{t.inbox.noGifsFound}</EmptyTitle>
+                        </EmptyHeader>
+                      </Empty>
                     ) : (
                       <ScrollArea className="max-h-52">
                         <div className="grid grid-cols-2 gap-1.5 pe-1">
-                          {gifs.map((g) => (
-                            <Button
-                              key={g.id}
-                              type="button"
-                              variant="outline"
-                              onClick={() => {
-                                setStickerPopoverOpen(false);
-                                void onSendGif(g);
-                              }}
-                              className="h-24 overflow-clip rounded-xl p-0"
-                              aria-label={g.title || t.inbox.gifLabel}
-                            >
-                              <img
-                                src={g.preview_url || g.url}
-                                alt={g.title || t.inbox.gifLabel}
-                                width={140}
-                                height={96}
-                                loading="lazy"
-                                decoding="async"
-                                className="size-full object-cover"
-                              />
-                            </Button>
-                          ))}
+                          {gifs.map((g) => {
+                            const safeGifUrl = sanitizeImageSrc(g.preview_url || g.url);
+                            return (
+                              <Button
+                                key={g.id}
+                                type="button"
+                                variant="outline"
+                                onClick={() => {
+                                  setStickerPopoverOpen(false);
+                                  void onSendGif(g);
+                                }}
+                                className="h-24 overflow-clip rounded-xl p-0"
+                                aria-label={g.title || t.inbox.gifLabel}
+                              >
+                                {safeGifUrl ? (
+                                  <img
+                                    src={safeGifUrl}
+                                    alt={g.title || t.inbox.gifLabel}
+                                    width={140}
+                                    height={96}
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="size-full object-cover"
+                                  />
+                                ) : null}
+                              </Button>
+                            );
+                          })}
                         </div>
                       </ScrollArea>
                     )}
@@ -1284,13 +1389,11 @@ export function ChatComposer({
             <Tooltip>
               <TooltipTrigger
                 render={
-                  <Button
-                    type="button"
-                    variant={formattingOpen || hasActiveStyle ? "secondary" : "ghost"}
+                  <Toggle
                     size="icon-sm"
+                    pressed={formattingOpen || hasActiveStyle}
                     aria-label={t.inbox.formattingAction}
-                    aria-pressed={formattingOpen}
-                    onClick={() => setFormattingOpen((prev) => !prev)}
+                    onPressedChange={() => setFormattingOpen((prev) => !prev)}
                   />
                 }
               >
@@ -1319,35 +1422,55 @@ export function ChatComposer({
 
             {/* Live Browser Mic Recorder (ONLY when allowMicRecording === true) */}
             {allowMicRecording ? (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      type="button"
-                      variant={recording ? "destructive" : "ghost"}
-                      size={recording ? "sm" : "icon-sm"}
-                      aria-label={recording ? t.inbox.stopRecordingAction : t.inbox.recordVoiceAction}
-                      onClick={() => void handleToggleVoiceRecord()}
-                    />
-                  }
-                >
-                  {recording ? (
-                    <>
-                      <SquareIcon data-icon="inline-start" aria-hidden="true" />
-                      <span className="tabular-nums">
-                        {interpolate(t.inbox.recordingTime, {
-                          time: formatMediaDuration(recordingMs, locale),
-                        })}
-                      </span>
-                    </>
-                  ) : (
-                    <MicIcon aria-hidden="true" />
-                  )}
-                </TooltipTrigger>
-                <TooltipContent side="top">
-                  {recording ? t.inbox.stopRecordingAction : t.inbox.recordVoiceAction}
-                </TooltipContent>
-              </Tooltip>
+              <>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant={recording ? "destructive" : "ghost"}
+                        size={recording ? "sm" : "icon-sm"}
+                        aria-label={recording ? t.inbox.stopRecordingAction : t.inbox.recordVoiceAction}
+                        onClick={() => void handleToggleVoiceRecord()}
+                      />
+                    }
+                  >
+                    {recording ? (
+                      <>
+                        <SquareIcon data-icon="inline-start" aria-hidden="true" />
+                        <span className="tabular-nums">
+                          {interpolate(t.inbox.recordingTime, {
+                            time: formatMediaDuration(recordingMs, locale),
+                          })}
+                        </span>
+                      </>
+                    ) : (
+                      <MicIcon aria-hidden="true" />
+                    )}
+                  </TooltipTrigger>
+                  <TooltipContent side="top">
+                    {recording ? t.inbox.stopRecordingAction : t.inbox.recordVoiceAction}
+                  </TooltipContent>
+                </Tooltip>
+                {recording ? (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={t.inbox.cancelRecordingAction}
+                          onClick={cancelRecording}
+                        />
+                      }
+                    >
+                      <XIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent side="top">{t.inbox.cancelRecordingAction}</TooltipContent>
+                  </Tooltip>
+                ) : null}
+              </>
             ) : null}
 
             {/* Insert Rich Cards / Boards Menu */}
@@ -1418,15 +1541,10 @@ export function ChatComposer({
                 }
               }}
             >
-              <SelectTrigger
-                size="sm"
-                aria-label={t.inbox.urgencyLabel}
-                className="h-8 gap-1 border-transparent bg-transparent px-2 text-xs hover:bg-muted"
-              >
+              <SelectTrigger size="sm" aria-label={t.inbox.urgencyLabel}>
                 <FlameIcon
                   aria-hidden="true"
                   className={cn(
-                    "size-3.5",
                     urgency === 2
                       ? "text-destructive-text"
                       : urgency === 1
@@ -1455,14 +1573,10 @@ export function ChatComposer({
                 if (val !== null) onTtlMsChange(Number(val));
               }}
             >
-              <SelectTrigger
-                size="sm"
-                aria-label={t.inbox.ttlLabel}
-                className="h-8 gap-1 border-transparent bg-transparent px-2 text-xs hover:bg-muted"
-              >
+              <SelectTrigger size="sm" aria-label={t.inbox.ttlLabel}>
                 <TimerIcon
                   aria-hidden="true"
-                  className={cn("size-3.5", ttlMs > 0 ? "text-brand" : "text-muted-foreground")}
+                  className={cn(ttlMs > 0 ? "text-brand" : "text-muted-foreground")}
                 />
                 <SelectValue />
               </SelectTrigger>
@@ -1485,21 +1599,24 @@ export function ChatComposer({
               </Badge>
             ) : null}
             <Tooltip>
-              <TooltipTrigger render={<span className="inline-flex" />}>
-                <Button
-                  type="button"
-                  variant="brand"
-                  size="sm"
-                  disabled={!canSend}
-                  onClick={onSend}
-                >
-                  {sending ? (
-                    <Spinner data-icon="inline-start" />
-                  ) : (
-                    <SendIcon data-icon="inline-start" aria-hidden="true" />
-                  )}
-                  <span>{t.inbox.sendAction}</span>
-                </Button>
+              <TooltipTrigger
+                render={
+                  <Button
+                    focusableWhenDisabled
+                    type="button"
+                    variant="brand"
+                    size="sm"
+                    disabled={!canSend}
+                    onClick={onSend}
+                  />
+                }
+              >
+                {sending ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <SendIcon data-icon="inline-start" aria-hidden="true" />
+                )}
+                <span>{t.inbox.sendAction}</span>
               </TooltipTrigger>
               <TooltipContent side="top">
                 {enterToSend ? t.inbox.composerHint : t.inbox.composerCtrlEnterHint}

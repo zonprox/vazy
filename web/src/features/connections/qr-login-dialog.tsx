@@ -7,6 +7,9 @@ import {
   RefreshCwIcon,
   TriangleAlertIcon,
 } from "lucide-react";
+import { AccountColorPicker } from "@/components/account-badge";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
+import { QrCodeFrame } from "@/components/qr-code-frame";
 import {
   ResponsiveDialog,
   ResponsiveDialogBody,
@@ -24,13 +27,10 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import { Field, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
+import { Field, FieldError, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { ACCOUNT_COLOR_SWATCHES } from "@/features/connections/account-colors";
 import { interpolate, useI18n } from "@/i18n/context";
 import type { QRStartResponse } from "@/lib/api";
 
@@ -77,6 +77,15 @@ export function QRLoginDialog({
 }) {
   const { t } = useI18n();
   const [advancedOpen, setAdvancedOpen] = React.useState(false);
+  const [labelError, setLabelError] = React.useState<string | null>(null);
+  const labelInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  React.useEffect(() => {
+    if (!open) {
+      setAdvancedOpen(false);
+      setLabelError(null);
+    }
+  }, [open]);
 
   const qrImgSrc = qrSession?.qr_png_data
     ? qrSession.qr_png_data.startsWith("data:")
@@ -90,9 +99,30 @@ export function QRLoginDialog({
   const progressPct =
     qrInitialWindowSec > 0 ? Math.min(100, Math.round((secondsLeft / qrInitialWindowSec) * 100)) : 0;
 
+  const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!qrLabel.trim()) {
+      setLabelError(t.connections.accountLabelRequired);
+      labelInputRef.current?.focus();
+      return;
+    }
+    setLabelError(null);
+    onStartQR(e);
+  };
+
   return (
-    <ResponsiveDialog open={open} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent closeLabel={t.common.close}>
+    <ResponsiveDialog
+      open={open}
+      busy={qrStarting && !qrSession}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) {
+          setAdvancedOpen(false);
+          setLabelError(null);
+        }
+        onOpenChange(nextOpen);
+      }}
+    >
+      <ResponsiveDialogContent>
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.connections.qrDialogTitle}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>
@@ -103,28 +133,19 @@ export function QRLoginDialog({
         <ResponsiveDialogBody>
           {qrSession ? (
             <div className="flex flex-col items-center gap-4 py-2">
-              <div className="rounded-3xl border bg-qr-canvas p-4 shadow-xs">
-                {qrImgSrc ? (
-                  <img
-                    src={qrImgSrc}
-                    alt={t.connections.qrDialogTitle}
-                    width={208}
-                    height={208}
-                    decoding="async"
-                    className="size-52 object-contain"
-                  />
-                ) : null}
-              </div>
+              <QrCodeFrame src={qrImgSrc} alt={t.connections.qrDialogTitle} />
 
               <div className="flex w-full max-w-xs flex-col items-center gap-2">
                 <div className="flex flex-wrap items-center justify-center gap-2">
                   <Badge
                     variant={
-                      qrStatus === "expired" || qrStatus === "declined" || qrStatus === "error"
-                        ? "destructive"
-                        : qrStatus === "second_scan_required" || qrStatus === "waiting_confirm"
-                          ? "default"
-                          : "secondary"
+                      qrStatus === "confirmed"
+                        ? "success"
+                        : qrStatus === "expired" || qrStatus === "declined" || qrStatus === "error"
+                          ? "destructive"
+                          : qrStatus === "second_scan_required" || qrStatus === "waiting_confirm"
+                            ? "brand"
+                            : "secondary"
                     }
                   >
                     {qrStatus === "confirmed"
@@ -185,52 +206,40 @@ export function QRLoginDialog({
               ) : null}
             </div>
           ) : qrIsRelink && qrStarting ? (
-            <div
-              role="status"
-              aria-label={t.common.loading}
-              className="flex flex-col items-center gap-4 py-4"
-            >
-              <Skeleton className="size-52 rounded-3xl" />
-              <Skeleton className="h-5 w-32 rounded-full" />
-            </div>
+            <SectionLoadingSkeleton variant="media" />
           ) : (
-            <form id="qr-start-form" onSubmit={onStartQR}>
+            <form id="qr-start-form" onSubmit={handleSubmit} noValidate>
               <FieldGroup>
-                <Field>
+                <Field
+                  data-invalid={labelError ? true : undefined}
+                  data-disabled={qrStarting || undefined}
+                >
                   <FieldLabel htmlFor="qr-label">{t.connections.accountLabelField}</FieldLabel>
                   <Input
+                    ref={labelInputRef}
                     id="qr-label"
                     required
+                    disabled={qrStarting}
                     value={qrLabel}
+                    aria-invalid={Boolean(labelError)}
+                    aria-describedby={labelError ? "qr-label-error" : undefined}
                     onCompositionEnd={onCompositionEnd}
                     onKeyDown={blockImeEnter}
-                    onChange={(e) => onQrLabelChange(e.target.value)}
-                  />
-                </Field>
-                <Field>
-                  <FieldTitle id="qr-color-label">{t.connections.colorTagField}</FieldTitle>
-                  <ToggleGroup
-                    size="sm"
-                    variant="outline"
-                    spacing={1}
-                    aria-labelledby="qr-color-label"
-                    className="flex-wrap"
-                    value={[qrColor]}
-                    onValueChange={(vals) => {
-                      const next = vals[0];
-                      if (next) onQrColorChange(next);
+                    onChange={(e) => {
+                      onQrLabelChange(e.target.value);
+                      if (labelError && e.target.value.trim()) setLabelError(null);
                     }}
-                  >
-                    {ACCOUNT_COLOR_SWATCHES.map((swatch) => (
-                      <ToggleGroupItem key={swatch.value} value={swatch.value}>
-                        <span
-                          aria-hidden="true"
-                          className={cn("size-2.5 shrink-0 rounded-full", swatch.dotClass)}
-                        />
-                        <span>{t.connections.colors[swatch.value]}</span>
-                      </ToggleGroupItem>
-                    ))}
-                  </ToggleGroup>
+                  />
+                  {labelError ? <FieldError id="qr-label-error">{labelError}</FieldError> : null}
+                </Field>
+                <Field data-disabled={qrStarting || undefined}>
+                  <FieldTitle id="qr-color-label">{t.connections.colorTagField}</FieldTitle>
+                  <AccountColorPicker
+                    value={qrColor}
+                    disabled={qrStarting}
+                    onValueChange={onQrColorChange}
+                    labelledBy="qr-color-label"
+                  />
                 </Field>
                 <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
                   <CollapsibleTrigger
@@ -247,14 +256,21 @@ export function QRLoginDialog({
                     <ChevronDownIcon
                       data-icon="inline-end"
                       aria-hidden="true"
-                      className={cn("transition-transform", advancedOpen && "rotate-180")}
+                      className={cn(
+                        "transition-transform motion-reduce:transition-none",
+                        advancedOpen && "rotate-180",
+                      )}
                     />
                   </CollapsibleTrigger>
                   <CollapsibleContent className="pt-2">
-                    <Field>
+                    <Field data-disabled={qrStarting || undefined}>
                       <FieldLabel htmlFor="qr-proxy">{t.connections.proxyUrlField}</FieldLabel>
                       <Input
                         id="qr-proxy"
+                        disabled={qrStarting}
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         placeholder={t.connections.proxyPlaceholder}
                         value={qrProxy}
                         onCompositionEnd={onCompositionEnd}
@@ -278,7 +294,7 @@ export function QRLoginDialog({
               type="submit"
               form="qr-start-form"
               variant="brand"
-              disabled={qrStarting || !qrLabel.trim()}
+              disabled={qrStarting}
             >
               {qrStarting ? <Spinner data-icon="inline-start" /> : null}
               <span>{t.connections.addQrAction}</span>

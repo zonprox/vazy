@@ -436,3 +436,49 @@ func (p *recallProbeProvider) Embed(_ context.Context, _ []string) ([][]float32,
 func (p *recallProbeProvider) Transcribe(_ context.Context, _ []byte, _ string) (string, error) {
 	return "", ErrUnsupportedOperation
 }
+
+func TestCoalescerDeduplicatesConsecutiveSameSenderAndClearThreadSynctest(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var flushed []CoalescedBatch
+		c := NewCoalescer(t.Context(), 8*time.Second, 30*time.Second, time.Now, func(_ context.Context, b CoalescedBatch) {
+			mu.Lock()
+			flushed = append(flushed, b)
+			mu.Unlock()
+		})
+		defer c.Stop(false)
+
+		// Consecutive identical pings from same SenderUID are deduplicated in Combined,
+		// while all Events remain intact and different senders or non-consecutive lines are preserved.
+		c.AddMessage(zalo.IncomingEvent{AccountID: "a1", ThreadID: "t1", ThreadType: "user", SenderUID: "u1", ZaloMsgID: "m1", Text: "  Alo  "})
+		c.AddMessage(zalo.IncomingEvent{AccountID: "a1", ThreadID: "t1", ThreadType: "user", SenderUID: "u1", ZaloMsgID: "m2", Text: "alo"})
+		c.AddMessage(zalo.IncomingEvent{AccountID: "a1", ThreadID: "t1", ThreadType: "user", SenderUID: "u2", ZaloMsgID: "m3", Text: "alo"})
+		c.AddMessage(zalo.IncomingEvent{AccountID: "a1", ThreadID: "t1", ThreadType: "user", SenderUID: "u1", ZaloMsgID: "m4", Text: "gửi báo giá"})
+		c.AddMessage(zalo.IncomingEvent{AccountID: "a1", ThreadID: "t1", ThreadType: "user", SenderUID: "u1", ZaloMsgID: "m5", Text: "alo"})
+
+		// Bucket t2 will be cleared before timer fires.
+		c.AddMessage(zalo.IncomingEvent{AccountID: "a1", ThreadID: "t2", ThreadType: "user", SenderUID: "u3", ZaloMsgID: "m6", Text: "hello"})
+		c.ClearThread("a1", "t2")
+
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(flushed) != 1 {
+			t.Fatalf("expected 1 flushed batch (t2 cleared), got %d: %+v", len(flushed), flushed)
+		}
+		if flushed[0].ThreadID != "t1" {
+			t.Fatalf("unexpected thread_id %q", flushed[0].ThreadID)
+		}
+		if len(flushed[0].Events) != 5 {
+			t.Fatalf("expected all 5 Events preserved, got %d", len(flushed[0].Events))
+		}
+		wantCombined := "Alo\nalo\ngửi báo giá\nalo"
+		if flushed[0].Combined != wantCombined {
+			t.Fatalf("Combined = %q, want %q", flushed[0].Combined, wantCombined)
+		}
+	})
+}

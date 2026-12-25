@@ -4,7 +4,7 @@ function toLocaleTag(locale: Locale): string {
   return locale === "vi" ? "vi-VN" : "en-US";
 }
 
-function normalizeEpochMs(unixSecondsOrMs: number): number {
+export function normalizeEpochMs(unixSecondsOrMs: number): number {
   if (!Number.isFinite(unixSecondsOrMs) || unixSecondsOrMs <= 0) {
     return 0;
   }
@@ -50,6 +50,19 @@ function getRelativeTimeFormatter(locale: Locale): Intl.RelativeTimeFormat {
     relativeTimeFormatCache.set(locale, fmt);
   }
   return fmt;
+}
+
+export function toIsoDateTime(unixSecondsOrMs: number): string | undefined {
+  const ms = normalizeEpochMs(unixSecondsOrMs);
+  return ms > 0 ? new Date(ms).toISOString() : undefined;
+}
+
+export function formatDate(unixSecondsOrMs: number, locale: Locale): string {
+  const ms = normalizeEpochMs(unixSecondsOrMs);
+  if (ms === 0) return "—";
+  return getDateTimeFormatter(locale, "d-med", {
+    dateStyle: "medium",
+  }).format(ms);
 }
 
 export function formatDateTime(unixSecondsOrMs: number, locale: Locale): string {

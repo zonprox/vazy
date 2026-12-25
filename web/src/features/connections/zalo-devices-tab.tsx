@@ -6,6 +6,7 @@ import {
   SmartphoneIcon,
 } from "lucide-react";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,7 +25,7 @@ import {
   ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
-import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatRelativeTime } from "@/i18n/formatters";
 import { zaloApi, type ZaloLinkedDeviceDTO } from "@/lib/api-zalo";
@@ -44,37 +45,51 @@ export function ZaloDevicesTab({ accountId }: { accountId: string }) {
   const { locale, t } = useI18n();
 
   const [loading, setLoading] = React.useState(true);
+  const [refreshing, setRefreshing] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [devices, setDevices] = React.useState<ZaloLinkedDeviceDTO[]>([]);
+  const reqIdRef = React.useRef(0);
 
-  const load = React.useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const list = await zaloApi.account.listDevices(accountId);
-      setDevices(list);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
-    } finally {
-      setLoading(false);
-    }
-  }, [accountId, t.common.errorGeneric]);
+  const load = React.useCallback(
+    async (isRefresh = false) => {
+      const reqId = ++reqIdRef.current;
+      if (isRefresh) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setLoadError(null);
+      try {
+        const list = await zaloApi.account.listDevices(accountId);
+        if (reqIdRef.current !== reqId) return;
+        setDevices(list);
+      } catch (err) {
+        if (reqIdRef.current !== reqId) return;
+        setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
+      } finally {
+        if (reqIdRef.current === reqId) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [accountId, t.common.errorGeneric],
+  );
 
   React.useEffect(() => {
-    void load();
+    setDevices([]);
+    void load(false);
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [load]);
 
-  if (loading) {
-    return (
-      <div className="flex flex-col gap-3">
-        <Skeleton className="h-18 w-full rounded-3xl" />
-        <Skeleton className="h-18 w-full rounded-3xl" />
-      </div>
-    );
+  if (loading && devices.length === 0) {
+    return <SectionLoadingSkeleton variant="list" rows={3} />;
   }
 
-  if (loadError) {
-    return <LoadErrorAlert message={loadError} onRetry={() => void load()} />;
+  if (loadError && devices.length === 0) {
+    return <LoadErrorAlert message={loadError} onRetry={() => void load(false)} />;
   }
 
   if (devices.length === 0) {
@@ -88,8 +103,18 @@ export function ZaloDevicesTab({ accountId }: { accountId: string }) {
           <EmptyDescription>{t.connections.zaloSettings.noDevicesDescription}</EmptyDescription>
         </EmptyHeader>
         <EmptyContent>
-          <Button type="button" variant="outline" size="sm" onClick={() => void load()}>
-            <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={refreshing}
+            onClick={() => void load(true)}
+          >
+            {refreshing ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+            )}
             <span>{t.common.refresh}</span>
           </Button>
         </EmptyContent>
@@ -99,9 +124,21 @@ export function ZaloDevicesTab({ accountId }: { accountId: string }) {
 
   return (
     <div className="flex flex-col gap-4">
+      {loadError ? <LoadErrorAlert message={loadError} onRetry={() => void load(true)} /> : null}
+
       <div className="flex justify-end">
-        <Button type="button" variant="outline" size="sm" onClick={() => void load()}>
-          <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={refreshing}
+          onClick={() => void load(true)}
+        >
+          {refreshing ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+          )}
           <span>{t.common.refresh}</span>
         </Button>
       </div>
@@ -122,10 +159,11 @@ export function ZaloDevicesTab({ accountId }: { accountId: string }) {
                 ) : null}
               </ItemTitle>
               <ItemDescription className="text-xs tabular-nums">
-                {device.platform} ·{" "}
-                {interpolate(t.connections.zaloSettings.deviceLastActive, {
-                  time: formatRelativeTime(device.last_active_at, locale),
-                })}
+                {device.last_active_at > 0
+                  ? `${device.platform} · ${interpolate(t.connections.zaloSettings.deviceLastActive, {
+                      time: formatRelativeTime(device.last_active_at, locale),
+                    })}`
+                  : device.platform}
               </ItemDescription>
             </ItemContent>
           </Item>

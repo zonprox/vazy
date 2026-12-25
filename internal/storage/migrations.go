@@ -593,6 +593,24 @@ CREATE TABLE IF NOT EXISTS storage_cleanup_runs (
 CREATE INDEX IF NOT EXISTS idx_storage_cleanup_runs_time ON storage_cleanup_runs(created_at DESC);
 `,
 	},
+	{
+		version: 2,
+		sql: `
+ALTER TABLE thread_policies
+    ADD COLUMN task_creation_mode TEXT NOT NULL DEFAULT 'auto'
+    CHECK (task_creation_mode IN ('auto', 'confirm'));
+
+ALTER TABLE tasks
+    ADD COLUMN last_followup_at INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE tasks
+    ADD COLUMN followup_count INTEGER NOT NULL DEFAULT 0;
+
+CREATE INDEX IF NOT EXISTS idx_tasks_followup
+    ON tasks(status, last_followup_at, due_at)
+    WHERE status IN ('new', 'in_progress', 'waiting', 'overdue');
+`,
+	},
 }
 
 func (d *DB) migrate(ctx context.Context) error {

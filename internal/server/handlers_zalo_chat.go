@@ -61,8 +61,9 @@ func (s *Server) handleFetchCloudHistory(w http.ResponseWriter, r *http.Request)
 		GlobalMsgID string `json:"global_msg_id"`
 		Count       int    `json:"count"`
 	}
-	if body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1)); err == nil && len(strings.TrimSpace(string(body))) > 0 {
-		_ = decodeOptionalJSONBytes(body, &req)
+	if err := decodeOptionalJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
 	}
 
 	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
@@ -101,8 +102,9 @@ func (s *Server) handleFetchOlderHistory(w http.ResponseWriter, r *http.Request)
 		LastMsgID string `json:"last_msg_id"`
 		Count     int    `json:"count"`
 	}
-	if body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1)); err == nil && len(strings.TrimSpace(string(body))) > 0 {
-		_ = decodeOptionalJSONBytes(body, &req)
+	if err := decodeOptionalJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
 	}
 
 	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
@@ -850,11 +852,9 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 		ThreadID string `json:"thread_id"`
 		OnlyMe   bool   `json:"only_me"`
 	}
-	if body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1)); err == nil && len(strings.TrimSpace(string(body))) > 0 {
-		if err := decodeOptionalJSONBytes(body, &req); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
-			return
-		}
+	if err := decodeOptionalJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
 	}
 	var ownerUID, cliMsgID, dbThreadID string
 	_ = s.db.SQL().QueryRowContext(r.Context(), `

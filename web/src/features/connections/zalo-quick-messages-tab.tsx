@@ -5,7 +5,10 @@ import {
   TrashIcon,
   ZapIcon,
 } from "lucide-react";
+import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import {
   ResponsiveDialog,
   ResponsiveDialogBody,
@@ -15,16 +18,6 @@ import {
   ResponsiveDialogHeader,
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -50,12 +43,14 @@ import {
   ItemGroup,
   ItemTitle,
 } from "@/components/ui/item";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
-import { useI18n } from "@/i18n/context";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { interpolate, useI18n } from "@/i18n/context";
 import { zaloApi, type ZaloQuickMessageDTO } from "@/lib/api-zalo";
+
+const PAGE_SIZE = 16;
 
 export function ZaloQuickMessagesTab({
   accountId,
@@ -71,6 +66,7 @@ export function ZaloQuickMessagesTab({
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [items, setItems] = React.useState<ZaloQuickMessageDTO[]>([]);
+  const [page, setPage] = React.useState(1);
 
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<ZaloQuickMessageDTO | null>(null);
@@ -80,26 +76,50 @@ export function ZaloQuickMessagesTab({
   const [saving, setSaving] = React.useState(false);
   const keywordRef = React.useRef<HTMLInputElement | null>(null);
   const contentRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const reqIdRef = React.useRef(0);
 
   const [deleteTarget, setDeleteTarget] = React.useState<ZaloQuickMessageDTO | null>(null);
   const [deleting, setDeleting] = React.useState(false);
 
   const load = React.useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const list = await zaloApi.account.listQuickMessages(accountId);
+      if (reqIdRef.current !== reqId) return;
       setItems(list);
     } catch (err) {
+      if (reqIdRef.current !== reqId) return;
       setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setLoading(false);
+      if (reqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, [accountId, t.common.errorGeneric]);
 
   React.useEffect(() => {
+    setPage(1);
     void load();
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [load]);
+
+  const totalPages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+
+  React.useEffect(() => {
+    if (page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [page, totalPages]);
+
+  const paginatedItems = React.useMemo(() => {
+    const start = (safePage - 1) * PAGE_SIZE;
+    return items.slice(start, start + PAGE_SIZE);
+  }, [items, safePage]);
 
   const openCreate = () => {
     setEditing(null);
@@ -122,8 +142,8 @@ export function ZaloQuickMessagesTab({
     const cleanKeyword = keyword.trim().replace(/^\/+/, "");
     const cleanTitle = content.trim();
     const nextErrors: { keyword?: string; content?: string } = {};
-    if (!cleanKeyword) nextErrors.keyword = t.connections.zaloSettings.keywordLabel;
-    if (!cleanTitle) nextErrors.content = t.connections.zaloSettings.contentLabel;
+    if (!cleanKeyword) nextErrors.keyword = t.common.fieldRequired;
+    if (!cleanTitle) nextErrors.content = t.common.fieldRequired;
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       if (nextErrors.keyword) keywordRef.current?.focus();
@@ -138,6 +158,7 @@ export function ZaloQuickMessagesTab({
         const res = await zaloApi.account.updateQuickMessage(accountId, editing.id, {
           keyword: cleanKeyword,
           title: cleanTitle,
+          ...(editing.media ? { media: editing.media } : {}),
         });
         setItems((prev) =>
           prev.map((item) => (item.id === editing.id ? res.quick_message : item)),
@@ -180,12 +201,7 @@ export function ZaloQuickMessagesTab({
   };
 
   if (loading) {
-    return (
-      <div className="flex flex-col gap-3">
-        <Skeleton className="h-20 w-full rounded-3xl" />
-        <Skeleton className="h-20 w-full rounded-3xl" />
-      </div>
-    );
+    return <SectionLoadingSkeleton variant="list" rows={4} />;
   }
 
   if (loadError) {
@@ -194,12 +210,14 @@ export function ZaloQuickMessagesTab({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex justify-end">
-        <Button type="button" variant="brand" size="sm" onClick={openCreate}>
-          <PlusIcon data-icon="inline-start" aria-hidden="true" />
-          <span>{t.connections.zaloSettings.newQuickMsgAction}</span>
-        </Button>
-      </div>
+      {items.length > 0 ? (
+        <div className="flex justify-end">
+          <Button type="button" variant="brand" size="sm" onClick={openCreate}>
+            <PlusIcon data-icon="inline-start" aria-hidden="true" />
+            <span>{t.connections.zaloSettings.newQuickMsgAction}</span>
+          </Button>
+        </div>
+      ) : null}
 
       {items.length === 0 ? (
         <Empty>
@@ -218,46 +236,75 @@ export function ZaloQuickMessagesTab({
           </EmptyContent>
         </Empty>
       ) : (
-        <ItemGroup className="gap-2.5">
-          {items.map((qm) => (
-            <Item key={qm.id} role="listitem" variant="muted" size="sm" className="items-start">
-              <ItemContent className="min-w-0">
-                <ItemTitle>
-                  <Badge variant="outline" className="font-mono">
-                    /{qm.keyword}
-                  </Badge>
-                </ItemTitle>
-                <ItemDescription className="line-clamp-none whitespace-pre-wrap break-words text-foreground">
-                  {qm.title}
-                </ItemDescription>
-              </ItemContent>
-              <ItemActions className="gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={t.common.edit}
-                  onClick={() => openEdit(qm)}
-                >
-                  <PencilIcon aria-hidden="true" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={t.common.delete}
-                  onClick={() => setDeleteTarget(qm)}
-                >
-                  <TrashIcon aria-hidden="true" />
-                </Button>
-              </ItemActions>
-            </Item>
-          ))}
-        </ItemGroup>
+        <div className="flex flex-col gap-4">
+          <ItemGroup className="gap-2.5">
+            {paginatedItems.map((qm) => {
+              const hasMedia = Boolean(qm.media && Object.keys(qm.media).length > 0);
+              const shortcutLabel = `/${qm.keyword}`;
+              return (
+                <Item key={qm.id} role="listitem" variant="muted" size="sm" className="items-start">
+                  <ItemContent className="min-w-0">
+                    <ItemTitle>
+                      <Badge variant="outline" className="font-mono">
+                        {shortcutLabel}
+                      </Badge>
+                      {hasMedia ? (
+                        <Badge variant="secondary">{t.connections.zaloSettings.hasMediaBadge}</Badge>
+                      ) : null}
+                    </ItemTitle>
+                    <ItemDescription className="line-clamp-none whitespace-pre-wrap break-words text-foreground">
+                      {qm.title}
+                    </ItemDescription>
+                  </ItemContent>
+                  <ItemActions className="gap-1">
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={interpolate(t.common.editItemAria, { name: shortcutLabel })}
+                            onClick={() => openEdit(qm)}
+                          />
+                        }
+                      >
+                        <PencilIcon aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent>{t.common.edit}</TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={interpolate(t.common.deleteItemAria, { name: shortcutLabel })}
+                            onClick={() => setDeleteTarget(qm)}
+                          />
+                        }
+                      >
+                        <TrashIcon aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent>{t.common.delete}</TooltipContent>
+                    </Tooltip>
+                  </ItemActions>
+                </Item>
+              );
+            })}
+          </ItemGroup>
+          <ListPagination
+            page={safePage}
+            pageSize={PAGE_SIZE}
+            totalItems={items.length}
+            onPageChange={setPage}
+          />
+        </div>
       )}
 
-      <ResponsiveDialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <ResponsiveDialogContent closeLabel={t.common.close}>
+      <ResponsiveDialog open={dialogOpen} busy={saving} onOpenChange={setDialogOpen}>
+        <ResponsiveDialogContent>
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>
               {editing ? t.common.edit : t.connections.zaloSettings.newQuickMsgAction}
@@ -269,11 +316,14 @@ export function ZaloQuickMessagesTab({
           <ResponsiveDialogBody>
             <form id="zalo-quick-msg-form" onSubmit={(e) => void handleSave(e)} noValidate>
               <FieldGroup>
-                <Field data-invalid={errors.keyword ? true : undefined}>
+                <Field
+                  data-invalid={errors.keyword ? true : undefined}
+                  data-disabled={saving || undefined}
+                >
                   <FieldLabel htmlFor="zalo-qm-keyword">
                     {t.connections.zaloSettings.keywordLabel}
                   </FieldLabel>
-                  <InputGroup>
+                  <InputGroup data-disabled={saving ? "true" : undefined}>
                     <InputGroupAddon align="inline-start">
                       <InputGroupText>/</InputGroupText>
                     </InputGroupAddon>
@@ -281,6 +331,7 @@ export function ZaloQuickMessagesTab({
                       ref={keywordRef}
                       id="zalo-qm-keyword"
                       required
+                      disabled={saving}
                       autoCorrect="off"
                       autoCapitalize="none"
                       spellCheck={false}
@@ -307,7 +358,10 @@ export function ZaloQuickMessagesTab({
                   ) : null}
                 </Field>
 
-                <Field data-invalid={errors.content ? true : undefined}>
+                <Field
+                  data-invalid={errors.content ? true : undefined}
+                  data-disabled={saving || undefined}
+                >
                   <FieldLabel htmlFor="zalo-qm-content">
                     {t.connections.zaloSettings.contentLabel}
                   </FieldLabel>
@@ -315,6 +369,7 @@ export function ZaloQuickMessagesTab({
                     ref={contentRef}
                     id="zalo-qm-content"
                     required
+                    disabled={saving}
                     rows={4}
                     value={content}
                     aria-invalid={Boolean(errors.content)}
@@ -348,28 +403,14 @@ export function ZaloQuickMessagesTab({
         </ResponsiveDialogContent>
       </ResponsiveDialog>
 
-      <AlertDialog
+      <ConfirmAlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t.common.confirmDeleteTitle}</AlertDialogTitle>
-            <AlertDialogDescription>{t.common.confirmDeleteDescription}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>{t.common.cancel}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={deleting}
-              onClick={() => void confirmDelete()}
-            >
-              {deleting ? <Spinner data-icon="inline-start" /> : null}
-              <span>{t.common.delete}</span>
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        title={t.common.confirmDeleteTitle}
+        description={t.common.confirmDeleteDescription}
+        busy={deleting}
+        onConfirm={confirmDelete}
+      />
     </div>
   );
 }

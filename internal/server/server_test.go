@@ -1092,3 +1092,138 @@ func TestSendThreadMessageMultipleAttachmentsTTLUploadConcurrencyAndDeleteProduc
 		t.Fatalf("ai-draft without configured AI provider status=%d, want 503", st)
 	}
 }
+
+func TestDecodeOptionalJSONBody(t *testing.T) {
+	type payload struct {
+		Count int `json:"count"`
+	}
+
+	var empty payload
+	reqEmpty := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/test", strings.NewReader("   "))
+	if err := decodeOptionalJSONBody(reqEmpty, &empty); err != nil {
+		t.Fatalf("empty body should succeed, got %v", err)
+	}
+
+	var valid payload
+	reqValid := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/test", strings.NewReader(`{"count":25}`))
+	if err := decodeOptionalJSONBody(reqValid, &valid); err != nil {
+		t.Fatalf("valid JSON should succeed, got %v", err)
+	}
+	if valid.Count != 25 {
+		t.Fatalf("Count=%d, want 25", valid.Count)
+	}
+
+	var bad payload
+	reqBad := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/test", strings.NewReader(`{"count":`))
+	if err := decodeOptionalJSONBody(reqBad, &bad); err == nil {
+		t.Fatal("malformed JSON body must fail fast")
+	}
+
+	var huge payload
+	oversized := strings.Repeat(" ", maxJSONBodyBytes+16)
+	reqHuge := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/test", strings.NewReader(oversized))
+	if err := decodeOptionalJSONBody(reqHuge, &huge); err == nil {
+		t.Fatal("oversized body must be rejected")
+	}
+}
+
+func TestPersonalChatScopeUpdatePersistenceAndNotFound(t *testing.T) {
+	t.Parallel()
+
+	db, ts := setupTestServer(t, nil)
+
+	setupReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/setup/admin", strings.NewReader(`{"username":"admin","password":"StrongPassword123!","display_name":"Owner","preferred_locale":"vi"}`))
+	setupReq.Header.Set("Content-Type", "application/json")
+	setupResp, err := ts.Client().Do(setupReq)
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	cookie := setupResp.Cookies()[0]
+	_ = setupResp.Body.Close()
+
+	acctID := uuid.NewV7().String()
+	now := time.Now().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
+		VALUES (?, 'Personal', 'imei-scope', 'ua-scope', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+
+	doJSON := func(method, path, body string) (int, []byte) {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, _ := http.NewRequestWithContext(t.Context(), method, ts.URL+path, r)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.AddCookie(cookie)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+
+	// Unknown account_id must return 404 account_not_found instead of 500.
+	st, errBody := doJSON(http.MethodPut, "/api/v1/scopes/nonexistent-account/user-123", `{"mode":"copilot"}`)
+	if st != http.StatusNotFound || !strings.Contains(string(errBody), "account_not_found") {
+		t.Fatalf("PUT unknown account status=%d body=%s, want 404 account_not_found", st, string(errBody))
+	}
+
+	// Persist personal chat ('user') assistant settings including task_creation_mode='confirm'.
+	payload := `{
+		"thread_type": "user",
+		"mode": "copilot",
+		"relation_role": "client",
+		"pronouns_profile": "em_anh",
+		"allow_auto_task": true,
+		"allow_status_query": true,
+		"task_creation_mode": "confirm",
+		"confidence_threshold": 0.9,
+		"custom_prompt": "Trả lời ngắn gọn, lịch sự",
+		"reply_tone": "concise",
+		"reply_language": "vi",
+		"reply_length": "short",
+		"quote_reply": false,
+		"takeover_cooldown_minutes": 45
+	}`
+	st, putBody := doJSON(http.MethodPut, "/api/v1/scopes/"+acctID+"/user-999", payload)
+	if st != http.StatusOK {
+		t.Fatalf("PUT personal scope status=%d body=%s", st, string(putBody))
+	}
+
+	var putRes struct {
+		Scope policy.Scope `json:"scope"`
+	}
+	if err := json.Unmarshal(putBody, &putRes); err != nil {
+		t.Fatalf("unmarshal PUT response: %v", err)
+	}
+	if putRes.Scope.ThreadType != "user" || putRes.Scope.Mode != policy.ModeCopilot ||
+		putRes.Scope.TaskCreationMode != policy.TaskCreationConfirm || !putRes.Scope.AllowAutoTask ||
+		putRes.Scope.PronounsProfile != "em_anh" || putRes.Scope.ReplyTone != policy.ReplyToneConcise ||
+		putRes.Scope.QuoteReply || putRes.Scope.TakeoverCooldownMinutes != 45 {
+		t.Fatalf("unexpected PUT personal scope response: %+v", putRes.Scope)
+	}
+
+	// Re-fetch via GET and verify persistence.
+	st, getBody := doJSON(http.MethodGet, "/api/v1/scopes/"+acctID+"/user-999", "")
+	if st != http.StatusOK {
+		t.Fatalf("GET personal scope status=%d body=%s", st, string(getBody))
+	}
+	var getRes struct {
+		Scope policy.Scope `json:"scope"`
+		Found bool         `json:"found"`
+	}
+	if err := json.Unmarshal(getBody, &getRes); err != nil {
+		t.Fatalf("unmarshal GET response: %v", err)
+	}
+	if !getRes.Found || getRes.Scope.TaskCreationMode != policy.TaskCreationConfirm ||
+		getRes.Scope.CustomPrompt != "Trả lời ngắn gọn, lịch sự" {
+		t.Fatalf("unexpected GET personal scope: found=%v scope=%+v", getRes.Found, getRes.Scope)
+	}
+}

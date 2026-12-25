@@ -2,7 +2,6 @@ import * as React from "react";
 import {
   AlertCircleIcon,
   CheckCircle2Icon,
-  CheckIcon,
   ChevronsUpDownIcon,
   PlugZapIcon,
   RefreshCwIcon,
@@ -22,6 +21,14 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@/components/ui/command";
+import {
   Field,
   FieldDescription,
   FieldError,
@@ -39,7 +46,6 @@ import {
   InputGroupInput,
 } from "@/components/ui/input-group";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
@@ -161,25 +167,15 @@ function ModelPickerInput({
 }) {
   const { t } = useI18n();
   const [open, setOpen] = React.useState(false);
-  const [search, setSearch] = React.useState("");
 
   const orderedModels = React.useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const list = q
-      ? models.filter(
-          (m) =>
-            m.id.toLowerCase().includes(q) ||
-            (m.display_name?.toLowerCase().includes(q) ?? false) ||
-            (m.owned_by?.toLowerCase().includes(q) ?? false),
-        )
-      : [...models];
-    return list.sort((a, b) => {
+    return models.toSorted((a, b) => {
       const aMatch = (a.kind ?? "chat") === preferKind ? 0 : 1;
       const bMatch = (b.kind ?? "chat") === preferKind ? 0 : 1;
       if (aMatch !== bMatch) return aMatch - bMatch;
       return a.id.localeCompare(b.id);
     });
-  }, [models, preferKind, search]);
+  }, [models, preferKind]);
 
   if (models.length === 0 || disabled) {
     return (
@@ -204,12 +200,11 @@ function ModelPickerInput({
   }
 
   return (
-    <InputGroup data-disabled={disabled ? true : undefined}>
+    <InputGroup>
       <InputGroupInput
         ref={inputRef}
         id={id}
         required={required}
-        disabled={disabled}
         autoCorrect="off"
         autoCapitalize="none"
         spellCheck={false}
@@ -223,13 +218,7 @@ function ModelPickerInput({
         onBlur={onBlur}
       />
       <InputGroupAddon align="inline-end">
-        <Popover
-          open={open}
-          onOpenChange={(nextOpen) => {
-            setOpen(nextOpen);
-            if (!nextOpen) setSearch("");
-          }}
-        >
+        <Popover open={open} onOpenChange={setOpen}>
           <PopoverTrigger
             render={
               <InputGroupButton
@@ -242,62 +231,50 @@ function ModelPickerInput({
           >
             <ChevronsUpDownIcon aria-hidden="true" />
           </PopoverTrigger>
-          <PopoverContent align="end" className="w-80 gap-2 p-2">
-            <Input
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              placeholder={t.settings.searchModelsPlaceholder}
-              className="h-8 text-xs"
-              value={search}
-              onCompositionEnd={onCompositionEnd}
-              onKeyDown={blockImeEnter}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            {orderedModels.length === 0 ? (
-              <p className="px-2 py-4 text-center text-xs text-muted-foreground">
-                {t.settings.noModelsMatch}
-              </p>
-            ) : (
-              <ScrollArea className="max-h-56">
-                <div className="flex flex-col gap-0.5 pe-2">
+          <PopoverContent align="end" className="w-[min(20rem,calc(100dvw-2rem))] gap-0 p-0">
+            <Command>
+              <CommandInput
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                placeholder={t.settings.searchModelsPlaceholder}
+                onCompositionEnd={onCompositionEnd}
+                onKeyDown={blockImeEnter}
+              />
+              <CommandList aria-label={t.settings.pickModelAria} className="max-h-60">
+                <CommandEmpty>{t.settings.noModelsMatch}</CommandEmpty>
+                <CommandGroup>
                   {orderedModels.map((model) => {
                     const selected = value.trim() === model.id;
                     return (
-                      <Button
+                      <CommandItem
                         key={model.id}
-                        type="button"
-                        variant={selected ? "secondary" : "ghost"}
-                        size="sm"
-                        className="h-auto w-full justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left font-normal"
-                        onClick={() => {
+                        value={`${model.id} ${model.display_name ?? ""} ${model.owned_by ?? ""}`}
+                        data-checked={selected ? "true" : undefined}
+                        onSelect={() => {
                           onChange(model.id);
                           setOpen(false);
-                          setSearch("");
                         }}
                       >
-                        <span className="flex min-w-0 flex-col">
-                          <span className="truncate font-mono text-xs text-foreground">
-                            {model.id}
-                          </span>
+                        <div className="flex min-w-0 flex-1 flex-col">
+                          <span className="truncate font-mono text-xs">{model.id}</span>
                           {model.display_name && model.display_name !== model.id ? (
                             <span className="truncate text-xs text-muted-foreground">
                               {model.display_name}
                             </span>
                           ) : null}
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1.5">
-                          {model.kind === "embedding" ? (
-                            <Badge variant="outline">{t.settings.modelKindEmbedding}</Badge>
-                          ) : null}
-                          {selected ? <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" /> : null}
-                        </span>
-                      </Button>
+                        </div>
+                        {model.kind === "embedding" ? (
+                          <Badge variant="outline">{t.settings.modelKindEmbedding}</Badge>
+                        ) : (
+                          <Badge variant="secondary">{t.settings.modelKindChat}</Badge>
+                        )}
+                      </CommandItem>
                     );
                   })}
-                </div>
-              </ScrollArea>
-            )}
+                </CommandGroup>
+              </CommandList>
+            </Command>
           </PopoverContent>
         </Popover>
       </InputGroupAddon>
@@ -325,8 +302,10 @@ export function AIProviderDialog({
   const { t } = useI18n();
   const nameRef = React.useRef<HTMLInputElement | null>(null);
   const baseUrlRef = React.useRef<HTMLInputElement | null>(null);
+  const apiKeyRef = React.useRef<HTMLInputElement | null>(null);
   const triageRef = React.useRef<HTMLInputElement | null>(null);
   const reasonerRef = React.useRef<HTMLInputElement | null>(null);
+  const probeSeqRef = React.useRef(0);
 
   const [presetId, setPresetId] = React.useState("custom");
   const [displayName, setDisplayName] = React.useState("");
@@ -357,6 +336,7 @@ export function AIProviderDialog({
     providerType === "gemini" || providerType === "openai" || providerType === "anthropic";
 
   React.useEffect(() => {
+    probeSeqRef.current += 1;
     if (!open) return;
     setErrors({});
     setApiKey("");
@@ -387,10 +367,13 @@ export function AIProviderDialog({
   }, [open, isCreate, provider]);
 
   const applyPreset = (id: string) => {
+    probeSeqRef.current += 1;
     setPresetId(id);
     setFetchedModels([]);
     setModelsError(null);
     setTestResult(null);
+    setFetchingModels(false);
+    setTestingConnection(false);
     const preset = COMPAT_PRESETS.find((p) => p.id === id);
     if (!preset || id === "custom") return;
     setDisplayName(preset.displayName);
@@ -410,23 +393,44 @@ export function AIProviderDialog({
     });
   };
 
-  const buildProbePayload = (): AIProviderProbeInput | null => {
+  const buildProbePayload = (intent: "models" | "test"): AIProviderProbeInput | null => {
     const trimmedBaseUrl = baseUrl.trim();
     const trimmedKey = apiKey.trim();
-    const hasEffectiveKey = trimmedKey.length > 0 || (!isCreate && Boolean(provider?.has_api_key) && !clearApiKey);
+    const hasEffectiveKey =
+      trimmedKey.length > 0 || (!isCreate && Boolean(provider?.has_api_key) && !clearApiKey);
+    const endpointMsg =
+      intent === "test"
+        ? t.settings.testConnectionNeedEndpoint
+        : t.settings.fetchModelsNeedEndpoint;
+    const keyMsg =
+      intent === "test" ? t.settings.testConnectionNeedKey : t.settings.fetchModelsNeedKey;
 
     if (isCustomCompatible && (!trimmedBaseUrl || !isValidHttpUrl(trimmedBaseUrl))) {
-      setErrors((prev) => ({ ...prev, baseUrl: t.settings.fetchModelsNeedEndpoint }));
+      setErrors((prev) => ({ ...prev, baseUrl: endpointMsg }));
       baseUrlRef.current?.focus();
       return null;
     }
     if (!isCustomCompatible && trimmedBaseUrl && !isValidHttpUrl(trimmedBaseUrl)) {
-      setErrors((prev) => ({ ...prev, baseUrl: t.settings.customEndpointRequired }));
+      setErrors((prev) => ({ ...prev, baseUrl: endpointMsg }));
       baseUrlRef.current?.focus();
       return null;
     }
     if (requiresApiKey && !hasEffectiveKey) {
-      setModelsError(t.settings.fetchModelsNeedKey);
+      if (intent === "test") {
+        setTestResult({
+          ok: false,
+          provider_type: providerType,
+          endpoint: trimmedBaseUrl,
+          models_count: 0,
+          latency_ms: 0,
+          message: keyMsg,
+        });
+      } else {
+        setModelsError(keyMsg);
+      }
+      if (!clearApiKey) {
+        apiKeyRef.current?.focus();
+      }
       return null;
     }
 
@@ -446,12 +450,14 @@ export function AIProviderDialog({
 
   const handleFetchModels = async () => {
     setModelsError(null);
-    const payload = buildProbePayload();
+    const payload = buildProbePayload("models");
     if (!payload) return;
 
+    const seq = ++probeSeqRef.current;
     setFetchingModels(true);
     try {
       const res = await api.settings.fetchProviderModels(payload);
+      if (probeSeqRef.current !== seq) return;
       if (!res.ok) {
         setFetchedModels([]);
         setModelsError(res.error ?? t.common.errorGeneric);
@@ -477,24 +483,29 @@ export function AIProviderDialog({
         setEmbeddingModel(firstEmbed.id);
       }
     } catch (err) {
+      if (probeSeqRef.current !== seq) return;
       setFetchedModels([]);
       setModelsError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setFetchingModels(false);
+      if (probeSeqRef.current === seq) {
+        setFetchingModels(false);
+      }
     }
   };
 
   const handleTestConnection = async () => {
-    setModelsError(null);
     setTestResult(null);
-    const payload = buildProbePayload();
+    const payload = buildProbePayload("test");
     if (!payload) return;
 
+    const seq = ++probeSeqRef.current;
     setTestingConnection(true);
     try {
       const res = await api.settings.testProvider(payload);
+      if (probeSeqRef.current !== seq) return;
       setTestResult(res);
     } catch (err) {
+      if (probeSeqRef.current !== seq) return;
       setTestResult({
         ok: false,
         provider_type: providerType,
@@ -504,7 +515,9 @@ export function AIProviderDialog({
         message: err instanceof Error ? err.message : t.common.errorGeneric,
       });
     } finally {
-      setTestingConnection(false);
+      if (probeSeqRef.current === seq) {
+        setTestingConnection(false);
+      }
     }
   };
 
@@ -588,9 +601,16 @@ export function AIProviderDialog({
     }
   };
 
+  const apiKeyHint =
+    !isCreate && provider?.has_api_key
+      ? t.settings.apiKeyConfiguredHint
+      : isCustomCompatible || providerType === "ollama"
+        ? t.settings.apiKeyOptionalHint
+        : null;
+
   return (
-    <ResponsiveDialog open={open} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent closeLabel={t.common.close} className="sm:max-w-lg">
+    <ResponsiveDialog open={open} busy={submitting} onOpenChange={onOpenChange}>
+      <ResponsiveDialogContent className="sm:max-w-lg">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>
             {isCreate
@@ -610,12 +630,13 @@ export function AIProviderDialog({
           <form id="ai-provider-form" onSubmit={handleSubmit} noValidate>
             <FieldGroup className="gap-4">
               {isCreate ? (
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldTitle id="provider-preset-label">{t.settings.providerPresetLabel}</FieldTitle>
                   <ToggleGroup
                     size="sm"
                     variant="outline"
                     spacing={1}
+                    disabled={submitting}
                     aria-labelledby="provider-preset-label"
                     className="flex-wrap"
                     value={[presetId]}
@@ -634,12 +655,16 @@ export function AIProviderDialog({
               ) : null}
 
               {!builtin ? (
-                <Field data-invalid={errors.displayName ? true : undefined}>
+                <Field
+                  data-invalid={errors.displayName ? true : undefined}
+                  data-disabled={submitting || undefined}
+                >
                   <FieldLabel htmlFor="ai-provider-name">{t.settings.providerNameField}</FieldLabel>
                   <Input
                     ref={nameRef}
                     id="ai-provider-name"
                     required
+                    disabled={submitting}
                     placeholder={t.settings.providerNamePlaceholder}
                     value={displayName}
                     aria-invalid={Boolean(errors.displayName)}
@@ -665,7 +690,10 @@ export function AIProviderDialog({
                 </Field>
               ) : null}
 
-              <Field data-invalid={errors.baseUrl ? true : undefined}>
+              <Field
+                data-invalid={errors.baseUrl ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="ai-provider-base-url">
                   {isCustomCompatible ? t.settings.customEndpointField : t.settings.baseUrlField}
                 </FieldLabel>
@@ -678,6 +706,7 @@ export function AIProviderDialog({
                   autoCapitalize="none"
                   spellCheck={false}
                   required={isCustomCompatible}
+                  disabled={submitting}
                   placeholder={t.settings.customEndpointPlaceholder}
                   className="font-mono text-xs"
                   value={baseUrl}
@@ -721,12 +750,14 @@ export function AIProviderDialog({
                 ) : null}
               </Field>
 
-              <Field data-disabled={clearApiKey ? true : undefined}>
+              <Field data-disabled={clearApiKey || submitting ? true : undefined}>
                 <FieldLabel htmlFor="ai-provider-key">{t.settings.apiKeyField}</FieldLabel>
                 <PasswordInput
+                  ref={apiKeyRef}
                   id="ai-provider-key"
                   autoComplete="off"
-                  disabled={clearApiKey}
+                  disabled={clearApiKey || submitting}
+                  aria-describedby={apiKeyHint ? "ai-provider-key-hint" : undefined}
                   className="font-mono text-xs"
                   value={apiKey}
                   onCompositionEnd={onCompositionEnd}
@@ -737,17 +768,16 @@ export function AIProviderDialog({
                     setModelsError(null);
                   }}
                 />
-                {!isCreate && provider?.has_api_key ? (
-                  <FieldDescription>{t.settings.apiKeyConfiguredHint}</FieldDescription>
-                ) : isCustomCompatible || providerType === "ollama" ? (
-                  <FieldDescription>{t.settings.apiKeyOptionalHint}</FieldDescription>
+                {apiKeyHint ? (
+                  <FieldDescription id="ai-provider-key-hint">{apiKeyHint}</FieldDescription>
                 ) : null}
               </Field>
 
               {!isCreate && provider?.has_api_key ? (
-                <Field orientation="horizontal">
+                <Field orientation="horizontal" data-disabled={submitting || undefined}>
                   <Checkbox
                     id="ai-provider-clear-key"
+                    disabled={submitting}
                     checked={clearApiKey}
                     onCheckedChange={(checked) => {
                       const next = Boolean(checked);
@@ -843,13 +873,17 @@ export function AIProviderDialog({
                 </Alert>
               ) : null}
 
-              <div className="grid gap-4 sm:grid-cols-2">
-                <Field data-invalid={errors.triageModel ? true : undefined}>
+              <FieldGroup className="grid gap-4 sm:grid-cols-2">
+                <Field
+                  data-invalid={errors.triageModel ? true : undefined}
+                  data-disabled={submitting || undefined}
+                >
                   <FieldLabel htmlFor="ai-provider-triage">{t.settings.triageModelField}</FieldLabel>
                   <ModelPickerInput
                     id="ai-provider-triage"
                     inputRef={triageRef}
                     required
+                    disabled={submitting}
                     value={triageModel}
                     invalid={Boolean(errors.triageModel)}
                     describedBy={errors.triageModel ? "ai-provider-triage-error" : undefined}
@@ -876,7 +910,10 @@ export function AIProviderDialog({
                   ) : null}
                 </Field>
 
-                <Field data-invalid={errors.reasonerModel ? true : undefined}>
+                <Field
+                  data-invalid={errors.reasonerModel ? true : undefined}
+                  data-disabled={submitting || undefined}
+                >
                   <FieldLabel htmlFor="ai-provider-reasoner">
                     {t.settings.reasonerModelField}
                   </FieldLabel>
@@ -884,6 +921,7 @@ export function AIProviderDialog({
                     id="ai-provider-reasoner"
                     inputRef={reasonerRef}
                     required
+                    disabled={submitting}
                     value={reasonerModel}
                     invalid={Boolean(errors.reasonerModel)}
                     describedBy={errors.reasonerModel ? "ai-provider-reasoner-error" : undefined}
@@ -909,15 +947,16 @@ export function AIProviderDialog({
                     <FieldError id="ai-provider-reasoner-error">{errors.reasonerModel}</FieldError>
                   ) : null}
                 </Field>
-              </div>
+              </FieldGroup>
 
-              <Field data-disabled={!supportsEmbeddings ? true : undefined}>
+              <Field data-disabled={!supportsEmbeddings || submitting ? true : undefined}>
                 <FieldLabel htmlFor="ai-provider-embed">
                   {t.settings.embeddingModelField}
                 </FieldLabel>
                 <ModelPickerInput
                   id="ai-provider-embed"
-                  disabled={!supportsEmbeddings}
+                  disabled={!supportsEmbeddings || submitting}
+                  describedBy="ai-provider-embed-hint"
                   value={supportsEmbeddings ? embeddingModel : ""}
                   models={fetchedModels}
                   preferKind="embedding"
@@ -925,7 +964,7 @@ export function AIProviderDialog({
                   blockImeEnter={blockImeEnter}
                   onChange={setEmbeddingModel}
                 />
-                <FieldDescription>
+                <FieldDescription id="ai-provider-embed-hint">
                   {supportsEmbeddings
                     ? t.settings.embeddingOptionalHint
                     : t.settings.embeddingUnsupportedHint}
@@ -937,21 +976,34 @@ export function AIProviderDialog({
               <FieldSet className="gap-3">
                 <FieldLegend variant="label">{t.settings.providerStatusLegend}</FieldLegend>
                 <FieldGroup className="gap-3">
-                  <Field orientation="horizontal" className="items-center justify-between">
+                  <Field
+                    orientation="horizontal"
+                    className="items-center justify-between"
+                    data-disabled={submitting || undefined}
+                  >
                     <FieldLabel htmlFor="ai-provider-enabled">{t.settings.enabledLabel}</FieldLabel>
                     <Switch
                       id="ai-provider-enabled"
+                      disabled={submitting}
                       checked={enabled}
-                      onCheckedChange={setEnabled}
+                      onCheckedChange={(checked) => {
+                        setEnabled(checked);
+                        if (!checked) setIsDefault(false);
+                      }}
                     />
                   </Field>
 
-                  <Field orientation="horizontal" className="items-center justify-between">
+                  <Field
+                    orientation="horizontal"
+                    className="items-center justify-between"
+                    data-disabled={submitting || undefined}
+                  >
                     <FieldLabel htmlFor="ai-provider-default">
                       {t.settings.defaultProviderLabel}
                     </FieldLabel>
                     <Switch
                       id="ai-provider-default"
+                      disabled={submitting}
                       checked={isDefault}
                       onCheckedChange={(checked) => {
                         setIsDefault(checked);

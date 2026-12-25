@@ -1,5 +1,4 @@
 import * as React from "react";
-import { cn } from "cn";
 import {
   ContactRoundIcon,
   LayersIcon,
@@ -9,6 +8,8 @@ import {
   TriangleAlertIcon,
   UsersIcon,
 } from "lucide-react";
+import { AccountColorDot, isAttentionAccountStatus } from "@/components/account-badge";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { PageHeader } from "@/components/page-header";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -32,8 +33,17 @@ import {
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { getAccountColorDotClass } from "@/features/connections/account-colors";
 import { FriendsTab } from "@/features/contacts/friends-tab";
+import { useI18n } from "@/i18n/context";
+import {
+  type ZaloContactDTO,
+  type ZaloFriendRequestDTO,
+  type ZaloGroupDTO,
+  type ZaloGroupInviteDTO,
+  zaloApi,
+} from "@/lib/api-zalo";
+import { fetchCached, getCached, invalidateCache } from "@/lib/swr-cache";
+import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 
 const FindTab = React.lazy(() =>
   import("@/features/contacts/find-tab").then((m) => ({ default: m.FindTab })),
@@ -54,16 +64,6 @@ const InviteToGroupsDialog = React.lazy(() =>
     default: m.InviteToGroupsDialog,
   })),
 );
-import { useI18n } from "@/i18n/context";
-import {
-  type ZaloContactDTO,
-  type ZaloFriendRequestDTO,
-  type ZaloGroupDTO,
-  type ZaloGroupInviteDTO,
-  zaloApi,
-} from "@/lib/api-zalo";
-import { fetchCached, getCached, invalidateCache } from "@/lib/swr-cache";
-import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 
 type ContactsTabId = "friends" | "requests" | "find" | "groups";
 
@@ -338,11 +338,8 @@ export default function ContactsView() {
     if (activeTab === "requests" && !loadedTabsRef.current.has("requests")) {
       loadedTabsRef.current.add("requests");
       void loadRequestsData();
-    } else if (activeTab === "groups" && !loadedTabsRef.current.has("groups")) {
-      loadedTabsRef.current.add("groups");
-      void loadGroupsData();
     }
-  }, [activeTab, selectedAccountId, loadRequestsData, loadGroupsData]);
+  }, [activeTab, selectedAccountId, loadRequestsData]);
 
   React.useEffect(() => {
     return subscribeEvents((event) => {
@@ -424,13 +421,7 @@ export default function ContactsView() {
                   <SelectGroup>
                     {accounts.map((acc) => (
                       <SelectItem key={acc.id} value={acc.id}>
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            "size-2 shrink-0 rounded-full",
-                            getAccountColorDotClass(acc.color_tag),
-                          )}
-                        />
+                        <AccountColorDot colorTag={acc.color_tag} />
                         <span className="truncate">{acc.label}</span>
                       </SelectItem>
                     ))}
@@ -480,7 +471,7 @@ export default function ContactsView() {
       />
 
       {!selectedAccount ? (
-        <Empty className="py-14">
+        <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <ContactRoundIcon aria-hidden="true" />
@@ -489,7 +480,7 @@ export default function ContactsView() {
             <EmptyDescription>{t.connections.noAccountsDescription}</EmptyDescription>
           </EmptyHeader>
           <EmptyContent>
-            <Button type="button" onClick={() => navigate("connections")}>
+            <Button type="button" variant="brand" onClick={() => navigate("connections")}>
               <PlugIcon data-icon="inline-start" aria-hidden="true" />
               <span>{t.nav.manageConnections}</span>
             </Button>
@@ -498,7 +489,11 @@ export default function ContactsView() {
       ) : (
         <>
           {selectedAccount.status !== "connected" ? (
-            <Alert>
+            <Alert
+              variant={
+                isAttentionAccountStatus(selectedAccount.status) ? "destructive" : "default"
+              }
+            >
               <TriangleAlertIcon aria-hidden="true" />
               <AlertTitle>{selectedAccount.label}</AlertTitle>
               <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
@@ -517,9 +512,18 @@ export default function ContactsView() {
 
           <Tabs
             value={activeTab}
-            onValueChange={(val) => setActiveTab(val as ContactsTabId)}
+            onValueChange={(val) => {
+              if (
+                val === "friends" ||
+                val === "requests" ||
+                val === "find" ||
+                val === "groups"
+              ) {
+                setActiveTab(val);
+              }
+            }}
           >
-            <TabsList>
+            <TabsList className="scroll-fade-x">
               <TabsTrigger value="friends">
                 <span>{t.contacts.friendsTab}</span>
                 {friends.length > 0 ? (
@@ -567,24 +571,14 @@ export default function ContactsView() {
 
             <TabsContent value="requests" className="pt-4">
               {activeTab === "requests" ? (
-                <React.Suspense
-                  fallback={
-                    <div
-                      role="status"
-                      className="flex items-center gap-2 py-8 text-sm text-muted-foreground"
-                    >
-                      <Spinner />
-                      <span>{t.common.loading}</span>
-                    </div>
-                  }
-                >
+                <React.Suspense fallback={<SectionLoadingSkeleton variant="grid" rows={4} />}>
                   <RequestsTab
                     accountId={selectedAccount.id}
                     requests={requests}
                     loading={requestsLoading}
                     loadError={requestsError}
                     onReload={async () => {
-                      await Promise.all([loadRequestsData(), loadFriendsData()]);
+                      await Promise.all([loadRequestsData(true), loadFriendsData(true)]);
                     }}
                   />
                 </React.Suspense>
@@ -593,21 +587,11 @@ export default function ContactsView() {
 
             <TabsContent value="find" className="pt-4">
               {activeTab === "find" ? (
-                <React.Suspense
-                  fallback={
-                    <div
-                      role="status"
-                      className="flex items-center gap-2 py-8 text-sm text-muted-foreground"
-                    >
-                      <Spinner />
-                      <span>{t.common.loading}</span>
-                    </div>
-                  }
-                >
+                <React.Suspense fallback={<SectionLoadingSkeleton variant="grid" rows={2} />}>
                   <FindTab
                     account={selectedAccount}
                     onOpenChat={(c) => handleOpenInbox(c.user_id)}
-                    onRequestSent={loadRequestsData}
+                    onRequestSent={() => loadRequestsData(true)}
                   />
                 </React.Suspense>
               ) : null}
@@ -615,17 +599,7 @@ export default function ContactsView() {
 
             <TabsContent value="groups" className="pt-4">
               {activeTab === "groups" ? (
-                <React.Suspense
-                  fallback={
-                    <div
-                      role="status"
-                      className="flex items-center gap-2 py-8 text-sm text-muted-foreground"
-                    >
-                      <Spinner />
-                      <span>{t.common.loading}</span>
-                    </div>
-                  }
-                >
+                <React.Suspense fallback={<SectionLoadingSkeleton variant="grid" rows={4} />}>
                   <GroupsTab
                     accountId={selectedAccount.id}
                     groups={groups}
@@ -633,7 +607,7 @@ export default function ContactsView() {
                     friends={friends}
                     loading={groupsLoading}
                     loadError={groupsError}
-                    onReload={loadGroupsData}
+                    onReload={() => loadGroupsData(true)}
                     onOpenGroupChat={(g) => handleOpenInbox(g.group_id)}
                   />
                 </React.Suspense>
@@ -651,7 +625,7 @@ export default function ContactsView() {
                 }}
                 onOpenChat={(c) => handleOpenInbox(c.user_id)}
                 onOpenInviteToGroups={(c) => setInviteTarget(c)}
-                onContactChanged={loadFriendsData}
+                onContactChanged={() => loadFriendsData(true)}
               />
             ) : null}
 

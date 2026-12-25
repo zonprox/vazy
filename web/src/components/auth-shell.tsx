@@ -4,6 +4,7 @@ import { ArrowLeftIcon, GlobeIcon, MoonIcon, SunIcon } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 export interface AuthShellProps {
   brandIcon: ReactNode;
@@ -108,15 +109,22 @@ export function AuthShell({
             <GlobeIcon data-icon="inline-start" aria-hidden="true" />
             <span>{localeAction.displayCode}</span>
           </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            onClick={themeAction.onClick}
-            aria-label={themeAction.label}
-          >
-            {themeAction.isDark ? <SunIcon aria-hidden="true" /> : <MoonIcon aria-hidden="true" />}
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={themeAction.onClick}
+                  aria-label={themeAction.label}
+                />
+              }
+            >
+              {themeAction.isDark ? <SunIcon aria-hidden="true" /> : <MoonIcon aria-hidden="true" />}
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{themeAction.label}</TooltipContent>
+          </Tooltip>
         </div>
       </header>
 

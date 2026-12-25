@@ -63,17 +63,14 @@
   display: none;
 }
 
+[data-slot="input-otp"]::selection {
+  background: transparent;
+  color: transparent;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   @view-transition {
     navigation: auto;
-  }
-}
-
-@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-  [data-floating-chrome] {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    background-color: var(--background);
   }
 }
 

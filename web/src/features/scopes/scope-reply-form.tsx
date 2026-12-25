@@ -25,6 +25,7 @@ import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber, formatPercent } from "@/i18n/formatters";
 import type {
@@ -34,6 +35,7 @@ import type {
   ReplyLength,
   ReplyTone,
   ScopeDTO,
+  TaskCreationMode,
   ThreadMode,
 } from "@/lib/api";
 
@@ -58,9 +60,10 @@ export function normalizeScopeForEdit(scope: ScopeDTO): ScopeDTO {
     ...scope,
     relation_role: scope.relation_role || "contact",
     pronouns_profile: scope.pronouns_profile || "neutral",
-    confidence_threshold: Number.isFinite(scope.confidence_threshold)
-      ? scope.confidence_threshold
-      : 0.85,
+    confidence_threshold:
+      Number.isFinite(scope.confidence_threshold) && scope.confidence_threshold > 0
+        ? Math.min(1, Math.max(0.5, scope.confidence_threshold))
+        : 0.85,
     custom_prompt: scope.custom_prompt ?? "",
     reply_tone: scope.reply_tone || "natural",
     reply_language: scope.reply_language || "auto",
@@ -72,11 +75,15 @@ export function normalizeScopeForEdit(scope: ScopeDTO): ScopeDTO {
       Number.isFinite(scope.takeover_cooldown_minutes)
         ? scope.takeover_cooldown_minutes
         : 30,
+    task_creation_mode: scope.task_creation_mode === "confirm" ? "confirm" : "auto",
     quiet_hours: scope.quiet_hours ?? null,
   };
 }
 
-export function buildScopeUpdatePayload(scope: ScopeDTO): Partial<ScopeDTO> {
+export function buildScopeUpdatePayload(
+  scope: ScopeDTO,
+  options?: { includeLabels?: boolean },
+): Partial<ScopeDTO> {
   const normalized = normalizeScopeForEdit(scope);
   const clampedConf = Math.min(
     1,
@@ -100,13 +107,15 @@ export function buildScopeUpdatePayload(scope: ScopeDTO): Partial<ScopeDTO> {
           : {}),
       };
 
+  const includeLabels = options?.includeLabels ?? true;
   const payload: Partial<ScopeDTO> = {
     thread_type: normalized.thread_type,
-    labels: normalized.labels,
+    ...(includeLabels ? { labels: normalized.labels } : {}),
     mode: normalized.mode,
     relation_role: normalized.relation_role,
     pronouns_profile: normalized.pronouns_profile,
     allow_auto_task: normalized.allow_auto_task,
+    task_creation_mode: normalized.task_creation_mode,
     allow_status_query: normalized.allow_status_query,
     confidence_threshold: clampedConf,
     quiet_hours: quietHours,
@@ -133,6 +142,7 @@ export function ScopeReplyForm({
   disabled = false,
 }: ScopeReplyFormProps) {
   const { locale, t } = useI18n();
+  const { onCompositionEnd } = useImeEnterGuard();
   const scope = normalizeScopeForEdit(value);
   const isGroup = scope.thread_type === "group";
   const twoColClass = layout === "dialog" ? "grid grid-cols-1 gap-4 sm:grid-cols-2" : "flex flex-col gap-3";
@@ -213,11 +223,21 @@ export function ScopeReplyForm({
     if (!COOLDOWN_PRESETS.includes(current as (typeof COOLDOWN_PRESETS)[number])) {
       base.push({
         value: String(current),
-        label: `${formatNumber(current, locale)} min`,
+        label: interpolate(t.scopes.takeoverCooldownOptions.customMinutes, {
+          minutes: formatNumber(current, locale),
+        }),
       });
     }
     return base;
   }, [t.scopes.takeoverCooldownOptions, scope.takeover_cooldown_minutes, locale]);
+
+  const taskCreationModeItems = React.useMemo(
+    () => [
+      { value: "auto", label: t.scopes.taskCreationAuto },
+      { value: "confirm", label: t.scopes.taskCreationConfirm },
+    ],
+    [t.scopes.taskCreationAuto, t.scopes.taskCreationConfirm],
+  );
 
   const quietEnabled = Boolean(scope.quiet_hours?.enabled);
   const quietStart = scope.quiet_hours?.start || DEFAULT_QUIET_START;
@@ -303,6 +323,7 @@ export function ScopeReplyForm({
                   ? t.scopes.customPromptGroupPlaceholder
                   : t.scopes.customPromptUserPlaceholder
               }
+              onCompositionEnd={onCompositionEnd}
               onChange={(e) => update({ custom_prompt: e.target.value })}
             />
             <FieldDescription>{t.scopes.customPromptHint}</FieldDescription>
@@ -316,7 +337,7 @@ export function ScopeReplyForm({
       <FieldSet>
         <FieldLegend variant="label">{t.scopes.replyStyleSection}</FieldLegend>
         <FieldGroup className="gap-3">
-          <div className={twoColClass}>
+          <FieldGroup className={twoColClass}>
             <Field data-disabled={disabled || undefined}>
               <FieldLabel htmlFor={`${idPrefix}-role`}>{t.scopes.relationRoleField}</FieldLabel>
               <Select
@@ -364,9 +385,9 @@ export function ScopeReplyForm({
                 </SelectContent>
               </Select>
             </Field>
-          </div>
+          </FieldGroup>
 
-          <div className={twoColClass}>
+          <FieldGroup className={twoColClass}>
             <Field data-disabled={disabled || undefined}>
               <FieldLabel htmlFor={`${idPrefix}-tone`}>{t.scopes.replyToneField}</FieldLabel>
               <Select
@@ -414,7 +435,7 @@ export function ScopeReplyForm({
                 </SelectContent>
               </Select>
             </Field>
-          </div>
+          </FieldGroup>
 
           <Field data-disabled={disabled || undefined}>
             <FieldLabel htmlFor={`${idPrefix}-length`}>{t.scopes.replyLengthField}</FieldLabel>
@@ -486,6 +507,7 @@ export function ScopeReplyForm({
             </div>
             <Slider
               aria-labelledby={`${idPrefix}-confidence-label`}
+              aria-describedby={`${idPrefix}-confidence-hint`}
               min={50}
               max={100}
               step={5}
@@ -496,7 +518,9 @@ export function ScopeReplyForm({
                 update({ confidence_threshold: pct / 100 });
               }}
             />
-            <FieldDescription>{t.scopes.confidenceThresholdHint}</FieldDescription>
+            <FieldDescription id={`${idPrefix}-confidence-hint`}>
+              {t.scopes.confidenceThresholdHint}
+            </FieldDescription>
           </Field>
 
           <Field data-disabled={disabled || undefined}>
@@ -533,7 +557,7 @@ export function ScopeReplyForm({
 
           <Field
             orientation="horizontal"
-            className="items-center justify-between"
+            className="items-start justify-between gap-4"
             data-disabled={disabled || undefined}
           >
             <FieldContent>
@@ -552,7 +576,7 @@ export function ScopeReplyForm({
 
           <Field
             orientation="horizontal"
-            className="items-center justify-between"
+            className="items-start justify-between gap-4"
             data-disabled={disabled || undefined}
           >
             <FieldContent>
@@ -581,7 +605,7 @@ export function ScopeReplyForm({
           </Field>
 
           {quietEnabled ? (
-            <div className="grid grid-cols-2 gap-3">
+            <FieldGroup className="grid grid-cols-2 gap-3">
               <Field data-disabled={disabled || undefined}>
                 <FieldLabel htmlFor={`${idPrefix}-quiet-start`}>
                   {t.scopes.quietHoursStart}
@@ -628,7 +652,7 @@ export function ScopeReplyForm({
                   }
                 />
               </Field>
-            </div>
+            </FieldGroup>
           ) : null}
         </FieldGroup>
       </FieldSet>
@@ -653,9 +677,43 @@ export function ScopeReplyForm({
             />
           </Field>
 
+          <Field data-disabled={disabled || !scope.allow_auto_task || undefined}>
+            <FieldLabel htmlFor={`${idPrefix}-task-creation-mode`}>
+              {t.scopes.taskCreationModeField}
+            </FieldLabel>
+            <Select
+              items={taskCreationModeItems}
+              value={scope.task_creation_mode}
+              disabled={disabled || !scope.allow_auto_task}
+              onValueChange={(v) => {
+                if (v === "auto" || v === "confirm") {
+                  update({ task_creation_mode: v as TaskCreationMode });
+                }
+              }}
+            >
+              <SelectTrigger id={`${idPrefix}-task-creation-mode`} className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {taskCreationModeItems.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            <FieldDescription>
+              {scope.allow_auto_task
+                ? t.scopes.taskCreationModeHint
+                : t.scopes.taskCreationDisabledHint}
+            </FieldDescription>
+          </Field>
+
           <Field
             orientation="horizontal"
-            className="items-center justify-between"
+            className="items-start justify-between gap-4"
             data-disabled={disabled || undefined}
           >
             <FieldContent>

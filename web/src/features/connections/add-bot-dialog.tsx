@@ -1,4 +1,5 @@
 import * as React from "react";
+import { AccountColorDot } from "@/components/account-badge";
 import { PasswordInput } from "@/components/password-input";
 import {
   ResponsiveDialog,
@@ -66,6 +67,19 @@ export function AddBotDialog({
   }>({});
   const [submitting, setSubmitting] = React.useState(false);
 
+  React.useEffect(() => {
+    if (!open) {
+      setToken("");
+      setWebhookSecret("");
+      setErrors({});
+    }
+  }, [open]);
+
+  const accountColorMap = React.useMemo(
+    () => new Map(accounts.map((a) => [a.id, a.color_tag])),
+    [accounts],
+  );
+
   const boundAccountItems = React.useMemo(
     () => [
       { value: null as string | null, label: t.connections.botUnifiedAccount },
@@ -81,9 +95,9 @@ export function AddBotDialog({
       .map((s) => s.trim())
       .filter(Boolean);
     const nextErrors: { label?: string; token?: string; owners?: string } = {};
-    if (!label.trim()) nextErrors.label = t.connections.botLabelField;
-    if (!token.trim()) nextErrors.token = t.connections.botTokenField;
-    if (owners.length === 0) nextErrors.owners = t.connections.botOwnerIdsField;
+    if (!label.trim()) nextErrors.label = t.common.fieldRequired;
+    if (!token.trim()) nextErrors.token = t.common.fieldRequired;
+    if (owners.length === 0) nextErrors.owners = t.common.fieldRequired;
 
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
@@ -108,6 +122,8 @@ export function AddBotDialog({
       onOpenChange(false);
       setLabel("");
       setToken("");
+      setMode("polling");
+      setBoundAccountId(null);
       setOwnerIds("");
       setWebhookSecret("");
       await onCreated();
@@ -122,8 +138,19 @@ export function AddBotDialog({
   };
 
   return (
-    <ResponsiveDialog open={open} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent closeLabel={t.common.close}>
+    <ResponsiveDialog
+      open={open}
+      busy={submitting}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) {
+          setToken("");
+          setWebhookSecret("");
+          setErrors({});
+        }
+        onOpenChange(nextOpen);
+      }}
+    >
+      <ResponsiveDialogContent>
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.connections.botDialogTitle}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>
@@ -134,12 +161,16 @@ export function AddBotDialog({
         <ResponsiveDialogBody>
           <form id="add-bot-form" onSubmit={handleSubmit} noValidate>
             <FieldGroup>
-              <Field data-invalid={errors.label ? true : undefined}>
+              <Field
+                data-invalid={errors.label ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="bot-label">{t.connections.botLabelField}</FieldLabel>
                 <Input
                   ref={labelRef}
                   id="bot-label"
                   required
+                  disabled={submitting}
                   value={label}
                   aria-invalid={Boolean(errors.label)}
                   aria-describedby={errors.label ? "bot-label-error" : undefined}
@@ -158,13 +189,17 @@ export function AddBotDialog({
                 />
                 {errors.label ? <FieldError id="bot-label-error">{errors.label}</FieldError> : null}
               </Field>
-              <Field data-invalid={errors.token ? true : undefined}>
+              <Field
+                data-invalid={errors.token ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="bot-token">{t.connections.botTokenField}</FieldLabel>
                 <PasswordInput
                   ref={tokenRef}
                   id="bot-token"
                   autoComplete="off"
                   required
+                  disabled={submitting}
                   className="font-mono"
                   value={token}
                   aria-invalid={Boolean(errors.token)}
@@ -184,12 +219,17 @@ export function AddBotDialog({
                 />
                 {errors.token ? <FieldError id="bot-token-error">{errors.token}</FieldError> : null}
               </Field>
-              <Field orientation="horizontal" className="items-center justify-between">
+              <Field
+                orientation="horizontal"
+                data-disabled={submitting || undefined}
+                className="items-center justify-between"
+              >
                 <FieldTitle id="bot-mode-label">{t.connections.botModeField}</FieldTitle>
                 <ToggleGroup
                   size="sm"
                   variant="outline"
                   spacing={0}
+                  disabled={submitting}
                   aria-labelledby="bot-mode-label"
                   value={[mode]}
                   onValueChange={(vals) => {
@@ -201,12 +241,13 @@ export function AddBotDialog({
                   <ToggleGroupItem value="webhook">{t.connections.botModeWebhook}</ToggleGroupItem>
                 </ToggleGroup>
               </Field>
-              <Field>
+              <Field data-disabled={submitting || undefined}>
                 <FieldLabel htmlFor="bot-bound-acc">
                   {t.connections.botBoundAccountField}
                 </FieldLabel>
                 <Select
                   items={boundAccountItems}
+                  disabled={submitting}
                   value={boundAccountId}
                   onValueChange={(val) => setBoundAccountId(val ?? null)}
                 >
@@ -217,19 +258,29 @@ export function AddBotDialog({
                     <SelectGroup>
                       {boundAccountItems.map((item) => (
                         <SelectItem key={item.value ?? "__unified"} value={item.value}>
-                          {item.label}
+                          {item.value ? (
+                            <AccountColorDot colorTag={accountColorMap.get(item.value)} />
+                          ) : null}
+                          <span className="truncate">{item.label}</span>
                         </SelectItem>
                       ))}
                     </SelectGroup>
                   </SelectContent>
                 </Select>
               </Field>
-              <Field data-invalid={errors.owners ? true : undefined}>
+              <Field
+                data-invalid={errors.owners ? true : undefined}
+                data-disabled={submitting || undefined}
+              >
                 <FieldLabel htmlFor="bot-owners">{t.connections.botOwnerIdsField}</FieldLabel>
                 <Input
                   ref={ownersRef}
                   id="bot-owners"
                   required
+                  disabled={submitting}
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   className="font-mono"
                   value={ownerIds}
                   aria-invalid={Boolean(errors.owners)}
@@ -241,8 +292,13 @@ export function AddBotDialog({
                   onCompositionEnd={onCompositionEnd}
                   onKeyDown={blockImeEnter}
                   onChange={(e) => {
-                    setOwnerIds(e.target.value);
-                    if (errors.owners && e.target.value.trim()) {
+                    const nextVal = e.target.value;
+                    setOwnerIds(nextVal);
+                    const parsed = nextVal
+                      .split(",")
+                      .map((s) => s.trim())
+                      .filter(Boolean);
+                    if (errors.owners && parsed.length > 0) {
                       setErrors((prev) => {
                         const next = { ...prev };
                         delete next.owners;
@@ -259,13 +315,14 @@ export function AddBotDialog({
                 ) : null}
               </Field>
               {mode === "webhook" ? (
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="bot-webhook-secret">
                     {t.connections.botWebhookSecretField}
                   </FieldLabel>
                   <PasswordInput
                     id="bot-webhook-secret"
                     autoComplete="off"
+                    disabled={submitting}
                     className="font-mono"
                     value={webhookSecret}
                     onCompositionEnd={onCompositionEnd}

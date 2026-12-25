@@ -10,6 +10,7 @@ export type AccountStatus =
   | "error";
 
 export type ThreadMode = "ignore" | "observe" | "copilot" | "autonomous";
+export type TaskCreationMode = "auto" | "confirm";
 export type TaskStatus = "new" | "in_progress" | "waiting" | "done" | "overdue" | "archived";
 export type TaskPriority = "low" | "medium" | "high" | "urgent";
 export type AIProviderType = "gemini" | "openai" | "anthropic" | "ollama" | "openai_compatible";
@@ -123,6 +124,7 @@ export interface ScopeDTO {
   relation_role: string;
   pronouns_profile: string;
   allow_auto_task: boolean;
+  task_creation_mode: TaskCreationMode;
   allow_status_query: boolean;
   confidence_threshold: number;
   takeover_until: number;
@@ -335,6 +337,8 @@ export interface TaskDTO {
   zalo_reminder_id: string;
   due_at: number;
   updated_at: number;
+  last_followup_at?: number | undefined;
+  followup_count?: number | undefined;
   updates?: TaskUpdateDTO[];
 }
 
@@ -585,6 +589,7 @@ export interface WSEventEnvelope {
     | "approval.created"
     | "approval.resolved"
     | "task.upserted"
+    | "task.followup"
     | "bot.status"
     | "settings.chat_updated"
     | "settings.storage_updated";

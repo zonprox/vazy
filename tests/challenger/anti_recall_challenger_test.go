@@ -1006,16 +1006,17 @@ func TestChallengerBotRouterSecurityAnd429QuotaTransition(t *testing.T) {
 			t.Fatalf("owner malformed webhook ack expected 200, got %d", code)
 		}
 	}
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(5 * time.Second)
+	var joined string
 	for time.Now().Before(deadline) {
-		if outboundCalls.Load() >= 5 {
+		mu.Lock()
+		joined = strings.Join(sentTexts, "\n")
+		mu.Unlock()
+		if strings.Contains(joined, "Vazy Status") && strings.Contains(joined, "no downloadable media URL") {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	mu.Lock()
-	joined := strings.Join(sentTexts, "\n")
-	mu.Unlock()
 	if !strings.Contains(joined, "Vazy Status") {
 		t.Fatalf("expected /status@SpoofedBot to resolve safely for allowlisted owner, sent:\n%s", joined)
 	}

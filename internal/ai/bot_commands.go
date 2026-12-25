@@ -104,6 +104,17 @@ func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps)
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
+		Name:    "progress",
+		Aliases: []string{"p"},
+		Usage:   "/progress <id_or_query> <pct%> [note]",
+		Summary: "Update progress percentage and note on a tracked task",
+		MinArgs: 2,
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			return a.handleBotProgressCommand(ctx, c)
+		},
+	})
+
+	router.RegisterCommand(zalobot.CommandSpec{
 		Name:    "pending",
 		Usage:   "/pending [account]",
 		Summary: "List Copilot drafts waiting for approval",
@@ -390,6 +401,49 @@ func (a *Agent) handleBotResumeCommand(ctx context.Context, c *zalobot.CallbackC
 		return err
 	}
 	return c.ReplyMarkdown(ctx, fmt.Sprintf("Resumed AI on `%s`.", threadRef))
+}
+
+func (a *Agent) handleBotProgressCommand(ctx context.Context, c *zalobot.CallbackContext) error {
+	pctIdx := -1
+	var pct int
+	// Pass 1: prefer explicit '%'-suffixed percentage token so multi-word titles with numbers (e.g. "Phase 2 80%") parse accurately.
+	for i := 1; i < len(c.Args); i++ {
+		rawTok := strings.TrimSpace(c.Args[i])
+		if !strings.HasSuffix(rawTok, "%") {
+			continue
+		}
+		numStr := strings.TrimSuffix(rawTok, "%")
+		if parsed, err := strconv.Atoi(numStr); err == nil && parsed >= 0 && parsed <= 100 {
+			pctIdx = i
+			pct = parsed
+			break
+		}
+	}
+	// Pass 2: positional fallback for `/progress <id_or_token> <0-100> [note]` without '%'.
+	if pctIdx < 0 && len(c.Args) >= 2 {
+		if parsed, err := strconv.Atoi(strings.TrimSpace(c.Args[1])); err == nil && parsed >= 0 && parsed <= 100 {
+			pctIdx = 1
+			pct = parsed
+		}
+	}
+	if pctIdx <= 0 {
+		return c.ReplyMarkdown(ctx, "Usage: `/progress <id_or_query> <0-100%> [note]`")
+	}
+	ref := strings.TrimSpace(strings.Join(c.Args[:pctIdx], " "))
+	note := strings.TrimSpace(strings.Join(c.Args[pctIdx+1:], " "))
+	if ref == "" {
+		return c.ReplyMarkdown(ctx, "Usage: `/progress <id_or_query> <0-100%> [note]`")
+	}
+
+	updated, err := a.updateTaskProgressForOwner(ctx, strings.TrimSpace(c.BoundAccountID), ref, ref, "", &pct, note, true)
+	if err != nil {
+		return err
+	}
+	reply := fmt.Sprintf("Updated *%s*: `%s` (%d%%)", sanitizeBotMarkdown(updated.Title), updated.Status, updated.ProgressPct)
+	if note != "" {
+		reply += "\nNote: " + sanitizeBotMarkdown(note)
+	}
+	return c.ReplyMarkdown(ctx, reply)
 }
 
 func (a *Agent) handleBotStealthCommand(ctx context.Context, c *zalobot.CallbackContext, deps BotRouteDeps) error {

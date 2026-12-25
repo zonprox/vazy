@@ -4,17 +4,10 @@ import {
   TrashIcon,
   UploadIcon,
 } from "lucide-react";
+import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { DatePicker } from "@/components/date-picker";
 import { LoadErrorAlert } from "@/components/load-error-alert";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -26,26 +19,29 @@ import {
 } from "@/components/ui/card";
 import {
   Field,
+  FieldError,
   FieldGroup,
   FieldLabel,
   FieldTitle,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { useI18n } from "@/i18n/context";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { interpolate, useI18n } from "@/i18n/context";
 import { formatDateTime } from "@/i18n/formatters";
 import {
   zaloApi,
   type ZaloAvatarHistoryDTO,
   type ZaloProfileDTO,
 } from "@/lib/api-zalo";
+import { initialsFromName } from "@/lib/initials";
+import { sanitizeImageSrc } from "@/lib/media-url";
 
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_IMAGE_MIME = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 function normalizeDobForInput(raw: string): string {
@@ -71,6 +67,8 @@ export function ZaloProfileTab({
 }) {
   const { locale, t } = useI18n();
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const nameInputRef = React.useRef<HTMLInputElement | null>(null);
+  const reqIdRef = React.useRef(0);
 
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
@@ -78,6 +76,7 @@ export function ZaloProfileTab({
   const [avatars, setAvatars] = React.useState<ZaloAvatarHistoryDTO[]>([]);
 
   const [displayName, setDisplayName] = React.useState("");
+  const [nameError, setNameError] = React.useState<string | null>(null);
   const [gender, setGender] = React.useState<number>(0);
   const [dob, setDob] = React.useState("");
   const [bio, setBio] = React.useState("");
@@ -90,13 +89,16 @@ export function ZaloProfileTab({
   const [deletingAvatar, setDeletingAvatar] = React.useState(false);
 
   const load = React.useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setLoadError(null);
+    setNameError(null);
     try {
       const [profileRes, avatarList] = await Promise.all([
         zaloApi.account.getProfile(accountId),
         zaloApi.account.listAvatars(accountId),
       ]);
+      if (reqIdRef.current !== reqId) return;
       const p = profileRes.profile;
       setProfile(p);
       setAvatars(avatarList);
@@ -105,20 +107,31 @@ export function ZaloProfileTab({
       setDob(normalizeDobForInput(p.dob ?? ""));
       setBio(p.bio ?? "");
     } catch (err) {
+      if (reqIdRef.current !== reqId) return;
       setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setLoading(false);
+      if (reqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, [accountId, t.common.errorGeneric]);
 
   React.useEffect(() => {
     void load();
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [load]);
 
   const handleProfileSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const trimmedName = displayName.trim();
-    if (!trimmedName) return;
+    if (!trimmedName) {
+      setNameError(t.common.fieldRequired);
+      nameInputRef.current?.focus();
+      return;
+    }
+    setNameError(null);
     setSavingProfile(true);
     try {
       const res = await zaloApi.account.updateProfile(accountId, {
@@ -161,7 +174,7 @@ export function ZaloProfileTab({
     e.target.value = "";
     if (!file) return;
     if (!ALLOWED_IMAGE_MIME.has(file.type) || file.size > MAX_IMAGE_BYTES) {
-      toast.add({ title: t.common.errorGeneric, type: "error" });
+      toast.add({ title: t.common.invalidImageFile, type: "error" });
       return;
     }
 
@@ -171,10 +184,17 @@ export function ZaloProfileTab({
       fd.set("file", file);
       const res = await zaloApi.account.uploadAvatar(accountId, fd);
       setProfile((prev) => (prev ? { ...prev, avatar_url: res.avatar_url } : prev));
-      const updatedAvatars = await zaloApi.account.listAvatars(accountId);
-      setAvatars(updatedAvatars);
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
       await onAccountUpdated();
+      try {
+        const updatedAvatars = await zaloApi.account.listAvatars(accountId);
+        setAvatars(updatedAvatars);
+      } catch (refreshErr) {
+        toast.add({
+          title: refreshErr instanceof Error ? refreshErr.message : t.common.loadFailedTitle,
+          type: "error",
+        });
+      }
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
@@ -221,20 +241,16 @@ export function ZaloProfileTab({
   };
 
   if (loading) {
-    return (
-      <div className="flex flex-col gap-4">
-        <Skeleton className="h-24 w-full rounded-3xl" />
-        <Skeleton className="h-56 w-full rounded-3xl" />
-        <Skeleton className="h-32 w-full rounded-3xl" />
-      </div>
-    );
+    return <SectionLoadingSkeleton variant="profile" rows={3} />;
   }
 
   if (loadError) {
     return <LoadErrorAlert message={loadError} onRetry={() => void load()} />;
   }
 
-  const fallbackText = (displayName || profile?.zalo_name || "ZL").slice(0, 2).toUpperCase();
+  const profileName = displayName || profile?.zalo_name || "";
+  const fallbackText = initialsFromName(profileName, "ZL");
+  const profileAvatarSrc = sanitizeImageSrc(profile?.avatar_url);
 
   return (
     <div className="flex flex-col gap-6">
@@ -242,16 +258,16 @@ export function ZaloProfileTab({
         <CardHeader>
           <div className="flex flex-wrap items-center gap-4">
             <Avatar className="size-16 shrink-0">
-              {profile?.avatar_url ? (
+              {profileAvatarSrc ? (
                 <AvatarImage
-                  src={profile.avatar_url}
-                  alt={profile.display_name || profile.zalo_name}
+                  src={profileAvatarSrc}
+                  alt={profile?.display_name || profile?.zalo_name || t.connections.zaloSettings.profileTab}
                 />
               ) : null}
               <AvatarFallback>{fallbackText}</AvatarFallback>
             </Avatar>
             <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <CardTitle className="truncate">
+              <CardTitle render={<h2 />} className="truncate">
                 {profile?.display_name || profile?.zalo_name || "—"}
               </CardTitle>
               <CardDescription className="truncate font-mono text-xs">
@@ -265,8 +281,9 @@ export function ZaloProfileTab({
                 ref={fileInputRef}
                 type="file"
                 accept="image/jpeg,image/png,image/webp"
+                tabIndex={-1}
+                aria-hidden="true"
                 className="sr-only"
-                aria-label={t.connections.zaloSettings.uploadAvatarAction}
                 onChange={(e) => void handleAvatarSelected(e)}
               />
               <Button
@@ -288,24 +305,35 @@ export function ZaloProfileTab({
         </CardHeader>
       </Card>
 
-      <form onSubmit={(e) => void handleProfileSubmit(e)} className="flex flex-col gap-4">
+      <form onSubmit={(e) => void handleProfileSubmit(e)} noValidate className="flex flex-col gap-4">
         <FieldGroup>
-          <Field>
+          <Field
+            data-invalid={nameError ? true : undefined}
+            data-disabled={savingProfile || undefined}
+          >
             <FieldLabel htmlFor="zalo-profile-name">
               {t.connections.zaloSettings.displayNameLabel}
             </FieldLabel>
             <Input
+              ref={nameInputRef}
               id="zalo-profile-name"
               name="display_name"
               required
+              disabled={savingProfile}
               value={displayName}
+              aria-invalid={Boolean(nameError)}
+              aria-describedby={nameError ? "zalo-profile-name-error" : undefined}
               onCompositionEnd={onCompositionEnd}
               onKeyDown={blockImeEnter}
-              onChange={(e) => setDisplayName(e.target.value)}
+              onChange={(e) => {
+                setDisplayName(e.target.value);
+                if (nameError && e.target.value.trim()) setNameError(null);
+              }}
             />
+            {nameError ? <FieldError id="zalo-profile-name-error">{nameError}</FieldError> : null}
           </Field>
 
-          <Field>
+          <Field data-disabled={savingProfile || undefined}>
             <FieldTitle id="zalo-profile-gender-label">
               {t.connections.zaloSettings.genderLabel}
             </FieldTitle>
@@ -313,6 +341,7 @@ export function ZaloProfileTab({
               size="sm"
               variant="outline"
               spacing={0}
+              disabled={savingProfile}
               aria-labelledby="zalo-profile-gender-label"
               value={[String(gender)]}
               onValueChange={(vals) => {
@@ -334,16 +363,18 @@ export function ZaloProfileTab({
             </ToggleGroup>
           </Field>
 
-          <Field>
+          <Field data-disabled={savingProfile || undefined}>
             <FieldLabel htmlFor="zalo-profile-dob">
               {t.connections.zaloSettings.dobLabel}
             </FieldLabel>
-            <Input
+            <DatePicker
               id="zalo-profile-dob"
-              name="dob"
-              type="date"
               value={dob}
-              onChange={(e) => setDob(e.target.value)}
+              onValueChange={setDob}
+              disabled={savingProfile}
+              captionLayout="dropdown"
+              startMonth={new Date(1920, 0)}
+              endMonth={new Date(new Date().getFullYear(), 11)}
             />
           </Field>
         </FieldGroup>
@@ -358,9 +389,9 @@ export function ZaloProfileTab({
 
       <Separator />
 
-      <form onSubmit={(e) => void handleBioSubmit(e)} className="flex flex-col gap-4">
+      <form onSubmit={(e) => void handleBioSubmit(e)} noValidate className="flex flex-col gap-4">
         <FieldGroup>
-          <Field>
+          <Field data-disabled={savingBio || undefined}>
             <FieldLabel htmlFor="zalo-profile-bio">
               {t.connections.zaloSettings.bioLabel}
             </FieldLabel>
@@ -368,6 +399,7 @@ export function ZaloProfileTab({
               id="zalo-profile-bio"
               name="bio"
               rows={3}
+              disabled={savingBio}
               value={bio}
               onCompositionEnd={onCompositionEnd}
               onKeyDown={blockImeEnter}
@@ -391,22 +423,31 @@ export function ZaloProfileTab({
               {t.connections.zaloSettings.avatarHistoryTitle}
             </h3>
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-              {avatars.map((item) => {
+              {avatars.map((item, idx) => {
                 const isReusing = reusingPhotoId === item.photo_id;
+                const formattedDate = formatDateTime(item.created_at, locale);
+                const itemLabel = formattedDate || `#${idx + 1}`;
+                const itemAvatarSrc = sanitizeImageSrc(item.thumb_url || item.url);
                 return (
                   <Card key={item.photo_id} variant="surface" size="sm">
                     <CardHeader className="items-center text-center">
                       <Avatar className="size-16">
-                        <AvatarImage
-                          src={item.thumb_url || item.url}
-                          alt={t.connections.zaloSettings.avatarHistoryTitle}
-                        />
+                        {itemAvatarSrc ? (
+                          <AvatarImage
+                            src={itemAvatarSrc}
+                            alt={`${t.connections.zaloSettings.avatarHistoryTitle} — ${itemLabel}`}
+                          />
+                        ) : null}
                         <AvatarFallback>{fallbackText}</AvatarFallback>
                       </Avatar>
+                      <CardTitle render={<h3 />} className="sr-only">
+                        {itemLabel}
+                      </CardTitle>
                       <CardDescription className="text-xs tabular-nums">
-                        {formatDateTime(item.created_at, locale)}
+                        {formattedDate}
                       </CardDescription>
                     </CardHeader>
+                    <Separator />
                     <CardFooter className="justify-center gap-1.5">
                       <Button
                         type="button"
@@ -422,15 +463,24 @@ export function ZaloProfileTab({
                         )}
                         <span>{t.connections.zaloSettings.reuseAvatarAction}</span>
                       </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={t.connections.zaloSettings.deleteAvatarAction}
-                        onClick={() => setDeleteTarget(item)}
-                      >
-                        <TrashIcon aria-hidden="true" />
-                      </Button>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={interpolate(t.common.deleteItemAria, { name: itemLabel })}
+                              onClick={() => setDeleteTarget(item)}
+                            />
+                          }
+                        >
+                          <TrashIcon aria-hidden="true" />
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          {t.connections.zaloSettings.deleteAvatarAction}
+                        </TooltipContent>
+                      </Tooltip>
                     </CardFooter>
                   </Card>
                 );
@@ -440,28 +490,14 @@ export function ZaloProfileTab({
         </>
       ) : null}
 
-      <AlertDialog
+      <ConfirmAlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t.common.confirmDeleteTitle}</AlertDialogTitle>
-            <AlertDialogDescription>{t.common.confirmDeleteDescription}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deletingAvatar}>{t.common.cancel}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={deletingAvatar}
-              onClick={() => void confirmDeleteAvatar()}
-            >
-              {deletingAvatar ? <Spinner data-icon="inline-start" /> : null}
-              <span>{t.common.delete}</span>
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        title={t.common.confirmDeleteTitle}
+        description={t.common.confirmDeleteDescription}
+        busy={deletingAvatar}
+        onConfirm={confirmDeleteAvatar}
+      />
     </div>
   );
 }

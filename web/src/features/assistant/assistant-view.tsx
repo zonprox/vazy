@@ -12,7 +12,12 @@ import {
   UploadIcon,
   WrenchIcon,
 } from "lucide-react";
+import { AccountBadge, AccountColorDot } from "@/components/account-badge";
+import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { CopyButton } from "@/components/copy-button";
+import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { PageHeader } from "@/components/page-header";
 import {
   ResponsiveDialog,
@@ -24,16 +29,6 @@ import {
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
@@ -59,6 +54,7 @@ import { Input } from "@/components/ui/input";
 import {
   InputGroup,
   InputGroupAddon,
+  InputGroupButton,
   InputGroupText,
   InputGroupTextarea,
 } from "@/components/ui/input-group";
@@ -68,6 +64,7 @@ import {
   Message,
   MessageAvatar,
   MessageContent,
+  MessageFooter,
   MessageHeader,
 } from "@/components/ui/message";
 import {
@@ -87,7 +84,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import {
   Table,
@@ -100,6 +96,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   Trace,
   TraceCollapsible,
@@ -114,6 +111,9 @@ import { interpolate, useI18n } from "@/i18n/context";
 import { formatDateTime } from "@/i18n/formatters";
 import { api, type KBDocumentDTO } from "@/lib/api";
 import { useWorkspace } from "@/lib/workspace-context";
+
+const KB_PAGE_SIZE = 20;
+const GLOBAL_SCOPE_VALUE = "__global";
 
 interface ChatTurn {
   id: string;
@@ -139,19 +139,56 @@ export default function AssistantView() {
 
   const [docs, setDocs] = React.useState<KBDocumentDTO[]>([]);
   const [kbQuery, setKbQuery] = React.useState("");
+  const [kbPage, setKbPage] = React.useState(1);
   const [loadingDocs, setLoadingDocs] = React.useState(true);
   const [docsError, setDocsError] = React.useState<string | null>(null);
   const [noteOpen, setNoteOpen] = React.useState(false);
   const [noteTitle, setNoteTitle] = React.useState("");
-  const [noteScope, setNoteScope] = React.useState<string | null>(null);
+  const [noteScope, setNoteScope] = React.useState<string>(GLOBAL_SCOPE_VALUE);
   const [noteContent, setNoteContent] = React.useState("");
   const [noteErrors, setNoteErrors] = React.useState<{ title?: string; content?: string }>({});
   const [savingNote, setSavingNote] = React.useState(false);
   const [uploading, setUploading] = React.useState(false);
   const [deleteId, setDeleteId] = React.useState<string | null>(null);
+  const [deleting, setDeleting] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const noteTitleRef = React.useRef<HTMLInputElement | null>(null);
   const noteContentRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const chatReqRef = React.useRef<{ seq: number; accountId: string | null }>({
+    seq: 0,
+    accountId: activeAccountId,
+  });
+
+  React.useEffect(() => {
+    if (chatReqRef.current.accountId !== activeAccountId) {
+      chatReqRef.current = {
+        seq: chatReqRef.current.seq + 1,
+        accountId: activeAccountId,
+      };
+      setAsking(false);
+    }
+  }, [activeAccountId]);
+
+  const resetNoteDraft = React.useCallback(() => {
+    setNoteTitle("");
+    setNoteContent("");
+    setNoteErrors({});
+    setNoteScope(activeAccountId ?? GLOBAL_SCOPE_VALUE);
+  }, [activeAccountId]);
+
+  const openNoteDialog = () => {
+    resetNoteDraft();
+    setNoteOpen(true);
+  };
+
+  const handleClearChat = () => {
+    chatReqRef.current = {
+      seq: chatReqRef.current.seq + 1,
+      accountId: activeAccountId,
+    };
+    setAsking(false);
+    setTurns([]);
+  };
 
   const loadDocs = React.useCallback(async () => {
     setLoadingDocs(true);
@@ -173,32 +210,46 @@ export default function AssistantView() {
   const sendPrompt = async (rawPrompt: string) => {
     const q = rawPrompt.trim();
     if (!q || asking) return;
-    const userTurn: ChatTurn = { id: `u-${Date.now()}`, role: "user", text: q };
+    const reqId = chatReqRef.current.seq + 1;
+    const reqAccountId = activeAccountId;
+    chatReqRef.current = { seq: reqId, accountId: reqAccountId };
+
+    const userTurnId = `u-${reqId}-${Date.now()}`;
+    const userTurn: ChatTurn = { id: userTurnId, role: "user", text: q };
     setTurns((prev) => [...prev, userTurn]);
     setPrompt("");
     setAsking(true);
     try {
       const res = await api.assistant.chat({
-        ...(activeAccountId ? { account_id: activeAccountId } : {}),
+        ...(reqAccountId ? { account_id: reqAccountId } : {}),
         prompt: q,
       });
+      if (chatReqRef.current.seq !== reqId || chatReqRef.current.accountId !== reqAccountId) {
+        return;
+      }
       setTurns((prev) => [
         ...prev,
         {
-          id: `a-${Date.now()}`,
+          id: `a-${reqId}-${Date.now()}`,
           role: "assistant",
           text: res.reply,
           traces: res.tool_traces,
         },
       ]);
     } catch (err) {
+      if (chatReqRef.current.seq !== reqId || chatReqRef.current.accountId !== reqAccountId) {
+        return;
+      }
+      setTurns((prev) => prev.filter((turn) => turn.id !== userTurnId));
       setPrompt((cur) => (cur.trim() ? cur : q));
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setAsking(false);
+      if (chatReqRef.current.seq === reqId && chatReqRef.current.accountId === reqAccountId) {
+        setAsking(false);
+      }
     }
   };
 
@@ -230,8 +281,8 @@ export default function AssistantView() {
   const handleCreateNote = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const nextErrors: { title?: string; content?: string } = {};
-    if (!noteTitle.trim()) nextErrors.title = t.assistant.kbTitleField;
-    if (!noteContent.trim()) nextErrors.content = t.assistant.kbContentField;
+    if (!noteTitle.trim()) nextErrors.title = t.common.fieldRequired;
+    if (!noteContent.trim()) nextErrors.content = t.common.fieldRequired;
     if (Object.keys(nextErrors).length > 0) {
       setNoteErrors(nextErrors);
       if (nextErrors.title) noteTitleRef.current?.focus();
@@ -243,12 +294,11 @@ export default function AssistantView() {
     try {
       await api.kb.createNote({
         title: noteTitle.trim(),
-        account_id: noteScope,
+        account_id: noteScope === GLOBAL_SCOPE_VALUE ? null : noteScope,
         content_text: noteContent.trim(),
       });
       setNoteOpen(false);
-      setNoteTitle("");
-      setNoteContent("");
+      resetNoteDraft();
       toast.add({ title: t.assistant.kbNoteSavedToast, type: "success" });
       await loadDocs();
     } catch (err) {
@@ -262,44 +312,47 @@ export default function AssistantView() {
   };
 
   const confirmDelete = async () => {
-    if (!deleteId) return;
+    if (!deleteId || deleting) return;
+    setDeleting(true);
     try {
       await api.kb.remove(deleteId);
       setDocs((prev) => prev.filter((d) => d.id !== deleteId));
       toast.add({ title: t.assistant.kbDeletedToast, type: "success" });
+      setDeleteId(null);
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setDeleteId(null);
+      setDeleting(false);
     }
   };
 
   const scopeItems = React.useMemo(
     () => [
-      { value: null as string | null, label: t.assistant.kbGlobalScope },
+      { value: GLOBAL_SCOPE_VALUE, label: t.assistant.kbGlobalScope },
       ...accounts.map((a) => ({ value: a.id, label: a.label })),
     ],
-    [accounts, t],
+    [accounts, t.assistant.kbGlobalScope],
   );
 
   const accountMap = React.useMemo(
-    () => new Map(accounts.map((a) => [a.id, a.label])),
+    () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
   );
 
-  const activeAccountLabel = activeAccountId
-    ? (accountMap.get(activeAccountId) ?? activeAccountId)
-    : t.common.allAccounts;
+  const activeAccount = activeAccountId ? accountMap.get(activeAccountId) ?? null : null;
+  const activeAccountLabel = activeAccount
+    ? activeAccount.label
+    : activeAccountId ?? t.common.allAccounts;
 
   const filteredDocs = React.useMemo(() => {
     const q = kbQuery.trim().toLowerCase();
     if (!q) return docs;
     return docs.filter((doc) => {
       const scopeLabel = doc.account_id
-        ? (accountMap.get(doc.account_id) ?? doc.account_id)
+        ? (accountMap.get(doc.account_id)?.label ?? doc.account_id)
         : t.assistant.kbGlobalScope;
       return (
         doc.title.toLowerCase().includes(q) ||
@@ -308,6 +361,18 @@ export default function AssistantView() {
       );
     });
   }, [docs, kbQuery, accountMap, t.assistant.kbGlobalScope, t.assistant.kbSourceTypes]);
+
+  React.useEffect(() => {
+    setKbPage(1);
+  }, [kbQuery, activeAccountId]);
+
+  const totalKbPages = Math.max(1, Math.ceil(filteredDocs.length / KB_PAGE_SIZE));
+  const safeKbPage = Math.min(kbPage, totalKbPages);
+
+  const paginatedDocs = React.useMemo(() => {
+    const start = (safeKbPage - 1) * KB_PAGE_SIZE;
+    return filteredDocs.slice(start, start + KB_PAGE_SIZE);
+  }, [filteredDocs, safeKbPage]);
 
   const starterSuggestions = React.useMemo(
     () => [
@@ -351,7 +416,9 @@ export default function AssistantView() {
                 ref={fileInputRef}
                 type="file"
                 accept=".txt,.md,.csv,.json,.pdf,.docx"
-                className="hidden"
+                tabIndex={-1}
+                aria-hidden="true"
+                className="sr-only"
                 onChange={(e) => void handleUpload(e)}
               />
               <Button
@@ -368,7 +435,7 @@ export default function AssistantView() {
                 )}
                 <span>{t.assistant.kbUploadAction}</span>
               </Button>
-              <Button type="button" variant="brand" size="sm" onClick={() => setNoteOpen(true)}>
+              <Button type="button" variant="brand" size="sm" onClick={openNoteDialog}>
                 <PlusIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{t.assistant.kbAddNoteAction}</span>
               </Button>
@@ -379,14 +446,17 @@ export default function AssistantView() {
         <TabsContent value="chat" className="pt-4">
           <Card
             size="sm"
-            className="min-h-[28rem] gap-0 overflow-hidden py-0 lg:h-[calc(100dvh-18.5rem)]"
+            className="h-[calc(100dvh-19rem)] min-h-[28rem] gap-0 overflow-hidden py-0 lg:h-[calc(100dvh-18.5rem)]"
           >
             <CardHeader className="py-3">
               <div className="flex min-w-0 items-center gap-2">
                 <CardTitle render={<h2 />} className="text-sm">
                   {t.common.appName}
                 </CardTitle>
-                <Badge variant="outline">{activeAccountLabel}</Badge>
+                <AccountBadge
+                  label={activeAccountLabel}
+                  colorTag={activeAccount?.color_tag}
+                />
               </div>
               {turns.length > 0 ? (
                 <CardAction>
@@ -395,7 +465,7 @@ export default function AssistantView() {
                     variant="ghost"
                     size="sm"
                     disabled={asking}
-                    onClick={() => setTurns([])}
+                    onClick={handleClearChat}
                   >
                     <RotateCcwIcon data-icon="inline-start" aria-hidden="true" />
                     <span>{t.assistant.clearChatAction}</span>
@@ -407,7 +477,7 @@ export default function AssistantView() {
 
             <CardContent className="flex min-h-0 flex-1 flex-col py-4">
               {turns.length === 0 ? (
-                <Empty className="my-auto py-8">
+                <Empty size="sm" className="my-auto">
                   <EmptyHeader>
                     <EmptyMedia variant="icon">
                       <BotIcon aria-hidden="true" />
@@ -435,7 +505,7 @@ export default function AssistantView() {
                 </Empty>
               ) : (
                 <MessageScrollerProvider autoScroll>
-                  <MessageScroller className="min-h-[20rem] flex-1">
+                  <MessageScroller className="min-h-0 flex-1">
                     <MessageScrollerViewport>
                       <MessageScrollerContent className="gap-4 px-1">
                         {turns.map((turn) => (
@@ -457,7 +527,7 @@ export default function AssistantView() {
                                   {turn.role === "user" ? t.inbox.youLabel : t.common.appName}
                                 </MessageHeader>
                                 {turn.traces && turn.traces.length > 0 ? (
-                                  <Trace className="mb-2">
+                                  <Trace>
                                     <TraceCollapsible>
                                       <TraceCollapsibleTrigger>
                                         <TraceLine>
@@ -474,7 +544,7 @@ export default function AssistantView() {
                                       <TraceCollapsibleContent>
                                         <Trace>
                                           {turn.traces.map((traceItem, idx) => (
-                                            <TraceLine key={idx}>
+                                            <TraceLine key={`${turn.id}-trace-${idx}-${traceItem}`}>
                                               <TraceIcon>
                                                 <WrenchIcon aria-hidden="true" />
                                               </TraceIcon>
@@ -494,6 +564,11 @@ export default function AssistantView() {
                                     {turn.text}
                                   </BubbleContent>
                                 </Bubble>
+                                {turn.role === "assistant" && turn.text.trim() ? (
+                                  <MessageFooter className="gap-1">
+                                    <CopyButton value={turn.text} />
+                                  </MessageFooter>
+                                ) : null}
                               </MessageContent>
                             </Message>
                           </MessageScrollerItem>
@@ -512,7 +587,7 @@ export default function AssistantView() {
                                     <TraceIcon>
                                       <BotIcon aria-hidden="true" />
                                     </TraceIcon>
-                                    <TraceTitle>{t.common.loading}</TraceTitle>
+                                    <TraceTitle>{t.assistant.thinkingLabel}</TraceTitle>
                                   </TraceLine>
                                 </Trace>
                               </MessageContent>
@@ -521,7 +596,7 @@ export default function AssistantView() {
                         ) : null}
                       </MessageScrollerContent>
                     </MessageScrollerViewport>
-                    <MessageScrollerButton aria-label={t.inbox.jumpToLatest} />
+                    <MessageScrollerButton />
                   </MessageScroller>
                 </MessageScrollerProvider>
               )}
@@ -532,6 +607,7 @@ export default function AssistantView() {
               <InputGroup>
                 <InputGroupTextarea
                   rows={2}
+                  className="max-h-36 overflow-y-auto"
                   aria-label={t.assistant.promptPlaceholder}
                   placeholder={t.assistant.promptPlaceholder}
                   value={prompt}
@@ -549,11 +625,11 @@ export default function AssistantView() {
                     <Kbd>Enter</Kbd>
                     <span>{t.assistant.composerHint}</span>
                   </InputGroupText>
-                  <Button
+                  <InputGroupButton
                     type="button"
                     variant="brand"
                     size="sm"
-                    className="ms-auto"
+                    className="ms-auto h-8 gap-1 px-3"
                     disabled={asking || prompt.trim().length === 0}
                     onClick={() => void sendPrompt(prompt)}
                   >
@@ -563,7 +639,7 @@ export default function AssistantView() {
                       <SendIcon data-icon="inline-start" aria-hidden="true" />
                     )}
                     <span>{t.assistant.askAction}</span>
-                  </Button>
+                  </InputGroupButton>
                 </InputGroupAddon>
               </InputGroup>
             </CardFooter>
@@ -585,14 +661,8 @@ export default function AssistantView() {
           ) : null}
 
           {loadingDocs && docs.length === 0 ? (
-            <Card role="status" aria-label={t.common.loading}>
-              <CardContent className="flex flex-col gap-3">
-                {[0, 1, 2].map((idx) => (
-                  <Skeleton key={idx} className="h-10 w-full rounded-xl" />
-                ))}
-              </CardContent>
-            </Card>
-          ) : docs.length === 0 && !docsError ? (
+            <SectionLoadingSkeleton variant="table" rows={3} />
+          ) : docsError && docs.length === 0 ? null : docs.length === 0 ? (
             <Empty>
               <EmptyHeader>
                 <EmptyMedia variant="icon">
@@ -602,7 +672,7 @@ export default function AssistantView() {
                 <EmptyDescription>{t.assistant.noDocsDescription}</EmptyDescription>
               </EmptyHeader>
               <EmptyContent>
-                <Button type="button" variant="brand" onClick={() => setNoteOpen(true)}>
+                <Button type="button" variant="brand" onClick={openNoteDialog}>
                   <PlusIcon data-icon="inline-start" aria-hidden="true" />
                   <span>{t.assistant.kbAddNoteAction}</span>
                 </Button>
@@ -624,72 +694,93 @@ export default function AssistantView() {
               </EmptyContent>
             </Empty>
           ) : (
-            <Card className="overflow-hidden py-0">
-              <Table className="density-compact">
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>{t.assistant.kbTitleField}</TableHead>
-                    <TableHead>{t.assistant.kbScopeField}</TableHead>
-                    <TableHead>{t.assistant.kbColAdded}</TableHead>
-                    <TableHead className="text-end">{t.common.actions}</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {filteredDocs.map((doc) => (
-                    <TableRow key={doc.id}>
-                      <TableCell>
-                        <Item size="xs" className="p-0">
-                          <ItemMedia variant="icon" className="text-muted-foreground">
-                            <FileTextIcon aria-hidden="true" />
-                          </ItemMedia>
-                          <ItemContent>
-                            <ItemTitle>
-                              <span>{doc.title}</span>
-                              <Badge variant="outline">
-                                {t.assistant.kbSourceTypes[doc.source_type]}
-                              </Badge>
-                            </ItemTitle>
-                          </ItemContent>
-                        </Item>
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant="secondary">
-                          {doc.account_id
-                            ? (accountMap.get(doc.account_id) ?? doc.account_id)
-                            : t.assistant.kbGlobalScope}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="tabular-nums">
-                        {formatDateTime(doc.created_at, locale)}
-                      </TableCell>
-                      <TableCell className="text-end">
-                        <Button
-                          type="button"
-                          variant="destructive"
-                          size="icon-sm"
-                          aria-label={t.common.delete}
-                          onClick={() => setDeleteId(doc.id)}
-                        >
-                          <TrashIcon aria-hidden="true" />
-                        </Button>
-                      </TableCell>
+            <div className="flex flex-col gap-4">
+              <Card className="py-0">
+                <Table aria-label={t.assistant.kbTab} className="density-compact">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t.assistant.kbTitleField}</TableHead>
+                      <TableHead>{t.assistant.kbScopeField}</TableHead>
+                      <TableHead>{t.assistant.kbColAdded}</TableHead>
+                      <TableHead className="text-end">{t.common.actions}</TableHead>
                     </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </Card>
+                  </TableHeader>
+                  <TableBody>
+                    {paginatedDocs.map((doc) => (
+                      <TableRow key={doc.id}>
+                        <TableCell>
+                          <Item size="xs" className="max-w-sm flex-nowrap p-0">
+                            <ItemMedia variant="icon" className="text-muted-foreground">
+                              <FileTextIcon aria-hidden="true" />
+                            </ItemMedia>
+                            <ItemContent className="min-w-0">
+                              <ItemTitle className="max-w-full min-w-0">
+                                <span className="min-w-0 truncate">{doc.title}</span>
+                                <Badge variant="outline" className="shrink-0">
+                                  {t.assistant.kbSourceTypes[doc.source_type]}
+                                </Badge>
+                              </ItemTitle>
+                            </ItemContent>
+                          </Item>
+                        </TableCell>
+                        <TableCell>
+                          {doc.account_id ? (
+                            <AccountBadge
+                              label={accountMap.get(doc.account_id)?.label ?? doc.account_id}
+                              colorTag={accountMap.get(doc.account_id)?.color_tag}
+                            />
+                          ) : (
+                            <Badge variant="secondary">{t.assistant.kbGlobalScope}</Badge>
+                          )}
+                        </TableCell>
+                        <TableCell className="tabular-nums">
+                          {formatDateTime(doc.created_at, locale)}
+                        </TableCell>
+                        <TableCell className="text-end">
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  variant="destructive"
+                                  size="icon-sm"
+                                  aria-label={interpolate(t.common.deleteItemAria, {
+                                    name: doc.title,
+                                  })}
+                                  onClick={() => setDeleteId(doc.id)}
+                                />
+                              }
+                            >
+                              <TrashIcon aria-hidden="true" />
+                            </TooltipTrigger>
+                            <TooltipContent>{t.common.delete}</TooltipContent>
+                          </Tooltip>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </Card>
+              <ListPagination
+                page={safeKbPage}
+                pageSize={KB_PAGE_SIZE}
+                totalItems={filteredDocs.length}
+                onPageChange={setKbPage}
+              />
+            </div>
           )}
         </TabsContent>
       </Tabs>
 
       <ResponsiveDialog
         open={noteOpen}
+        busy={savingNote}
         onOpenChange={(open) => {
           setNoteOpen(open);
-          if (!open) setNoteErrors({});
+          resetNoteDraft();
         }}
       >
-        <ResponsiveDialogContent closeLabel={t.common.close}>
+        <ResponsiveDialogContent>
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>{t.assistant.kbNoteDialogTitle}</ResponsiveDialogTitle>
             <ResponsiveDialogDescription>
@@ -699,12 +790,16 @@ export default function AssistantView() {
           <ResponsiveDialogBody>
             <form id="kb-note-form" onSubmit={handleCreateNote} noValidate>
               <FieldGroup>
-                <Field data-invalid={noteErrors.title ? true : undefined}>
+                <Field
+                  data-invalid={noteErrors.title ? true : undefined}
+                  data-disabled={savingNote || undefined}
+                >
                   <FieldLabel htmlFor="kb-title">{t.assistant.kbTitleField}</FieldLabel>
                   <Input
                     ref={noteTitleRef}
                     id="kb-title"
                     required
+                    disabled={savingNote}
                     value={noteTitle}
                     aria-invalid={Boolean(noteErrors.title)}
                     aria-describedby={noteErrors.title ? "kb-title-error" : undefined}
@@ -720,36 +815,55 @@ export default function AssistantView() {
                         });
                       }
                     }}
+                    onBlur={() => {
+                      if (!noteTitle.trim()) {
+                        setNoteErrors((prev) => ({ ...prev, title: t.common.fieldRequired }));
+                      }
+                    }}
                   />
                   {noteErrors.title ? <FieldError id="kb-title-error">{noteErrors.title}</FieldError> : null}
                 </Field>
-                <Field>
+                <Field data-disabled={savingNote || undefined}>
                   <FieldLabel htmlFor="kb-scope">{t.assistant.kbScopeField}</FieldLabel>
                   <Select
                     items={scopeItems}
+                    disabled={savingNote}
                     value={noteScope}
-                    onValueChange={(v) => setNoteScope(v ?? null)}
+                    onValueChange={(v) => {
+                      if (v) setNoteScope(v);
+                    }}
                   >
                     <SelectTrigger id="kb-scope" className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectGroup>
-                        {scopeItems.map((item) => (
-                          <SelectItem key={item.value ?? "__global"} value={item.value}>
-                            {item.label}
-                          </SelectItem>
-                        ))}
+                        {scopeItems.map((item) => {
+                          const acc =
+                            item.value !== GLOBAL_SCOPE_VALUE
+                              ? accountMap.get(item.value)
+                              : null;
+                          return (
+                            <SelectItem key={item.value} value={item.value}>
+                              {acc ? <AccountColorDot colorTag={acc.color_tag} /> : null}
+                              <span className="truncate">{item.label}</span>
+                            </SelectItem>
+                          );
+                        })}
                       </SelectGroup>
                     </SelectContent>
                   </Select>
                 </Field>
-                <Field data-invalid={noteErrors.content ? true : undefined}>
+                <Field
+                  data-invalid={noteErrors.content ? true : undefined}
+                  data-disabled={savingNote || undefined}
+                >
                   <FieldLabel htmlFor="kb-content">{t.assistant.kbContentField}</FieldLabel>
                   <Textarea
                     ref={noteContentRef}
                     id="kb-content"
                     required
+                    disabled={savingNote}
                     rows={5}
                     value={noteContent}
                     aria-invalid={Boolean(noteErrors.content)}
@@ -763,6 +877,11 @@ export default function AssistantView() {
                           delete next.content;
                           return next;
                         });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (!noteContent.trim()) {
+                        setNoteErrors((prev) => ({ ...prev, content: t.common.fieldRequired }));
                       }
                     }}
                   />
@@ -782,20 +901,14 @@ export default function AssistantView() {
         </ResponsiveDialogContent>
       </ResponsiveDialog>
 
-      <AlertDialog open={deleteId !== null} onOpenChange={(open) => !open && setDeleteId(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t.common.confirmDeleteTitle}</AlertDialogTitle>
-            <AlertDialogDescription>{t.common.confirmDeleteDescription}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t.common.cancel}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => void confirmDelete()}>
-              {t.common.delete}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmAlertDialog
+        open={deleteId !== null}
+        onOpenChange={(open) => !open && setDeleteId(null)}
+        title={t.common.confirmDeleteTitle}
+        description={t.common.confirmDeleteDescription}
+        busy={deleting}
+        onConfirm={confirmDelete}
+      />
     </div>
   );
 }

@@ -11,7 +11,7 @@ RUN --mount=type=bind,source=web/package.json,target=package.json \
 COPY --link web/ .
 RUN pnpm test:tokens && pnpm test:i18n && pnpm check && pnpm build
 
-FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm AS go-build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-trixie AS go-build
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src

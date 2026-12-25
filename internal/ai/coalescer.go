@@ -105,14 +105,32 @@ func (c *Coalescer) AddMessage(ev zalo.IncomingEvent) {
 
 	b.batch.Events = append(b.batch.Events, ev)
 	b.batch.LastAt = now
-	if text := strings.TrimSpace(ev.Text); text != "" {
-		if b.batch.Combined != "" {
-			b.batch.Combined += "\n"
-		}
-		b.batch.Combined += text
-	}
+	b.batch.Combined = rebuildCombined(b.batch.Events)
 
 	c.rescheduleLocked(key, b, now)
+}
+
+// ClearThread cancels any pending coalesced batch for (accountID, threadID) without firing onFlush.
+func (c *Coalescer) ClearThread(accountID, threadID string) {
+	if c == nil {
+		return
+	}
+	key := scopeKey(accountID, threadID)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	b, exists := c.buckets[key]
+	if !exists {
+		return
+	}
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	b.gen++
+	delete(c.buckets, key)
 }
 
 // NotifyTyping resets the sliding inactivity timer on an active bucket (capped at maxWindow).
@@ -182,13 +200,29 @@ func (c *Coalescer) RemoveMessage(accountID, threadID, zaloMsgID, cliMsgID, real
 	}
 
 	b.batch.Events = kept
-	parts := make([]string, 0, len(kept))
-	for _, ev := range kept {
-		if text := strings.TrimSpace(ev.Text); text != "" {
-			parts = append(parts, text)
+	b.batch.Combined = rebuildCombined(kept)
+}
+
+func rebuildCombined(events []zalo.IncomingEvent) string {
+	parts := make([]string, 0, len(events))
+	var lastSender, lastNorm string
+	hasPrev := false
+	for _, ev := range events {
+		text := strings.TrimSpace(ev.Text)
+		if text == "" {
+			continue
 		}
+		norm := strings.ToLower(strings.Join(strings.Fields(text), " "))
+		sender := strings.TrimSpace(ev.SenderUID)
+		if hasPrev && sender == lastSender && norm == lastNorm {
+			continue
+		}
+		parts = append(parts, text)
+		lastSender = sender
+		lastNorm = norm
+		hasPrev = true
 	}
-	b.batch.Combined = strings.Join(parts, "\n")
+	return strings.Join(parts, "\n")
 }
 
 // Stop cancels pending timers, optionally flushing remaining batches synchronously using a bounded 10s context.
