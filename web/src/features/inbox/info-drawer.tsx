@@ -58,7 +58,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import { Field, FieldContent, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import {
   InputGroup,
   InputGroupAddon,
@@ -156,7 +156,7 @@ interface InfoDrawerProps {
   onMutePreset: (thread: InboxThreadDTO, preset: MutePreset | "unmute") => void;
   onArchiveToggle: (thread: InboxThreadDTO) => void;
   onHideToggle: (thread: InboxThreadDTO) => void;
-  onAutoDeleteChange: (thread: InboxThreadDTO, ttlMs: number) => void;
+  onAutoDeleteChange: (thread: InboxThreadDTO, ttlMs: number) => Promise<boolean>;
   onOpenConfirm: (confirm: ConfirmActionState) => void;
   onOpenComposerModal: (modal: ComposerModalKind) => void;
   onScopeUpdated: (next: ScopeDTO) => void;
@@ -187,6 +187,55 @@ const GROUP_SETTING_KEYS: Array<{
   { field: "lock_create_poll", labelKey: "lockCreatePoll" },
   { field: "lock_send_msg", labelKey: "lockSendMsg" },
 ];
+
+function normalizeGroupSettings(settings: ZaloGroupSettingsDTO): ZaloGroupSettingsDTO {
+  return {
+    block_name: Boolean(settings.block_name),
+    sign_admin_msg: Boolean(settings.sign_admin_msg),
+    add_member_only: Boolean(settings.add_member_only),
+    set_topic_only: Boolean(settings.set_topic_only),
+    enable_msg_history: Boolean(settings.enable_msg_history),
+    join_appr: Boolean(settings.join_appr),
+    lock_create_post: Boolean(settings.lock_create_post),
+    lock_create_poll: Boolean(settings.lock_create_poll),
+    lock_send_msg: Boolean(settings.lock_send_msg),
+  };
+}
+
+function areGroupSettingsEqual(
+  a: ZaloGroupSettingsDTO | null,
+  b: ZaloGroupSettingsDTO | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return GROUP_SETTING_KEYS.every(({ field }) => Boolean(a[field]) === Boolean(b[field]));
+}
+
+function mergeUpdatedGroup(
+  prev: ZaloGroupDTO | null,
+  next: ZaloGroupDTO,
+  fallbackSettings?: ZaloGroupSettingsDTO,
+): ZaloGroupDTO {
+  if (!prev || prev.group_id !== next.group_id) {
+    return fallbackSettings
+      ? {
+          ...next,
+          settings: next.settings ? normalizeGroupSettings(next.settings) : fallbackSettings,
+        }
+      : next;
+  }
+  const mergedMembers = next.members ?? prev.members;
+  return {
+    ...prev,
+    ...next,
+    settings: next.settings
+      ? normalizeGroupSettings(next.settings)
+      : (fallbackSettings ?? normalizeGroupSettings(prev.settings)),
+    invite_link: next.invite_link || prev.invite_link,
+    invite_link_enabled: next.invite_link_enabled || prev.invite_link_enabled,
+    ...(mergedMembers ? { members: mergedMembers } : {}),
+  };
+}
 
 function SharedMediaTile({
   accountId,
@@ -526,6 +575,72 @@ export function InfoDrawer({
     [scopeDraft, baselineScope, isScopeLoaded],
   );
 
+  // Disappearing Messages (Auto-Delete) Draft — explicit Save/Cancel, never auto-saved
+  const baselineAutoDelete = thread.auto_delete_ttl_ms ?? 0;
+  const [autoDeleteDraft, setAutoDeleteDraft] = React.useState<number>(baselineAutoDelete);
+  const [savingAutoDelete, setSavingAutoDelete] = React.useState(false);
+  const loadedAutoDeleteKeyRef = React.useRef<string>(threadKey);
+  const prevAutoDeleteBaselineRef = React.useRef<number>(baselineAutoDelete);
+  const autoDeleteSaveSeqRef = React.useRef(0);
+
+  React.useEffect(() => {
+    if (loadedAutoDeleteKeyRef.current !== threadKey) {
+      loadedAutoDeleteKeyRef.current = threadKey;
+      prevAutoDeleteBaselineRef.current = baselineAutoDelete;
+      setAutoDeleteDraft(baselineAutoDelete);
+      setSavingAutoDelete(false);
+      return;
+    }
+
+    const prevBaseline = prevAutoDeleteBaselineRef.current;
+    prevAutoDeleteBaselineRef.current = baselineAutoDelete;
+    setAutoDeleteDraft((currentDraft) => {
+      const hadUserEdits = currentDraft !== prevBaseline;
+      return hadUserEdits ? currentDraft : baselineAutoDelete;
+    });
+  }, [threadKey, baselineAutoDelete]);
+
+  const autoDeleteDirty = autoDeleteDraft !== baselineAutoDelete;
+
+  // Group Settings Draft — explicit Save/Cancel, never auto-saved
+  const activeGroupDetail =
+    groupDetail && groupDetail.group_id === thread.thread_id ? groupDetail : null;
+  const baselineGroupSettings = React.useMemo(
+    () => (activeGroupDetail ? normalizeGroupSettings(activeGroupDetail.settings) : null),
+    [activeGroupDetail],
+  );
+  const [groupSettingsDraft, setGroupSettingsDraft] =
+    React.useState<ZaloGroupSettingsDTO | null>(baselineGroupSettings);
+  const [savingGroupSettings, setSavingGroupSettings] = React.useState(false);
+  const loadedGroupSettingsKeyRef = React.useRef<string>(threadKey);
+  const prevGroupSettingsBaselineRef = React.useRef<ZaloGroupSettingsDTO | null>(
+    baselineGroupSettings,
+  );
+  const groupSettingsSaveSeqRef = React.useRef(0);
+
+  React.useEffect(() => {
+    if (loadedGroupSettingsKeyRef.current !== threadKey) {
+      loadedGroupSettingsKeyRef.current = threadKey;
+      prevGroupSettingsBaselineRef.current = baselineGroupSettings;
+      setGroupSettingsDraft(baselineGroupSettings);
+      setSavingGroupSettings(false);
+      return;
+    }
+
+    const prevBaseline = prevGroupSettingsBaselineRef.current;
+    prevGroupSettingsBaselineRef.current = baselineGroupSettings;
+    setGroupSettingsDraft((currentDraft) => {
+      const hadUserEdits = !areGroupSettingsEqual(currentDraft, prevBaseline);
+      return hadUserEdits ? currentDraft : baselineGroupSettings;
+    });
+  }, [threadKey, baselineGroupSettings]);
+
+  const effectiveGroupSettings = groupSettingsDraft ?? baselineGroupSettings;
+  const groupSettingsDirty = React.useMemo(
+    () => !areGroupSettingsEqual(effectiveGroupSettings, baselineGroupSettings),
+    [effectiveGroupSettings, baselineGroupSettings],
+  );
+
   // Extract Shared Media / Files / Links from loaded messages
   const sharedItems = React.useMemo(() => {
     const media: Array<{ id: string; msgId: string; att: MessageAttachmentDTO; isRecalled: boolean }> = [];
@@ -617,7 +732,11 @@ export function InfoDrawer({
       const res = await zaloApi.groups.update(thread.account_id, thread.thread_id, {
         name: trimmed,
       });
-      onGroupUpdated(res.group);
+      const merged = mergeUpdatedGroup(activeGroupDetail, {
+        ...res.group,
+        account_id: res.group.account_id || thread.account_id,
+      });
+      onGroupUpdated(merged);
       toast.add({ title: t.common.save, type: "success" });
     } catch (err) {
       toast.add({
@@ -649,27 +768,79 @@ export function InfoDrawer({
     }
   };
 
-  const handleToggleGroupSetting = async (
-    field: keyof ZaloGroupSettingsDTO,
-    nextVal: boolean,
-  ) => {
-    if (!groupDetail) return;
-    const optimistic: ZaloGroupDTO = {
-      ...groupDetail,
-      settings: { ...groupDetail.settings, [field]: nextVal },
-    };
-    onGroupUpdated(optimistic);
+  const handleSaveAutoDelete = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (savingAutoDelete || !autoDeleteDirty) return;
+    const savedThreadKey = threadKey;
+    const targetThread = thread;
+    const targetTtl = autoDeleteDraft;
+    const saveSeq = ++autoDeleteSaveSeqRef.current;
+    setSavingAutoDelete(true);
     try {
-      const res = await zaloApi.groups.update(thread.account_id, thread.thread_id, {
-        settings: { [field]: nextVal },
+      const ok = await onAutoDeleteChange(targetThread, targetTtl);
+      if (
+        ok &&
+        currentThreadKeyRef.current === savedThreadKey &&
+        loadedAutoDeleteKeyRef.current === savedThreadKey
+      ) {
+        prevAutoDeleteBaselineRef.current = targetTtl;
+        setAutoDeleteDraft(targetTtl);
+      }
+    } finally {
+      if (autoDeleteSaveSeqRef.current === saveSeq) {
+        setSavingAutoDelete(false);
+      }
+    }
+  };
+
+  const handleSaveGroupSettings = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (
+      !isGroupAdmin ||
+      savingGroupSettings ||
+      !groupSettingsDirty ||
+      !effectiveGroupSettings ||
+      !activeGroupDetail
+    ) {
+      return;
+    }
+    const savedThreadKey = threadKey;
+    const savedAccountId = thread.account_id;
+    const savedGroupId = thread.thread_id;
+    const snapshotGroup = activeGroupDetail;
+    const draftToSave = normalizeGroupSettings(effectiveGroupSettings);
+    const saveSeq = ++groupSettingsSaveSeqRef.current;
+    setSavingGroupSettings(true);
+    try {
+      const res = await zaloApi.groups.update(savedAccountId, savedGroupId, {
+        settings: draftToSave,
       });
-      onGroupUpdated(res.group);
+      const merged = mergeUpdatedGroup(
+        snapshotGroup,
+        {
+          ...res.group,
+          account_id: res.group.account_id || savedAccountId,
+        },
+        draftToSave,
+      );
+      if (
+        currentThreadKeyRef.current === savedThreadKey &&
+        loadedGroupSettingsKeyRef.current === savedThreadKey
+      ) {
+        prevGroupSettingsBaselineRef.current = merged.settings;
+        setGroupSettingsDraft(merged.settings);
+      }
+      onGroupUpdated(merged);
+      toast.add({ title: t.common.savedToast, type: "success" });
     } catch (err) {
-      onGroupUpdated(groupDetail);
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
+    } finally {
+      if (groupSettingsSaveSeqRef.current === saveSeq) {
+        setSavingGroupSettings(false);
+      }
     }
   };
 
@@ -1047,34 +1218,74 @@ export function InfoDrawer({
             ) : null}
 
             {/* Disappearing Messages Auto-Delete TTL */}
-            <Field>
-              <FieldLabel htmlFor="info-auto-delete-select">{t.inbox.autoDeleteAction}</FieldLabel>
-              <Select
-                items={ttlItems}
-                value={String(thread.auto_delete_ttl_ms ?? 0)}
-                onValueChange={(val) => {
-                  if (val !== null) onAutoDeleteChange(thread, Number(val));
-                }}
-              >
-                <SelectTrigger
-                  id="info-auto-delete-select"
-                  aria-label={t.inbox.autoDeleteAction}
-                  className="w-full"
-                >
-                  <TimerIcon aria-hidden="true" />
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    {ttlItems.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {item.label}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </Field>
+            <form
+              noValidate
+              className="flex flex-col gap-2"
+              onSubmit={(e) => void handleSaveAutoDelete(e)}
+            >
+              <FieldGroup className="gap-2">
+                <Field data-disabled={savingAutoDelete || undefined}>
+                  <FieldLabel htmlFor="info-auto-delete-select">
+                    {t.inbox.autoDeleteAction}
+                  </FieldLabel>
+                  <Select
+                    items={ttlItems}
+                    value={String(autoDeleteDraft)}
+                    disabled={savingAutoDelete}
+                    onValueChange={(val) => {
+                      if (val !== null) setAutoDeleteDraft(Number(val));
+                    }}
+                  >
+                    <SelectTrigger
+                      id="info-auto-delete-select"
+                      aria-label={t.inbox.autoDeleteAction}
+                      className="w-full"
+                    >
+                      <TimerIcon aria-hidden="true" />
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        {ttlItems.map((item) => (
+                          <SelectItem key={item.value} value={item.value}>
+                            {item.label}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                  {autoDeleteDirty ? (
+                    <FieldDescription>{t.scopes.unsavedChangesHint}</FieldDescription>
+                  ) : null}
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <Button
+                      type="submit"
+                      variant="outline"
+                      size="sm"
+                      className="flex-1"
+                      disabled={savingAutoDelete || !autoDeleteDirty}
+                    >
+                      {savingAutoDelete ? <Spinner data-icon="inline-start" /> : null}
+                      <span>{t.inbox.saveAutoDeleteAction}</span>
+                    </Button>
+                    {autoDeleteDirty ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={savingAutoDelete}
+                        onClick={() => {
+                          prevAutoDeleteBaselineRef.current = baselineAutoDelete;
+                          setAutoDeleteDraft(baselineAutoDelete);
+                        }}
+                      >
+                        {t.common.cancel}
+                      </Button>
+                    ) : null}
+                  </div>
+                </Field>
+              </FieldGroup>
+            </form>
 
             {/* Mutual Groups (1-1) */}
             {thread.thread_type === "user" && !thread.is_my_cloud ? (
@@ -1433,13 +1644,15 @@ export function InfoDrawer({
                     <Switch
                       id="info-invite-link-switch"
                       checked={Boolean(groupDetail?.invite_link_enabled)}
-                      disabled={!isGroupAdmin}
+                      disabled={!isGroupAdmin || busyAction === "invite_link"}
                       aria-label={
                         groupDetail?.invite_link_enabled
                           ? t.inbox.disableLinkAction
                           : t.inbox.enableLinkAction
                       }
                       onCheckedChange={async (checked) => {
+                        if (busyAction === "invite_link") return;
+                        setBusyAction("invite_link");
                         try {
                           if (checked) {
                             const res = await zaloApi.groups.enableLink(
@@ -1464,6 +1677,8 @@ export function InfoDrawer({
                             title: err instanceof Error ? err.message : t.common.errorGeneric,
                             type: "error",
                           });
+                        } finally {
+                          setBusyAction((cur) => (cur === "invite_link" ? null : cur));
                         }
                       }}
                     />
@@ -2052,38 +2267,84 @@ export function InfoDrawer({
           {/* GROUP SETTINGS TAB */}
           {thread.thread_type === "group" ? (
             <TabsContent value="settings" className="flex flex-col gap-3 pt-3">
-              {groupDetail ? (
+              {activeGroupDetail && effectiveGroupSettings ? (
                 <>
-                  <FieldGroup className="gap-3">
-                    {GROUP_SETTING_KEYS.map(({ field, labelKey }) => {
-                      const switchId = `group-setting-${field}`;
-                      return (
-                        <Field
-                          key={field}
-                          orientation="horizontal"
-                          data-disabled={!isGroupAdmin ? true : undefined}
-                        >
-                          <FieldContent>
-                            <FieldLabel htmlFor={switchId}>
-                              {t.inbox.groupSettings[labelKey]}
-                            </FieldLabel>
-                          </FieldContent>
-                          <Switch
-                            id={switchId}
-                            disabled={!isGroupAdmin}
-                            checked={Boolean(groupDetail.settings[field])}
-                            onCheckedChange={(checked) =>
-                              void handleToggleGroupSetting(field, checked)
-                            }
-                          />
-                        </Field>
-                      );
-                    })}
-                  </FieldGroup>
+                  <form
+                    noValidate
+                    className="flex flex-col gap-4"
+                    onSubmit={(e) => void handleSaveGroupSettings(e)}
+                  >
+                    <FieldGroup className="gap-3">
+                      {GROUP_SETTING_KEYS.map(({ field, labelKey }) => {
+                        const switchId = `group-setting-${field}`;
+                        const controlDisabled = !isGroupAdmin || savingGroupSettings;
+                        return (
+                          <Field
+                            key={field}
+                            orientation="horizontal"
+                            data-disabled={controlDisabled ? true : undefined}
+                          >
+                            <FieldContent>
+                              <FieldLabel htmlFor={switchId}>
+                                {t.inbox.groupSettings[labelKey]}
+                              </FieldLabel>
+                            </FieldContent>
+                            <Switch
+                              id={switchId}
+                              disabled={controlDisabled}
+                              checked={Boolean(effectiveGroupSettings[field])}
+                              onCheckedChange={(checked) => {
+                                setGroupSettingsDraft((prev) => ({
+                                  ...(prev ?? effectiveGroupSettings),
+                                  [field]: checked,
+                                }));
+                              }}
+                            />
+                          </Field>
+                        );
+                      })}
+                    </FieldGroup>
+
+                    {isGroupAdmin ? (
+                      <div className="flex flex-col gap-2 pt-1">
+                        {groupSettingsDirty ? (
+                          <p className="text-xs text-muted-foreground">
+                            {t.scopes.unsavedChangesHint}
+                          </p>
+                        ) : null}
+                        <div className="flex items-center gap-2">
+                          <Button
+                            type="submit"
+                            variant="brand"
+                            size="sm"
+                            className="flex-1"
+                            disabled={savingGroupSettings || !groupSettingsDirty}
+                          >
+                            {savingGroupSettings ? <Spinner data-icon="inline-start" /> : null}
+                            <span>{t.inbox.saveGroupSettingsAction}</span>
+                          </Button>
+                          {groupSettingsDirty ? (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={savingGroupSettings}
+                              onClick={() => {
+                                prevGroupSettingsBaselineRef.current = baselineGroupSettings;
+                                setGroupSettingsDraft(baselineGroupSettings);
+                              }}
+                            >
+                              {t.common.cancel}
+                            </Button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
+                  </form>
 
                   <Separator />
 
-                  {groupDetail.group_type !== 2 ? (
+                  {activeGroupDetail.group_type !== 2 ? (
                     isGroupAdmin ? (
                       <Button
                         type="button"

@@ -1831,4 +1831,434 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  test("group InfoDrawer disables auto-save for disappearing messages and group settings, preserves drafts across WS refreshes, and saves on explicit submit", async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    let activeWs: import("@playwright/test").WebSocketRoute | null = null;
+    let lastGroupText = "Team sync at 3pm";
+    let serverAutoDeleteTtlMs = 0;
+    const capturedAutoDeletePayloads: Array<Record<string, unknown>> = [];
+    const capturedGroupPatchPayloads: Array<Record<string, unknown>> = [];
+
+    let groupSettingsState: Record<string, boolean> = {
+      block_name: false,
+      sign_admin_msg: false,
+      add_member_only: false,
+      set_topic_only: false,
+      enable_msg_history: true,
+      join_appr: false,
+      lock_create_post: false,
+      lock_create_poll: false,
+      lock_send_msg: false,
+    };
+
+    const makeGroupPayload = (includeMembers = true) => ({
+      account_id: "acc-1",
+      group_id: "g-1",
+      name: "Ops Engineering",
+      avatar_url: "",
+      description: "",
+      group_type: 1,
+      creator_uid: "1001",
+      admin_uids: ["1001"],
+      settings: { ...groupSettingsState },
+      invite_link: includeMembers ? "https://zalo.me/g/opseng" : "",
+      invite_link_enabled: includeMembers,
+      total_members: 2,
+      max_members: 200,
+      global_id: "gg-1",
+      ...(includeMembers
+        ? {
+            members: [
+              {
+                user_id: "1001",
+                role: "owner",
+                display_name: "Minh Nguyen",
+                avatar_url: "",
+              },
+              {
+                user_id: "2002",
+                role: "member",
+                display_name: "Hoa Tran",
+                avatar_url: "",
+              },
+            ],
+          }
+        : {}),
+    });
+
+    await page.route("http://127.0.0.1:4173/**", async (route) => {
+      if (route.request().resourceType() === "document") {
+        const response = await route.fetch();
+        await route.fulfill({
+          response,
+          headers: {
+            ...response.headers(),
+            "content-security-policy": STRICT_CSP,
+            "permissions-policy": "camera=(), geolocation=(), microphone=()",
+          },
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.routeWebSocket("**/api/v1/events", (ws) => {
+      activeWs = ws;
+      ws.onMessage(() => {});
+    });
+
+    await page.route("**/api/v1/**", async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const path = url.pathname;
+
+      if (path === "/api/v1/auth/status") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            initialized: true,
+            authenticated: true,
+            requires_setup_code: false,
+            allow_mic_recording: false,
+            turnstile_site_key: "",
+            admin: { username: "admin", display_name: "Owner", preferred_locale: "en" },
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            accounts: [
+              {
+                id: "acc-1",
+                zalo_uid: "1001",
+                label: "Work Zalo",
+                color_tag: "blue",
+                display_name: "Minh Nguyen",
+                avatar_url: "",
+                has_proxy: false,
+                has_session: true,
+                status: "connected",
+                last_error: "",
+                enabled: true,
+                last_connected_at: Math.floor(Date.now() / 1000) - 60,
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/approvals") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ approvals: [] }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/inbox/threads") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            threads: [
+              {
+                account_id: "acc-1",
+                account_label: "Work Zalo",
+                thread_id: "g-1",
+                thread_type: "group",
+                display_name: "Ops Engineering",
+                avatar_url: "",
+                is_my_cloud: false,
+                is_pinned: false,
+                mute_until: 0,
+                is_archived: false,
+                is_hidden: false,
+                unread_marked: false,
+                unread_count: 0,
+                auto_delete_ttl_ms: serverAutoDeleteTtlMs,
+                labels: [],
+                mode: "observe",
+                takeover_until: 0,
+                last_message: lastGroupText,
+                last_sent_at: Math.floor(Date.now() / 1000),
+                pending_approvals: 0,
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path.endsWith("/messages") && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            messages: [
+              {
+                id: "gm-1",
+                account_id: "acc-1",
+                thread_id: "g-1",
+                zalo_msg_id: "zgm-1",
+                sender_uid: "2002",
+                sender_name: "Hoa Tran",
+                msg_type: "text",
+                content_text: lastGroupText,
+                media_extract: "",
+                is_self: false,
+                is_bot_sent: false,
+                sent_at: Math.floor(Date.now() / 1000) - 20,
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/scopes/acc-1/g-1" && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ found: false, scope: null }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts/acc-1/conversations/g-1/auto-delete" && req.method() === "PUT") {
+        const body = req.postDataJSON() as { ttl_ms: number };
+        capturedAutoDeletePayloads.push(body);
+        serverAutoDeleteTtlMs = body.ttl_ms;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts/acc-1/groups/g-1" && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ group: makeGroupPayload(true) }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts/acc-1/groups/g-1" && req.method() === "PATCH") {
+        const body = req.postDataJSON() as { settings?: Record<string, boolean> };
+        capturedGroupPatchPayloads.push(body);
+        if (body.settings) {
+          groupSettingsState = { ...groupSettingsState, ...body.settings };
+        }
+        // Mirror real backend handleUpdateGroup response (omits members & invite link)
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ group: makeGroupPayload(false) }),
+        });
+        return;
+      }
+
+      if (
+        path === "/api/v1/zalo/accounts/acc-1/groups/g-1/pending" ||
+        path === "/api/v1/zalo/accounts/acc-1/groups/g-1/blocked"
+      ) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ members: [] }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts/acc-1/threads/g-1/boards") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ boards: [] }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts/acc-1/labels") {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ labels: [] }) });
+        return;
+      }
+      if (path === "/api/v1/zalo/accounts/acc-1/friends" || path === "/api/v1/zalo/accounts/acc-1/friends/online") {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ friends: [] }) });
+        return;
+      }
+      if (path === "/api/v1/settings/chat") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            settings: {
+              block_seen: false,
+              block_typing: false,
+              block_delivered: false,
+              preserve_recalled: true,
+              enter_to_send: true,
+              show_link_previews: true,
+              updated_at: 0,
+            },
+          }),
+        });
+        return;
+      }
+
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([]) });
+    });
+
+    await page.goto("/inbox");
+    await expect(page.getByRole("heading", { name: "Inbox" })).toBeVisible();
+    await expect(page.getByText(lastGroupText).first()).toBeVisible();
+
+    const openInfoDrawer = async () => {
+      const overviewTab = page.getByRole("tab", { name: "Overview" });
+      if (!(await overviewTab.isVisible())) {
+        await page.getByRole("button", { name: "Toggle details panel" }).click();
+      }
+      await expect(overviewTab).toBeVisible();
+    };
+
+    await openInfoDrawer();
+
+    // 1. Disappearing messages: changing select MUST NOT auto-save
+    const autoDeleteTrigger = page.getByRole("combobox", { name: "Disappearing messages" });
+    const saveAutoDeleteBtn = page.getByRole("button", { name: "Save auto-delete" });
+    await expect(saveAutoDeleteBtn).toBeDisabled();
+
+    await autoDeleteTrigger.click();
+    await page.getByRole("option", { name: "7 days" }).click();
+    expect(capturedAutoDeletePayloads).toHaveLength(0);
+    await expect(saveAutoDeleteBtn).toBeEnabled();
+    await expect(page.getByText("You have unsaved changes.")).toBeVisible();
+
+    // Cancel reverts selection without calling API
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await expect(saveAutoDeleteBtn).toBeDisabled();
+    expect(capturedAutoDeletePayloads).toHaveLength(0);
+
+    // Select 24 hours, survive a background WS refresh, then explicitly save
+    await autoDeleteTrigger.click();
+    await page.getByRole("option", { name: "24 hours" }).click();
+    await expect(saveAutoDeleteBtn).toBeEnabled();
+
+    lastGroupText = "Updated sync agenda";
+    expect(activeWs).not.toBeNull();
+    const wsRefreshPromise = page.waitForResponse(
+      (res) => res.url().includes("/api/v1/inbox/threads") && res.status() === 200,
+    );
+    activeWs!.send(
+      JSON.stringify({
+        type: "zalo.conversation_updated",
+        account_id: "acc-1",
+        timestamp: Date.now(),
+        payload: { account_id: "acc-1", thread_id: "g-1", action: "message" },
+      }),
+    );
+    await wsRefreshPromise;
+    expect(capturedAutoDeletePayloads).toHaveLength(0);
+    await expect(saveAutoDeleteBtn).toBeEnabled();
+
+    await saveAutoDeleteBtn.click();
+    await expect.poll(() => capturedAutoDeletePayloads.length).toBe(1);
+    expect(capturedAutoDeletePayloads[0]).toEqual({ ttl_ms: 86_400_000 });
+    await expect(saveAutoDeleteBtn).toBeDisabled();
+
+    // 2. Group settings: toggling switches MUST NOT auto-save
+    await page.getByRole("tab", { name: "Group settings" }).click();
+    const saveGroupSettingsBtn = page.getByRole("button", { name: "Save group settings" });
+    await expect(saveGroupSettingsBtn).toBeDisabled();
+
+    const blockNameSwitch = page.getByRole("switch", { name: "Lock group name and avatar" });
+    const joinApprSwitch = page.getByRole("switch", { name: "Require approval to join" });
+    await expect(blockNameSwitch).toHaveAttribute("aria-checked", "false");
+    await expect(joinApprSwitch).toHaveAttribute("aria-checked", "false");
+
+    await blockNameSwitch.click();
+    await joinApprSwitch.click();
+    expect(capturedGroupPatchPayloads).toHaveLength(0);
+    await expect(blockNameSwitch).toHaveAttribute("aria-checked", "true");
+    await expect(joinApprSwitch).toHaveAttribute("aria-checked", "true");
+    await expect(saveGroupSettingsBtn).toBeEnabled();
+    await expect(page.getByText("You have unsaved changes.")).toBeVisible();
+
+    // Cancel reverts switches without calling API
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await expect(blockNameSwitch).toHaveAttribute("aria-checked", "false");
+    await expect(joinApprSwitch).toHaveAttribute("aria-checked", "false");
+    await expect(saveGroupSettingsBtn).toBeDisabled();
+    expect(capturedGroupPatchPayloads).toHaveLength(0);
+
+    // Toggle again, survive desktop drawer close/open, then save in a single PATCH
+    await blockNameSwitch.click();
+    await joinApprSwitch.click();
+    if ((page.viewportSize()?.width ?? 0) >= 1280) {
+      const toggleBtn = page.getByRole("button", { name: "Toggle details panel" });
+      await toggleBtn.click();
+      await expect(saveGroupSettingsBtn).toBeHidden();
+      await toggleBtn.click();
+      await expect(saveGroupSettingsBtn).toBeVisible();
+      await expect(blockNameSwitch).toHaveAttribute("aria-checked", "true");
+      await expect(joinApprSwitch).toHaveAttribute("aria-checked", "true");
+      await expect(saveGroupSettingsBtn).toBeEnabled();
+    }
+    expect(capturedGroupPatchPayloads).toHaveLength(0);
+
+    await saveGroupSettingsBtn.click();
+    await expect.poll(() => capturedGroupPatchPayloads.length).toBe(1);
+    expect(capturedGroupPatchPayloads[0]).toEqual({
+      settings: {
+        block_name: true,
+        sign_admin_msg: false,
+        add_member_only: false,
+        set_topic_only: false,
+        enable_msg_history: true,
+        join_appr: true,
+        lock_create_post: false,
+        lock_create_poll: false,
+        lock_send_msg: false,
+      },
+    });
+    await expect(saveGroupSettingsBtn).toBeDisabled();
+
+    // Verify members & invite link are preserved after PATCH response omits them
+    await page.getByRole("tab", { name: "Members" }).click();
+    const membersPanel = page.getByRole("tabpanel", { name: "Members" });
+    await expect(membersPanel.getByText("Hoa Tran")).toBeVisible();
+    await expect(membersPanel.getByRole("textbox", { name: "Group link" })).toHaveValue(
+      "https://zalo.me/g/opseng",
+    );
+
+    const groupDrawerAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(groupDrawerAxe.violations).toEqual([]);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });

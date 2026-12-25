@@ -689,6 +689,7 @@ export interface Messages {
     unhideAction: string;
     labelsAction: string;
     autoDeleteAction: string;
+    saveAutoDeleteAction: string;
     autoDeleteOff: string;
     autoDelete1d: string;
     autoDelete7d: string;
@@ -864,6 +865,7 @@ export interface Messages {
     aiSettingsTab: string;
     groupMembersTab: string;
     groupSettingsTab: string;
+    saveGroupSettingsAction: string;
     groupMembersSearch: string;
     addMemberAction: string;
     pendingMembersTitle: string;

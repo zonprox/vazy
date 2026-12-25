@@ -1579,7 +1579,7 @@ export default function InboxView() {
   );
 
   const handleAutoDeleteChange = React.useCallback(
-    async (th: InboxThreadDTO, nextTtlMs: number) => {
+    async (th: InboxThreadDTO, nextTtlMs: number): Promise<boolean> => {
       try {
         await zaloApi.conversations.setAutoDelete(th.account_id, th.thread_id, nextTtlMs);
         setThreads((prev) =>
@@ -1589,15 +1589,27 @@ export default function InboxView() {
               : item,
           ),
         );
+        invalidateCache(`inbox:details:${th.account_id}:${th.thread_id}`);
+        toast.add({ title: t.common.savedToast, type: "success" });
+        return true;
       } catch (err) {
         toast.add({
           title: err instanceof Error ? err.message : t.common.errorGeneric,
           type: "error",
         });
+        return false;
       }
     },
-    [t.common.errorGeneric],
+    [t.common.errorGeneric, t.common.savedToast],
   );
+
+  const handleGroupUpdated = React.useCallback((nextGroup: ZaloGroupDTO) => {
+    const targetKey = `${nextGroup.account_id}:${nextGroup.group_id}`;
+    if (activeThreadKeyRef.current === targetKey) {
+      setGroupDetail(nextGroup);
+    }
+    invalidateCache(`inbox:details:${nextGroup.account_id}:${nextGroup.group_id}`);
+  }, []);
 
   const handleToggleThreadLabel = React.useCallback(
     async (th: InboxThreadDTO, label: ZaloLabelDTO) => {
@@ -2613,7 +2625,7 @@ export default function InboxView() {
           onOpenConfirm={setConfirmAction}
           onOpenComposerModal={setComposerModal}
           onScopeUpdated={handleScopeSynced}
-          onGroupUpdated={setGroupDetail}
+          onGroupUpdated={handleGroupUpdated}
           onContactUpdated={setContactDetail}
         />
       </React.Suspense>
