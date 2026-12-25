@@ -7,6 +7,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"vazy/internal/logging"
 )
 
 // Notifier delivers proactive owner digests and overdue nudges (e.g., via zalobot.BotManager).
@@ -144,7 +147,7 @@ func (s *Scheduler) Step(ctx context.Context) {
 		for _, t := range overdue {
 			nudgedThisStep[t.ID] = struct{}{}
 			if s.notifier != nil && s.canNudgeOverdue(t.ID, now.Unix()) {
-				msg := fmt.Sprintf("*Overdue Task* [%s]\n• %s (status: %s)", safeAccountLabel(t.AccountLabel), t.Title, t.Status)
+				msg := fmt.Sprintf("*Overdue Task* [%s]\n• %s (status: %s)", sanitizeBotMarkdown(safeAccountLabel(t.AccountLabel)), sanitizeBotMarkdown(t.Title), t.Status)
 				if err := s.notifier.SendNotification(ctx, t.AccountID, msg, "markdown"); err != nil {
 					s.logger.Debug("overdue nudge notification skipped", "task_id", t.ID, "error", err)
 				} else {
@@ -219,7 +222,7 @@ func (s *Service) BuildDigest(ctx context.Context, heading, accountID string) (s
 	limit := min(len(items), 15)
 	for i := range limit {
 		t := items[i]
-		fmt.Fprintf(&b, "• [%s] %s — %s (%d%%)\n", safeAccountLabel(t.AccountLabel), t.Title, t.Status, t.ProgressPct)
+		fmt.Fprintf(&b, "• [%s] %s — %s (%d%%)\n", sanitizeBotMarkdown(safeAccountLabel(t.AccountLabel)), sanitizeBotMarkdown(t.Title), t.Status, t.ProgressPct)
 	}
 	if len(items) > limit {
 		fmt.Fprintf(&b, "…and %d more.", len(items)-limit)
@@ -293,11 +296,20 @@ func safeAccountLabel(label string) string {
 	return label
 }
 
+func sanitizeBotMarkdown(s string) string {
+	clean := logging.SanitizeString(strings.TrimSpace(s))
+	clean = strings.NewReplacer("*", "", "`", "'", "_", " ").Replace(clean)
+	if !utf8.ValidString(clean) {
+		clean = strings.ToValidUTF8(clean, "")
+	}
+	return clean
+}
+
 func formatOwnerFollowupMessage(t Task) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "*Task Progress Check-In* [%s]\n• %s (%s, %d%%)", safeAccountLabel(t.AccountLabel), t.Title, t.Status, t.ProgressPct)
+	fmt.Fprintf(&b, "*Task Progress Check-In* [%s]\n• %s (%s, %d%%)", sanitizeBotMarkdown(safeAccountLabel(t.AccountLabel)), sanitizeBotMarkdown(t.Title), t.Status, t.ProgressPct)
 	if threadName := strings.TrimSpace(t.SourceThreadName); threadName != "" {
-		fmt.Fprintf(&b, "\nFrom: %s", threadName)
+		fmt.Fprintf(&b, "\nFrom: %s", sanitizeBotMarkdown(threadName))
 	}
 	fmt.Fprintf(&b, "\nID: `%s` — Reply `/progress %s <0-100%%> [note]` to update.", t.ID, t.ID)
 	return b.String()

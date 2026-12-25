@@ -276,7 +276,7 @@ func (s *Server) handleUpdateScope(w http.ResponseWriter, r *http.Request) {
 		s.wsHub.Broadcast(ai.RealtimeEvent{
 			Type:      eventScopesUpdated,
 			AccountID: updated.AccountID,
-			Timestamp: time.Now().UTC().Unix(),
+			Timestamp: time.Now().UTC().UnixMilli(),
 			Payload: map[string]any{
 				paramAccountID:       updated.AccountID,
 				keyThreadID:          updated.ThreadID,
@@ -314,7 +314,7 @@ func (s *Server) handleTriggerTakeover(w http.ResponseWriter, r *http.Request) {
 		s.wsHub.Broadcast(ai.RealtimeEvent{
 			Type:      eventScopesUpdated,
 			AccountID: accountID,
-			Timestamp: time.Now().UTC().Unix(),
+			Timestamp: time.Now().UTC().UnixMilli(),
 			Payload: map[string]any{
 				paramAccountID:   accountID,
 				keyThreadID:      threadID,
@@ -1536,7 +1536,7 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 				s.wsHub.Broadcast(ai.RealtimeEvent{
 					Type:      eventScopesUpdated,
 					AccountID: accountID,
-					Timestamp: time.Now().UTC().Unix(),
+					Timestamp: time.Now().UTC().UnixMilli(),
 					Payload: map[string]any{
 						paramAccountID:   accountID,
 						keyThreadID:      threadID,

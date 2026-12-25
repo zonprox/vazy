@@ -295,7 +295,7 @@ func runServe() error {
 			wsHub.Broadcast(ai.RealtimeEvent{
 				Type:      "task.followup",
 				AccountID: t.AccountID,
-				Timestamp: time.Now().UTC().Unix(),
+				Timestamp: time.Now().UTC().UnixMilli(),
 				Payload: map[string]any{
 					"task":    t,
 					"message": message,

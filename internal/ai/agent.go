@@ -344,7 +344,7 @@ func (a *Agent) HandleZaloEvent(ctx context.Context, ev zalo.IncomingEvent) erro
 			}
 		}
 		if ev.NewStatus == zalo.StatusPausedDuplicateSession && a.botMgr != nil {
-			msg := fmt.Sprintf("*Alert*: Zalo account `%s` was paused (%s). Reconnect it in Vazy.", ev.AccountID, ev.Reason)
+			msg := fmt.Sprintf("*Alert*: Zalo account `%s` was paused (%s). Reconnect it in Vazy.", sanitizeBotMarkdown(ev.AccountID), sanitizeBotMarkdown(ev.Reason))
 			_ = a.botMgr.SendNotification(ctx, ev.AccountID, msg, "markdown")
 		}
 		return nil
@@ -960,7 +960,7 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 		)
 		if a.botMgr != nil {
 			alert := fmt.Sprintf("*Approval Needed* (`%s`)\nAccount: %s\nThread: %s\nAction: `%s`\nQuote: %s\nReply `/approve %s` or `/reject %s`",
-				item.ShortCode, item.AccountLabel, item.ThreadName, item.ActionType, item.SourceQuote, item.ShortCode, item.ShortCode)
+				item.ShortCode, sanitizeBotMarkdown(item.AccountLabel), sanitizeBotMarkdown(item.ThreadName), item.ActionType, sanitizeBotMarkdown(item.SourceQuote), item.ShortCode, item.ShortCode)
 			_ = a.botMgr.SendNotification(ctx, batch.AccountID, alert, "markdown")
 		}
 	}
@@ -1090,7 +1090,7 @@ func (a *Agent) processCoalescedBatch(ctx context.Context, batch CoalescedBatch)
 	)
 	if a.botMgr != nil {
 		alert := fmt.Sprintf("*Approval Needed* (`%s`)\nAccount: %s\nThread: %s\nQuote: %s\nDraft: %s\nReply `/approve %s` or `/reject %s`",
-			item.ShortCode, item.AccountLabel, item.ThreadName, item.SourceQuote, draftedReply, item.ShortCode, item.ShortCode)
+			item.ShortCode, sanitizeBotMarkdown(item.AccountLabel), sanitizeBotMarkdown(item.ThreadName), sanitizeBotMarkdown(item.SourceQuote), sanitizeBotMarkdown(draftedReply), item.ShortCode, item.ShortCode)
 		_ = a.botMgr.SendNotification(ctx, batch.AccountID, alert, "markdown")
 	}
 }
@@ -1155,12 +1155,13 @@ func (a *Agent) executeContactTool(
 		if len(terms) == 0 {
 			return "No KB query terms.", false
 		}
+		like := "%" + escapeSQLLike(terms[0]) + "%"
 		rows, err := a.db.SQL().QueryContext(ctx, `
 			SELECT title, substr(content_text, 1, 600)
 			FROM kb_documents
-			WHERE (account_id = ? OR account_id IS NULL) AND (title LIKE ? OR content_text LIKE ?)
+			WHERE (account_id = ? OR account_id IS NULL) AND (title LIKE ? ESCAPE '\' OR content_text LIKE ? ESCAPE '\')
 			LIMIT 4
-		`, scope.AccountID, "%"+terms[0]+"%", "%"+terms[0]+"%")
+		`, scope.AccountID, like, like)
 		if err != nil {
 			return "kb search failed", true
 		}
@@ -2039,8 +2040,8 @@ func (a *Agent) executeOwnerTool(ctx context.Context, defaultAccountID string, t
 			query += ` AND user_id = ?`
 			args = append(args, uid)
 		} else {
-			like := "%" + q + "%"
-			query += ` AND (display_name LIKE ? OR zalo_name LIKE ? OR alias LIKE ? OR phone_number LIKE ?)`
+			like := "%" + escapeSQLLike(q) + "%"
+			query += ` AND (display_name LIKE ? ESCAPE '\' OR zalo_name LIKE ? ESCAPE '\' OR alias LIKE ? ESCAPE '\' OR phone_number LIKE ? ESCAPE '\')`
 			args = append(args, like, like, like, like)
 		}
 		query += ` LIMIT 10`
@@ -3510,7 +3511,7 @@ func (a *Agent) handleDetectedTask(
 		}
 		if a.botMgr != nil {
 			alert := fmt.Sprintf("*Task Confirmation Needed* (`%s`)\nAccount: %s\nThread: %s\nTask: %s\nReply `/approve %s` or `/reject %s`",
-				item.ShortCode, item.AccountLabel, item.ThreadName, title, item.ShortCode, item.ShortCode)
+				item.ShortCode, sanitizeBotMarkdown(item.AccountLabel), sanitizeBotMarkdown(item.ThreadName), sanitizeBotMarkdown(title), item.ShortCode, item.ShortCode)
 			_ = a.botMgr.SendNotification(ctx, scope.AccountID, alert, "markdown")
 		}
 		return
@@ -3534,9 +3535,9 @@ func (a *Agent) handleDetectedTask(
 		if acctLabel == "" {
 			acctLabel = "Account"
 		}
-		alert := fmt.Sprintf("*New Task Tracked* [%s]\n• %s", acctLabel, createdTask.Title)
+		alert := fmt.Sprintf("*New Task Tracked* [%s]\n• %s", sanitizeBotMarkdown(acctLabel), sanitizeBotMarkdown(createdTask.Title))
 		if threadName := strings.TrimSpace(createdTask.SourceThreadName); threadName != "" {
-			alert += "\nFrom: " + threadName
+			alert += "\nFrom: " + sanitizeBotMarkdown(threadName)
 		}
 		_ = a.botMgr.SendNotification(ctx, scope.AccountID, alert, "markdown")
 	}
@@ -3578,7 +3579,11 @@ func (a *Agent) updateTaskProgressForOwner(
 		}
 	}
 	if resolvedID == "" && query != "" && (taskRef == "" || allowQueryFallback) {
-		resolvedID = a.findTaskIDByQuery(ctx, acctID, query)
+		var err error
+		resolvedID, err = a.findTaskIDByQuery(ctx, acctID, query)
+		if err != nil {
+			return task.Task{}, err
+		}
 	}
 
 	if resolvedID == "" {
@@ -3609,8 +3614,8 @@ func (a *Agent) updateTaskProgressForOwner(
 }
 
 func (a *Agent) findTaskIDByPrefix(ctx context.Context, acctID, prefix string) (string, error) {
-	qPrefix := `SELECT id FROM tasks WHERE id LIKE ?`
-	argsPrefix := []any{prefix + "%"}
+	qPrefix := `SELECT id FROM tasks WHERE id LIKE ? ESCAPE '\'`
+	argsPrefix := []any{escapeSQLLike(prefix) + "%"}
 	if acctID != "" {
 		qPrefix += sqlAndAccountID
 		argsPrefix = append(argsPrefix, acctID)
@@ -3618,7 +3623,7 @@ func (a *Agent) findTaskIDByPrefix(ctx context.Context, acctID, prefix string) (
 	qPrefix += ` ORDER BY updated_at DESC LIMIT 2`
 	rows, err := a.db.SQL().QueryContext(ctx, qPrefix, argsPrefix...)
 	if err != nil {
-		return "", nil
+		return "", fmt.Errorf("lookup task by prefix: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -3629,6 +3634,9 @@ func (a *Agent) findTaskIDByPrefix(ctx context.Context, acctID, prefix string) (
 			matches = append(matches, mid)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("iterate task prefix matches: %w", err)
+	}
 	if len(matches) == 1 {
 		return matches[0], nil
 	}
@@ -3638,9 +3646,9 @@ func (a *Agent) findTaskIDByPrefix(ctx context.Context, acctID, prefix string) (
 	return "", nil
 }
 
-func (a *Agent) findTaskIDByQuery(ctx context.Context, acctID, query string) string {
-	qSearch := `SELECT id FROM tasks WHERE status != 'archived' AND title LIKE ?`
-	argsSearch := []any{"%" + query + "%"}
+func (a *Agent) findTaskIDByQuery(ctx context.Context, acctID, query string) (string, error) {
+	qSearch := `SELECT id FROM tasks WHERE status != 'archived' AND title LIKE ? ESCAPE '\'`
+	argsSearch := []any{"%" + escapeSQLLike(query) + "%"}
 	if acctID != "" {
 		qSearch += sqlAndAccountID
 		argsSearch = append(argsSearch, acctID)
@@ -3648,17 +3656,27 @@ func (a *Agent) findTaskIDByQuery(ctx context.Context, acctID, query string) str
 	qSearch += ` ORDER BY updated_at DESC LIMIT 2`
 	rows, err := a.db.SQL().QueryContext(ctx, qSearch, argsSearch...)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("lookup task by title: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
+	var matches []string
 	for rows.Next() {
 		var mid string
 		if rows.Scan(&mid) == nil {
-			return mid
+			matches = append(matches, mid)
 		}
 	}
-	return ""
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("iterate task title matches: %w", err)
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return "", errors.New("ambiguous task title query; provide a more specific title or task ID")
+	}
+	return "", nil
 }
 
 func pronounsInstruction(scope policy.Scope) string {

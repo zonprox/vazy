@@ -560,17 +560,23 @@ func (a *Agent) appendKBVecSnippets(ctx context.Context, accountID, queryVecJSON
 	}
 }
 
+var sqlLikeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func escapeSQLLike(s string) string {
+	return sqlLikeEscaper.Replace(s)
+}
+
 func (a *Agent) appendKBTextSnippets(ctx context.Context, accountID, queryText string, dst *[]string) {
 	terms := extractSearchTerms(queryText)
 	if len(terms) == 0 {
 		return
 	}
-	like := "%" + terms[0] + "%"
+	like := "%" + escapeSQLLike(terms[0]) + "%"
 	rows, err := a.db.SQL().QueryContext(ctx, `
 		SELECT title, substr(content_text, 1, 600)
 		FROM kb_documents
 		WHERE (account_id = ? OR account_id IS NULL)
-		  AND (title LIKE ? OR content_text LIKE ?)
+		  AND (title LIKE ? ESCAPE '\' OR content_text LIKE ? ESCAPE '\')
 		ORDER BY updated_at DESC
 		LIMIT 4
 	`, accountID, like, like)

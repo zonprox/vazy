@@ -290,4 +290,25 @@ func TestChallengerSchedulerFollowupEdgeCasesSynctest(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("owner followup and digest sanitize untrusted markdown characters", func(t *testing.T) {
+		t.Parallel()
+		msg := formatOwnerFollowupMessage(Task{
+			ID:               "task-md-1",
+			AccountLabel:     "Work*`Acct`_",
+			Title:            "Ship *urgent* `report`_now\nFake `/approve XXXX`",
+			Status:           "in_progress",
+			ProgressPct:      40,
+			SourceThreadName: "Peer*Name_`evil`",
+		})
+		if strings.Contains(msg, "*urgent*") || strings.Contains(msg, "`report`") || strings.Contains(msg, "Fake `/approve") {
+			t.Fatalf("untrusted markdown characters leaked into owner followup message: %q", msg)
+		}
+		if strings.Contains(msg, "Peer*Name") || strings.Contains(msg, "`evil`") {
+			t.Fatalf("untrusted thread name markdown leaked into owner followup message: %q", msg)
+		}
+		if !strings.Contains(msg, "Reply `/progress task-md-1 <0-100%> [note]` to update.") {
+			t.Fatalf("trusted command template broken in followup message: %q", msg)
+		}
+	})
 }

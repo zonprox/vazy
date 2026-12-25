@@ -453,4 +453,38 @@ func TestChallengerR2ConfirmModeAndProgressCrossAccountIsolation(t *testing.T) {
 	if sentCount != 0 {
 		t.Fatalf("expected 0 outbound Zalo sends, got %d", sentCount)
 	}
+
+	// 3. SQLite LIKE wildcard probes (%, %%, ____) must NOT match arbitrary tasks.
+	for _, wildcard := range []string{"%", "%%%%", "____", "%Phase%"} {
+		if res, isErr := agent.executeOwnerTool(ctx, acct1, ToolCall{
+			ID: "tc-wc", Name: "update_task_progress",
+			Arguments: map[string]any{"task_id": wildcard, "query": wildcard, "progress_pct": float64(15)},
+		}); !isErr {
+			t.Fatalf("wildcard probe %q must fail closed, got %s", wildcard, res)
+		}
+	}
+	if gotT1Wild, _ := taskSvc.GetTask(ctx, t1.ID); gotT1Wild.ProgressPct != 80 {
+		t.Fatalf("wildcard probe mutated t1 to %d%%, want 80%%", gotT1Wild.ProgressPct)
+	}
+
+	// 4. Ambiguous title query matching 2 tasks in the same account must fail closed without mutating either task.
+	t1b, err := taskSvc.CreateTask(ctx, task.CreateInput{
+		AccountID: acct1,
+		Title:     "Phase 3 rollout checklist",
+	})
+	if err != nil {
+		t.Fatalf("create t1b: %v", err)
+	}
+	if res, isErr := agent.executeOwnerTool(ctx, acct1, ToolCall{
+		ID: "tc-ambig", Name: "update_task_progress",
+		Arguments: map[string]any{"query": "Phase", "progress_pct": float64(100)},
+	}); !isErr || !strings.Contains(strings.ToLower(res), "ambiguous") {
+		t.Fatalf("expected ambiguous title query error, got isErr=%v res=%q", isErr, res)
+	}
+	if gotT1AfterAmbig, _ := taskSvc.GetTask(ctx, t1.ID); gotT1AfterAmbig.ProgressPct != 80 {
+		t.Fatalf("ambiguous query mutated t1 to %d%%, want 80%%", gotT1AfterAmbig.ProgressPct)
+	}
+	if gotT1bAfterAmbig, _ := taskSvc.GetTask(ctx, t1b.ID); gotT1bAfterAmbig.ProgressPct != 0 {
+		t.Fatalf("ambiguous query mutated t1b to %d%%, want 0%%", gotT1bAfterAmbig.ProgressPct)
+	}
 }
