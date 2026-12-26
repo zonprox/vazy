@@ -1,3 +1,4 @@
+import type * as React from "react"
 import { ScrollArea as ScrollAreaPrimitive } from "@base-ui/react/scroll-area"
 import { cn } from "cn"
 
@@ -5,9 +6,11 @@ function ScrollArea({
   className,
   children,
   orientation = "vertical",
+  viewportRef,
   ...props
 }: ScrollAreaPrimitive.Root.Props & {
   orientation?: "vertical" | "horizontal" | "both"
+  viewportRef?: React.Ref<HTMLDivElement>
 }) {
   return (
     <ScrollAreaPrimitive.Root
@@ -16,6 +19,7 @@ function ScrollArea({
       {...props}
     >
       <ScrollAreaPrimitive.Viewport
+        {...(viewportRef ? { ref: viewportRef } : {})}
         data-slot="scroll-area-viewport"
         className="min-h-0 min-w-0 w-full flex-auto overscroll-contain rounded-[inherit] transition-[color,box-shadow] motion-reduce:transition-none outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30 focus-visible:outline-1"
       >

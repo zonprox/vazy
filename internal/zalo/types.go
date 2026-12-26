@@ -36,6 +36,7 @@ const (
 	EventFriendEvent    IncomingEventType = "friend_event"
 	EventGroupEvent     IncomingEventType = "group_event"
 	EventSyncEvent      IncomingEventType = "sync_event"
+	EventSyncBatch      IncomingEventType = "sync_batch"
 	EventUnreadCleared  IncomingEventType = "unread_cleared"
 	EventStatusChange   IncomingEventType = "status_change"
 )
@@ -105,6 +106,11 @@ type IncomingEvent struct {
 	RawPayload     jsontext.Value    `json:"raw_payload,omitempty"`
 	NewStatus      AccountStatus     `json:"new_status,omitempty"`
 	Reason         string            `json:"reason,omitempty"`
+	BatchMode      string            `json:"batch_mode,omitempty"`
+	BatchPhase     string            `json:"batch_phase,omitempty"`
+	ThreadIDs      []string          `json:"thread_ids,omitempty"`
+	BatchCount     int               `json:"batch_count,omitempty"`
+	TotalSynced    int               `json:"total_synced,omitempty"`
 }
 
 // QRSession conveys live QR login states during StartQRLogin.

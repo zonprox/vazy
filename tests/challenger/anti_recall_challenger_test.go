@@ -38,7 +38,7 @@ import (
 	"vazy/internal/zalobot"
 )
 
-func openChallengerAntiRecallServer(t *testing.T, mediaDir string) (*storage.DB, *storage.Vault, *mediavault.Vault, *storage.StorageService, *httptest.Server, *http.Cookie, string) {
+func openChallengerAntiRecallServer(t *testing.T, mediaDir string) (*storage.DB, *mediavault.Vault, *httptest.Server, *http.Cookie, string) {
 	t.Helper()
 	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "challenger-ar.db"))
 	if err != nil {
@@ -156,14 +156,14 @@ func openChallengerAntiRecallServer(t *testing.T, mediaDir string) (*storage.DB,
 	`, acctID, now, now); err != nil {
 		t.Fatalf("insert zalo_account: %v", err)
 	}
-	return db, vault, mv, storageSvc, ts, cookies[0], acctID
+	return db, mv, ts, cookies[0], acctID
 }
 
 func TestChallengerMediaVaultCryptoIntegrityAndHTTPRangeBoundaries(t *testing.T) {
 	t.Parallel()
 
 	mediaDir := t.TempDir()
-	db, _, mv, _, ts, cookie, acctA := openChallengerAntiRecallServer(t, mediaDir)
+	db, mv, ts, cookie, acctA := openChallengerAntiRecallServer(t, mediaDir)
 	acctB := uuid.NewV7().String()
 	now := time.Now().Unix()
 	if _, err := db.SQL().ExecContext(t.Context(), `

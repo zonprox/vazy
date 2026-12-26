@@ -5,6 +5,7 @@ import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import {
   api,
+  type AccountStatus,
   type AdminUser,
   type AuthStatusResponse,
   type WSEventEnvelope,
@@ -156,6 +157,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const pendingReqIdRef = React.useRef(0);
+  const accountsRef = React.useRef<ZaloAccountDTO[]>(accounts);
+  accountsRef.current = accounts;
+  const activeAccountIdRef = React.useRef<string | null>(activeAccountId);
+  activeAccountIdRef.current = activeAccountId;
+  const pendingIdsRef = React.useRef<Set<string> | null>(null);
 
   const refreshAuth = React.useCallback(async () => {
     setAuthLoading(true);
@@ -188,6 +194,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     try {
       const pending = await api.approvals.list(activeAccountId, "pending", { priority: "low" });
       if (reqId !== pendingReqIdRef.current) return;
+      pendingIdsRef.current = new Set(pending.map((item) => item.id));
       setPendingCount(pending.length);
     } catch {
       // Keep prior count
@@ -232,6 +239,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   React.useEffect(() => {
     if (!authenticated) {
       clearRefreshTimers();
+      pendingIdsRef.current = null;
       setAccounts([]);
       setActiveAccountId(null);
       setPendingCount(0);
@@ -269,12 +277,142 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       listener(event);
     }
     switch (event.type) {
-      case "zalo.account_status":
-        scheduleRefreshAccounts();
+      case "zalo.account_status": {
+        const accountId =
+          event.account_id ??
+          (typeof event.payload.account_id === "string" ? event.payload.account_id : "");
+        const nextStatus =
+          typeof event.payload.status === "string"
+            ? (event.payload.status as AccountStatus)
+            : undefined;
+        const reasonText =
+          typeof event.payload.reason === "string"
+            ? event.payload.reason
+            : typeof event.payload.last_error === "string"
+              ? event.payload.last_error
+              : undefined;
+        const existingAcct = accountId
+          ? accountsRef.current.find((a) => a.id === accountId)
+          : undefined;
+        if (!existingAcct || !nextStatus) {
+          scheduleRefreshAccounts();
+          break;
+        }
+        const needsProfileHydration = nextStatus === "connected" && !existingAcct.zalo_uid;
+        setAccounts((prev) =>
+          prev.map((acct) => {
+            if (acct.id !== accountId) return acct;
+            const nextLastError =
+              reasonText !== undefined
+                ? reasonText
+                : nextStatus === "connected"
+                  ? ""
+                  : acct.last_error;
+            return {
+              ...acct,
+              status: nextStatus,
+              last_error: nextLastError,
+              last_connected_at:
+                nextStatus === "connected" && acct.status !== "connected"
+                  ? Math.floor(event.timestamp / 1000)
+                  : acct.last_connected_at,
+              ...(nextStatus === "connected" ? { has_session: true } : {}),
+            };
+          }),
+        );
+        if (needsProfileHydration) {
+          scheduleRefreshAccounts();
+        }
         break;
+      }
       case "approval.created":
-      case "approval.resolved":
-        scheduleRefreshPendingCount();
+      case "approval.resolved": {
+        const approvalObj =
+          event.payload.approval && typeof event.payload.approval === "object"
+            ? (event.payload.approval as { id?: unknown; account_id?: unknown })
+            : null;
+        const approvalId =
+          typeof approvalObj?.id === "string"
+            ? approvalObj.id
+            : typeof event.payload.id === "string"
+              ? event.payload.id
+              : "";
+        const eventAccountId =
+          event.account_id ??
+          (typeof approvalObj?.account_id === "string" ? approvalObj.account_id : "");
+        if (
+          activeAccountIdRef.current &&
+          eventAccountId &&
+          eventAccountId !== activeAccountIdRef.current
+        ) {
+          break;
+        }
+        if (approvalId && pendingIdsRef.current) {
+          if (event.type === "approval.created") {
+            if (!pendingIdsRef.current.has(approvalId)) {
+              pendingIdsRef.current.add(approvalId);
+              setPendingCount(pendingIdsRef.current.size);
+            }
+          } else if (pendingIdsRef.current.delete(approvalId)) {
+            setPendingCount(pendingIdsRef.current.size);
+          }
+        } else {
+          scheduleRefreshPendingCount();
+        }
+        break;
+      }
+      case "zalo.sync_batch": {
+        const accountId =
+          event.account_id ??
+          (typeof event.payload.account_id === "string" ? event.payload.account_id : "");
+        if (!accountId) break;
+        const mode =
+          typeof event.payload.mode === "string"
+            ? event.payload.mode
+            : (trackedSyncModeRef.current.get(accountId) ?? "sync");
+        const phase = typeof event.payload.phase === "string" ? event.payload.phase : "syncing";
+        const deltaMessages =
+          typeof event.payload.messages_synced === "number" ? event.payload.messages_synced : 0;
+        const totalMessages =
+          typeof event.payload.total_messages_synced === "number"
+            ? event.payload.total_messages_synced
+            : undefined;
+        const threadsSynced =
+          typeof event.payload.threads_synced === "number"
+            ? event.payload.threads_synced
+            : undefined;
+        const hydrated =
+          typeof event.payload.hydrated === "number" ? event.payload.hydrated : undefined;
+        React.startTransition(() => {
+          setSyncProgressByAccount((prev) => {
+            const existing = prev[accountId];
+            return {
+              ...prev,
+              [accountId]: {
+                account_id: accountId,
+                mode,
+                phase,
+                synced_count: existing?.synced_count ?? 0,
+                total_count: existing?.total_count ?? 0,
+                threads_synced: threadsSynced ?? existing?.threads_synced ?? 0,
+                messages_synced:
+                  totalMessages ?? (existing?.messages_synced ?? 0) + deltaMessages,
+                hydrated: hydrated ?? existing?.hydrated ?? 0,
+                done: false,
+                updated_at: event.timestamp,
+              },
+            };
+          });
+        });
+        break;
+      }
+      case "system.resync_required":
+        invalidateCache("scopes:");
+        invalidateCache("approvals:");
+        invalidateCache("tasks:");
+        invalidateCache("inbox:threads:");
+        scheduleRefreshAccounts();
+        void refreshPendingCount();
         break;
       case "zalo.sync_progress": {
         const accountId =

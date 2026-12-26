@@ -120,6 +120,7 @@ import {
 import {
   zaloApi,
   type GiphyGifDTO,
+  type SendRichMessageRequest,
   type StickerItemDTO,
   type ZaloBoardItemDTO,
   type ZaloContactDTO,
@@ -131,6 +132,7 @@ import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
+import { yieldToMain } from "@/lib/yield-task";
 import { ChatComposer } from "./chat-composer";
 import { CopilotDock, extractApprovalDraftText } from "./copilot-dock";
 import { RichMessageRow } from "./rich-message";
@@ -182,6 +184,270 @@ interface DaySection {
   dayKey: string;
   label: string;
   groups: MessageDTO[][];
+}
+
+function sortThreads(list: InboxThreadDTO[]): InboxThreadDTO[] {
+  return [...list].sort((a, b) => {
+    const cloudDiff = Number(Boolean(b.is_my_cloud)) - Number(Boolean(a.is_my_cloud));
+    if (cloudDiff !== 0) return cloudDiff;
+    const pinDiff = Number(Boolean(b.is_pinned)) - Number(Boolean(a.is_pinned));
+    if (pinDiff !== 0) return pinDiff;
+    if (a.is_pinned && b.is_pinned) {
+      const orderDiff = (a.pin_order ?? 0) - (b.pin_order ?? 0);
+      if (orderDiff !== 0) return orderDiff;
+    }
+    const timeDiff = normalizeEpochMs(b.last_sent_at) - normalizeEpochMs(a.last_sent_at);
+    if (timeDiff !== 0) return timeDiff;
+    return a.account_id.localeCompare(b.account_id) || a.thread_id.localeCompare(b.thread_id);
+  });
+}
+
+function mergeThreadList(existing: InboxThreadDTO[], delta: InboxThreadDTO[]): InboxThreadDTO[] {
+  if (delta.length === 0) return existing;
+  const map = new Map<string, InboxThreadDTO>();
+  for (const th of existing) {
+    map.set(`${th.account_id}:${th.thread_id}`, th);
+  }
+  for (const th of delta) {
+    const key = `${th.account_id}:${th.thread_id}`;
+    const prev = map.get(key);
+    map.set(key, prev ? { ...prev, ...th } : th);
+  }
+  return sortThreads([...map.values()]);
+}
+
+function reconcileMessageIntoList(list: MessageDTO[], incoming: MessageDTO): MessageDTO[] {
+  const idx = list.findIndex((m) => {
+    if (incoming.client_msg_id) {
+      if (m.client_msg_id === incoming.client_msg_id || m.id === incoming.client_msg_id) {
+        return true;
+      }
+    }
+    if (incoming.id && m.id === incoming.id) return true;
+    if (incoming.zalo_msg_id && m.zalo_msg_id === incoming.zalo_msg_id) return true;
+    return false;
+  });
+  if (idx >= 0) {
+    const existing = list[idx]!;
+    const next = [...list];
+    next[idx] = {
+      ...existing,
+      ...incoming,
+      ...(incoming.client_msg_id ?? existing.client_msg_id
+        ? { client_msg_id: incoming.client_msg_id ?? existing.client_msg_id }
+        : {}),
+    };
+    return next;
+  }
+  const next = [...list, incoming];
+  next.sort((a, b) => normalizeEpochMs(a.sent_at) - normalizeEpochMs(b.sent_at));
+  return next;
+}
+
+function mergeMessagesIntoList(existing: MessageDTO[], incoming: MessageDTO[]): MessageDTO[] {
+  if (incoming.length === 0) return existing;
+  let next = existing;
+  for (const msg of incoming) {
+    next = reconcileMessageIntoList(next, msg);
+  }
+  return next;
+}
+
+function buildPreviewFromMessage(msg: MessageDTO): string {
+  if (msg.is_encrypted || msg.msg_type === "e2ee") return "";
+  if (msg.content_text.trim().length > 0) return msg.content_text;
+  const firstAtt = msg.attachments?.[0];
+  if (!firstAtt) return msg.media_extract || "";
+  switch (firstAtt.kind) {
+    case "call":
+      return "[Call]";
+    case "image":
+      return firstAtt.file_name || "[Image]";
+    case "video":
+      return firstAtt.file_name || "[Video]";
+    case "audio":
+      return "[Voice]";
+    case "sticker":
+      return "[Sticker]";
+    case "gif":
+      return "[GIF]";
+    default:
+      return firstAtt.title || firstAtt.file_name || "[Attachment]";
+  }
+}
+
+function extractMessageDTOFromPayload(
+  payload: Record<string, unknown>,
+  fallbackAccountId: string,
+  fallbackTimestamp: number,
+): MessageDTO | null {
+  const src =
+    payload.message && typeof payload.message === "object"
+      ? (payload.message as Record<string, unknown>)
+      : payload;
+  const accountId =
+    typeof src.account_id === "string" && src.account_id ? src.account_id : fallbackAccountId;
+  const threadId = typeof src.thread_id === "string" ? src.thread_id : "";
+  const zaloMsgId = typeof src.zalo_msg_id === "string" ? src.zalo_msg_id : "";
+  const id = typeof src.id === "string" && src.id ? src.id : zaloMsgId;
+  if (!accountId || !threadId || !id) return null;
+  const cliMsgId =
+    typeof src.zalo_cli_msg_id === "string"
+      ? src.zalo_cli_msg_id
+      : typeof src.cli_msg_id === "string"
+        ? src.cli_msg_id
+        : undefined;
+  const clientMsgId =
+    typeof src.client_msg_id === "string" && src.client_msg_id ? src.client_msg_id : undefined;
+  const contentText =
+    typeof src.content_text === "string"
+      ? src.content_text
+      : typeof src.content === "string"
+        ? src.content
+        : "";
+  const sentAt =
+    typeof src.sent_at === "number" && src.sent_at > 0 ? src.sent_at : fallbackTimestamp || Date.now();
+  const deliveryStatus =
+    src.delivery_status === "sending" ||
+    src.delivery_status === "sent" ||
+    src.delivery_status === "delivered" ||
+    src.delivery_status === "seen" ||
+    src.delivery_status === "failed"
+      ? src.delivery_status
+      : "sent";
+
+  return {
+    id,
+    account_id: accountId,
+    thread_id: threadId,
+    zalo_msg_id: zaloMsgId,
+    ...(cliMsgId ? { zalo_cli_msg_id: cliMsgId } : {}),
+    ...(clientMsgId ? { client_msg_id: clientMsgId } : {}),
+    sender_uid: typeof src.sender_uid === "string" ? src.sender_uid : "",
+    sender_name: typeof src.sender_name === "string" ? src.sender_name : "",
+    ...(typeof src.sender_alias === "string" && src.sender_alias
+      ? { sender_alias: src.sender_alias }
+      : {}),
+    ...(typeof src.sender_original_name === "string" && src.sender_original_name
+      ? { sender_original_name: src.sender_original_name }
+      : {}),
+    msg_type: typeof src.msg_type === "string" ? src.msg_type : "text",
+    content_text: contentText,
+    ...(typeof src.is_encrypted === "boolean" ? { is_encrypted: src.is_encrypted } : {}),
+    media_extract: typeof src.media_extract === "string" ? src.media_extract : "",
+    is_self: Boolean(src.is_self),
+    is_bot_sent: Boolean(src.is_bot_sent),
+    sent_at: sentAt,
+    ...(typeof src.reply_to_msg_id === "string" && src.reply_to_msg_id
+      ? { reply_to_msg_id: src.reply_to_msg_id }
+      : {}),
+    ...(src.reply_quote && typeof src.reply_quote === "object"
+      ? { reply_quote: src.reply_quote as NonNullable<MessageDTO["reply_quote"]> }
+      : {}),
+    ...(Array.isArray(src.mentions)
+      ? { mentions: src.mentions as NonNullable<MessageDTO["mentions"]> }
+      : {}),
+    ...(Array.isArray(src.styles)
+      ? { styles: src.styles as NonNullable<MessageDTO["styles"]> }
+      : {}),
+    ...(Array.isArray(src.attachments)
+      ? { attachments: src.attachments as NonNullable<MessageDTO["attachments"]> }
+      : {}),
+    ...(Array.isArray(src.reactions)
+      ? { reactions: src.reactions as NonNullable<MessageDTO["reactions"]> }
+      : {}),
+    ...(typeof src.is_recalled === "boolean" ? { is_recalled: src.is_recalled } : {}),
+    ...(typeof src.recalled_at === "number" ? { recalled_at: src.recalled_at } : {}),
+    ...(typeof src.recalled_by === "string" ? { recalled_by: src.recalled_by } : {}),
+    ...(typeof src.recall_preserved === "boolean" ? { recall_preserved: src.recall_preserved } : {}),
+    ...(typeof src.is_pinned === "boolean" ? { is_pinned: src.is_pinned } : {}),
+    delivery_status: deliveryStatus,
+    ...(Array.isArray(src.seen_by) ? { seen_by: src.seen_by as string[] } : {}),
+    ...(typeof src.ttl_ms === "number" ? { ttl_ms: src.ttl_ms } : {}),
+    ...(typeof src.urgency === "number" ? { urgency: src.urgency } : {}),
+  };
+}
+
+function applyReactionPatchToMessage(
+  msg: MessageDTO,
+  senderUid: string,
+  rIcon: string,
+  rType: number | undefined,
+  isSelfReactor: boolean,
+  selfAccountUid: string,
+): MessageDTO {
+  const nextReactions = (msg.reactions ?? [])
+    .map((rx) => {
+      const matchesActor =
+        (isSelfReactor &&
+          (rx.by_self === true ||
+            rx.sender_uids.includes("self") ||
+            rx.sender_uids.includes("0") ||
+            (selfAccountUid !== "" && rx.sender_uids.includes(selfAccountUid)))) ||
+        (senderUid !== "" && rx.sender_uids.includes(senderUid));
+      if (!matchesActor) return rx;
+      const remainingUids = rx.sender_uids.filter((u) => {
+        if (senderUid !== "" && u === senderUid) return false;
+        if (
+          isSelfReactor &&
+          (u === "self" || u === "0" || (selfAccountUid !== "" && u === selfAccountUid))
+        ) {
+          return false;
+        }
+        return true;
+      });
+      const nextCount = Math.max(0, rx.count - 1);
+      return {
+        ...rx,
+        count: nextCount,
+        sender_uids: remainingUids,
+        ...(isSelfReactor ? { by_self: false } : {}),
+      };
+    })
+    .filter((rx) => rx.count > 0);
+
+  const normalizedIcon = rIcon.trim();
+  const isRemoval =
+    normalizedIcon === "" || normalizedIcon.toUpperCase() === "NONE" || rType === -1;
+
+  if (!isRemoval) {
+    const existingIdx = nextReactions.findIndex((rx) => rx.r_icon === normalizedIcon);
+    if (existingIdx >= 0) {
+      const existing = nextReactions[existingIdx]!;
+      const nextUids =
+        senderUid && !existing.sender_uids.includes(senderUid)
+          ? [...existing.sender_uids, senderUid]
+          : existing.sender_uids;
+      nextReactions[existingIdx] = {
+        ...existing,
+        count: existing.count + 1,
+        sender_uids: nextUids,
+        ...(isSelfReactor ? { by_self: true } : {}),
+      };
+    } else {
+      nextReactions.push({
+        r_icon: normalizedIcon,
+        count: 1,
+        sender_uids: senderUid ? [senderUid] : [],
+        ...(isSelfReactor ? { by_self: true } : {}),
+      });
+    }
+  }
+
+  return {
+    ...msg,
+    reactions: nextReactions,
+  };
+}
+
+function upgradeDeliveryStatus(
+  current: MessageDTO["delivery_status"],
+  next: "delivered" | "seen",
+): MessageDTO["delivery_status"] {
+  if (current === "failed" || current === "sending") return current;
+  if (current === "seen") return "seen";
+  if (current === "delivered" && next === "delivered") return "delivered";
+  return next;
 }
 
 function useBreakpointMatches(minWidthPx: number): boolean {
@@ -243,7 +509,21 @@ export default function InboxView() {
   const [threadsError, setThreadsError] = React.useState<string | null>(null);
   const wsThreadsTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const wsMessagesTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const detailsAbortRef = React.useRef<AbortController | null>(null);
+  const detailsAbortsRef = React.useRef<
+    Map<"scope" | "boards" | "contact" | "group", AbortController>
+  >(new Map());
+  const loadMoreCooldownUntilRef = React.useRef<number>(0);
+  const threadsEtagRef = React.useRef<string | undefined>(undefined);
+  const lastThreadsServerTimeRef = React.useRef<number>(0);
+  const threadsCursorRef = React.useRef<string>("");
+  const threadsFilterKeyRef = React.useRef<string>("");
+  const [hasMoreThreads, setHasMoreThreads] = React.useState(false);
+  const [loadingMoreThreads, setLoadingMoreThreads] = React.useState(false);
+  const failedPayloadsRef = React.useRef<
+    Map<string, { accountId: string; threadId: string; request: SendRichMessageRequest }>
+  >(new Map());
+  const localHasMoreOlderRef = React.useRef<boolean>(true);
+  const pendingThreadFetchesRef = React.useRef<Set<string>>(new Set());
 
   // Memory-only Hidden Chat PIN (never persisted to localStorage, sessionStorage, or DB)
   const [hiddenPin, setHiddenPin] = React.useState<string | null>(null);
@@ -413,7 +693,45 @@ export default function InboxView() {
     selectedAccountId && selectedThreadId ? `${selectedAccountId}:${selectedThreadId}` : null;
   const selectedThreadRef = React.useRef<InboxThreadDTO | null>(null);
   selectedThreadRef.current = selectedThread;
+  const threadsRef = React.useRef<InboxThreadDTO[]>(threads);
+  threadsRef.current = threads;
+  const messagesRef = React.useRef<MessageDTO[]>(messages);
+  messagesRef.current = messages;
   const sending = selectedKey !== null && sendingThreadKey === selectedKey;
+
+  const upsertMessageInThreadStateAndCache = React.useCallback(
+    (aid: string, tid: string, msg: MessageDTO) => {
+      const cacheKey = `inbox:messages:${aid}:${tid}`;
+      const cached = getCached<MessageDTO[]>(cacheKey);
+      if (cached) {
+        setCached(cacheKey, reconcileMessageIntoList(cached.data, msg), 60_000);
+      } else if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+        setCached(cacheKey, reconcileMessageIntoList(messagesRef.current, msg), 60_000);
+      }
+      if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+        setMessages((prev) => reconcileMessageIntoList(prev, msg));
+      }
+    },
+    [],
+  );
+
+  const patchMessagesInThreadStateAndCache = React.useCallback(
+    (aid: string, tid: string, updater: (prev: MessageDTO[]) => MessageDTO[]) => {
+      const cacheKey = `inbox:messages:${aid}:${tid}`;
+      const cached = getCached<MessageDTO[]>(cacheKey);
+      if (cached) {
+        setCached(cacheKey, updater(cached.data), 60_000);
+      }
+      if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+        setMessages((prev) => {
+          const next = updater(prev);
+          setCached(cacheKey, next, 60_000);
+          return next;
+        });
+      }
+    },
+    [],
+  );
 
   // Only tick periodic clock when an active typing, mute, or takeover expiry timer exists.
   const hasActiveEphemeralTimer = React.useMemo(() => {
@@ -502,12 +820,21 @@ export default function InboxView() {
     return { accountId: selectedLabelKey.slice(0, sepIdx), labelId };
   }, [selectedLabelKey]);
 
-  // Load Threads (SWR cached for instant route transitions, silent background revalidation)
+  // Load Threads (SWR cached + ETag/304 + cursor pagination)
   const loadThreads = React.useCallback(
     async (overrideFilter?: ThreadFilter, overridePin?: string | null, silent = false) => {
       const effectiveFilter = overrideFilter ?? threadFilter;
       const effectivePin = overridePin !== undefined ? overridePin : hiddenPin;
-      const cacheKey = `inbox:threads:${activeAccountId ?? "all"}:${effectiveFilter}:${effectiveFilter === "labels" && selectedLabelKey ? selectedLabelKey : ""}`;
+      const filterKey = `${activeAccountId ?? "all"}:${effectiveFilter}:${effectiveFilter === "labels" && selectedLabelKey ? selectedLabelKey : ""}`;
+      if (threadsFilterKeyRef.current !== filterKey) {
+        threadsFilterKeyRef.current = filterKey;
+        threadsEtagRef.current = undefined;
+        lastThreadsServerTimeRef.current = 0;
+        threadsCursorRef.current = "";
+        loadMoreCooldownUntilRef.current = 0;
+        setHasMoreThreads(false);
+      }
+      const cacheKey = `inbox:threads:${filterKey}`;
       const canCache = effectiveFilter !== "hidden";
       const cached = canCache ? getCached<InboxThreadDTO[]>(cacheKey) : null;
       if (cached && !silent) {
@@ -518,30 +845,48 @@ export default function InboxView() {
       }
       setThreadsError(null);
       try {
-        const list = await zaloApi.inbox.listThreads(activeAccountId, {
+        const res = await zaloApi.inbox.listThreadsPage(activeAccountId, {
+          limit: 50,
           ...(effectiveFilter === "hidden" ? { filter: "hidden" as const } : {}),
           ...(effectiveFilter === "labels" && parsedLabelFilter
             ? { labelId: parsedLabelFilter.labelId }
             : {}),
           ...(effectivePin ? { pin: effectivePin } : {}),
+          ...(threadsEtagRef.current ? { etag: threadsEtagRef.current } : {}),
         });
+        if (res.etag) {
+          threadsEtagRef.current = res.etag;
+        }
+        if (res.server_time_ms > 0) {
+          lastThreadsServerTimeRef.current = res.server_time_ms;
+        }
+        if (res.notModified) {
+          setNowMs(Date.now());
+          return;
+        }
+        const list = res.threads;
+        threadsCursorRef.current = res.next_cursor;
+        loadMoreCooldownUntilRef.current = 0;
+        setHasMoreThreads(res.has_more);
         if (canCache) {
           setCached(cacheKey, list, 30_000);
         }
         setNowMs(Date.now());
-        setThreads(list);
-        if (list.length > 0) {
-          setSelectedKey((prev) => {
-            if (prev && list.some((th) => `${th.account_id}:${th.thread_id}` === prev)) {
-              return prev;
-            }
-            const firstPriority = list.find((th) => resolveThreadBucket(th) === "priority");
-            const first = firstPriority ?? list[0];
-            return first ? `${first.account_id}:${first.thread_id}` : null;
-          });
-        } else {
-          setSelectedKey(null);
-        }
+        React.startTransition(() => {
+          setThreads(list);
+          if (list.length > 0) {
+            setSelectedKey((prev) => {
+              if (prev && list.some((th) => `${th.account_id}:${th.thread_id}` === prev)) {
+                return prev;
+              }
+              const firstPriority = list.find((th) => resolveThreadBucket(th) === "priority");
+              const first = firstPriority ?? list[0];
+              return first ? `${first.account_id}:${first.thread_id}` : null;
+            });
+          } else {
+            setSelectedKey(null);
+          }
+        });
       } catch (err) {
         setThreadsError(err instanceof Error ? err.message : t.common.errorGeneric);
       } finally {
@@ -556,6 +901,115 @@ export default function InboxView() {
       hiddenPin,
       t.common.errorGeneric,
     ],
+  );
+
+  const loadMoreThreads = React.useCallback(async (manual = false) => {
+    if (!hasMoreThreads || loadingMoreThreads || !threadsCursorRef.current) return;
+    if (!manual && Date.now() < loadMoreCooldownUntilRef.current) return;
+    if (manual) {
+      loadMoreCooldownUntilRef.current = 0;
+    }
+    const effectiveFilter = threadFilter;
+    const effectivePin = hiddenPinRef.current;
+    setLoadingMoreThreads(true);
+    try {
+      const res = await zaloApi.inbox.listThreadsPage(activeAccountId, {
+        limit: 50,
+        cursor: threadsCursorRef.current,
+        ...(effectiveFilter === "hidden" ? { filter: "hidden" as const } : {}),
+        ...(effectiveFilter === "labels" && parsedLabelFilter
+          ? { labelId: parsedLabelFilter.labelId }
+          : {}),
+        ...(effectivePin ? { pin: effectivePin } : {}),
+      });
+      if (res.threads.length > 100) {
+        await yieldToMain();
+      }
+      threadsCursorRef.current = res.next_cursor;
+      loadMoreCooldownUntilRef.current = 0;
+      setHasMoreThreads(res.has_more);
+      if (res.threads.length > 0) {
+        React.startTransition(() => {
+          setThreads((prev) => mergeThreadList(prev, res.threads));
+        });
+      }
+    } catch {
+      // Back off automatic bottom-scroll retries after transient errors; manual click retries immediately
+      loadMoreCooldownUntilRef.current = Date.now() + 5_000;
+    } finally {
+      setLoadingMoreThreads(false);
+    }
+  }, [
+    hasMoreThreads,
+    loadingMoreThreads,
+    threadFilter,
+    activeAccountId,
+    parsedLabelFilter,
+  ]);
+
+  const handleLoadMoreThreads = React.useCallback(
+    (manual?: boolean) => {
+      void loadMoreThreads(manual);
+    },
+    [loadMoreThreads],
+  );
+
+  const loadDeltaThreads = React.useCallback(async () => {
+    const updatedAfter = lastThreadsServerTimeRef.current;
+    if (updatedAfter <= 0) {
+      await loadThreads(undefined, undefined, true);
+      return;
+    }
+    const effectiveFilter = threadFilter;
+    const effectivePin = hiddenPinRef.current;
+    try {
+      const res = await zaloApi.inbox.listThreadsPage(activeAccountId, {
+        limit: 100,
+        updated_after: updatedAfter,
+        ...(effectiveFilter === "hidden" ? { filter: "hidden" as const } : {}),
+        ...(effectiveFilter === "labels" && parsedLabelFilter
+          ? { labelId: parsedLabelFilter.labelId }
+          : {}),
+        ...(effectivePin ? { pin: effectivePin } : {}),
+      });
+      if (res.server_time_ms > 0) {
+        lastThreadsServerTimeRef.current = res.server_time_ms;
+      }
+      if (res.notModified || res.threads.length === 0) return;
+      if (res.threads.length > 100) {
+        await yieldToMain();
+      }
+      threadsEtagRef.current = undefined;
+      React.startTransition(() => {
+        setThreads((prev) => mergeThreadList(prev, res.threads));
+      });
+    } catch {
+      // Keep current state on transient delta sync error
+    }
+  }, [activeAccountId, threadFilter, parsedLabelFilter, loadThreads]);
+
+  const fetchSingleThread = React.useCallback(
+    async (aid: string, tid: string) => {
+      if (!aid || !tid) return;
+      if (activeAccountId && activeAccountId !== aid) return;
+      const key = `${aid}:${tid}`;
+      if (pendingThreadFetchesRef.current.has(key)) return;
+      pendingThreadFetchesRef.current.add(key);
+      try {
+        const th = await zaloApi.inbox.getThread(aid, tid, {
+          ...(hiddenPinRef.current ? { pin: hiddenPinRef.current } : {}),
+        });
+        threadsEtagRef.current = undefined;
+        React.startTransition(() => {
+          setThreads((prev) => mergeThreadList(prev, [th]));
+        });
+      } catch {
+        // Ignore transient single-thread fetch errors (e.g. hidden PIN required)
+      } finally {
+        pendingThreadFetchesRef.current.delete(key);
+      }
+    },
+    [activeAccountId],
   );
 
   React.useEffect(() => {
@@ -607,7 +1061,7 @@ export default function InboxView() {
     }
   }, [pendingInboxTarget, threads, loadingThreads, accounts, consumePendingInboxTarget]);
 
-  // Load Messages for selected thread (instant LRU SWR cache + background revalidation)
+  // Load Messages for selected thread (limit 50 page + instant LRU SWR cache)
   const loadMessages = React.useCallback(
     async (accountId: string, threadId: string, silent = false) => {
       messagesAbortRef.current?.abort();
@@ -622,10 +1076,20 @@ export default function InboxView() {
         setLoadingMessages(true);
       }
       setMessagesError(null);
+      localHasMoreOlderRef.current = true;
       setHasMoreOlder(true);
       try {
-        const list = await api.inbox.listMessages(accountId, threadId, { signal: ctrl.signal });
+        const res = await api.inbox.listMessagesPage(accountId, threadId, {
+          limit: 50,
+          signal: ctrl.signal,
+        });
         if (ctrl.signal.aborted) return;
+        localHasMoreOlderRef.current = res.has_more;
+        const pendingLocal = (getCached<MessageDTO[]>(cacheKey)?.data ?? []).filter(
+          (m) => m.delivery_status === "sending" || m.delivery_status === "failed",
+        );
+        const list =
+          pendingLocal.length > 0 ? mergeMessagesIntoList(res.messages, pendingLocal) : res.messages;
         setCached(cacheKey, list, 60_000);
         setMessages(list);
         const lastMsg = list[list.length - 1];
@@ -655,7 +1119,10 @@ export default function InboxView() {
   React.useEffect(() => {
     return () => {
       messagesAbortRef.current?.abort();
-      detailsAbortRef.current?.abort();
+      for (const ctrl of detailsAbortsRef.current.values()) {
+        ctrl.abort();
+      }
+      detailsAbortsRef.current.clear();
       if (wsThreadsTimerRef.current !== undefined) clearTimeout(wsThreadsTimerRef.current);
       if (wsMessagesTimerRef.current !== undefined) clearTimeout(wsMessagesTimerRef.current);
     };
@@ -666,6 +1133,10 @@ export default function InboxView() {
       selectedAccountId && selectedThreadId ? `${selectedAccountId}:${selectedThreadId}` : null;
     const prevKey = prevThreadKeyRef.current;
     if (prevKey && prevKey !== nextKey) {
+      for (const ctrl of detailsAbortsRef.current.values()) {
+        ctrl.abort();
+      }
+      detailsAbortsRef.current.clear();
       const prevState = composerStateRef.current;
       const hasCustomStyle =
         prevState.styleState.bold ||
@@ -703,14 +1174,26 @@ export default function InboxView() {
     void loadMessages(selectedAccountId, selectedThreadId);
   }, [selectedAccountId, selectedThreadId, loadMessages]);
 
-  // Load Pane 3 Thread Details lazily ONLY when the drawer/panel is visible, with single-scope API + 60s SWR cache.
+  // Load Pane 3 Thread Details lazily ONLY when the drawer/panel is visible, with parallel section fetches + granular SWR cache.
   const isDetailsPaneVisible = isDesktopThreePane || infoDrawerOpen;
   const selectedThreadType = selectedThread?.thread_type ?? "user";
   const selectedIsMyCloud = Boolean(selectedThread?.is_my_cloud);
   const loadThreadDetails = React.useCallback(
-    async (force = false) => {
+    async (opts?: boolean | { force?: boolean; cachedOnly?: boolean; section?: "all" | "scope" | "boards" | "contact" | "group" }) => {
+      const normalized =
+        typeof opts === "boolean"
+          ? { force: opts, cachedOnly: false, section: "all" as const }
+          : {
+              force: opts?.force ?? false,
+              cachedOnly: opts?.cachedOnly ?? false,
+              section: opts?.section ?? ("all" as const),
+            };
       if (!selectedAccountId || !selectedThreadId || !isDetailsPaneVisible) {
         if (!selectedAccountId || !selectedThreadId) {
+          for (const ctrl of detailsAbortsRef.current.values()) {
+            ctrl.abort();
+          }
+          detailsAbortsRef.current.clear();
           setBoards([]);
           setContactDetail(null);
           setMutualGroups([]);
@@ -728,181 +1211,281 @@ export default function InboxView() {
       const tid = selectedThreadId;
       const ttype = selectedThreadType;
       const isCloud = selectedIsMyCloud;
+      const expectedKey = `${aid}:${tid}`;
       const startedScopeVersion = scopeVersionRef.current;
-      type CachedDetails = {
-        boards: ZaloBoardItemDTO[];
-        activeScope: ScopeDTO | null;
-        contactDetail: ZaloContactDTO | null;
-        mutualGroups: ZaloGroupDTO[];
-        groupDetail: ZaloGroupDTO | null;
-        pendingMembers: ZaloGroupMemberDTO[];
-        blockedMembers: ZaloGroupMemberDTO[];
-      };
-      const detailsKey = `inbox:details:${aid}:${tid}`;
-      const cached = !force ? getCached<CachedDetails>(detailsKey) : null;
-      const hasLoadedScopeForThread =
-        activeScopeRef.current !== null &&
-        activeScopeRef.current.account_id === aid &&
-        activeScopeRef.current.thread_id === tid;
-      if (cached) {
-        setBoards(cached.data.boards);
-        if (scopeVersionRef.current === startedScopeVersion && cached.data.activeScope) {
-          setActiveScope(cached.data.activeScope);
-          setScopeError(null);
-          setLoadingScope(false);
-        }
-        setContactDetail(cached.data.contactDetail);
-        setMutualGroups(cached.data.mutualGroups);
-        setGroupDetail(cached.data.groupDetail);
+
+      const scopeKey = `inbox:details:scope:${aid}:${tid}`;
+      const boardsKey = `inbox:details:boards:${aid}:${tid}`;
+      const contactKey = `inbox:details:contact:${aid}:${tid}`;
+      const groupKey = `inbox:details:group:${aid}:${tid}`;
+      const groupAdminKey = `inbox:details:group_admin:${aid}:${tid}`;
+
+      const wantScope = normalized.section === "all" || normalized.section === "scope";
+      const wantBoards = normalized.section === "all" || normalized.section === "boards";
+      const wantContact =
+        ttype === "user" && !isCloud && (normalized.section === "all" || normalized.section === "contact");
+      const wantGroup =
+        ttype === "group" && (normalized.section === "all" || normalized.section === "group");
+
+      const cachedScope = !normalized.force ? getCached<ScopeDTO>(scopeKey) : null;
+      const cachedBoards = !normalized.force ? getCached<ZaloBoardItemDTO[]>(boardsKey) : null;
+      const cachedContact =
+        ttype === "user" && !isCloud && !normalized.force
+          ? getCached<{ contact: ZaloContactDTO | null; mutualGroups: ZaloGroupDTO[] }>(contactKey)
+          : null;
+      const cachedGroup =
+        ttype === "group" && !normalized.force ? getCached<ZaloGroupDTO>(groupKey) : null;
+      const cachedGroupAdmin =
+        ttype === "group" && !normalized.force
+          ? getCached<{ pending: ZaloGroupMemberDTO[]; blocked: ZaloGroupMemberDTO[] }>(groupAdminKey)
+          : null;
+
+      if (cachedScope && scopeVersionRef.current === startedScopeVersion) {
+        setActiveScope(cachedScope.data);
+        setScopeError(null);
+        setLoadingScope(false);
+      } else if (
+        wantScope &&
+        !(
+          activeScopeRef.current &&
+          activeScopeRef.current.account_id === aid &&
+          activeScopeRef.current.thread_id === tid
+        )
+      ) {
+        setLoadingScope(true);
+        setScopeError(null);
+      }
+
+      if (cachedBoards) {
+        setBoards(cachedBoards.data);
+      }
+
+      if (ttype === "user" && !isCloud) {
+        setGroupDetail(null);
         setGroupError(null);
-        setPendingMembers(cached.data.pendingMembers);
-        setBlockedMembers(cached.data.blockedMembers);
-        if (cached.fresh) {
-          setLoadingDetails(false);
-          setLoadingScope(false);
-          return;
+        setPendingMembers([]);
+        setBlockedMembers([]);
+        if (cachedContact) {
+          setContactDetail(cachedContact.data.contact);
+          setMutualGroups(cachedContact.data.mutualGroups);
+        }
+      } else if (ttype === "group") {
+        setContactDetail(null);
+        setMutualGroups([]);
+        if (cachedGroup) {
+          setGroupDetail(cachedGroup.data);
+          setGroupError(null);
+        }
+        if (cachedGroupAdmin) {
+          setPendingMembers(cachedGroupAdmin.data.pending);
+          setBlockedMembers(cachedGroupAdmin.data.blocked);
         }
       } else {
-        if (!hasLoadedScopeForThread) {
-          setLoadingScope(true);
-        }
-        setScopeError(null);
+        setContactDetail(null);
+        setMutualGroups([]);
+        setGroupDetail(null);
+        setGroupError(null);
+        setPendingMembers([]);
+        setBlockedMembers([]);
+      }
+
+      const scopeFresh = !wantScope || Boolean(cachedScope?.fresh);
+      const boardsFresh = !wantBoards || Boolean(cachedBoards?.fresh);
+      const contactFresh = !wantContact || Boolean(cachedContact?.fresh);
+      const groupFresh = !wantGroup || Boolean(cachedGroup?.fresh);
+      if (scopeFresh && boardsFresh && contactFresh && groupFresh) {
+        setLoadingDetails(false);
+        setLoadingScope(false);
+        return;
+      }
+
+      if (!cachedBoards && !cachedContact && !cachedGroup) {
         setLoadingDetails(true);
       }
 
-      detailsAbortRef.current?.abort();
-      const ctrl = new AbortController();
-      detailsAbortRef.current = ctrl;
-      setGroupError(null);
+      if (normalized.section === "all") {
+        for (const c of detailsAbortsRef.current.values()) {
+          c.abort();
+        }
+        detailsAbortsRef.current.clear();
+      }
+
+      const startSectionCtrl = (
+        sec: "scope" | "boards" | "contact" | "group",
+      ): AbortController => {
+        detailsAbortsRef.current.get(sec)?.abort();
+        const c = new AbortController();
+        detailsAbortsRef.current.set(sec, c);
+        return c;
+      };
+      const releaseSectionCtrl = (
+        sec: "scope" | "boards" | "contact" | "group",
+        c: AbortController,
+      ) => {
+        if (detailsAbortsRef.current.get(sec) === c) {
+          detailsAbortsRef.current.delete(sec);
+        }
+      };
+      const buildDetailOpts = (signal: AbortSignal) => ({
+        ...(normalized.cachedOnly ? { cachedOnly: true } : {}),
+        ...(normalized.force && !normalized.cachedOnly ? { refresh: true } : {}),
+        signal,
+      });
+
+      if (wantGroup) {
+        setGroupError(null);
+      }
+
+      const tasks: Promise<unknown>[] = [];
+
+      if (wantScope && (!cachedScope?.fresh || normalized.force)) {
+        const scopeCtrl = startSectionCtrl("scope");
+        tasks.push(
+          api.scopes
+            .getOne(aid, tid, { signal: scopeCtrl.signal })
+            .then((res) => {
+              if (scopeCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+              setCached(scopeKey, res.scope, 60_000);
+              if (scopeVersionRef.current === startedScopeVersion) {
+                setActiveScope(res.scope);
+                setScopeError(null);
+              }
+            })
+            .catch((err) => {
+              if (scopeCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+              if (scopeVersionRef.current === startedScopeVersion) {
+                setScopeError(err instanceof Error ? err.message : t.common.errorGeneric);
+              }
+            })
+            .finally(() => {
+              releaseSectionCtrl("scope", scopeCtrl);
+              if (!scopeCtrl.signal.aborted && activeThreadKeyRef.current === expectedKey) {
+                setLoadingScope(false);
+              }
+            }),
+        );
+      }
+
+      if (wantBoards && (!cachedBoards?.fresh || normalized.force)) {
+        const boardsCtrl = startSectionCtrl("boards");
+        tasks.push(
+          zaloApi.boards
+            .list(aid, tid, buildDetailOpts(boardsCtrl.signal))
+            .then((list) => {
+              if (boardsCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+              setCached(boardsKey, list, 60_000);
+              setBoards(list);
+            })
+            .catch(() => {
+              if (boardsCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+              if (!cachedBoards) setBoards([]);
+            })
+            .finally(() => {
+              releaseSectionCtrl("boards", boardsCtrl);
+            }),
+        );
+      }
+
+      if (wantContact && (!cachedContact?.fresh || normalized.force)) {
+        const contactCtrl = startSectionCtrl("contact");
+        tasks.push(
+          zaloApi.contacts
+            .getDetail(aid, tid, buildDetailOpts(contactCtrl.signal))
+            .then((detail) => {
+              if (contactCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+              const nextContact = detail.contact;
+              const nextMutual = detail.mutual_groups ?? [];
+              setCached(contactKey, { contact: nextContact, mutualGroups: nextMutual }, 60_000);
+              setContactDetail(nextContact);
+              setMutualGroups(nextMutual);
+            })
+            .catch(() => {
+              if (contactCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+              if (!cachedContact) {
+                setContactDetail(null);
+                setMutualGroups([]);
+              }
+            })
+            .finally(() => {
+              releaseSectionCtrl("contact", contactCtrl);
+            }),
+        );
+      }
+
+      if (wantGroup && (!cachedGroup?.fresh || normalized.force)) {
+        const groupCtrl = startSectionCtrl("group");
+        const groupDetailOpts = buildDetailOpts(groupCtrl.signal);
+        const acct = accountsRef.current.find((a) => a.id === aid);
+        const selfUid = acct?.zalo_uid ?? "";
+        const checkIsAdmin = (grp: ZaloGroupDTO | null): boolean =>
+          Boolean(grp) &&
+          Boolean(selfUid) &&
+          (grp?.creator_uid === selfUid ||
+            (grp?.admin_uids ?? []).includes(selfUid) ||
+            (grp?.members ?? []).some(
+              (m) => m.user_id === selfUid && (m.role === "owner" || m.role === "deputy"),
+            ));
+
+        let adminStarted = false;
+        const fetchGroupAdminLists = async () => {
+          if (adminStarted) return;
+          adminStarted = true;
+          const [pendRes, blkRes] = await Promise.allSettled([
+            zaloApi.groups.listPending(aid, tid, groupDetailOpts),
+            zaloApi.groups.listBlocked(aid, tid, groupDetailOpts),
+          ]);
+          if (groupCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+          const nextPending = pendRes.status === "fulfilled" ? pendRes.value : [];
+          const nextBlocked = blkRes.status === "fulfilled" ? blkRes.value : [];
+          setCached(groupAdminKey, { pending: nextPending, blocked: nextBlocked }, 60_000);
+          setPendingMembers(nextPending);
+          setBlockedMembers(nextBlocked);
+        };
+
+        const groupSubTasks: Promise<unknown>[] = [];
+        if (cachedGroup && checkIsAdmin(cachedGroup.data)) {
+          groupSubTasks.push(fetchGroupAdminLists());
+        }
+
+        groupSubTasks.push(
+          zaloApi.groups
+            .getDetail(aid, tid, groupDetailOpts)
+            .then(async (grpRes) => {
+              if (groupCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+              const nextGroup = grpRes.group;
+              setCached(groupKey, nextGroup, 60_000);
+              setGroupDetail(nextGroup);
+              setGroupError(null);
+              if (checkIsAdmin(nextGroup)) {
+                await fetchGroupAdminLists();
+              } else {
+                setPendingMembers([]);
+                setBlockedMembers([]);
+              }
+            })
+            .catch((err) => {
+              if (groupCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+              setGroupDetail(null);
+              setGroupError(err instanceof Error ? err.message : t.common.errorGeneric);
+            }),
+        );
+
+        tasks.push(
+          Promise.allSettled(groupSubTasks).finally(() => {
+            releaseSectionCtrl("group", groupCtrl);
+          }),
+        );
+      }
+
       try {
-        const scopePromise = api.scopes
-          .getOne(aid, tid, { signal: ctrl.signal })
-          .then((res) => {
-            if (ctrl.signal.aborted) return null;
-            const nextScope = res.scope;
-            if (scopeVersionRef.current === startedScopeVersion) {
-              setActiveScope(nextScope);
-              setScopeError(null);
-            }
-            return { ok: true as const, scope: nextScope };
-          })
-          .catch((err) => {
-            if (ctrl.signal.aborted) return null;
-            const msg = err instanceof Error ? err.message : t.common.errorGeneric;
-            if (scopeVersionRef.current === startedScopeVersion) {
-              setScopeError(msg);
-            }
-            return { ok: false as const, error: msg };
-          })
-          .finally(() => {
-            if (!ctrl.signal.aborted) {
-              setLoadingScope(false);
-            }
-          });
-
-        const boardsPromise = zaloApi.boards.list(aid, tid);
-        const [boardsRes, scopeOutcome] = await Promise.all([
-          Promise.allSettled([boardsPromise]).then((r) => r[0]),
-          scopePromise,
-        ]);
-        if (ctrl.signal.aborted) return;
-
-        const nextBoards = boardsRes.status === "fulfilled" ? boardsRes.value : [];
-        const nextScope = scopeOutcome?.ok ? scopeOutcome.scope : null;
-        setBoards(nextBoards);
-
-        let nextContact: ZaloContactDTO | null = null;
-        let nextMutual: ZaloGroupDTO[] = [];
-        let nextGroup: ZaloGroupDTO | null = null;
-        let nextGroupError: string | null = null;
-        let nextPending: ZaloGroupMemberDTO[] = [];
-        let nextBlocked: ZaloGroupMemberDTO[] = [];
-
-        if (ttype === "user" && !isCloud) {
-          setGroupDetail(null);
-          setGroupError(null);
-          setPendingMembers([]);
-          setBlockedMembers([]);
-          try {
-            const detail = await zaloApi.contacts.getDetail(aid, tid);
-            if (ctrl.signal.aborted) return;
-            nextContact = detail.contact;
-            nextMutual = detail.mutual_groups ?? [];
-            setContactDetail(nextContact);
-            setMutualGroups(nextMutual);
-          } catch {
-            if (ctrl.signal.aborted) return;
-            setContactDetail(null);
-            setMutualGroups([]);
-          }
-        } else if (ttype === "group") {
-          setContactDetail(null);
-          setMutualGroups([]);
-          try {
-            const grpRes = await zaloApi.groups.getDetail(aid, tid);
-            if (ctrl.signal.aborted) return;
-            nextGroup = grpRes.group;
-            setGroupDetail(nextGroup);
-            setGroupError(null);
-          } catch (err) {
-            if (ctrl.signal.aborted) return;
-            nextGroupError = err instanceof Error ? err.message : t.common.errorGeneric;
-            setGroupDetail(null);
-            setGroupError(nextGroupError);
-          }
-          const acct = accountsRef.current.find((a) => a.id === aid);
-          const selfUid = acct?.zalo_uid ?? "";
-          const isGroupAdminForFetch =
-            Boolean(nextGroup) &&
-            Boolean(selfUid) &&
-            (nextGroup?.creator_uid === selfUid ||
-              (nextGroup?.admin_uids ?? []).includes(selfUid) ||
-              (nextGroup?.members ?? []).some(
-                (m) => m.user_id === selfUid && (m.role === "owner" || m.role === "deputy"),
-              ));
-          if (isGroupAdminForFetch) {
-            const [pendRes, blkRes] = await Promise.allSettled([
-              zaloApi.groups.listPending(aid, tid),
-              zaloApi.groups.listBlocked(aid, tid),
-            ]);
-            if (ctrl.signal.aborted) return;
-            nextPending = pendRes.status === "fulfilled" ? pendRes.value : [];
-            nextBlocked = blkRes.status === "fulfilled" ? blkRes.value : [];
-            setPendingMembers(nextPending);
-            setBlockedMembers(nextBlocked);
-          } else {
-            setPendingMembers([]);
-            setBlockedMembers([]);
-          }
-        } else {
-          setContactDetail(null);
-          setMutualGroups([]);
-          setGroupDetail(null);
-          setGroupError(null);
-        }
-
-        if (
-          !ctrl.signal.aborted &&
-          !nextGroupError &&
-          scopeOutcome?.ok &&
-          scopeVersionRef.current === startedScopeVersion
-        ) {
-          setCached<CachedDetails>(
-            detailsKey,
-            {
-              boards: nextBoards,
-              activeScope: nextScope,
-              contactDetail: nextContact,
-              mutualGroups: nextMutual,
-              groupDetail: nextGroup,
-              pendingMembers: nextPending,
-              blockedMembers: nextBlocked,
-            },
-            60_000,
-          );
-        }
+        await Promise.allSettled(tasks);
       } finally {
-        if (!ctrl.signal.aborted) {
+        if (
+          activeThreadKeyRef.current === expectedKey &&
+          !detailsAbortsRef.current.has("boards") &&
+          !detailsAbortsRef.current.has("contact") &&
+          !detailsAbortsRef.current.has("group")
+        ) {
           setLoadingDetails(false);
         }
       }
@@ -920,9 +1503,13 @@ export default function InboxView() {
   const handleRefreshDetailsForce = React.useCallback(() => {
     const cur = selectedThreadRef.current;
     if (cur) {
-      invalidateCache(`inbox:details:${cur.account_id}:${cur.thread_id}`);
+      invalidateCache(`inbox:details:scope:${cur.account_id}:${cur.thread_id}`);
+      invalidateCache(`inbox:details:boards:${cur.account_id}:${cur.thread_id}`);
+      invalidateCache(`inbox:details:contact:${cur.account_id}:${cur.thread_id}`);
+      invalidateCache(`inbox:details:group:${cur.account_id}:${cur.thread_id}`);
+      invalidateCache(`inbox:details:group_admin:${cur.account_id}:${cur.thread_id}`);
     }
-    void loadThreadDetails(true);
+    void loadThreadDetails({ force: true });
   }, [loadThreadDetails]);
 
   const handleMessageAppendedForce = React.useCallback(() => {
@@ -937,9 +1524,9 @@ export default function InboxView() {
     if (wsThreadsTimerRef.current !== undefined) clearTimeout(wsThreadsTimerRef.current);
     wsThreadsTimerRef.current = setTimeout(() => {
       wsThreadsTimerRef.current = undefined;
-      void loadThreads(undefined, undefined, true);
+      void loadDeltaThreads();
     }, 180);
-  }, [loadThreads]);
+  }, [loadDeltaThreads]);
 
   const scheduleLoadMessages = React.useCallback(
     (aid: string, tid: string) => {
@@ -1064,52 +1651,134 @@ export default function InboxView() {
     }
   };
 
-  // Realtime WS Events Subscription (coalesced to prevent redundant refetch bursts)
+  // Realtime SSE / WS Events Subscription (O(1) push-patch without full-list refetches)
   React.useEffect(() => {
     return subscribeEvents((event) => {
-      const evAid = event.account_id ?? (typeof event.payload.account_id === "string" ? event.payload.account_id : "");
+      const evAid =
+        event.account_id ??
+        (typeof event.payload.account_id === "string" ? event.payload.account_id : "");
       const evTid = typeof event.payload.thread_id === "string" ? event.payload.thread_id : "";
 
       switch (event.type) {
-        case "zalo.message":
-          scheduleLoadThreads();
-          if (evAid && evTid) {
-            invalidateCache(`inbox:messages:${evAid}:${evTid}`);
+        case "zalo.message": {
+          const incomingMsg = extractMessageDTOFromPayload(
+            event.payload,
+            evAid,
+            event.timestamp,
+          );
+          if (!incomingMsg) {
+            scheduleLoadThreads();
+            break;
           }
-          if (selectedAccountId && selectedThreadId && evAid === selectedAccountId && evTid === selectedThreadId) {
-            scheduleLoadMessages(selectedAccountId, selectedThreadId);
+          const msgAid = incomingMsg.account_id;
+          const msgTid = incomingMsg.thread_id;
+          const msgKey = `${msgAid}:${msgTid}`;
+          if (incomingMsg.client_msg_id) {
+            failedPayloadsRef.current.delete(incomingMsg.client_msg_id);
           }
+          const isTargetActive = activeThreadKeyRef.current === msgKey;
+          const hasOptimisticInCache = Boolean(
+            incomingMsg.client_msg_id &&
+              getCached<MessageDTO[]>(`inbox:messages:${msgAid}:${msgTid}`)?.data.some(
+                (m) =>
+                  m.client_msg_id === incomingMsg.client_msg_id ||
+                  m.id === incomingMsg.client_msg_id,
+              ),
+          );
+          if (isTargetActive || hasOptimisticInCache) {
+            upsertMessageInThreadStateAndCache(msgAid, msgTid, incomingMsg);
+          } else {
+            const cached = getCached<MessageDTO[]>(`inbox:messages:${msgAid}:${msgTid}`);
+            if (cached) {
+              setCached(
+                `inbox:messages:${msgAid}:${msgTid}`,
+                reconcileMessageIntoList(cached.data, incomingMsg),
+                60_000,
+              );
+            }
+          }
+
+          if (
+            isTargetActive &&
+            !incomingMsg.is_self &&
+            (incomingMsg.zalo_msg_id || incomingMsg.id) &&
+            !chatSettingsRef.current.block_seen
+          ) {
+            const seenId = incomingMsg.zalo_msg_id || incomingMsg.id;
+            const seenKey = `${msgAid}:${msgTid}:${seenId}`;
+            if (!seenSentRef.current.has(seenKey)) {
+              if (seenSentRef.current.size >= 500) seenSentRef.current.clear();
+              seenSentRef.current.add(seenKey);
+              void zaloApi.inbox.sendSeen(msgAid, msgTid, [seenId]).catch(() => {});
+            }
+          }
+
+          const knownThread = threadsRef.current.some(
+            (th) => th.account_id === msgAid && th.thread_id === msgTid,
+          );
+          if (!knownThread) {
+            void fetchSingleThread(msgAid, msgTid);
+            break;
+          }
+          const preview = buildPreviewFromMessage(incomingMsg);
+          React.startTransition(() => {
+            setNowMs(Date.now());
+            setThreads((prev) => {
+              let changed = false;
+              const next = prev.map((th) => {
+                if (th.account_id !== msgAid || th.thread_id !== msgTid) return th;
+                changed = true;
+                const shouldIncrementUnread = !incomingMsg.is_self && !isTargetActive;
+                return {
+                  ...th,
+                  last_message: preview || th.last_message,
+                  last_message_encrypted: Boolean(incomingMsg.is_encrypted),
+                  last_message_recalled: Boolean(incomingMsg.is_recalled),
+                  last_sent_at: Math.max(
+                    normalizeEpochMs(th.last_sent_at),
+                    normalizeEpochMs(incomingMsg.sent_at),
+                  ),
+                  ...(incomingMsg.sender_uid
+                    ? { last_sender_uid: incomingMsg.sender_uid }
+                    : {}),
+                  ...(shouldIncrementUnread
+                    ? { unread_count: (th.unread_count ?? 0) + 1 }
+                    : {}),
+                };
+              });
+              return changed ? sortThreads(next) : prev;
+            });
+          });
           break;
+        }
         case "zalo.message_updated": {
           const act = typeof event.payload.action === "string" ? event.payload.action : "";
-          if (act === "undo") {
-            const zMsgId =
-              typeof event.payload.zalo_msg_id === "string" ? event.payload.zalo_msg_id : "";
-            const cliMsgId =
-              typeof event.payload.cli_msg_id === "string" ? event.payload.cli_msg_id : "";
-            const recalledAt =
-              typeof event.payload.recalled_at === "number"
-                ? event.payload.recalled_at
-                : event.timestamp;
-            const recalledBy =
-              typeof event.payload.recalled_by === "string"
-                ? event.payload.recalled_by
-                : typeof event.payload.sender_uid === "string"
-                  ? event.payload.sender_uid
-                  : "";
-            if (
-              selectedAccountId &&
-              selectedThreadId &&
-              evAid === selectedAccountId &&
-              (!evTid || evTid === selectedThreadId) &&
-              (zMsgId || cliMsgId)
-            ) {
-              setMessages((prev) =>
+          const zMsgId =
+            typeof event.payload.zalo_msg_id === "string" ? event.payload.zalo_msg_id : "";
+          const cliMsgId =
+            typeof event.payload.cli_msg_id === "string" ? event.payload.cli_msg_id : "";
+          const senderUid =
+            typeof event.payload.sender_uid === "string" ? event.payload.sender_uid : "";
+          const targetAid = evAid || selectedAccountId || "";
+          const targetTid = evTid || selectedThreadId || "";
+
+          const matchesMessage = (m: MessageDTO) =>
+            (zMsgId !== "" && m.zalo_msg_id === zMsgId) ||
+            (cliMsgId !== "" && m.zalo_cli_msg_id === cliMsgId);
+
+          if (targetAid && targetTid) {
+            if (act === "undo" && (zMsgId || cliMsgId)) {
+              const recalledAt =
+                typeof event.payload.recalled_at === "number"
+                  ? event.payload.recalled_at
+                  : event.timestamp;
+              const recalledBy =
+                typeof event.payload.recalled_by === "string"
+                  ? event.payload.recalled_by
+                  : senderUid;
+              patchMessagesInThreadStateAndCache(targetAid, targetTid, (prev) =>
                 prev.map((m) => {
-                  const matches =
-                    (zMsgId !== "" && m.zalo_msg_id === zMsgId) ||
-                    (cliMsgId !== "" && m.zalo_cli_msg_id === cliMsgId);
-                  if (!matches) return m;
+                  if (!matchesMessage(m)) return m;
                   const isEnc = Boolean(m.is_encrypted || m.msg_type === "e2ee");
                   const hasContent =
                     !isEnc &&
@@ -1123,32 +1792,316 @@ export default function InboxView() {
                   };
                 }),
               );
+              React.startTransition(() => {
+                setThreads((prev) =>
+                  prev.map((th) =>
+                    th.account_id === targetAid && th.thread_id === targetTid
+                      ? { ...th, last_message_recalled: true }
+                      : th,
+                  ),
+                );
+              });
+            } else if (act === "delete" && (zMsgId || cliMsgId)) {
+              patchMessagesInThreadStateAndCache(targetAid, targetTid, (prev) =>
+                prev.filter((m) => !matchesMessage(m)),
+              );
+              void fetchSingleThread(targetAid, targetTid);
+            } else if (act === "pin" && (zMsgId || cliMsgId)) {
+              const nextPinned = Boolean(event.payload.is_pinned);
+              patchMessagesInThreadStateAndCache(targetAid, targetTid, (prev) =>
+                prev.map((m) => (matchesMessage(m) ? { ...m, is_pinned: nextPinned } : m)),
+              );
+            } else if (act === "delivered" || act === "seen") {
+              const nextStatus = act === "seen" ? "seen" : "delivered";
+              patchMessagesInThreadStateAndCache(targetAid, targetTid, (prev) =>
+                prev.map((m) => {
+                  if (zMsgId || cliMsgId) {
+                    if (!matchesMessage(m)) return m;
+                  } else if (!m.is_self || m.delivery_status === "failed" || m.delivery_status === "sending") {
+                    return m;
+                  }
+                  const nextSeenBy =
+                    nextStatus === "seen" && senderUid && senderUid !== "self"
+                      ? [...new Set([...(m.seen_by ?? []), senderUid])]
+                      : m.seen_by;
+                  const upgraded = upgradeDeliveryStatus(m.delivery_status, nextStatus);
+                  return {
+                    ...m,
+                    ...(upgraded ? { delivery_status: upgraded } : {}),
+                    ...(nextSeenBy ? { seen_by: nextSeenBy } : {}),
+                  };
+                }),
+              );
+            } else if (act === "reaction" && (zMsgId || cliMsgId)) {
+              const rIcon = typeof event.payload.r_icon === "string" ? event.payload.r_icon : "";
+              const rType =
+                typeof event.payload.r_type === "number" ? event.payload.r_type : undefined;
+              const acct = accountsRef.current.find((a) => a.id === targetAid);
+              const selfUid = acct?.zalo_uid ?? "";
+              const isSelfReactor =
+                event.payload.by_self === true ||
+                senderUid === "self" ||
+                senderUid === "0" ||
+                (selfUid !== "" && senderUid === selfUid);
+              patchMessagesInThreadStateAndCache(targetAid, targetTid, (prev) =>
+                prev.map((m) =>
+                  matchesMessage(m)
+                    ? applyReactionPatchToMessage(
+                        m,
+                        senderUid || (isSelfReactor ? selfUid || "self" : ""),
+                        rIcon,
+                        rType,
+                        isSelfReactor,
+                        selfUid,
+                      )
+                    : m,
+                ),
+              );
             }
-          }
-          if (act === "delete" || act === "undo") {
-            scheduleLoadThreads();
-          }
-          if (evAid && evTid) {
-            invalidateCache(`inbox:messages:${evAid}:${evTid}`);
-          }
-          if (selectedAccountId && selectedThreadId && evAid === selectedAccountId && (!evTid || evTid === selectedThreadId)) {
-            scheduleLoadMessages(selectedAccountId, selectedThreadId);
           }
           break;
         }
         case "zalo.conversation_updated": {
-          scheduleLoadThreads();
           const convAct = typeof event.payload.action === "string" ? event.payload.action : "";
+          const isBulkAction =
+            convAct === "auto_sync" ||
+            convAct === "sync_history" ||
+            convAct === "old_messages" ||
+            convAct === "hydrate" ||
+            convAct === "labels" ||
+            convAct === "labels_updated" ||
+            convAct === "directory";
+
           if (evAid && (convAct === "auto_sync" || convAct === "labels" || convAct === "labels_updated" || convAct === "sync_history")) {
             void loadAccountMetadata([evAid], { force: true });
           }
+
+          if (isBulkAction) {
+            scheduleLoadThreads();
+            if (
+              (convAct === "sync_history" || convAct === "old_messages") &&
+              selectedAccountId &&
+              selectedThreadId &&
+              (!evAid || evAid === selectedAccountId)
+            ) {
+              scheduleLoadMessages(selectedAccountId, selectedThreadId);
+            }
+            break;
+          }
+
+          if (evAid && evTid) {
+            if (convAct === "delete" || convAct === "deleted") {
+              React.startTransition(() => {
+                setThreads((prev) =>
+                  prev.filter((th) => !(th.account_id === evAid && th.thread_id === evTid)),
+                );
+              });
+              break;
+            }
+            if (convAct === "unread_cleared") {
+              React.startTransition(() => {
+                setThreads((prev) =>
+                  prev.map((th) =>
+                    th.account_id === evAid && th.thread_id === evTid
+                      ? { ...th, unread_marked: false, unread_count: 0 }
+                      : th,
+                  ),
+                );
+              });
+              break;
+            }
+            if (convAct === "message_recalled") {
+              const hasRecalledField =
+                typeof event.payload.last_message === "string" ||
+                typeof event.payload.last_message_recalled === "boolean";
+              if (hasRecalledField) {
+                React.startTransition(() => {
+                  setThreads((prev) =>
+                    prev.map((th) =>
+                      th.account_id === evAid && th.thread_id === evTid
+                        ? {
+                            ...th,
+                            last_message_recalled:
+                              typeof event.payload.last_message_recalled === "boolean"
+                                ? event.payload.last_message_recalled
+                                : true,
+                            ...(typeof event.payload.last_message === "string"
+                              ? { last_message: event.payload.last_message }
+                              : {}),
+                          }
+                        : th,
+                    ),
+                  );
+                });
+              } else {
+                void fetchSingleThread(evAid, evTid);
+              }
+              break;
+            }
+            const hasInlinePatch =
+              typeof event.payload.is_pinned === "boolean" ||
+              typeof event.payload.pinned === "boolean" ||
+              typeof event.payload.mute_until === "number" ||
+              typeof event.payload.unread === "boolean" ||
+              typeof event.payload.unread_marked === "boolean" ||
+              typeof event.payload.unread_count === "number" ||
+              typeof event.payload.is_archived === "boolean" ||
+              typeof event.payload.archived === "boolean" ||
+              typeof event.payload.is_hidden === "boolean" ||
+              typeof event.payload.hidden === "boolean" ||
+              typeof event.payload.is_friend === "boolean" ||
+              typeof event.payload.auto_delete_ttl_ms === "number" ||
+              typeof event.payload.ttl_ms === "number" ||
+              typeof event.payload.last_message === "string" ||
+              typeof event.payload.content_text === "string";
+
+            if (hasInlinePatch) {
+              React.startTransition(() => {
+                setNowMs(Date.now());
+                setThreads((prev) => {
+                  const next = prev.map((th) => {
+                    if (th.account_id !== evAid || th.thread_id !== evTid) return th;
+                    const nextUnreadMarked =
+                      typeof event.payload.unread_marked === "boolean"
+                        ? event.payload.unread_marked
+                        : typeof event.payload.unread === "boolean"
+                          ? event.payload.unread
+                          : th.unread_marked;
+                    const nextUnreadCount =
+                      typeof event.payload.unread_count === "number"
+                        ? event.payload.unread_count
+                        : typeof event.payload.unread === "boolean"
+                          ? event.payload.unread
+                            ? Math.max(1, th.unread_count ?? 0)
+                            : 0
+                          : th.unread_count;
+                    const nextLastMessage =
+                      typeof event.payload.last_message === "string"
+                        ? event.payload.last_message
+                        : typeof event.payload.content_text === "string"
+                          ? event.payload.content_text
+                          : th.last_message;
+                    const nextLastSentAt =
+                      typeof event.payload.last_sent_at === "number"
+                        ? event.payload.last_sent_at
+                        : th.last_sent_at;
+                    const hasPinnedPatch =
+                      typeof event.payload.is_pinned === "boolean" ||
+                      typeof event.payload.pinned === "boolean";
+                    const nextPinned =
+                      typeof event.payload.is_pinned === "boolean"
+                        ? event.payload.is_pinned
+                        : typeof event.payload.pinned === "boolean"
+                          ? event.payload.pinned
+                          : th.is_pinned;
+                    const hasArchivedPatch =
+                      typeof event.payload.is_archived === "boolean" ||
+                      typeof event.payload.archived === "boolean";
+                    const nextArchived =
+                      typeof event.payload.is_archived === "boolean"
+                        ? event.payload.is_archived
+                        : typeof event.payload.archived === "boolean"
+                          ? event.payload.archived
+                          : th.is_archived;
+                    const hasFriendPatch = typeof event.payload.is_friend === "boolean";
+                    const nextFriend = hasFriendPatch
+                      ? (event.payload.is_friend as boolean)
+                      : th.is_friend;
+                    const nextBucket =
+                      hasPinnedPatch || hasArchivedPatch || hasFriendPatch
+                        ? nextArchived ||
+                          (th.thread_type === "user" &&
+                            nextFriend === false &&
+                            !th.is_my_cloud &&
+                            !nextPinned)
+                          ? ("other" as const)
+                          : ("priority" as const)
+                        : th.bucket;
+                    return {
+                      ...th,
+                      ...(nextPinned !== undefined ? { is_pinned: nextPinned } : {}),
+                      ...(typeof event.payload.mute_until === "number"
+                        ? { mute_until: event.payload.mute_until }
+                        : {}),
+                      ...(nextUnreadMarked !== undefined ? { unread_marked: nextUnreadMarked } : {}),
+                      ...(nextUnreadCount !== undefined ? { unread_count: nextUnreadCount } : {}),
+                      ...(nextArchived !== undefined ? { is_archived: nextArchived } : {}),
+                      ...(nextFriend !== undefined ? { is_friend: nextFriend } : {}),
+                      ...(nextBucket !== undefined ? { bucket: nextBucket } : {}),
+                      ...(typeof event.payload.is_hidden === "boolean"
+                        ? { is_hidden: event.payload.is_hidden }
+                        : typeof event.payload.hidden === "boolean"
+                          ? { is_hidden: event.payload.hidden }
+                          : {}),
+                      ...(typeof event.payload.auto_delete_ttl_ms === "number"
+                        ? { auto_delete_ttl_ms: event.payload.auto_delete_ttl_ms }
+                        : typeof event.payload.ttl_ms === "number"
+                          ? { auto_delete_ttl_ms: event.payload.ttl_ms }
+                          : {}),
+                      last_message: nextLastMessage,
+                      last_sent_at: nextLastSentAt,
+                    };
+                  });
+                  return sortThreads(next);
+                });
+              });
+            } else {
+              void fetchSingleThread(evAid, evTid);
+            }
+          } else {
+            scheduleLoadThreads();
+          }
+          break;
+        }
+        case "zalo.sync_batch": {
+          const batchThreadIds = Array.isArray(event.payload.thread_ids)
+            ? event.payload.thread_ids.filter((id): id is string => typeof id === "string" && id !== "")
+            : [];
+          if (evAid && batchThreadIds.length > 0 && batchThreadIds.length <= 3) {
+            for (const tid of batchThreadIds) {
+              void fetchSingleThread(evAid, tid);
+            }
+          } else {
+            scheduleLoadThreads();
+          }
           if (
-            (convAct === "sync_history" || convAct === "old_messages") &&
             selectedAccountId &&
             selectedThreadId &&
-            (!evAid || evAid === selectedAccountId)
+            (!evAid || evAid === selectedAccountId) &&
+            (batchThreadIds.length === 0 || batchThreadIds.includes(selectedThreadId))
           ) {
-            scheduleLoadMessages(selectedAccountId, selectedThreadId);
+            const curAid = selectedAccountId;
+            const curTid = selectedThreadId;
+            const batchMode = typeof event.payload.mode === "string" ? event.payload.mode : "";
+            const currentMessages = messagesRef.current;
+            const oldest = currentMessages[0];
+            const latest = currentMessages[currentMessages.length - 1];
+            const beforeSentAt = oldest ? normalizeEpochMs(oldest.sent_at) : 0;
+            const afterSentAt = latest ? normalizeEpochMs(latest.sent_at) : 0;
+            const messageQuery =
+              batchMode === "history"
+                ? currentMessages.length >= 50 && beforeSentAt > 0
+                  ? { limit: 50, before_sent_at: beforeSentAt }
+                  : { limit: 50 }
+                : {
+                    limit: 50,
+                    ...(afterSentAt > 0 ? { after_sent_at: afterSentAt } : {}),
+                  };
+            void zaloApi.inbox
+              .listMessagesPage(curAid, curTid, messageQuery)
+              .then(async (res) => {
+                if (res.messages.length > 100) {
+                  await yieldToMain();
+                }
+                if (res.messages.length > 0) {
+                  React.startTransition(() => {
+                    patchMessagesInThreadStateAndCache(curAid, curTid, (prev) =>
+                      mergeMessagesIntoList(prev, res.messages),
+                    );
+                  });
+                }
+              })
+              .catch(() => {});
           }
           break;
         }
@@ -1161,9 +2114,14 @@ export default function InboxView() {
           }
           break;
         case "zalo.board_updated":
-          if (selectedAccountId && selectedThreadId && evAid === selectedAccountId && (!evTid || evTid === selectedThreadId)) {
-            invalidateCache(`inbox:details:${selectedAccountId}:${selectedThreadId}`);
-            void loadThreadDetails(true);
+          if (
+            selectedAccountId &&
+            selectedThreadId &&
+            evAid === selectedAccountId &&
+            (!evTid || evTid === selectedThreadId)
+          ) {
+            invalidateCache(`inbox:details:boards:${selectedAccountId}:${selectedThreadId}`);
+            void loadThreadDetails({ force: true, cachedOnly: true, section: "boards" });
           }
           break;
         case "zalo.scopes_updated": {
@@ -1197,17 +2155,19 @@ export default function InboxView() {
             const nextTakeover =
               payloadScope?.takeover_until ??
               (evTakeoverUntil !== null ? evTakeoverUntil : undefined);
-            setThreads((prev) =>
-              prev.map((th) =>
-                th.account_id === evAid && th.thread_id === evTid
-                  ? {
-                      ...th,
-                      ...(nextMode !== undefined ? { mode: nextMode } : {}),
-                      ...(nextTakeover !== undefined ? { takeover_until: nextTakeover } : {}),
-                    }
-                  : th,
-              ),
-            );
+            React.startTransition(() => {
+              setThreads((prev) =>
+                prev.map((th) =>
+                  th.account_id === evAid && th.thread_id === evTid
+                    ? {
+                        ...th,
+                        ...(nextMode !== undefined ? { mode: nextMode } : {}),
+                        ...(nextTakeover !== undefined ? { takeover_until: nextTakeover } : {}),
+                      }
+                    : th,
+                ),
+              );
+            });
             if (evAid === selectedAccountId && evTid === selectedThreadId) {
               scopeVersionRef.current += 1;
               setActiveScope((prev) => {
@@ -1234,41 +2194,122 @@ export default function InboxView() {
             if (nextTakeover !== undefined && nextTakeover > 0) {
               setNowMs(Date.now());
             }
+            if (evAid && evTid) {
+              invalidateCache(`inbox:details:scope:${evAid}:${evTid}`);
+            }
+          } else {
+            if (evAid && evTid) {
+              invalidateCache(`inbox:details:scope:${evAid}:${evTid}`);
+            }
+            scheduleLoadThreads();
           }
-          if (evAid && evTid) {
-            invalidateCache(`inbox:details:${evAid}:${evTid}`);
-          }
-          scheduleLoadThreads();
           break;
         }
         case "zalo.group_event":
         case "zalo.friend_event":
-          if (event.type === "zalo.friend_event") {
+          if (event.type === "zalo.friend_event" && evAid && evTid) {
+            void fetchSingleThread(evAid, evTid);
+          } else if (event.type === "zalo.friend_event") {
             scheduleLoadThreads();
           }
           if (selectedAccountId && evAid === selectedAccountId) {
+            const section = event.type === "zalo.group_event" ? "group" : "contact";
             if (selectedThreadId) {
-              invalidateCache(`inbox:details:${selectedAccountId}:${selectedThreadId}`);
+              invalidateCache(`inbox:details:${section}:${selectedAccountId}:${selectedThreadId}`);
+              if (section === "group") {
+                invalidateCache(`inbox:details:group_admin:${selectedAccountId}:${selectedThreadId}`);
+              }
             }
-            void loadThreadDetails(true);
+            void loadThreadDetails({ force: true, cachedOnly: true, section });
           }
           break;
         case "zalo.typing": {
           if (!evAid || !evTid) break;
           const key = `${evAid}:${evTid}`;
-          const senderUid = typeof event.payload.sender_uid === "string" ? event.payload.sender_uid : "";
-          const senderName = typeof event.payload.sender_name === "string" ? event.payload.sender_name : senderUid;
+          const senderUid =
+            typeof event.payload.sender_uid === "string" ? event.payload.sender_uid : "";
+          const senderName =
+            typeof event.payload.sender_name === "string" ? event.payload.sender_name : senderUid;
           setTypingByThreadKey((prev) => ({
             ...prev,
             [key]: { senderUid, senderName, expiresAt: Date.now() + 5_000 },
           }));
           break;
         }
-        case "approval.created":
+        case "approval.created": {
+          const approvalObj =
+            event.payload.approval && typeof event.payload.approval === "object"
+              ? (event.payload.approval as ApprovalDTO)
+              : null;
+          if (approvalObj && approvalObj.id) {
+            const appAid = approvalObj.account_id || evAid;
+            const appTid = approvalObj.thread_id || evTid;
+            let added = false;
+            if (selectedAccountId && selectedThreadId && appAid === selectedAccountId && appTid === selectedThreadId) {
+              setThreadApprovals((prev) => {
+                if (prev.some((it) => it.id === approvalObj.id)) return prev;
+                added = true;
+                return [approvalObj, ...prev];
+              });
+            }
+            if (appAid && appTid) {
+              React.startTransition(() => {
+                setThreads((prev) =>
+                  prev.map((th) =>
+                    th.account_id === appAid && th.thread_id === appTid
+                      ? {
+                          ...th,
+                          pending_approvals: added
+                            ? th.pending_approvals + 1
+                            : Math.max(1, th.pending_approvals + 1),
+                        }
+                      : th,
+                  ),
+                );
+              });
+            }
+          } else {
+            scheduleLoadThreads();
+            if (selectedAccountId && selectedThreadId) {
+              void loadThreadApprovals(selectedAccountId, selectedThreadId);
+            }
+          }
+          break;
+        }
         case "approval.resolved": {
-          scheduleLoadThreads();
-          if (selectedAccountId && selectedThreadId) {
-            void loadThreadApprovals(selectedAccountId, selectedThreadId);
+          const resolvedId =
+            typeof event.payload.id === "string"
+              ? event.payload.id
+              : event.payload.approval &&
+                  typeof event.payload.approval === "object" &&
+                  typeof (event.payload.approval as { id?: unknown }).id === "string"
+                ? (event.payload.approval as { id: string }).id
+                : "";
+          const appObj =
+            event.payload.approval && typeof event.payload.approval === "object"
+              ? (event.payload.approval as { account_id?: string; thread_id?: string })
+              : null;
+          const appAid = appObj?.account_id || evAid;
+          const appTid = appObj?.thread_id || evTid;
+          if (resolvedId) {
+            setThreadApprovals((prev) => prev.filter((it) => it.id !== resolvedId));
+            setLinkedApproval((prev) => (prev?.id === resolvedId ? null : prev));
+            if (appAid && appTid) {
+              React.startTransition(() => {
+                setThreads((prev) =>
+                  prev.map((th) =>
+                    th.account_id === appAid && th.thread_id === appTid
+                      ? { ...th, pending_approvals: Math.max(0, th.pending_approvals - 1) }
+                      : th,
+                  ),
+                );
+              });
+            }
+          } else {
+            scheduleLoadThreads();
+            if (selectedAccountId && selectedThreadId) {
+              void loadThreadApprovals(selectedAccountId, selectedThreadId);
+            }
           }
           break;
         }
@@ -1276,6 +2317,32 @@ export default function InboxView() {
           const next = event.payload.settings;
           if (next && typeof next === "object") {
             setChatSettings(next as ChatSettingsDTO);
+          }
+          break;
+        }
+        case "system.resync_required": {
+          void loadDeltaThreads();
+          if (selectedAccountId && selectedThreadId) {
+            const curAid = selectedAccountId;
+            const curTid = selectedThreadId;
+            const latest = messagesRef.current[messagesRef.current.length - 1];
+            const afterSentAt = latest ? normalizeEpochMs(latest.sent_at) : 0;
+            void zaloApi.inbox
+              .listMessagesPage(curAid, curTid, {
+                limit: 50,
+                ...(afterSentAt > 0 ? { after_sent_at: afterSentAt } : {}),
+              })
+              .then((res) => {
+                if (res.messages.length > 0) {
+                  React.startTransition(() => {
+                    patchMessagesInThreadStateAndCache(curAid, curTid, (prev) =>
+                      mergeMessagesIntoList(prev, res.messages),
+                    );
+                  });
+                }
+              })
+              .catch(() => {});
+            void loadThreadApprovals(curAid, curTid);
           }
           break;
         }
@@ -1287,26 +2354,68 @@ export default function InboxView() {
     selectedThreadId,
     scheduleLoadThreads,
     scheduleLoadMessages,
+    loadDeltaThreads,
+    fetchSingleThread,
+    upsertMessageInThreadStateAndCache,
+    patchMessagesInThreadStateAndCache,
     loadAccountMetadata,
     loadThreadDetails,
     loadThreadApprovals,
   ]);
 
-  // Catch up immediately whenever WS recovers or tab returns to foreground,
-  // and run a lightweight degraded silent poll ONLY while WS is disconnected.
+  // Catch up incrementally when realtime transport recovers after a prolonged disconnect
+  // or tab returns to foreground, and run a lightweight delta poll ONLY while disconnected.
   const prevWsConnectedRef = React.useRef<boolean | null>(null);
+  const wsDisconnectedAtRef = React.useRef<number>(0);
   const lastFocusSyncRef = React.useRef<number>(Date.now());
+
+  const loadDeltaMessages = React.useCallback(
+    async (aid: string, tid: string) => {
+      const latest = messagesRef.current[messagesRef.current.length - 1];
+      const afterSentAt = latest ? normalizeEpochMs(latest.sent_at) : 0;
+      if (afterSentAt <= 0) {
+        await loadMessages(aid, tid, true);
+        return;
+      }
+      try {
+        const res = await zaloApi.inbox.listMessagesPage(aid, tid, {
+          limit: 50,
+          after_sent_at: afterSentAt,
+        });
+        if (res.messages.length > 100) {
+          await yieldToMain();
+        }
+        if (res.messages.length > 0) {
+          React.startTransition(() => {
+            patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+              mergeMessagesIntoList(prev, res.messages),
+            );
+          });
+        }
+      } catch {
+        // Keep current messages on transient catch-up error
+      }
+    },
+    [loadMessages, patchMessagesInThreadStateAndCache],
+  );
 
   React.useEffect(() => {
     const prev = prevWsConnectedRef.current;
     prevWsConnectedRef.current = wsConnected;
-    if (prev === false && wsConnected) {
-      scheduleLoadThreads();
-      if (selectedAccountId && selectedThreadId) {
-        scheduleLoadMessages(selectedAccountId, selectedThreadId);
+    if (!wsConnected && prev !== false) {
+      wsDisconnectedAtRef.current = Date.now();
+    } else if (prev === false && wsConnected) {
+      const disconnectedMs =
+        wsDisconnectedAtRef.current > 0 ? Date.now() - wsDisconnectedAtRef.current : 0;
+      wsDisconnectedAtRef.current = 0;
+      if (disconnectedMs >= 5_000) {
+        void loadDeltaThreads();
+        if (selectedAccountId && selectedThreadId) {
+          void loadDeltaMessages(selectedAccountId, selectedThreadId);
+        }
       }
     }
-  }, [wsConnected, selectedAccountId, selectedThreadId, scheduleLoadThreads, scheduleLoadMessages]);
+  }, [wsConnected, selectedAccountId, selectedThreadId, loadDeltaThreads, loadDeltaMessages]);
 
   React.useEffect(() => {
     const onVisibilityChange = () => {
@@ -1314,27 +2423,27 @@ export default function InboxView() {
       const now = Date.now();
       if (now - lastFocusSyncRef.current < 10_000) return;
       lastFocusSyncRef.current = now;
-      scheduleLoadThreads();
+      void loadDeltaThreads();
       if (selectedAccountId && selectedThreadId) {
-        scheduleLoadMessages(selectedAccountId, selectedThreadId);
+        void loadDeltaMessages(selectedAccountId, selectedThreadId);
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [selectedAccountId, selectedThreadId, scheduleLoadThreads, scheduleLoadMessages]);
+  }, [selectedAccountId, selectedThreadId, loadDeltaThreads, loadDeltaMessages]);
 
   React.useEffect(() => {
     if (wsConnected) return;
     const poll = setInterval(() => {
       if (typeof navigator !== "undefined" && navigator.onLine === false) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void loadThreads(undefined, undefined, true);
+      void loadDeltaThreads();
       if (selectedAccountId && selectedThreadId) {
-        void loadMessages(selectedAccountId, selectedThreadId, true);
+        void loadDeltaMessages(selectedAccountId, selectedThreadId);
       }
     }, 8_000);
     return () => clearInterval(poll);
-  }, [wsConnected, selectedAccountId, selectedThreadId, loadThreads, loadMessages]);
+  }, [wsConnected, selectedAccountId, selectedThreadId, loadDeltaThreads, loadDeltaMessages]);
 
   // Day sections & grouping
   const daySections = React.useMemo<DaySection[]>(() => {
@@ -1589,7 +2698,9 @@ export default function InboxView() {
               : item,
           ),
         );
-        invalidateCache(`inbox:details:${th.account_id}:${th.thread_id}`);
+        invalidateCache(
+          `inbox:details:${th.thread_type === "group" ? "group" : "contact"}:${th.account_id}:${th.thread_id}`,
+        );
         toast.add({ title: t.common.savedToast, type: "success" });
         return true;
       } catch (err) {
@@ -1608,7 +2719,8 @@ export default function InboxView() {
     if (activeThreadKeyRef.current === targetKey) {
       setGroupDetail(nextGroup);
     }
-    invalidateCache(`inbox:details:${nextGroup.account_id}:${nextGroup.group_id}`);
+    invalidateCache(`inbox:details:group:${nextGroup.account_id}:${nextGroup.group_id}`);
+    invalidateCache(`inbox:details:group_admin:${nextGroup.account_id}:${nextGroup.group_id}`);
   }, []);
 
   const handleToggleThreadLabel = React.useCallback(
@@ -1706,7 +2818,7 @@ export default function InboxView() {
   };
 
   const handleSend = async () => {
-    if (!selectedThread || sending) return;
+    if (!selectedThread) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
     const expectedKey = `${aid}:${tid}`;
     const readyAtts = queuedAttachments
@@ -1717,9 +2829,9 @@ export default function InboxView() {
     const trimmed = draft.trim();
     if (!trimmed && readyAtts.length === 0) return;
 
-    setSendingThreadKey(expectedKey);
-    try {
-      if (linkedApproval && readyAtts.length === 0 && !replyTo && trimmed) {
+    if (linkedApproval && readyAtts.length === 0 && !replyTo && trimmed) {
+      setSendingThreadKey(expectedKey);
+      try {
         await api.approvals.approve(linkedApproval.id, trimmed);
         draftsByThreadRef.current.delete(expectedKey);
         invalidateCache(`inbox:messages:${aid}:${tid}`);
@@ -1735,50 +2847,210 @@ export default function InboxView() {
           void loadMessages(aid, tid, true);
         }
         scheduleLoadThreads();
-        return;
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      } finally {
+        setSendingThreadKey((prev) => (prev === expectedKey ? null : prev));
       }
-      const styles = buildMessageStylesForText(trimmed, styleState);
-      const mentions = resolveMentionPayload(trimmed, mentionSelections);
-      const res = await zaloApi.inbox.sendRichMessage(aid, tid, {
-        text: trimmed,
-        ...(replyTo ? { quote_msg_id: replyTo.zalo_msg_id || replyTo.id } : {}),
-        ...(mentions.length > 0 ? { mentions } : {}),
-        ...(styles.length > 0 ? { styles } : {}),
-        ...(urgency > 0 ? { urgency } : {}),
-        ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
-        ...(readyAtts.length > 0 ? { attachments: readyAtts } : {}),
+      return;
+    }
+
+    const styles = buildMessageStylesForText(trimmed, styleState);
+    const mentions = resolveMentionPayload(trimmed, mentionSelections);
+    const clientMsgId = `opt-${crypto.randomUUID()}`;
+    const sendReq: SendRichMessageRequest = {
+      text: trimmed,
+      client_msg_id: clientMsgId,
+      ...(replyTo ? { quote_msg_id: replyTo.zalo_msg_id || replyTo.id } : {}),
+      ...(mentions.length > 0 ? { mentions } : {}),
+      ...(styles.length > 0 ? { styles } : {}),
+      ...(urgency > 0 ? { urgency } : {}),
+      ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
+      ...(readyAtts.length > 0 ? { attachments: readyAtts } : {}),
+    };
+    const acct = accountsRef.current.find((a) => a.id === aid);
+    const nowSentAt = Date.now();
+    const optimisticMsg: MessageDTO = {
+      id: clientMsgId,
+      account_id: aid,
+      thread_id: tid,
+      zalo_msg_id: clientMsgId,
+      client_msg_id: clientMsgId,
+      sender_uid: acct?.zalo_uid || "self",
+      sender_name: acct?.display_name || t.inbox.youLabel,
+      msg_type: readyAtts.length > 0 ? readyAtts[0]!.kind : "text",
+      content_text: trimmed,
+      media_extract: "",
+      is_self: true,
+      is_bot_sent: false,
+      sent_at: nowSentAt,
+      delivery_status: "sending",
+      ...(replyTo
+        ? {
+            reply_to_msg_id: replyTo.zalo_msg_id || replyTo.id,
+            reply_quote: {
+              msg_id: replyTo.zalo_msg_id || replyTo.id,
+              sender_uid: replyTo.sender_uid,
+              sender_name: replyTo.sender_name,
+              text: replyTo.content_text,
+            },
+          }
+        : {}),
+      ...(mentions.length > 0 ? { mentions } : {}),
+      ...(styles.length > 0 ? { styles } : {}),
+      ...(readyAtts.length > 0 ? { attachments: readyAtts } : {}),
+      ...(urgency > 0 ? { urgency } : {}),
+      ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
+    };
+
+    failedPayloadsRef.current.set(clientMsgId, {
+      accountId: aid,
+      threadId: tid,
+      request: sendReq,
+    });
+    draftsByThreadRef.current.delete(expectedKey);
+    if (activeThreadKeyRef.current === expectedKey) {
+      setDraft("");
+      setReplyTo(null);
+      setLinkedApproval(null);
+      setQueuedAttachments([]);
+      setMentionSelections([]);
+      setStyleState(DEFAULT_DRAFT_STYLE_STATE);
+      setUrgency(0);
+      setTtlMs(0);
+    }
+    upsertMessageInThreadStateAndCache(aid, tid, optimisticMsg);
+
+    const optimisticPreview = buildPreviewFromMessage(optimisticMsg);
+    React.startTransition(() => {
+      setThreads((prev) => {
+        const next = prev.map((th) =>
+          th.account_id === aid && th.thread_id === tid
+            ? {
+                ...th,
+                last_message: optimisticPreview || th.last_message,
+                last_message_encrypted: false,
+                last_message_recalled: false,
+                last_sent_at: Math.max(normalizeEpochMs(th.last_sent_at), nowSentAt),
+              }
+            : th,
+        );
+        return sortThreads(next);
       });
-      draftsByThreadRef.current.delete(expectedKey);
-      invalidateCache(`inbox:messages:${aid}:${tid}`);
+    });
+
+    try {
+      const res = await zaloApi.inbox.sendRichMessage(aid, tid, sendReq);
+      failedPayloadsRef.current.delete(clientMsgId);
       if (typeof res.takeover_until === "number") {
         setNowMs(Date.now());
-        setThreads((prev) =>
-          prev.map((th) =>
-            th.account_id === aid && th.thread_id === tid
-              ? { ...th, takeover_until: res.takeover_until! }
-              : th,
-          ),
-        );
+        React.startTransition(() => {
+          setThreads((prev) =>
+            prev.map((th) =>
+              th.account_id === aid && th.thread_id === tid
+                ? { ...th, takeover_until: res.takeover_until! }
+                : th,
+            ),
+          );
+        });
       }
-      if (activeThreadKeyRef.current === expectedKey) {
-        setDraft("");
-        setReplyTo(null);
-        setLinkedApproval(null);
-        setQueuedAttachments([]);
-        setMentionSelections([]);
-        setStyleState(DEFAULT_DRAFT_STYLE_STATE);
-        setUrgency(0);
-        setTtlMs(0);
-        setMessages((prev) =>
-          prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
-        );
-      }
+      upsertMessageInThreadStateAndCache(aid, tid, {
+        ...res.message,
+        client_msg_id: res.message.client_msg_id ?? clientMsgId,
+        delivery_status: res.message.delivery_status ?? "sent",
+      });
     } catch (err) {
+      patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+        prev.map((m) =>
+          m.id === clientMsgId || m.client_msg_id === clientMsgId
+            ? { ...m, delivery_status: "failed" }
+            : m,
+        ),
+      );
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
-    } finally {
-      setSendingThreadKey((prev) => (prev === expectedKey ? null : prev));
     }
   };
+
+  const handleRetryFailedMessage = React.useCallback(
+    async (msg: MessageDTO) => {
+      const clientMsgId = msg.client_msg_id || msg.id;
+      const saved = failedPayloadsRef.current.get(clientMsgId);
+      const aid = saved?.accountId ?? msg.account_id;
+      const tid = saved?.threadId ?? msg.thread_id;
+      const req: SendRichMessageRequest = saved?.request ?? {
+        text: msg.content_text,
+        client_msg_id: clientMsgId,
+        ...(msg.reply_to_msg_id ? { quote_msg_id: msg.reply_to_msg_id } : {}),
+        ...(msg.mentions?.length ? { mentions: msg.mentions } : {}),
+        ...(msg.styles?.length ? { styles: msg.styles } : {}),
+        ...(msg.urgency && (msg.urgency === 1 || msg.urgency === 2)
+          ? { urgency: msg.urgency }
+          : {}),
+        ...(msg.ttl_ms ? { ttl_ms: msg.ttl_ms } : {}),
+        ...(msg.attachments?.length ? { attachments: msg.attachments } : {}),
+      };
+      failedPayloadsRef.current.set(clientMsgId, { accountId: aid, threadId: tid, request: req });
+      patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+        prev.map((m) =>
+          m.id === clientMsgId || m.client_msg_id === clientMsgId
+            ? { ...m, delivery_status: "sending" }
+            : m,
+        ),
+      );
+      try {
+        const res = await zaloApi.inbox.sendRichMessage(aid, tid, req);
+        failedPayloadsRef.current.delete(clientMsgId);
+        if (typeof res.takeover_until === "number") {
+          setNowMs(Date.now());
+          React.startTransition(() => {
+            setThreads((prev) =>
+              prev.map((th) =>
+                th.account_id === aid && th.thread_id === tid
+                  ? { ...th, takeover_until: res.takeover_until! }
+                  : th,
+              ),
+            );
+          });
+        }
+        upsertMessageInThreadStateAndCache(aid, tid, {
+          ...res.message,
+          client_msg_id: res.message.client_msg_id ?? clientMsgId,
+          delivery_status: res.message.delivery_status ?? "sent",
+        });
+      } catch (err) {
+        patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+          prev.map((m) =>
+            m.id === clientMsgId || m.client_msg_id === clientMsgId
+              ? { ...m, delivery_status: "failed" }
+              : m,
+          ),
+        );
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
+    },
+    [
+      patchMessagesInThreadStateAndCache,
+      upsertMessageInThreadStateAndCache,
+      t.common.errorGeneric,
+    ],
+  );
+
+  const handleDiscardFailedMessage = React.useCallback(
+    (msg: MessageDTO) => {
+      const clientMsgId = msg.client_msg_id || msg.id;
+      failedPayloadsRef.current.delete(clientMsgId);
+      patchMessagesInThreadStateAndCache(msg.account_id, msg.thread_id, (prev) =>
+        prev.filter((m) => m.id !== clientMsgId && m.client_msg_id !== clientMsgId),
+      );
+    },
+    [patchMessagesInThreadStateAndCache],
+  );
 
   const handleSendSticker = async (st: StickerItemDTO) => {
     if (!selectedThread) return;
@@ -1875,7 +3147,7 @@ export default function InboxView() {
     void zaloApi.inbox.sendTyping(cur.account_id, cur.thread_id).catch(() => {});
   }, []);
 
-  // History Loading (guarded with monotonic reqId + activeThreadKeyRef)
+  // History Loading (local SQLite first via listMessagesPage, falling back to upstream Zalo history)
   const handleLoadHistory = async (source: "older" | "cloud") => {
     if (!selectedThread || loadingHistory) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
@@ -1884,6 +3156,27 @@ export default function InboxView() {
     setLoadingHistory(true);
     try {
       const oldest = messages[0];
+      if (source === "older" && localHasMoreOlderRef.current && oldest) {
+        const localRes = await zaloApi.inbox.listMessagesPage(aid, tid, {
+          limit: 50,
+          before_sent_at: normalizeEpochMs(oldest.sent_at),
+        });
+        if (activeThreadKeyRef.current !== expectedKey || historyReqIdRef.current !== reqId) {
+          return;
+        }
+        localHasMoreOlderRef.current = localRes.has_more;
+        if (localRes.messages.length > 0) {
+          if (localRes.messages.length > 100) {
+            await yieldToMain();
+          }
+          React.startTransition(() => {
+            patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+              mergeMessagesIntoList(localRes.messages, prev),
+            );
+          });
+          return;
+        }
+      }
       const res =
         source === "cloud"
           ? await zaloApi.inbox.fetchCloudHistory(aid, tid, {
@@ -1899,11 +3192,13 @@ export default function InboxView() {
       }
       setHasMoreOlder(res.has_more);
       if (res.messages.length > 0) {
-        setMessages((prev) => {
-          const existingIds = new Set(prev.map((m) => m.id));
-          const merged = [...res.messages.filter((m) => !existingIds.has(m.id)), ...prev];
-          merged.sort((a, b) => a.sent_at - b.sent_at);
-          return merged;
+        if (res.messages.length > 100) {
+          await yieldToMain();
+        }
+        React.startTransition(() => {
+          patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+            mergeMessagesIntoList(res.messages, prev),
+          );
         });
       }
     } catch (err) {
@@ -1931,16 +3226,22 @@ export default function InboxView() {
       const cur = selectedThreadRef.current;
       if (!cur) return;
       const { account_id: aid, thread_id: tid, thread_type: ttype } = cur;
+      const targetMsgId = msg.zalo_msg_id || msg.id;
       try {
-        await zaloApi.inbox.addReaction(aid, msg.zalo_msg_id || msg.id, {
+        await zaloApi.inbox.addReaction(aid, targetMsgId, {
           thread_id: tid,
           thread_type: ttype,
           icon: reactionCode,
         });
-        invalidateCache(`inbox:messages:${aid}:${tid}`);
-        if (activeThreadKeyRef.current === `${aid}:${tid}`) {
-          void loadMessages(aid, tid, true);
-        }
+        const acct = accountsRef.current.find((a) => a.id === aid);
+        const selfUid = acct?.zalo_uid ?? "";
+        patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+          prev.map((m) =>
+            m.id === msg.id || (msg.zalo_msg_id && m.zalo_msg_id === msg.zalo_msg_id)
+              ? applyReactionPatchToMessage(m, selfUid || "self", reactionCode, undefined, true, selfUid)
+              : m,
+          ),
+        );
       } catch (err) {
         toast.add({
           title: err instanceof Error ? err.message : t.common.errorGeneric,
@@ -1948,7 +3249,7 @@ export default function InboxView() {
         });
       }
     },
-    [loadMessages, t.common.errorGeneric],
+    [patchMessagesInThreadStateAndCache, t.common.errorGeneric],
   );
 
   const handleJumpToMessage = React.useCallback((zaloMsgId: string) => {
@@ -2008,9 +3309,9 @@ export default function InboxView() {
             prev.map((m) => (m.id === msg.id ? { ...m, is_pinned: nextPinned } : m)),
           );
         }
-        invalidateCache(`inbox:details:${aid}:${tid}`);
+        invalidateCache(`inbox:details:boards:${aid}:${tid}`);
         invalidateCache(`inbox:messages:${aid}:${tid}`);
-        void loadThreadDetails(true);
+        void loadThreadDetails({ force: true, section: "boards" });
         toast.add({
           title: nextPinned ? t.inbox.pinnedMessageToast : t.inbox.unpinnedMessageToast,
           type: "success",
@@ -2036,7 +3337,7 @@ export default function InboxView() {
       if (!cur) return null;
       try {
         const res = await zaloApi.boards.votePoll(cur.account_id, pollId, optionIds);
-        invalidateCache(`inbox:details:${cur.account_id}:${cur.thread_id}`);
+        invalidateCache(`inbox:details:boards:${cur.account_id}:${cur.thread_id}`);
         return res.poll;
       } catch (err) {
         toast.add({
@@ -2055,7 +3356,7 @@ export default function InboxView() {
       if (!cur) return null;
       try {
         const res = await zaloApi.boards.addPollOptions(cur.account_id, pollId, [optionText]);
-        invalidateCache(`inbox:details:${cur.account_id}:${cur.thread_id}`);
+        invalidateCache(`inbox:details:boards:${cur.account_id}:${cur.thread_id}`);
         return res.poll;
       } catch (err) {
         toast.add({
@@ -2074,7 +3375,7 @@ export default function InboxView() {
       if (!cur) return null;
       try {
         const res = await zaloApi.boards.lockPoll(cur.account_id, pollId);
-        invalidateCache(`inbox:details:${cur.account_id}:${cur.thread_id}`);
+        invalidateCache(`inbox:details:boards:${cur.account_id}:${cur.thread_id}`);
         return res.poll;
       } catch (err) {
         toast.add({
@@ -2241,7 +3542,7 @@ export default function InboxView() {
       ),
     );
     invalidateCache("scopes:");
-    invalidateCache(`inbox:details:${nextScope.account_id}:${nextScope.thread_id}`);
+    invalidateCache(`inbox:details:scope:${nextScope.account_id}:${nextScope.thread_id}`);
   }, []);
 
   const handleChangeThreadMode = async (nextMode: ThreadMode) => {
@@ -2281,7 +3582,12 @@ export default function InboxView() {
       case "delete_chat":
         await zaloApi.conversations.deleteChat(state.thread.account_id, state.thread.thread_id);
         setSelectedKey(null);
-        void loadThreads();
+        setThreads((prev) =>
+          prev.filter(
+            (th) =>
+              !(th.account_id === state.thread.account_id && th.thread_id === state.thread.thread_id),
+          ),
+        );
         break;
       case "undo_message": {
         if (!selectedThread) return;
@@ -2291,10 +3597,20 @@ export default function InboxView() {
           thread_type: ttype,
           ...(state.message.zalo_cli_msg_id ? { cli_msg_id: state.message.zalo_cli_msg_id } : {}),
         });
-        invalidateCache(`inbox:messages:${aid}:${tid}`);
-        if (activeThreadKeyRef.current === `${aid}:${tid}`) {
-          void loadMessages(aid, tid, true);
-        }
+        patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+          prev.map((m) => {
+            if (m.id !== state.message.id) return m;
+            const isEnc = Boolean(m.is_encrypted || m.msg_type === "e2ee");
+            const hasContent =
+              !isEnc && (m.content_text.trim().length > 0 || (m.attachments?.length ?? 0) > 0);
+            return {
+              ...m,
+              is_recalled: true,
+              recalled_at: Date.now(),
+              recall_preserved: hasContent,
+            };
+          }),
+        );
         break;
       }
       case "delete_message": {
@@ -2304,21 +3620,20 @@ export default function InboxView() {
           thread_id: tid,
           only_me: state.onlyMe,
         });
-        invalidateCache(`inbox:messages:${aid}:${tid}`);
-        if (activeThreadKeyRef.current === `${aid}:${tid}`) {
-          setMessages((prev) => prev.filter((m) => m.id !== state.message.id));
-        }
+        patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+          prev.filter((m) => m.id !== state.message.id),
+        );
         break;
       }
       case "block_user":
         await zaloApi.contacts.blockUser(state.accountId, state.userId);
-        invalidateCache(`inbox:details:${state.accountId}:${state.userId}`);
-        void loadThreadDetails(true);
+        invalidateCache(`inbox:details:contact:${state.accountId}:${state.userId}`);
+        void loadThreadDetails({ force: true, section: "contact" });
         break;
       case "remove_friend":
         await zaloApi.contacts.removeFriend(state.accountId, state.userId);
-        invalidateCache(`inbox:details:${state.accountId}:${state.userId}`);
-        void loadThreadDetails(true);
+        invalidateCache(`inbox:details:contact:${state.accountId}:${state.userId}`);
+        void loadThreadDetails({ force: true, section: "contact" });
         break;
       case "leave_group":
         await zaloApi.groups.leave(state.accountId, state.groupId);
@@ -2332,13 +3647,15 @@ export default function InboxView() {
         break;
       case "transfer_owner":
         await zaloApi.groups.transferOwner(state.accountId, state.groupId, state.userId);
-        invalidateCache(`inbox:details:${state.accountId}:${state.groupId}`);
-        void loadThreadDetails(true);
+        invalidateCache(`inbox:details:group:${state.accountId}:${state.groupId}`);
+        invalidateCache(`inbox:details:group_admin:${state.accountId}:${state.groupId}`);
+        void loadThreadDetails({ force: true, section: "group" });
         break;
       case "remove_member":
         await zaloApi.groups.removeMember(state.accountId, state.groupId, state.userId);
-        invalidateCache(`inbox:details:${state.accountId}:${state.groupId}`);
-        void loadThreadDetails(true);
+        invalidateCache(`inbox:details:group:${state.accountId}:${state.groupId}`);
+        invalidateCache(`inbox:details:group_admin:${state.accountId}:${state.groupId}`);
+        void loadThreadDetails({ force: true, section: "group" });
         break;
       case "reset_hidden_pin":
         await zaloApi.conversations.resetHiddenPin(state.accountId);
@@ -2527,6 +3844,9 @@ export default function InboxView() {
       syncingHistory={syncingHistory}
       canSyncHistory={syncableAccountIds.length > 0}
       preserveRecalled={chatSettings.preserve_recalled}
+      hasMoreThreads={hasMoreThreads}
+      loadingMoreThreads={loadingMoreThreads}
+      onLoadMoreThreads={handleLoadMoreThreads}
       nowMs={nowMs}
       onQueryChange={setThreadQuery}
       onBucketChange={setThreadBucket}
@@ -3111,7 +4431,7 @@ export default function InboxView() {
                         <MessageScrollerViewport aria-label={threadTitle || t.inbox.eyebrow}>
                           <MessageScrollerContent className="gap-4 px-1">
                             {/* Load Older / Cloud History Controls */}
-                            <MessageScrollerItem messageId="history-controls">
+                            <MessageScrollerItem messageId="history-controls" deferred={daySections.length > 1}>
                               <div className="flex flex-wrap items-center justify-center gap-2 py-1">
                                 {hasMoreOlder ? (
                                   <>
@@ -3148,22 +4468,30 @@ export default function InboxView() {
                               </div>
                             </MessageScrollerItem>
 
-                            {daySections.map((section) => (
+                            {daySections.map((section, sectionIdx) => {
+                              const isOlderSection = sectionIdx < daySections.length - 1;
+                              return (
                               <React.Fragment key={section.dayKey}>
-                                <MessageScrollerItem messageId={`day-${section.dayKey}`}>
+                                <MessageScrollerItem
+                                  messageId={`day-${section.dayKey}`}
+                                  deferred={isOlderSection}
+                                >
                                   <Marker variant="separator">
                                     <MarkerContent>{section.label}</MarkerContent>
                                   </Marker>
                                 </MessageScrollerItem>
 
-                                {section.groups.map((group) => {
+                                {section.groups.map((group, groupIdx) => {
                                   const first = group[0];
                                   if (!first) return null;
+                                  const isDeferredGroup =
+                                    isOlderSection || section.groups.length - groupIdx > 12;
                                   return (
                                     <MessageScrollerItem
                                       key={first.id}
                                       messageId={first.id}
                                       scrollAnchor={first.is_self}
+                                      deferred={isDeferredGroup}
                                     >
                                       <MessageGroup>
                                         {group.map((msg, idx) => {
@@ -3208,6 +4536,8 @@ export default function InboxView() {
                                               onAddPollOption={handleAddPollOption}
                                               onLockPoll={handleLockPoll}
                                               onSharePoll={handleSharePoll}
+                                              onRetryFailed={handleRetryFailedMessage}
+                                              onDiscardFailed={handleDiscardFailedMessage}
                                             />
                                           );
                                         })}
@@ -3216,7 +4546,8 @@ export default function InboxView() {
                                   );
                                 })}
                               </React.Fragment>
-                            ))}
+                              );
+                            })}
                           </MessageScrollerContent>
                         </MessageScrollerViewport>
                         <MessageScrollerButton aria-label={t.inbox.jumpToLatest} />

@@ -51,6 +51,7 @@ const (
 
 	sqlAndAccountID      = " AND account_id = ?"
 	keyAction            = "action"
+	keyPhase             = "phase"
 	keyStatus            = "status"
 	keyNote              = "note"
 	authorRoleOwner      = "owner"
@@ -484,15 +485,30 @@ func (a *Agent) HandleZaloEvent(ctx context.Context, ev zalo.IncomingEvent) erro
 		}
 		a.emitWS("zalo.sync_progress", ev.AccountID, map[string]any{
 			keyAccountID: ev.AccountID,
-			"phase":      ev.SubType,
+			keyPhase:     ev.SubType,
 			statusDone:   ev.SubType == statusDone || ev.SubType == "complete",
+		})
+		return nil
+
+	case zalo.EventSyncBatch:
+		threadIDs := ev.ThreadIDs
+		if threadIDs == nil {
+			threadIDs = []string{}
+		}
+		a.emitWS("zalo.sync_batch", ev.AccountID, map[string]any{
+			keyAccountID:            ev.AccountID,
+			"mode":                  ev.BatchMode,
+			keyPhase:                ev.BatchPhase,
+			"thread_ids":            threadIDs,
+			"messages_synced":       ev.BatchCount,
+			"total_messages_synced": ev.TotalSynced,
 		})
 		return nil
 
 	case zalo.EventUploadProgress:
 		a.emitWS("zalo.sync_progress", ev.AccountID, map[string]any{
 			keyAccountID:     ev.AccountID,
-			"phase":          "upload",
+			keyPhase:         "upload",
 			"file_id":        ev.FileID,
 			"client_file_id": ev.ClientFileID,
 			"file_url":       a.signMedia(ev.AccountID, ev.FileURL, false),
@@ -548,7 +564,7 @@ func (a *Agent) HandleZaloEvent(ctx context.Context, ev zalo.IncomingEvent) erro
 		}
 		a.ensureConversationRow(ctx, ev)
 		if inserted {
-			a.emitWS("zalo.message", ev.AccountID, a.buildWSMessagePayload(msgID, ev))
+			a.emitWS("zalo.message", ev.AccountID, a.buildWSMessagePayload(ctx, msgID, ev))
 		}
 
 		if a.botMgr != nil && !ev.IsSelf && ev.ThreadType == threadTypeGroup && len(ev.Mentions) > 0 {
@@ -2457,7 +2473,7 @@ func (a *Agent) persistIncomingMessage(ctx context.Context, ev *zalo.IncomingEve
 	}
 	msgType := strings.TrimSpace(ev.MsgType)
 	if msgType == "" {
-		msgType = "text"
+		msgType = keyText
 	}
 	if zalo.IsControlMessage(msgType, ev.Text) {
 		return "", false, nil
@@ -2641,8 +2657,13 @@ func (a *Agent) ensureConversationRow(ctx context.Context, ev zalo.IncomingEvent
 	if sentAt == 0 {
 		sentAt = now * 1000
 	}
+	msgType := strings.TrimSpace(ev.MsgType)
+	if msgType == "" {
+		msgType = keyText
+	}
 	preview := zalo.FormatContentPreview(ev.Text, ev.Attachments)
-	if ev.IsEncrypted || zalo.IsEncryptedMsgType(ev.MsgType) || zalo.IsEncryptedE2EEPayload(preview) {
+	if ev.IsEncrypted || zalo.IsEncryptedMsgType(msgType) || zalo.IsEncryptedE2EEPayload(preview) {
+		msgType = zalo.MsgTypeE2EE
 		preview = ""
 	}
 	if len([]rune(preview)) > 160 {
@@ -2651,13 +2672,14 @@ func (a *Agent) ensureConversationRow(ctx context.Context, ev zalo.IncomingEvent
 	_, _ = a.db.SQL().ExecContext(ctx, `
 		INSERT INTO zalo_conversations (
 			account_id, thread_id, thread_type, display_name, last_msg_id, last_cli_msg_id,
-			last_sender_uid, last_msg_preview, last_msg_at, last_message_recalled, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			last_sender_uid, last_msg_type, last_msg_preview, last_msg_at, last_message_recalled, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, thread_id) DO UPDATE SET
 			display_name = CASE WHEN zalo_conversations.display_name = '' AND excluded.display_name != '' THEN excluded.display_name ELSE zalo_conversations.display_name END,
 			last_msg_id = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_id ELSE zalo_conversations.last_msg_id END,
 			last_cli_msg_id = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_cli_msg_id ELSE zalo_conversations.last_cli_msg_id END,
 			last_sender_uid = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_sender_uid ELSE zalo_conversations.last_sender_uid END,
+			last_msg_type = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_type ELSE zalo_conversations.last_msg_type END,
 			last_msg_preview = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_preview ELSE zalo_conversations.last_msg_preview END,
 			last_message_recalled = CASE
 				WHEN excluded.last_msg_at > zalo_conversations.last_msg_at THEN excluded.last_message_recalled
@@ -2666,10 +2688,84 @@ func (a *Agent) ensureConversationRow(ctx context.Context, ev zalo.IncomingEvent
 			END,
 			last_msg_at = MAX(zalo_conversations.last_msg_at, excluded.last_msg_at),
 			updated_at = excluded.updated_at
-	`, ev.AccountID, ev.ThreadID, tt, displayName, ev.ZaloMsgID, ev.CliMsgID, ev.SenderUID, preview, sentAt, boolToInt(ev.IsRecalled), now)
+	`, ev.AccountID, ev.ThreadID, tt, displayName, ev.ZaloMsgID, ev.CliMsgID, ev.SenderUID, msgType, preview, sentAt, boolToInt(ev.IsRecalled), now)
 }
 
-func (a *Agent) buildWSMessagePayload(msgID string, ev zalo.IncomingEvent) map[string]any {
+type agentContactName struct {
+	alias        string
+	originalName string
+	displayName  string
+}
+
+func (a *Agent) lookupContactNames(ctx context.Context, accountID string, uids ...string) map[string]agentContactName {
+	out := make(map[string]agentContactName, len(uids))
+	if a.db == nil || strings.TrimSpace(accountID) == "" {
+		return out
+	}
+	clean := make([]string, 0, len(uids))
+	seen := make(map[string]struct{}, len(uids))
+	for _, raw := range uids {
+		u := strings.TrimSpace(raw)
+		if u == "" || u == "self" {
+			continue
+		}
+		if _, dup := seen[u]; !dup {
+			seen[u] = struct{}{}
+			clean = append(clean, u)
+		}
+	}
+	if len(clean) == 0 {
+		return out
+	}
+	placeholders := make([]string, len(clean))
+	args := make([]any, 0, len(clean)+1)
+	args = append(args, accountID)
+	for i, u := range clean {
+		placeholders[i] = "?"
+		args = append(args, u)
+	}
+	rows, err := a.db.SQL().QueryContext(ctx, `
+		SELECT user_id, alias, zalo_name, display_name
+		FROM zalo_contacts
+		WHERE account_id = ? AND user_id IN (`+strings.Join(placeholders, ",")+`)
+	`, args...)
+	if err != nil {
+		return out
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var uid, alias, zaloName, displayName string
+		if rows.Scan(&uid, &alias, &zaloName, &displayName) == nil && uid != "" {
+			out[uid] = agentContactName{
+				alias:        strings.TrimSpace(alias),
+				originalName: strings.TrimSpace(zaloName),
+				displayName:  strings.TrimSpace(displayName),
+			}
+		}
+	}
+	return out
+}
+
+func applyAgentContactNames(target map[string]any, uid, fallbackName string, contacts map[string]agentContactName) {
+	if c, ok := contacts[strings.TrimSpace(uid)]; ok {
+		switch {
+		case c.alias != "":
+			target["sender_name"] = c.alias
+			target["sender_alias"] = c.alias
+		case c.displayName != "":
+			target["sender_name"] = c.displayName
+		case c.originalName != "":
+			target["sender_name"] = c.originalName
+		}
+		if c.originalName != "" {
+			target["sender_original_name"] = c.originalName
+		} else if fb := strings.TrimSpace(fallbackName); fb != "" && c.alias != "" && !strings.EqualFold(fb, c.alias) {
+			target["sender_original_name"] = fb
+		}
+	}
+}
+
+func (a *Agent) buildWSMessagePayload(ctx context.Context, msgID string, ev zalo.IncomingEvent) map[string]any {
 	atts := make([]map[string]any, 0, len(ev.Attachments))
 	for _, att := range ev.Attachments {
 		item := map[string]any{
@@ -2717,25 +2813,67 @@ func (a *Agent) buildWSMessagePayload(msgID string, ev zalo.IncomingEvent) map[s
 		wsText = ""
 		wsMsgType = zalo.MsgTypeE2EE
 	}
+	recallPreserved := ev.IsRecalled && !isEncrypted && (strings.TrimSpace(wsText) != "" || len(atts) > 0)
 	payload := map[string]any{
-		"id":              msgID,
-		keyAccountID:      ev.AccountID,
-		keyThreadID:       ev.ThreadID,
-		keyZaloMsgID:      ev.ZaloMsgID,
-		"zalo_cli_msg_id": ev.CliMsgID,
-		keySenderUID:      ev.SenderUID,
-		"sender_name":     ev.SenderName,
-		"msg_type":        wsMsgType,
-		"content_text":    wsText,
-		keyContent:        wsText,
-		"is_encrypted":    isEncrypted,
-		"is_self":         ev.IsSelf,
-		"is_bot_sent":     false,
-		"sent_at":         ev.TimestampMs,
-		"attachments":     atts,
+		"id":               msgID,
+		keyAccountID:       ev.AccountID,
+		keyThreadID:        ev.ThreadID,
+		keyZaloMsgID:       ev.ZaloMsgID,
+		"zalo_cli_msg_id":  ev.CliMsgID,
+		keySenderUID:       ev.SenderUID,
+		"sender_name":      ev.SenderName,
+		"msg_type":         wsMsgType,
+		"content_text":     wsText,
+		keyContent:         wsText,
+		"media_extract":    "",
+		"is_encrypted":     isEncrypted,
+		"is_self":          ev.IsSelf,
+		"is_bot_sent":      false,
+		"sent_at":          ev.TimestampMs,
+		"delivery_status":  "sent",
+		"recall_preserved": recallPreserved,
+		"attachments":      atts,
 	}
 	if ev.QuoteMsgID != "" {
 		payload["reply_to_msg_id"] = ev.QuoteMsgID
+	}
+	var quoteOwnerUID string
+	if ev.ReplyQuote != nil {
+		qText, qEnc := zalo.SanitizeQuoteText(ev.ReplyQuote.Text)
+		if ev.ReplyQuote.IsEncrypted || qEnc {
+			qText = ""
+			qEnc = true
+		}
+		quoteOwnerUID = strings.TrimSpace(ev.ReplyQuote.OwnerUID)
+		rq := map[string]any{
+			keyMsgID:     ev.ReplyQuote.MsgID,
+			keySenderUID: ev.ReplyQuote.OwnerUID,
+			keyText:      qText,
+			"ts":         ev.ReplyQuote.Timestamp,
+		}
+		if ev.ReplyQuote.CliMsgID != "" {
+			rq[keyCliMsgID] = ev.ReplyQuote.CliMsgID
+		}
+		if qEnc {
+			rq["is_encrypted"] = true
+		}
+		payload["reply_quote"] = rq
+	}
+	var lookupUIDs []string
+	if !ev.IsSelf && strings.TrimSpace(ev.SenderUID) != "" {
+		lookupUIDs = append(lookupUIDs, ev.SenderUID)
+	}
+	if quoteOwnerUID != "" {
+		lookupUIDs = append(lookupUIDs, quoteOwnerUID)
+	}
+	if len(lookupUIDs) > 0 {
+		contacts := a.lookupContactNames(ctx, ev.AccountID, lookupUIDs...)
+		if !ev.IsSelf {
+			applyAgentContactNames(payload, ev.SenderUID, ev.SenderName, contacts)
+		}
+		if rq, ok := payload["reply_quote"].(map[string]any); ok && quoteOwnerUID != "" {
+			applyAgentContactNames(rq, quoteOwnerUID, "", contacts)
+		}
 	}
 	if ev.IsRecalled {
 		payload["is_recalled"] = true

@@ -38,6 +38,9 @@ type HeaderPolicy struct {
 func NewHeaderPolicy(allowedOrigins []string, indexHTML []byte, allowMicRecording bool) *HeaderPolicy {
 	scriptHashes, styleHashes := extractInlineHashes(indexHTML)
 	wsOrigins := deriveWSOrigins(allowedOrigins)
+	if len(wsOrigins) == 0 {
+		wsOrigins = []string{"wss:", "ws:"}
+	}
 
 	scriptSrc := append([]string{cspSelf, "https://challenges.cloudflare.com"}, scriptHashes...)
 	styleSrc := append([]string{cspSelf}, styleHashes...)

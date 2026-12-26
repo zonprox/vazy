@@ -2,12 +2,16 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +44,7 @@ const (
 	keyFriends            = "friends"
 	threadTypeGroup       = "group"
 	keyGroupID            = "group_id"
+	keyHasMore            = "has_more"
 	mimeImageJPEG         = "image/jpeg"
 	mimeImagePNG          = "image/png"
 	mimeImageWebP         = "image/webp"
@@ -54,6 +59,9 @@ const (
 	keyOwner              = "owner"
 	keyPayload            = "payload"
 	keyPhoneNumber        = "phone_number"
+	keyRole               = "role"
+	roleMember            = "member"
+	keySenderUID          = "sender_uid"
 	keyPoll               = "poll"
 	keyReminder           = "reminder"
 	keyRepeatMode         = "repeat_mode"
@@ -391,10 +399,238 @@ func (s *Server) resolveThreadType(ctx context.Context, accountID, threadID, hin
 	return threadTypeUser
 }
 
+const (
+	defaultInboxThreadsLimit  = 50
+	maxInboxThreadsLimit      = 400
+	defaultInboxMessagesLimit = 50
+	maxInboxMessagesLimit     = 200
+)
+
+type inboxThreadDTO struct {
+	AccountID            string   `json:"account_id"`
+	AccountLabel         string   `json:"account_label"`
+	ThreadID             string   `json:"thread_id"`
+	ThreadType           string   `json:"thread_type"`
+	DisplayName          string   `json:"display_name"`
+	Alias                string   `json:"alias,omitempty"`
+	OriginalName         string   `json:"original_name,omitempty"`
+	AvatarURL            string   `json:"avatar_url"`
+	Mode                 string   `json:"mode"`
+	TakeoverUntil        int64    `json:"takeover_until"`
+	LastMessage          string   `json:"last_message"`
+	LastMessageEncrypted bool     `json:"last_message_encrypted,omitempty"`
+	LastMessageRecalled  bool     `json:"last_message_recalled,omitempty"`
+	LastSentAt           int64    `json:"last_sent_at"`
+	PendingApprovals     int      `json:"pending_approvals"`
+	IsMyCloud            bool     `json:"is_my_cloud"`
+	IsPinned             bool     `json:"is_pinned"`
+	PinOrder             int      `json:"pin_order"`
+	MuteUntil            int64    `json:"mute_until"`
+	IsArchived           bool     `json:"is_archived"`
+	IsHidden             bool     `json:"is_hidden"`
+	IsFriend             bool     `json:"is_friend"`
+	Bucket               string   `json:"bucket"`
+	UnreadMarked         bool     `json:"unread_marked"`
+	UnreadCount          int      `json:"unread_count"`
+	AutoDeleteTTLMs      int64    `json:"auto_delete_ttl_ms"`
+	Labels               []string `json:"labels"`
+	LastSenderUID        string   `json:"last_sender_uid,omitempty"`
+}
+
+type inboxThreadCursor struct {
+	IsMyCloud int    `json:"c"`
+	IsPinned  int    `json:"p"`
+	PinOrder  int    `json:"o"`
+	LastMsgAt int64  `json:"m"`
+	UpdatedAt int64  `json:"u"`
+	AccountID string `json:"a"`
+	ThreadID  string `json:"t"`
+}
+
+type inboxThreadRow struct {
+	dto       inboxThreadDTO
+	updatedAt int64
+}
+
+const inboxThreadSelectBase = `
+	SELECT
+		zc.account_id,
+		COALESCE(a.label, ''),
+		zc.thread_id,
+		CASE WHEN zg.group_id IS NOT NULL THEN 'group' ELSE zc.thread_type END,
+		COALESCE(
+			NULLIF(NULLIF(TRIM(zct.alias), ''), zc.thread_id),
+			NULLIF(NULLIF(NULLIF(TRIM(zg.name), ''), zc.thread_id), 'Group ' || zc.thread_id),
+			NULLIF(NULLIF(TRIM(zc.display_name), ''), zc.thread_id),
+			NULLIF(NULLIF(TRIM(zct.display_name), ''), zc.thread_id),
+			NULLIF(NULLIF(TRIM(zct.zalo_name), ''), zc.thread_id),
+			NULLIF(NULLIF(TRIM(tp.display_name), ''), zc.thread_id),
+			zc.thread_id
+		),
+		CASE WHEN zg.group_id IS NULL THEN COALESCE(NULLIF(NULLIF(TRIM(zct.alias), ''), zc.thread_id), '') ELSE '' END,
+		CASE WHEN zg.group_id IS NULL THEN COALESCE(NULLIF(NULLIF(TRIM(zct.zalo_name), ''), zc.thread_id), '') ELSE '' END,
+		COALESCE(NULLIF(zg.avatar_url, ''), NULLIF(zc.avatar_url, ''), NULLIF(zct.avatar_url, ''), COALESCE(tp.avatar_url, '')),
+		COALESCE(tp.mode, 'ignore'),
+		COALESCE(tp.takeover_until, 0),
+		zc.last_msg_preview,
+		zc.last_msg_type,
+		zc.last_msg_at,
+		COALESCE(ap.pending_count, 0),
+		zc.is_my_cloud,
+		zc.is_pinned,
+		zc.pin_order,
+		zc.mute_until,
+		zc.is_archived,
+		zc.is_hidden,
+		zc.unread_marked,
+		zc.unread_count,
+		zc.auto_delete_ttl_ms,
+		zc.last_sender_uid,
+		COALESCE(tp.labels_json, '[]'),
+		COALESCE(zct.is_friend, 0),
+		COALESCE(zc.priority_bucket, ''),
+		zc.last_message_recalled,
+		zc.updated_at
+	FROM zalo_conversations zc
+	LEFT JOIN zalo_accounts a ON a.id = zc.account_id
+	LEFT JOIN zalo_groups zg ON zg.account_id = zc.account_id AND zg.group_id = zc.thread_id
+	LEFT JOIN thread_policies tp ON tp.account_id = zc.account_id AND tp.thread_id = zc.thread_id
+	LEFT JOIN zalo_contacts zct ON zct.account_id = zc.account_id AND zct.user_id = zc.thread_id AND zg.group_id IS NULL AND zc.thread_type = 'user'
+	LEFT JOIN (
+		SELECT account_id, thread_id, COUNT(*) AS pending_count
+		FROM approval_queue
+		WHERE status = 'pending'
+		GROUP BY account_id, thread_id
+	) ap ON ap.account_id = zc.account_id AND ap.thread_id = zc.thread_id
+`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func (s *Server) scanInboxThreadRow(ctx context.Context, scanner rowScanner, preserveRecalled bool, threadLabelMap map[string][]string) (inboxThreadRow, error) {
+	var t inboxThreadDTO
+	var isMyCloud, isPinned, isArchived, isHidden, unreadMarked, isFriend, lastMsgRecalled int
+	var lastMsgType, tpLabelsJSON, priorityBucket string
+	var updatedAt int64
+	if err := scanner.Scan(
+		&t.AccountID, &t.AccountLabel, &t.ThreadID, &t.ThreadType,
+		&t.DisplayName, &t.Alias, &t.OriginalName, &t.AvatarURL, &t.Mode, &t.TakeoverUntil,
+		&t.LastMessage, &lastMsgType, &t.LastSentAt, &t.PendingApprovals,
+		&isMyCloud, &isPinned, &t.PinOrder, &t.MuteUntil,
+		&isArchived, &isHidden, &unreadMarked, &t.UnreadCount,
+		&t.AutoDeleteTTLMs, &t.LastSenderUID, &tpLabelsJSON, &isFriend, &priorityBucket, &lastMsgRecalled, &updatedAt,
+	); err != nil {
+		return inboxThreadRow{}, err
+	}
+	t.IsMyCloud = isMyCloud == 1
+	t.IsPinned = isPinned == 1
+	t.IsArchived = isArchived == 1
+	t.IsHidden = isHidden == 1
+	t.IsFriend = isFriend == 1
+	t.UnreadMarked = unreadMarked == 1
+	t.LastMessageRecalled = lastMsgRecalled == 1
+	switch priorityBucket {
+	case bucketPriority, bucketOther:
+		t.Bucket = priorityBucket
+	default:
+		if t.IsArchived || (t.ThreadType == threadTypeUser && !t.IsFriend && !t.IsMyCloud && !t.IsPinned) {
+			t.Bucket = bucketOther
+		} else {
+			t.Bucket = bucketPriority
+		}
+	}
+	t.AvatarURL = s.signMediaURL(t.AccountID, t.AvatarURL, false)
+	trimmedMsg := strings.TrimSpace(t.LastMessage)
+	switch {
+	case zalo.IsControlMessage("", trimmedMsg) || (trimmedMsg == "" && zalo.IsControlMessage(lastMsgType, "")):
+		var resolvedRecalled bool
+		t.LastMessage, t.LastMessageEncrypted, resolvedRecalled = s.resolveLatestVisiblePreview(ctx, t.AccountID, t.ThreadID, preserveRecalled)
+		if resolvedRecalled {
+			t.LastMessageRecalled = true
+		}
+	case zalo.IsEncryptedE2EEPayload(trimmedMsg) || (trimmedMsg == "" && zalo.IsEncryptedMsgType(lastMsgType)):
+		t.LastMessage = ""
+		t.LastMessageEncrypted = true
+	case zalo.IsCallPlaceholderText(trimmedMsg) || (trimmedMsg == "" && zalo.IsCallMsgType(lastMsgType)):
+		t.LastMessage = "[Call]"
+	case strings.HasPrefix(trimmedMsg, "{") || strings.HasPrefix(trimmedMsg, "\"{") ||
+		strings.HasPrefix(trimmedMsg, "[") || strings.HasPrefix(trimmedMsg, "\"["):
+		cleanText, parsedAtts, enc := zalo.ParseWireContentFull(lastMsgType, []byte(trimmedMsg))
+		if enc {
+			t.LastMessage = ""
+			t.LastMessageEncrypted = true
+		} else if len(parsedAtts) > 0 || cleanText != trimmedMsg {
+			t.LastMessage = zalo.FormatContentPreview(cleanText, parsedAtts)
+		}
+	}
+	if t.LastMessageRecalled && !preserveRecalled {
+		t.LastMessage = ""
+	}
+
+	extraLabels := threadLabelMap[t.AccountID+"|"+t.ThreadID]
+	if (tpLabelsJSON == "" || tpLabelsJSON == "[]") && len(extraLabels) == 0 {
+		t.Labels = []string{}
+	} else {
+		labelSet := make(map[string]struct{}, len(extraLabels)+2)
+		if tpLabelsJSON != "" && tpLabelsJSON != "[]" {
+			var tpLabels []string
+			_ = json.Unmarshal([]byte(tpLabelsJSON), &tpLabels)
+			for _, l := range tpLabels {
+				if l != "" {
+					labelSet[l] = struct{}{}
+				}
+			}
+		}
+		for _, l := range extraLabels {
+			labelSet[l] = struct{}{}
+		}
+		t.Labels = make([]string, 0, len(labelSet))
+		for l := range labelSet {
+			t.Labels = append(t.Labels, l)
+		}
+		slices.Sort(t.Labels)
+	}
+	return inboxThreadRow{dto: t, updatedAt: updatedAt}, nil
+}
+
+func encodeInboxThreadCursor(row inboxThreadRow) string {
+	c := inboxThreadCursor{
+		IsMyCloud: boolToIntVal(row.dto.IsMyCloud),
+		IsPinned:  boolToIntVal(row.dto.IsPinned),
+		PinOrder:  row.dto.PinOrder,
+		LastMsgAt: row.dto.LastSentAt,
+		UpdatedAt: row.updatedAt,
+		AccountID: row.dto.AccountID,
+		ThreadID:  row.dto.ThreadID,
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func decodeInboxThreadCursor(raw string) (inboxThreadCursor, error) {
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil {
+		return inboxThreadCursor{}, err
+	}
+	var c inboxThreadCursor
+	if err := json.Unmarshal(decoded, &c); err != nil {
+		return inboxThreadCursor{}, err
+	}
+	if c.AccountID == "" || c.ThreadID == "" {
+		return inboxThreadCursor{}, errors.New("incomplete cursor")
+	}
+	return c, nil
+}
+
 func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) {
-	accountID := strings.TrimSpace(r.URL.Query().Get(paramAccountID))
-	filter := strings.TrimSpace(r.URL.Query().Get("filter"))
-	labelID := strings.TrimSpace(r.URL.Query().Get("label_id"))
+	q := r.URL.Query()
+	accountID := strings.TrimSpace(q.Get(paramAccountID))
+	filter := strings.TrimSpace(q.Get("filter"))
+	labelID := strings.TrimSpace(q.Get("label_id"))
 	hiddenPin := strings.TrimSpace(r.Header.Get("X-Zalo-Hidden-Pin"))
 
 	if filter == "hidden" && hiddenPin == "" {
@@ -402,81 +638,57 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	query := `
-		SELECT
-			zc.account_id,
-			COALESCE(a.label, ''),
-			zc.thread_id,
-			CASE WHEN zg.group_id IS NOT NULL THEN 'group' ELSE zc.thread_type END,
-			COALESCE(
-				NULLIF(NULLIF(TRIM(zct.alias), ''), zc.thread_id),
-				NULLIF(NULLIF(NULLIF(TRIM(zg.name), ''), zc.thread_id), 'Group ' || zc.thread_id),
-				NULLIF(NULLIF(TRIM(zc.display_name), ''), zc.thread_id),
-				NULLIF(NULLIF(TRIM(zct.display_name), ''), zc.thread_id),
-				NULLIF(NULLIF(TRIM(zct.zalo_name), ''), zc.thread_id),
-				NULLIF(NULLIF(TRIM(tp.display_name), ''), zc.thread_id),
-				NULLIF(NULLIF(TRIM(zg.name), ''), zc.thread_id),
-				COALESCE((
-					SELECT NULLIF(NULLIF(TRIM(m.sender_name), ''), zc.thread_id)
-					FROM messages m
-					WHERE m.account_id = zc.account_id
-					  AND m.thread_id = zc.thread_id
-					  AND m.sender_uid = zc.thread_id
-					  AND m.is_self = 0
-					  AND TRIM(m.sender_name) != ''
-					  AND TRIM(m.sender_name) != zc.thread_id
-					ORDER BY m.sent_at DESC LIMIT 1
-				), ''),
-				zc.thread_id
-			),
-			CASE WHEN zg.group_id IS NULL THEN COALESCE(NULLIF(NULLIF(TRIM(zct.alias), ''), zc.thread_id), '') ELSE '' END,
-			CASE WHEN zg.group_id IS NULL THEN COALESCE(NULLIF(NULLIF(TRIM(zct.zalo_name), ''), zc.thread_id), '') ELSE '' END,
-			COALESCE(NULLIF(zg.avatar_url, ''), NULLIF(zc.avatar_url, ''), NULLIF(zct.avatar_url, ''), COALESCE(tp.avatar_url, '')),
-			COALESCE(tp.mode, 'ignore'),
-			COALESCE(tp.takeover_until, 0),
-			COALESCE(NULLIF(zc.last_msg_preview, ''), COALESCE((
-				SELECT m.content_text FROM messages m
-				WHERE m.account_id = zc.account_id AND m.thread_id = zc.thread_id AND m.is_deleted_local = 0
-				ORDER BY m.sent_at DESC LIMIT 1
-			), '')),
-			COALESCE((
-				SELECT m.msg_type FROM messages m
-				WHERE m.account_id = zc.account_id AND m.thread_id = zc.thread_id AND m.is_deleted_local = 0
-				ORDER BY m.sent_at DESC LIMIT 1
-			), ''),
-			CASE WHEN zc.last_msg_at > 0 THEN zc.last_msg_at ELSE COALESCE((
-				SELECT m.sent_at FROM messages m
-				WHERE m.account_id = zc.account_id AND m.thread_id = zc.thread_id AND m.is_deleted_local = 0
-				ORDER BY m.sent_at DESC LIMIT 1
-			), 0) END AS last_sent_at,
-			COALESCE(ap.pending_count, 0),
-			zc.is_my_cloud,
-			zc.is_pinned,
-			zc.pin_order,
-			zc.mute_until,
-			zc.is_archived,
-			zc.is_hidden,
-			zc.unread_marked,
-			zc.unread_count,
-			zc.auto_delete_ttl_ms,
-			zc.last_sender_uid,
-			COALESCE(tp.labels_json, '[]'),
-			COALESCE(zct.is_friend, 0),
-			COALESCE(zc.priority_bucket, ''),
-			zc.last_message_recalled
-		FROM zalo_conversations zc
-		LEFT JOIN zalo_accounts a ON a.id = zc.account_id
-		LEFT JOIN zalo_groups zg ON zg.account_id = zc.account_id AND zg.group_id = zc.thread_id
-		LEFT JOIN thread_policies tp ON tp.account_id = zc.account_id AND tp.thread_id = zc.thread_id
-		LEFT JOIN zalo_contacts zct ON zct.account_id = zc.account_id AND zct.user_id = zc.thread_id AND zg.group_id IS NULL AND zc.thread_type = 'user'
-		LEFT JOIN (
-			SELECT account_id, thread_id, COUNT(*) AS pending_count
-			FROM approval_queue
-			WHERE status = 'pending'
-			GROUP BY account_id, thread_id
-		) ap ON ap.account_id = zc.account_id AND ap.thread_id = zc.thread_id
-		WHERE 1=1
-	`
+	limit := defaultInboxThreadsLimit
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer")
+			return
+		}
+		if parsed > 0 {
+			limit = min(parsed, maxInboxThreadsLimit)
+		}
+	}
+
+	var (
+		hasCursor bool
+		cursor    inboxThreadCursor
+	)
+	if rawCursor := strings.TrimSpace(q.Get("cursor")); rawCursor != "" {
+		parsed, err := decodeInboxThreadCursor(rawCursor)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_cursor", "Invalid pagination cursor")
+			return
+		}
+		cursor = parsed
+		hasCursor = true
+	}
+
+	var beforeSentAt int64
+	if !hasCursor {
+		if rawBefore := strings.TrimSpace(q.Get("before_sent_at")); rawBefore != "" {
+			parsed, err := strconv.ParseInt(rawBefore, 10, 64)
+			if err != nil || parsed < 0 {
+				writeError(w, http.StatusBadRequest, "invalid_before_sent_at", "before_sent_at must be a non-negative integer")
+				return
+			}
+			beforeSentAt = parsed
+		}
+	}
+
+	var updatedAfter int64
+	if rawUpdatedAfter := strings.TrimSpace(q.Get("updated_after")); rawUpdatedAfter != "" {
+		parsed, err := strconv.ParseInt(rawUpdatedAfter, 10, 64)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_updated_after", "updated_after must be a non-negative integer")
+			return
+		}
+		updatedAfter = parsed
+	}
+
+	const otherBucketSQL = `(zc.priority_bucket = 'other' OR (zc.priority_bucket = '' AND (zc.is_archived = 1 OR (CASE WHEN zg.group_id IS NOT NULL THEN 'group' ELSE zc.thread_type END = 'user' AND COALESCE(zct.is_friend, 0) = 0 AND zc.is_my_cloud = 0 AND zc.is_pinned = 0))))`
+
+	query := inboxThreadSelectBase + ` WHERE 1=1`
 	var args []any
 	switch filter {
 	case "hidden":
@@ -486,7 +698,11 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 	case "unread":
 		query += ` AND zc.is_hidden = 0 AND (zc.unread_count > 0 OR zc.unread_marked = 1)`
 	case keyGroups:
-		query += ` AND zc.is_hidden = 0 AND zc.thread_type = 'group'`
+		query += ` AND zc.is_hidden = 0 AND (zg.group_id IS NOT NULL OR zc.thread_type = 'group')`
+	case bucketOther:
+		query += ` AND zc.is_hidden = 0 AND ` + otherBucketSQL
+	case bucketPriority:
+		query += ` AND zc.is_hidden = 0 AND (zc.priority_bucket = 'priority' OR (zc.priority_bucket = '' AND NOT ` + otherBucketSQL + `))`
 	default:
 		query += ` AND zc.is_hidden = 0`
 	}
@@ -494,7 +710,48 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 		query += ` AND zc.account_id = ?`
 		args = append(args, accountID)
 	}
-	query += ` ORDER BY zc.is_my_cloud DESC, zc.is_pinned DESC, zc.pin_order ASC, last_sent_at DESC, zc.updated_at DESC LIMIT 400`
+	if labelID != "" {
+		query += ` AND (
+			EXISTS (
+				SELECT 1 FROM zalo_labels zl, json_each(zl.conversations_json) je
+				WHERE zl.account_id = zc.account_id AND zl.label_id = ? AND CAST(je.value AS TEXT) = zc.thread_id
+			)
+			OR EXISTS (
+				SELECT 1 FROM json_each(COALESCE(tp.labels_json, '[]')) jtp
+				WHERE CAST(jtp.value AS TEXT) = ?
+			)
+		)`
+		args = append(args, labelID, labelID)
+	}
+	if updatedAfter > 0 {
+		query += ` AND (zc.updated_at >= ? OR zc.last_msg_at > ?)`
+		args = append(args, updatedAfter/1000, updatedAfter)
+	}
+	if hasCursor {
+		query += ` AND (
+			zc.is_my_cloud < ?
+			OR (zc.is_my_cloud = ? AND zc.is_pinned < ?)
+			OR (zc.is_my_cloud = ? AND zc.is_pinned = ? AND zc.pin_order > ?)
+			OR (zc.is_my_cloud = ? AND zc.is_pinned = ? AND zc.pin_order = ? AND zc.last_msg_at < ?)
+			OR (zc.is_my_cloud = ? AND zc.is_pinned = ? AND zc.pin_order = ? AND zc.last_msg_at = ? AND zc.updated_at < ?)
+			OR (zc.is_my_cloud = ? AND zc.is_pinned = ? AND zc.pin_order = ? AND zc.last_msg_at = ? AND zc.updated_at = ? AND zc.account_id > ?)
+			OR (zc.is_my_cloud = ? AND zc.is_pinned = ? AND zc.pin_order = ? AND zc.last_msg_at = ? AND zc.updated_at = ? AND zc.account_id = ? AND zc.thread_id > ?)
+		)`
+		args = append(args,
+			cursor.IsMyCloud,
+			cursor.IsMyCloud, cursor.IsPinned,
+			cursor.IsMyCloud, cursor.IsPinned, cursor.PinOrder,
+			cursor.IsMyCloud, cursor.IsPinned, cursor.PinOrder, cursor.LastMsgAt,
+			cursor.IsMyCloud, cursor.IsPinned, cursor.PinOrder, cursor.LastMsgAt, cursor.UpdatedAt,
+			cursor.IsMyCloud, cursor.IsPinned, cursor.PinOrder, cursor.LastMsgAt, cursor.UpdatedAt, cursor.AccountID,
+			cursor.IsMyCloud, cursor.IsPinned, cursor.PinOrder, cursor.LastMsgAt, cursor.UpdatedAt, cursor.AccountID, cursor.ThreadID,
+		)
+	} else if beforeSentAt > 0 {
+		query += ` AND zc.is_my_cloud = 0 AND zc.is_pinned = 0 AND zc.last_msg_at < ?`
+		args = append(args, beforeSentAt)
+	}
+	query += ` ORDER BY zc.is_my_cloud DESC, zc.is_pinned DESC, zc.pin_order ASC, zc.last_msg_at DESC, zc.updated_at DESC, zc.account_id ASC, zc.thread_id ASC LIMIT ?`
+	args = append(args, limit+1)
 
 	rows, err := s.db.SQL().QueryContext(r.Context(), query, args...)
 	if err != nil {
@@ -504,140 +761,37 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 	defer func() { _ = rows.Close() }()
 
 	preserveRecalled := s.getChatSettings(r.Context()).PreserveRecalled
-
-	// Build account+thread -> label IDs lookup from zalo_labels.
 	threadLabelMap := s.loadThreadLabelsIndex(r.Context(), accountID)
 
-	type threadDTO struct {
-		AccountID            string   `json:"account_id"`
-		AccountLabel         string   `json:"account_label"`
-		ThreadID             string   `json:"thread_id"`
-		ThreadType           string   `json:"thread_type"`
-		DisplayName          string   `json:"display_name"`
-		Alias                string   `json:"alias,omitempty"`
-		OriginalName         string   `json:"original_name,omitempty"`
-		AvatarURL            string   `json:"avatar_url"`
-		Mode                 string   `json:"mode"`
-		TakeoverUntil        int64    `json:"takeover_until"`
-		LastMessage          string   `json:"last_message"`
-		LastMessageEncrypted bool     `json:"last_message_encrypted,omitempty"`
-		LastMessageRecalled  bool     `json:"last_message_recalled,omitempty"`
-		LastSentAt           int64    `json:"last_sent_at"`
-		PendingApprovals     int      `json:"pending_approvals"`
-		IsMyCloud            bool     `json:"is_my_cloud"`
-		IsPinned             bool     `json:"is_pinned"`
-		PinOrder             int      `json:"pin_order"`
-		MuteUntil            int64    `json:"mute_until"`
-		IsArchived           bool     `json:"is_archived"`
-		IsHidden             bool     `json:"is_hidden"`
-		IsFriend             bool     `json:"is_friend"`
-		Bucket               string   `json:"bucket"`
-		UnreadMarked         bool     `json:"unread_marked"`
-		UnreadCount          int      `json:"unread_count"`
-		AutoDeleteTTLMs      int64    `json:"auto_delete_ttl_ms"`
-		Labels               []string `json:"labels"`
-		LastSenderUID        string   `json:"last_sender_uid,omitempty"`
-	}
-	threads := make([]threadDTO, 0)
+	scanned := make([]inboxThreadRow, 0, min(limit+1, 64))
 	for rows.Next() {
-		var t threadDTO
-		var isMyCloud, isPinned, isArchived, isHidden, unreadMarked, isFriend, lastMsgRecalled int
-		var lastMsgType, tpLabelsJSON, priorityBucket string
-		if err := rows.Scan(
-			&t.AccountID, &t.AccountLabel, &t.ThreadID, &t.ThreadType,
-			&t.DisplayName, &t.Alias, &t.OriginalName, &t.AvatarURL, &t.Mode, &t.TakeoverUntil,
-			&t.LastMessage, &lastMsgType, &t.LastSentAt, &t.PendingApprovals,
-			&isMyCloud, &isPinned, &t.PinOrder, &t.MuteUntil,
-			&isArchived, &isHidden, &unreadMarked, &t.UnreadCount,
-			&t.AutoDeleteTTLMs, &t.LastSenderUID, &tpLabelsJSON, &isFriend, &priorityBucket, &lastMsgRecalled,
-		); err != nil {
-			s.writeInternalError(w, "inbox_scan_failed", "Failed to load inbox threads", err)
+		row, scanErr := s.scanInboxThreadRow(r.Context(), rows, preserveRecalled, threadLabelMap)
+		if scanErr != nil {
+			s.writeInternalError(w, "inbox_scan_failed", "Failed to load inbox threads", scanErr)
 			return
 		}
-		t.IsMyCloud = isMyCloud == 1
-		t.IsPinned = isPinned == 1
-		t.IsArchived = isArchived == 1
-		t.IsHidden = isHidden == 1
-		t.IsFriend = isFriend == 1
-		t.UnreadMarked = unreadMarked == 1
-		t.LastMessageRecalled = lastMsgRecalled == 1
-		switch priorityBucket {
-		case bucketPriority, bucketOther:
-			t.Bucket = priorityBucket
-		default:
-			if t.IsArchived || (t.ThreadType == threadTypeUser && !t.IsFriend && !t.IsMyCloud && !t.IsPinned) {
-				t.Bucket = bucketOther
-			} else {
-				t.Bucket = bucketPriority
-			}
-		}
-		if filter == bucketPriority && t.Bucket != bucketPriority {
-			continue
-		}
-		if filter == bucketOther && t.Bucket != bucketOther {
-			continue
-		}
-		t.AvatarURL = s.signMediaURL(t.AccountID, t.AvatarURL, false)
-		trimmedMsg := strings.TrimSpace(t.LastMessage)
-		switch {
-		case zalo.IsControlMessage("", trimmedMsg) || (trimmedMsg == "" && zalo.IsControlMessage(lastMsgType, "")):
-			var resolvedRecalled bool
-			t.LastMessage, t.LastMessageEncrypted, resolvedRecalled = s.resolveLatestVisiblePreview(r.Context(), t.AccountID, t.ThreadID, preserveRecalled)
-			if resolvedRecalled {
-				t.LastMessageRecalled = true
-			}
-		case zalo.IsEncryptedE2EEPayload(trimmedMsg) || (trimmedMsg == "" && zalo.IsEncryptedMsgType(lastMsgType)):
-			t.LastMessage = ""
-			t.LastMessageEncrypted = true
-		case zalo.IsCallPlaceholderText(trimmedMsg) || (trimmedMsg == "" && zalo.IsCallMsgType(lastMsgType)):
-			t.LastMessage = "[Call]"
-		case strings.HasPrefix(trimmedMsg, "{") || strings.HasPrefix(trimmedMsg, "\"{") ||
-			strings.HasPrefix(trimmedMsg, "[") || strings.HasPrefix(trimmedMsg, "\"["):
-			cleanText, parsedAtts, enc := zalo.ParseWireContentFull(lastMsgType, []byte(trimmedMsg))
-			if enc {
-				t.LastMessage = ""
-				t.LastMessageEncrypted = true
-			} else if len(parsedAtts) > 0 || cleanText != trimmedMsg {
-				t.LastMessage = zalo.FormatContentPreview(cleanText, parsedAtts)
-			}
-		}
-		if t.LastMessageRecalled && !preserveRecalled {
-			t.LastMessage = ""
-		}
-
-		extraLabels := threadLabelMap[t.AccountID+"|"+t.ThreadID]
-		if (tpLabelsJSON == "" || tpLabelsJSON == "[]") && len(extraLabels) == 0 {
-			t.Labels = []string{}
-		} else {
-			labelSet := make(map[string]struct{}, len(extraLabels)+2)
-			if tpLabelsJSON != "" && tpLabelsJSON != "[]" {
-				var tpLabels []string
-				_ = json.Unmarshal([]byte(tpLabelsJSON), &tpLabels)
-				for _, l := range tpLabels {
-					if l != "" {
-						labelSet[l] = struct{}{}
-					}
-				}
-			}
-			for _, l := range extraLabels {
-				labelSet[l] = struct{}{}
-			}
-			t.Labels = make([]string, 0, len(labelSet))
-			for l := range labelSet {
-				t.Labels = append(t.Labels, l)
-			}
-			slices.Sort(t.Labels)
-		}
-
-		if labelID != "" && !slices.Contains(t.Labels, labelID) {
-			continue
-		}
-		threads = append(threads, t)
+		scanned = append(scanned, row)
 	}
 	if err := rows.Err(); err != nil {
 		s.writeInternalError(w, "inbox_threads_failed", "Failed to load inbox threads", err)
 		return
 	}
+
+	hasMore := false
+	if len(scanned) > limit {
+		hasMore = true
+		scanned = scanned[:limit]
+	}
+	nextCursor := ""
+	if hasMore && len(scanned) > 0 {
+		nextCursor = encodeInboxThreadCursor(scanned[len(scanned)-1])
+	}
+
+	threads := make([]inboxThreadDTO, len(scanned))
+	for i, row := range scanned {
+		threads[i] = row.dto
+	}
+
 	unnamedAccounts := make(map[string]struct{})
 	for i := range threads {
 		if dn := strings.TrimSpace(threads[i].DisplayName); dn == "" || dn == threads[i].ThreadID {
@@ -647,7 +801,66 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 	for acctID := range unnamedAccounts {
 		s.triggerUnnamedThreadHydrationAsync(acctID)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"threads": threads})
+
+	etagPayload, _ := json.Marshal(struct {
+		Threads    []inboxThreadDTO `json:"threads"`
+		NextCursor string           `json:"next_cursor"`
+		HasMore    bool             `json:"has_more"`
+	}{
+		Threads:    threads,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+	})
+	sum := sha256.Sum256(etagPayload)
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"threads":        threads,
+		"next_cursor":    nextCursor,
+		keyHasMore:       hasMore,
+		"server_time_ms": time.Now().UTC().UnixMilli(),
+	})
+}
+
+func (s *Server) handleGetInboxThread(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.PathValue(paramAccountID))
+	threadID := strings.TrimSpace(r.PathValue(keyThreadID))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	if threadID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_thread_id", "thread_id is required")
+		return
+	}
+
+	preserveRecalled := s.getChatSettings(r.Context()).PreserveRecalled
+	threadLabelMap := s.loadThreadLabelsIndex(r.Context(), accountID)
+
+	row := s.db.SQL().QueryRowContext(r.Context(), inboxThreadSelectBase+`
+		WHERE zc.account_id = ? AND zc.thread_id = ?
+		LIMIT 1
+	`, accountID, threadID)
+	scanned, err := s.scanInboxThreadRow(r.Context(), row, preserveRecalled, threadLabelMap)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "thread_not_found", "Conversation thread not found")
+		return
+	}
+	if err != nil {
+		s.writeInternalError(w, "inbox_thread_failed", "Failed to load inbox thread", err)
+		return
+	}
+	if scanned.dto.IsHidden && strings.TrimSpace(r.Header.Get("X-Zalo-Hidden-Pin")) == "" {
+		writeError(w, http.StatusForbidden, "hidden_pin_required", "Hidden chat PIN is required")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"thread": scanned.dto})
 }
 
 func (s *Server) resolveLatestVisiblePreview(ctx context.Context, accountID, threadID string, preserveRecalled bool) (string, bool, bool) {
@@ -745,12 +958,45 @@ func (s *Server) handleListThreadMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	messages, err := s.loadThreadMessagesDTO(r.Context(), accountID, threadID, 200, 0)
+	q := r.URL.Query()
+	limit := defaultInboxMessagesLimit
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer")
+			return
+		}
+		if parsed > 0 {
+			limit = min(parsed, maxInboxMessagesLimit)
+		}
+	}
+	var beforeSentAt, afterSentAt int64
+	if rawBefore := strings.TrimSpace(q.Get("before_sent_at")); rawBefore != "" {
+		parsed, err := strconv.ParseInt(rawBefore, 10, 64)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_before_sent_at", "before_sent_at must be a non-negative integer")
+			return
+		}
+		beforeSentAt = parsed
+	}
+	if rawAfter := strings.TrimSpace(q.Get("after_sent_at")); rawAfter != "" {
+		parsed, err := strconv.ParseInt(rawAfter, 10, 64)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_after_sent_at", "after_sent_at must be a non-negative integer")
+			return
+		}
+		afterSentAt = parsed
+	}
+
+	messages, hasMore, err := s.loadThreadMessagesPageDTO(r.Context(), accountID, threadID, limit, beforeSentAt, afterSentAt)
 	if err != nil {
 		s.writeInternalError(w, "messages_list_failed", "Failed to load messages", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{keyMessages: messages})
+	writeJSON(w, http.StatusOK, map[string]any{
+		keyMessages: messages,
+		keyHasMore:  hasMore,
+	})
 }
 
 type contactNameEntry struct {
@@ -873,8 +1119,8 @@ type rawThreadMsgRow struct {
 	effectivePinned                                       bool
 }
 
-func (s *Server) queryThreadMessagesRaw(ctx context.Context, accountID, threadID string, limit int, beforeSentAt int64, pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles map[string]struct{}) ([]rawThreadMsgRow, []string, []string, error) {
-	innerQuery := `
+func (s *Server) queryThreadMessagesRaw(ctx context.Context, accountID, threadID string, limit int, beforeSentAt, afterSentAt int64, pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles map[string]struct{}) ([]rawThreadMsgRow, []string, []string, bool, error) {
+	baseSelect := `
 		SELECT id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name,
 		       msg_type, content_text, media_extract, is_self, is_bot_sent, sent_at,
 		       reply_to_msg_id, reply_quote_json, mentions_json, styles_json,
@@ -885,34 +1131,33 @@ func (s *Server) queryThreadMessagesRaw(ctx context.Context, accountID, threadID
 		WHERE account_id = ? AND thread_id = ? AND is_deleted_local = 0
 	`
 	args := []any{accountID, threadID}
-	if beforeSentAt > 0 {
-		innerQuery += ` AND sent_at < ?`
-		args = append(args, beforeSentAt)
+	isAfterAsc := afterSentAt > 0 && beforeSentAt == 0
+	var fullQuery string
+	if isAfterAsc {
+		fullQuery = baseSelect + ` AND sent_at > ? ORDER BY sent_at ASC LIMIT ?`
+		args = append(args, afterSentAt, limit+1)
+	} else {
+		innerQuery := baseSelect
+		if beforeSentAt > 0 {
+			innerQuery += ` AND sent_at < ?`
+			args = append(args, beforeSentAt)
+		}
+		if afterSentAt > 0 {
+			innerQuery += ` AND sent_at > ?`
+			args = append(args, afterSentAt)
+		}
+		innerQuery += ` ORDER BY sent_at DESC LIMIT ?`
+		args = append(args, limit+1)
+		fullQuery = `SELECT * FROM (` + innerQuery + `) ORDER BY sent_at ASC`
 	}
-	innerQuery += ` ORDER BY sent_at DESC LIMIT ?`
-	args = append(args, limit)
 
-	rows, err := s.db.SQL().QueryContext(ctx, `SELECT * FROM (`+innerQuery+`) ORDER BY sent_at ASC`, args...)
+	rows, err := s.db.SQL().QueryContext(ctx, fullQuery, args...)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, false, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	rawMsgs := make([]rawThreadMsgRow, 0, 64)
-	msgIDs := make([]string, 0, 64)
-	uidSet := make(map[string]struct{}, 16)
-	uidList := make([]string, 0, 16)
-	addUID := func(u string) {
-		u = strings.TrimSpace(u)
-		if u == "" {
-			return
-		}
-		if _, dup := uidSet[u]; !dup {
-			uidSet[u] = struct{}{}
-			uidList = append(uidList, u)
-		}
-	}
-
+	rawMsgs := make([]rawThreadMsgRow, 0, min(limit+1, 64))
 	for rows.Next() {
 		var r rawThreadMsgRow
 		if err := rows.Scan(
@@ -923,7 +1168,7 @@ func (s *Server) queryThreadMessagesRaw(ctx context.Context, accountID, threadID
 			&r.isRecalled, &r.recalledAt, &r.recalledBy, &r.recallPreserved,
 			&r.isDeletedLocal, &r.isPinned, &r.deliveryStatus, &r.seenByJSON, &r.ttlMs, &r.urgency,
 		); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, false, err
 		}
 		if zalo.IsControlMessage(r.msgType, r.contentText) {
 			continue
@@ -947,15 +1192,39 @@ func (s *Server) queryThreadMessagesRaw(ctx context.Context, accountID, threadID
 		}
 		r.effectivePinned = effectivePinned
 		rawMsgs = append(rawMsgs, r)
-		msgIDs = append(msgIDs, r.id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, false, err
+	}
+
+	hasMore := false
+	if len(rawMsgs) > limit {
+		hasMore = true
+		if isAfterAsc {
+			rawMsgs = rawMsgs[:limit]
+		} else {
+			rawMsgs = rawMsgs[len(rawMsgs)-limit:]
+		}
+	}
+
+	msgIDs := make([]string, len(rawMsgs))
+	uidSet := make(map[string]struct{}, 16)
+	uidList := make([]string, 0, 16)
+	addUID := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		if _, dup := uidSet[u]; !dup {
+			uidSet[u] = struct{}{}
+			uidList = append(uidList, u)
+		}
+	}
+	for i, r := range rawMsgs {
+		msgIDs[i] = r.id
 		if r.isSelf == 0 {
 			addUID(r.senderUID)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, nil, err
-	}
-	for _, r := range rawMsgs {
 		if r.replyQuoteJSON != "" && r.replyQuoteJSON != "{}" {
 			var rq struct {
 				SenderUID string `json:"sender_uid"`
@@ -965,20 +1234,25 @@ func (s *Server) queryThreadMessagesRaw(ctx context.Context, accountID, threadID
 			}
 		}
 	}
-	return rawMsgs, msgIDs, uidList, nil
+	return rawMsgs, msgIDs, uidList, hasMore, nil
 }
 
 func (s *Server) loadThreadMessagesDTO(ctx context.Context, accountID, threadID string, limit int, beforeSentAt int64) ([]map[string]any, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 200
+	msgs, _, err := s.loadThreadMessagesPageDTO(ctx, accountID, threadID, limit, beforeSentAt, 0)
+	return msgs, err
+}
+
+func (s *Server) loadThreadMessagesPageDTO(ctx context.Context, accountID, threadID string, limit int, beforeSentAt, afterSentAt int64) ([]map[string]any, bool, error) {
+	if limit <= 0 || limit > maxInboxMessagesLimit {
+		limit = defaultInboxMessagesLimit
 	}
 	var ownUID string
 	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COALESCE(zalo_uid, '') FROM zalo_accounts WHERE id = ?`, accountID).Scan(&ownUID)
 
 	pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles := s.loadPinnedBoardMatchers(ctx, accountID, threadID)
-	rawMsgs, msgIDs, uidList, err := s.queryThreadMessagesRaw(ctx, accountID, threadID, limit, beforeSentAt, pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles)
+	rawMsgs, msgIDs, uidList, hasMore, err := s.queryThreadMessagesRaw(ctx, accountID, threadID, limit, beforeSentAt, afterSentAt, pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	blobLookup := s.batchLoadMessageBlobs(ctx, accountID, msgIDs)
@@ -1000,7 +1274,7 @@ func (s *Server) loadThreadMessagesDTO(ctx context.Context, accountID, threadID 
 		}
 		messages[i] = dto
 	}
-	return messages, nil
+	return messages, hasMore, nil
 }
 
 func (s *Server) loadPinnedBoardMatchers(ctx context.Context, accountID, threadID string) (msgIDs, cliIDs, titles map[string]struct{}) {
@@ -1075,7 +1349,7 @@ func (s *Server) buildMessageDTO(
 		keyThreadID:        threadID,
 		keyZaloMsgID:       zaloMsgID,
 		"zalo_cli_msg_id":  cliMsgID,
-		"sender_uid":       senderUID,
+		keySenderUID:       senderUID,
 		keySenderName:      senderName,
 		"msg_type":         msgType,
 		"content_text":     contentText,
@@ -1356,6 +1630,7 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 
 	var req struct {
 		Text        string                  `json:"text"`
+		ClientMsgID string                  `json:"client_msg_id"`
 		QuoteMsgID  string                  `json:"quote_msg_id"`
 		Mentions    []zalo.Mention          `json:"mentions"`
 		Styles      []zalo.TextStyle        `json:"styles"`
@@ -1424,12 +1699,13 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 	switch {
 	case text != "" && len(req.Styles) == 0 && req.TTLMs == 0 && len(uploadedAtts) == 0:
 		zaloMsgID, err = s.zaloMgr.SendText(r.Context(), accountID, zalo.SendTextRequest{
-			ThreadID:   threadID,
-			ThreadType: threadType,
-			Text:       text,
-			QuoteMsgID: req.QuoteMsgID,
-			Mentions:   req.Mentions,
-			Urgency:    urgencyStr,
+			ThreadID:    threadID,
+			ThreadType:  threadType,
+			Text:        text,
+			ClientMsgID: req.ClientMsgID,
+			QuoteMsgID:  req.QuoteMsgID,
+			Mentions:    req.Mentions,
+			Urgency:     urgencyStr,
 		})
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "zalo_send_failed", err.Error())
@@ -1510,12 +1786,13 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 		msgType = req.Attachments[0].Kind
 	}
 
-	dto := s.persistAndBroadcastOutboundMessage(
+	dto := s.persistAndBroadcastOutboundMessageWithClientID(
 		r.Context(),
 		accountID,
 		threadID,
 		threadType,
 		zaloMsgID,
+		req.ClientMsgID,
 		msgType,
 		text,
 		req.QuoteMsgID,
@@ -1554,7 +1831,20 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) persistAndBroadcastOutboundMessage(
 	ctx context.Context,
-	accountID, threadID, threadType, zaloMsgID, msgType, contentText, quoteMsgID string,
+	accountID, threadID, threadType, zaloMsgID, msgType, contentText string,
+	attachments []richMessageAttachment,
+	ttlMs int64,
+	allowFTS bool,
+) map[string]any {
+	return s.persistAndBroadcastOutboundMessageWithClientID(
+		ctx, accountID, threadID, threadType, zaloMsgID, "", msgType, contentText, "",
+		nil, nil, attachments, ttlMs, 0, allowFTS,
+	)
+}
+
+func (s *Server) persistAndBroadcastOutboundMessageWithClientID(
+	ctx context.Context,
+	accountID, threadID, threadType, zaloMsgID, clientMsgID, msgType, contentText, quoteMsgID string,
 	mentions []zalo.Mention,
 	styles []zalo.TextStyle,
 	attachments []richMessageAttachment,
@@ -1603,6 +1893,7 @@ func (s *Server) persistAndBroadcastOutboundMessage(
 	}
 
 	replyQuoteJSON := "{}"
+	var quoteSenderUID string
 	if quoteMsgID != "" {
 		var qSender, qText string
 		var qTs int64
@@ -1612,9 +1903,10 @@ func (s *Server) persistAndBroadcastOutboundMessage(
 			WHERE account_id = ? AND (zalo_msg_id = ? OR id = ?)
 			LIMIT 1
 		`, accountID, quoteMsgID, quoteMsgID).Scan(&qSender, &qText, &qTs); err == nil {
+			quoteSenderUID = strings.TrimSpace(qSender)
 			if b, mErr := json.Marshal(map[string]any{
 				"msg_id":     quoteMsgID,
-				"sender_uid": qSender,
+				keySenderUID: qSender,
 				keyText:      qText,
 				"ts":         qTs,
 			}); mErr == nil {
@@ -1692,12 +1984,13 @@ func (s *Server) persistAndBroadcastOutboundMessage(
 	_, _ = s.db.SQL().ExecContext(ctx, `
 		INSERT INTO zalo_conversations (
 			account_id, thread_id, thread_type, last_msg_id, last_cli_msg_id,
-			last_sender_uid, last_msg_preview, last_msg_at, last_message_recalled, updated_at
-		) VALUES (?, ?, ?, ?, ?, 'self', ?, ?, 0, ?)
+			last_sender_uid, last_msg_type, last_msg_preview, last_msg_at, last_message_recalled, updated_at
+		) VALUES (?, ?, ?, ?, ?, 'self', ?, ?, ?, 0, ?)
 		ON CONFLICT(account_id, thread_id) DO UPDATE SET
 			last_msg_id = excluded.last_msg_id,
 			last_cli_msg_id = excluded.last_cli_msg_id,
 			last_sender_uid = 'self',
+			last_msg_type = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_type ELSE zalo_conversations.last_msg_type END,
 			last_msg_preview = excluded.last_msg_preview,
 			last_message_recalled = CASE
 				WHEN excluded.last_msg_at > zalo_conversations.last_msg_at THEN 0
@@ -1705,7 +1998,7 @@ func (s *Server) persistAndBroadcastOutboundMessage(
 			END,
 			last_msg_at = MAX(zalo_conversations.last_msg_at, excluded.last_msg_at),
 			updated_at = excluded.updated_at
-	`, accountID, threadID, threadType, zaloMsgID, zaloMsgID, preview, sentAt, now.Unix())
+	`, accountID, threadID, threadType, zaloMsgID, zaloMsgID, msgType, preview, sentAt, now.Unix())
 	s.db.MarkDirty()
 
 	blobLookup := s.batchLoadMessageBlobs(ctx, accountID, []string{msgID})
@@ -1714,6 +2007,13 @@ func (s *Server) persistAndBroadcastOutboundMessage(
 		true, false, sentAt, quoteMsgID, replyQuoteJSON, mentionsJSON, stylesJSON,
 		attsJSON, attsJSON, "[]", false, 0, "", false, false, false, "sent", "[]", ttlMs, urgency, keySelf, blobLookup[msgID],
 	)
+	if quoteSenderUID != "" && quoteSenderUID != keySelf {
+		contactNames := s.loadContactNamesForUIDs(ctx, accountID, []string{quoteSenderUID})
+		applyContactNamesToMessage(dto, "", "", contactNames)
+	}
+	if cleanClientMsgID := strings.TrimSpace(clientMsgID); cleanClientMsgID != "" {
+		dto["client_msg_id"] = cleanClientMsgID
+	}
 	s.wsHub.Broadcast(ai.RealtimeEvent{
 		Type:      "zalo.message",
 		AccountID: accountID,

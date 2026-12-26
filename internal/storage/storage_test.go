@@ -381,8 +381,8 @@ func TestSchemaV1DefaultsConstraintsIndexesAndCascades(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("schema version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("schema version = %d, want 3", version)
 	}
 
 	now := time.Now().Unix()
@@ -708,8 +708,8 @@ func TestMigrationV2TaskCreationModeAndFollowupColumns(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("version = %d, want 2", version)
+	if version < 2 || version != 3 {
+		t.Fatalf("version = %d, want 3 (>= 2)", version)
 	}
 
 	var mode, taskMode string
@@ -743,5 +743,149 @@ func TestMigrationV2TaskCreationModeAndFollowupColumns(t *testing.T) {
 	}
 	if title != "Existing v1 task" || lastFollowup != 0 || followupCount != 0 {
 		t.Fatalf("upgraded task = (%q, %d, %d), want ('Existing v1 task', 0, 0)", title, lastFollowup, followupCount)
+	}
+}
+
+func TestMigrationV3LastMsgTypeAndDisplayNameBackfill(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "migrate_v3.db")
+
+	// Build a pre-v3 database (v1 + v2 schema only).
+	rawDB, err := driver.Open(buildDSN(dbPath), func(conn *sqlite3.Conn) error {
+		return errors.Join(fts5.Register(conn), vec1.Register(conn))
+	})
+	if err != nil {
+		t.Fatalf("driver.Open v2: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, migrations[0].sql); err != nil {
+		t.Fatalf("apply v1 sql: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, migrations[1].sql); err != nil {
+		t.Fatalf("apply v2 sql: %v", err)
+	}
+	now := time.Now().Unix()
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?)`, now, now); err != nil {
+		t.Fatalf("record v1/v2 migrations: %v", err)
+	}
+
+	acctID := uuid.NewV7().String()
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
+		VALUES (?, 'V3Acct', 'imei-v3', 'ua-v3', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+
+	// Seed contacts & groups.
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO zalo_contacts (account_id, user_id, alias, display_name, zalo_name, is_friend, updated_at)
+		VALUES
+			(?, 'u-alias', 'Boss Lan', 'Lan Nguyen', 'Lan', 1, ?),
+			(?, 'u-plain', '', 'Minh Tran', 'Minh', 1, ?)
+	`, acctID, now, acctID, now); err != nil {
+		t.Fatalf("insert contacts: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO zalo_groups (account_id, group_id, name, total_members, updated_at)
+		VALUES (?, 'g-1', 'Engineering Core', 12, ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("insert group: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO thread_policies (account_id, thread_id, thread_type, display_name, updated_at)
+		VALUES (?, 'u-policy', 'user', 'Policy Contact', ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("insert thread_policy: %v", err)
+	}
+
+	// Seed pre-v3 conversations: empty display_name, ID-only display_name, "Group <id>", and empty preview/last_msg_at.
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO zalo_conversations (account_id, thread_id, thread_type, display_name, last_msg_preview, last_msg_at, updated_at)
+		VALUES
+			(?, 'u-alias', 'user', '', '', 0, ?),
+			(?, 'u-plain', 'user', 'u-plain', 'Existing preview', 1700000001000, ?),
+			(?, 'g-1', 'group', 'Group g-1', '', 0, ?),
+			(?, 'u-policy', 'user', '', 'Hi', 1700000002000, ?),
+			(?, 'u-sender', 'user', 'u-sender', '', 0, ?)
+	`, acctID, now, acctID, now, acctID, now, acctID, now, acctID, now); err != nil {
+		t.Fatalf("insert conversations: %v", err)
+	}
+
+	// Seed messages including a newer control message (chat.undo) and a deleted message to ensure backfill skips them.
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, sender_name, msg_type, content_text, is_self, is_deleted_local, sent_at, created_at)
+		VALUES
+			(?, ?, 'u-alias', 'zm-a1', 'u-alias', 'Lan', 'chat.photo', 'Photo caption', 0, 0, 1700000010000, ?),
+			(?, ?, 'u-alias', 'zm-a-ctrl', 'u-alias', 'Lan', 'chat.undo', '{"undo":true}', 0, 0, 1700000020000, ?),
+			(?, ?, 'u-alias', 'zm-a-del', 'u-alias', 'Lan', 'webchat', 'Deleted msg', 0, 1, 1700000030000, ?),
+			(?, ?, 'u-plain', 'zm-p1', 'u-plain', 'Minh', 'webchat', 'Latest plain text', 0, 0, 1700000015000, ?),
+			(?, ?, 'g-1', 'zm-g1', 'u-alias', 'Lan', 'chat.sticker', 'Sticker', 0, 0, 1700000012000, ?),
+			(?, ?, 'u-sender', 'zm-s1', 'u-sender', 'Khach Hang Moi', 'webchat', 'Hello from stranger', 0, 0, 1700000018000, ?)
+	`,
+		uuid.NewV7().String(), acctID, now,
+		uuid.NewV7().String(), acctID, now,
+		uuid.NewV7().String(), acctID, now,
+		uuid.NewV7().String(), acctID, now,
+		uuid.NewV7().String(), acctID, now,
+		uuid.NewV7().String(), acctID, now,
+	); err != nil {
+		t.Fatalf("insert messages: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw v2 db: %v", err)
+	}
+
+	// Open with current runner -> upgrades v2 -> v3.
+	db, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open upgrade v2->v3: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var version int
+	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatalf("query version: %v", err)
+	}
+	if version != 3 {
+		t.Fatalf("version = %d, want 3", version)
+	}
+
+	type convState struct {
+		displayName string
+		lastMsgType string
+		lastPreview string
+		lastMsgAt   int64
+	}
+	readConv := func(tid string) convState {
+		t.Helper()
+		var st convState
+		if err := db.SQL().QueryRowContext(ctx, `
+			SELECT display_name, last_msg_type, last_msg_preview, last_msg_at
+			FROM zalo_conversations WHERE account_id = ? AND thread_id = ?
+		`, acctID, tid).Scan(&st.displayName, &st.lastMsgType, &st.lastPreview, &st.lastMsgAt); err != nil {
+			t.Fatalf("query conv %s: %v", tid, err)
+		}
+		return st
+	}
+
+	if got := readConv("u-alias"); got.displayName != "Boss Lan" || got.lastMsgType != "chat.photo" || got.lastPreview != "Photo caption" || got.lastMsgAt != 1700000010000 {
+		t.Fatalf("u-alias backfill mismatch: %+v", got)
+	}
+	if got := readConv("u-plain"); got.displayName != "Minh Tran" || got.lastMsgType != "webchat" || got.lastPreview != "Existing preview" || got.lastMsgAt != 1700000001000 {
+		t.Fatalf("u-plain backfill mismatch: %+v", got)
+	}
+	if got := readConv("g-1"); got.displayName != "Engineering Core" || got.lastMsgType != "chat.sticker" || got.lastPreview != "Sticker" || got.lastMsgAt != 1700000012000 {
+		t.Fatalf("g-1 backfill mismatch: %+v", got)
+	}
+	if got := readConv("u-policy"); got.displayName != "Policy Contact" || got.lastMsgType != "" || got.lastPreview != "Hi" {
+		t.Fatalf("u-policy backfill mismatch: %+v", got)
+	}
+	if got := readConv("u-sender"); got.displayName != "Khach Hang Moi" || got.lastMsgType != "webchat" || got.lastPreview != "Hello from stranger" || got.lastMsgAt != 1700000018000 {
+		t.Fatalf("u-sender backfill mismatch: %+v", got)
 	}
 }

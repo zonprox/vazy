@@ -241,6 +241,7 @@ export interface MessageDTO {
   thread_id: string;
   zalo_msg_id: string;
   zalo_cli_msg_id?: string;
+  client_msg_id?: string;
   sender_uid: string;
   sender_name: string;
   sender_alias?: string;
@@ -573,7 +574,22 @@ export interface AuditLogDTO {
   created_at: number;
 }
 
+export interface InboxThreadsPageResponse {
+  threads: InboxThreadDTO[];
+  next_cursor: string;
+  has_more: boolean;
+  server_time_ms: number;
+  notModified?: boolean;
+  etag?: string;
+}
+
+export interface InboxMessagesPageResponse {
+  messages: MessageDTO[];
+  has_more: boolean;
+}
+
 export interface WSEventEnvelope {
+  seq?: number;
   type:
     | "zalo.qr_update"
     | "zalo.account_status"
@@ -585,6 +601,7 @@ export interface WSEventEnvelope {
     | "zalo.group_event"
     | "zalo.board_updated"
     | "zalo.sync_progress"
+    | "zalo.sync_batch"
     | "zalo.typing"
     | "approval.created"
     | "approval.resolved"
@@ -592,7 +609,8 @@ export interface WSEventEnvelope {
     | "task.followup"
     | "bot.status"
     | "settings.chat_updated"
-    | "settings.storage_updated";
+    | "settings.storage_updated"
+    | "system.resync_required";
   account_id?: string;
   timestamp: number;
   payload: Record<string, unknown>;
@@ -851,6 +869,103 @@ export const api = {
         await requestJSON<unknown>(`/api/v1/inbox/threads${scopeQuery(accountId)}`),
         "threads",
       ),
+    listThreadsPage: async (
+      accountId: string | null,
+      options?: {
+        filter?: string;
+        labelId?: number;
+        limit?: number;
+        cursor?: string;
+        before_sent_at?: number;
+        updated_after?: number;
+        pin?: string;
+        etag?: string;
+        signal?: AbortSignal;
+      },
+    ): Promise<InboxThreadsPageResponse> => {
+      const params = new URLSearchParams();
+      if (accountId) params.set("account_id", accountId);
+      if (options?.filter) params.set("filter", options.filter);
+      if (options?.labelId !== undefined) params.set("label_id", String(options.labelId));
+      if (options?.limit !== undefined) params.set("limit", String(options.limit));
+      if (options?.cursor) params.set("cursor", options.cursor);
+      if (options?.before_sent_at !== undefined) {
+        params.set("before_sent_at", String(options.before_sent_at));
+      }
+      if (options?.updated_after !== undefined) {
+        params.set("updated_after", String(options.updated_after));
+      }
+      const qs = params.toString();
+      const headers = new Headers();
+      if (options?.pin) headers.set("X-Zalo-Hidden-Pin", options.pin);
+      if (options?.etag) headers.set("If-None-Match", options.etag);
+      const response = await fetch(`/api/v1/inbox/threads${qs ? `?${qs}` : ""}`, {
+        headers,
+        credentials: "same-origin",
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      const responseEtag = response.headers.get("ETag") ?? options?.etag;
+      if (response.status === 304) {
+        return {
+          threads: [],
+          next_cursor: "",
+          has_more: false,
+          server_time_ms: Date.now(),
+          notModified: true,
+          ...(responseEtag ? { etag: responseEtag } : {}),
+        };
+      }
+      const text = await response.text();
+      let parsed: unknown = undefined;
+      if (text.length > 0) {
+        try {
+          parsed = JSON.parse(text) as unknown;
+        } catch {
+          throw new ApiError(
+            response.status,
+            "invalid_json",
+            response.statusText || "Invalid response",
+          );
+        }
+      }
+      if (!response.ok) {
+        const errObj =
+          parsed && typeof parsed === "object" && "error" in parsed
+            ? (parsed as { error?: { code?: string; message?: string } }).error
+            : undefined;
+        throw new ApiError(
+          response.status,
+          errObj?.code ?? `http_${response.status}`,
+          errObj?.message ?? (response.statusText || "Request failed"),
+        );
+      }
+      const record =
+        parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+      const threads = unwrapList<InboxThreadDTO>(parsed, "threads");
+      return {
+        threads,
+        next_cursor: typeof record.next_cursor === "string" ? record.next_cursor : "",
+        has_more: Boolean(record.has_more),
+        server_time_ms:
+          typeof record.server_time_ms === "number" ? record.server_time_ms : Date.now(),
+        ...(responseEtag ? { etag: responseEtag } : {}),
+      };
+    },
+    getThread: async (
+      accountId: string,
+      threadId: string,
+      options?: { pin?: string; signal?: AbortSignal },
+    ) => {
+      const headers = options?.pin ? { "X-Zalo-Hidden-Pin": options.pin } : undefined;
+      const res = await requestJSON<{ thread: InboxThreadDTO }>(
+        `/api/v1/inbox/threads/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}`,
+        {
+          ...(headers ? { headers } : {}),
+          ...(options?.signal ? { signal: options.signal } : {}),
+        },
+      );
+      return res.thread;
+    },
     listMessages: async (
       accountId: string,
       threadId: string,
@@ -863,6 +978,34 @@ export const api = {
         ),
         "messages",
       ),
+    listMessagesPage: async (
+      accountId: string,
+      threadId: string,
+      options?: {
+        limit?: number;
+        before_sent_at?: number;
+        after_sent_at?: number;
+        signal?: AbortSignal;
+      },
+    ): Promise<InboxMessagesPageResponse> => {
+      const params = new URLSearchParams();
+      if (options?.limit !== undefined) params.set("limit", String(options.limit));
+      if (options?.before_sent_at !== undefined) {
+        params.set("before_sent_at", String(options.before_sent_at));
+      }
+      if (options?.after_sent_at !== undefined) {
+        params.set("after_sent_at", String(options.after_sent_at));
+      }
+      const qs = params.toString();
+      const data = await requestJSON<{ messages?: MessageDTO[]; has_more?: boolean }>(
+        `/api/v1/inbox/threads/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}/messages${qs ? `?${qs}` : ""}`,
+        options?.signal ? { signal: options.signal } : {},
+      );
+      return {
+        messages: Array.isArray(data?.messages) ? data.messages : [],
+        has_more: Boolean(data?.has_more),
+      };
+    },
     sendMessage: (accountId: string, threadId: string, text: string, quoteMsgId?: string) =>
       requestJSON<{ message: MessageDTO; takeover_until?: number }>(
         `/api/v1/inbox/threads/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}/messages`,

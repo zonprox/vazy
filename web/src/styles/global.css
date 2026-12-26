@@ -32,9 +32,18 @@
     contain-intrinsic-size: auto none auto 280px;
   }
 
-  .thread-row-deferred {
+  .offscreen-deferred {
     content-visibility: auto;
-    contain-intrinsic-size: auto none auto 4.5rem;
+    contain-intrinsic-size: auto 10rem;
+  }
+
+  .virtual-list-spacer {
+    height: var(--virtual-total-h, 0px);
+  }
+
+  .virtual-list-window {
+    transform: translateY(var(--virtual-offset-y, 0px));
+    will-change: transform;
   }
 }
 

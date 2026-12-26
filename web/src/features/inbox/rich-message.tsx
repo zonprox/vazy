@@ -157,6 +157,8 @@ interface RichMessageRowProps {
   onAddPollOption: (pollId: number, optionText: string) => Promise<ZaloPollDetailDTO | null>;
   onLockPoll: (pollId: number) => Promise<ZaloPollDetailDTO | null>;
   onSharePoll: (pollId: number) => Promise<void>;
+  onRetryFailed?: (msg: MessageDTO) => void;
+  onDiscardFailed?: (msg: MessageDTO) => void;
 }
 
 // ============================================================================
@@ -716,6 +718,8 @@ function InteractivePollCard({
   onAddPollOption: (pollId: number, optionText: string) => Promise<ZaloPollDetailDTO | null>;
   onLockPoll: (pollId: number) => Promise<ZaloPollDetailDTO | null>;
   onSharePoll: (pollId: number) => Promise<void>;
+  onRetryFailed?: (msg: MessageDTO) => void;
+  onDiscardFailed?: (msg: MessageDTO) => void;
 }) {
   const { locale, t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
@@ -968,6 +972,8 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   onAddPollOption,
   onLockPoll,
   onSharePoll,
+  onRetryFailed,
+  onDiscardFailed,
 }: RichMessageRowProps) {
   const { locale, t } = useI18n();
   const prefersReducedMotion = usePrefersReducedMotion();
@@ -2172,6 +2178,40 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                 </div>
               </div>
             )}
+
+            {message.is_self && message.delivery_status === "failed" ? (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5 text-xs text-destructive-text"
+              >
+                <span className="inline-flex items-center gap-1">
+                  <AlertTriangleIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span>{t.inbox.sendFailedNotice}</span>
+                </span>
+                {onRetryFailed ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => onRetryFailed(message)}
+                  >
+                    <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                    <span>{t.inbox.retrySendAction}</span>
+                  </Button>
+                ) : null}
+                {onDiscardFailed ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => onDiscardFailed(message)}
+                  >
+                    <Trash2Icon data-icon="inline-start" aria-hidden="true" />
+                    <span>{t.inbox.discardFailedAction}</span>
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
 
             {isLastInGroup ? (
               <MessageFooter className="gap-1.5">

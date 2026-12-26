@@ -2,8 +2,13 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -493,6 +498,104 @@ func (s *Server) handleUndoFriendRequest(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) loadPersistedFriendDetail(ctx context.Context, accountID, uid string) (contactDTO map[string]any, mutualGroups []map[string]any, found bool, fingerprint string) {
+	var (
+		zaloName, displayName, alias, username, phone       string
+		avatarURL, coverURL, dob, bioStatus, globalID       string
+		gender, isFriend, isClose, isBlocked, isFeedBlocked int
+		isOnline                                            int
+		lastOnlineAt                                        int64
+	)
+	err := s.db.SQL().QueryRowContext(ctx, `
+		SELECT zalo_name, display_name, alias, username, phone_number,
+		       avatar_url, cover_url, gender, dob, bio_status,
+		       is_friend, is_close_friend, is_blocked, is_feed_blocked,
+		       is_online, last_online_at, global_id
+		FROM zalo_contacts
+		WHERE account_id = ? AND user_id = ?
+		LIMIT 1
+	`, accountID, uid).Scan(
+		&zaloName, &displayName, &alias, &username, &phone,
+		&avatarURL, &coverURL, &gender, &dob, &bioStatus,
+		&isFriend, &isClose, &isBlocked, &isFeedBlocked,
+		&isOnline, &lastOnlineAt, &globalID,
+	)
+	found = err == nil
+
+	u := zalo.UserInfo{
+		UID:       uid,
+		Name:      displayName,
+		ZaloName:  zaloName,
+		Username:  username,
+		Phone:     phone,
+		AvatarURL: avatarURL,
+		CoverURL:  coverURL,
+		Gender:    gender,
+		DOB:       dob,
+		BioStatus: bioStatus,
+		GlobalID:  globalID,
+		IsFriend:  isFriend == 1,
+	}
+	contactDTO = s.toContactDTO(accountID, u, alias, zaloName, isClose == 1, isBlocked == 1, isFeedBlocked == 1, isOnline == 1, lastOnlineAt)
+
+	fpHash := sha256.New()
+	_, _ = fpHash.Write([]byte(
+		strconv.FormatBool(found) + "\x00" + zaloName + "\x00" + displayName + "\x00" + alias + "\x00" +
+			username + "\x00" + phone + "\x00" + avatarURL + "\x00" + coverURL + "\x00" +
+			strconv.Itoa(gender) + "\x00" + dob + "\x00" + bioStatus + "\x00" +
+			strconv.Itoa(isFriend) + "\x00" + strconv.Itoa(isClose) + "\x00" +
+			strconv.Itoa(isBlocked) + "\x00" + strconv.Itoa(isFeedBlocked) + "\x00" +
+			strconv.Itoa(isOnline) + "\x00" + strconv.FormatInt(lastOnlineAt, 10) + "\x00" + globalID + "\n",
+	))
+
+	mutualGroups = make([]map[string]any, 0)
+	rows, qErr := s.db.SQL().QueryContext(ctx, `
+		SELECT zg.group_id, zg.name, zg.description, zg.group_type, zg.avatar_url,
+		       zg.creator_uid, zg.admin_uids_json, zg.settings_json, zg.invite_link,
+		       zg.invite_link_enabled, zg.total_members, zg.max_members, zg.global_id
+		FROM zalo_group_members zgm
+		JOIN zalo_groups zg ON zg.account_id = zgm.account_id AND zg.group_id = zgm.group_id
+		WHERE zgm.account_id = ? AND zgm.user_id = ? AND zgm.status = 'active'
+		ORDER BY zg.group_id ASC
+	`, accountID, uid)
+	if qErr == nil {
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var (
+				gid, name, desc, gAvatar, creator, adminsJSON, settingsJSON, inviteLink, globID string
+				gType, inviteEnabled, totalMem, maxMem                                          int
+			)
+			if rows.Scan(&gid, &name, &desc, &gType, &gAvatar, &creator, &adminsJSON, &settingsJSON, &inviteLink, &inviteEnabled, &totalMem, &maxMem, &globID) != nil || gid == "" {
+				continue
+			}
+			var admins []string
+			if adminsJSON != "" && adminsJSON != "[]" {
+				_ = json.Unmarshal([]byte(adminsJSON), &admins)
+			}
+			var settings map[string]any
+			if settingsJSON != "" && settingsJSON != "{}" {
+				_ = json.Unmarshal([]byte(settingsJSON), &settings)
+			}
+			g := zalo.GroupInfo{
+				GroupID:     gid,
+				Name:        name,
+				Description: desc,
+				GroupType:   gType,
+				AvatarURL:   gAvatar,
+				CreatorUID:  creator,
+				AdminUIDs:   admins,
+				TotalMember: totalMem,
+				MaxMember:   maxMem,
+				GlobalID:    globID,
+				Settings:    settings,
+			}
+			mutualGroups = append(mutualGroups, s.toGroupDTO(accountID, g, inviteLink, inviteEnabled == 1, desc, nil))
+			_, _ = fpHash.Write([]byte("mg:" + gid + "\x00" + name + "\x00" + strconv.Itoa(totalMem) + "\n"))
+		}
+	}
+	return contactDTO, mutualGroups, found, hex.EncodeToString(fpHash.Sum(nil))
+}
+
 func (s *Server) handleGetFriendDetail(w http.ResponseWriter, r *http.Request) {
 	if s.zaloMgr == nil {
 		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
@@ -505,51 +608,77 @@ func (s *Server) handleGetFriendDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var u zalo.UserInfo
-	if users, err := s.zaloMgr.GetUserInfo(r.Context(), accountID, []string{uid}); err == nil && len(users) > 0 {
-		u = users[0]
-	} else {
-		u.UID = uid
+	cachedOnly, forceRefresh := parseDetailQueryFlags(r)
+	fetchUpstream := func(ctx context.Context) (zalo.UserInfo, []map[string]any, string, int, int64) {
+		var u zalo.UserInfo
+		if users, err := s.zaloMgr.GetUserInfo(ctx, accountID, []string{uid}); err == nil && len(users) > 0 {
+			u = users[0]
+		} else {
+			u.UID = uid
+		}
+		_, _ = s.zaloMgr.GetAliasList(ctx, accountID)
+		isOnline := 0
+		var lastOnlineAt int64
+		if online, err := s.zaloMgr.LastOnline(ctx, accountID, uid); err == nil {
+			isOnline = boolToIntVal(online.IsOnline)
+			if online.LastOnlineAt > 0 {
+				lastOnlineAt = online.LastOnlineAt
+			}
+		}
+		mutualIDs, _ := s.zaloMgr.GetRelatedFriendGroup(ctx, accountID, uid)
+		mutualGroups := make([]map[string]any, 0, len(mutualIDs))
+		if len(mutualIDs) > 0 {
+			if groups, err := s.zaloMgr.GetGroupInfo(ctx, accountID, mutualIDs); err == nil {
+				for _, g := range groups {
+					mutualGroups = append(mutualGroups, s.toGroupDTO(accountID, g, "", false, "", nil))
+				}
+			} else {
+				for _, gid := range mutualIDs {
+					mutualGroups = append(mutualGroups, s.toGroupDTO(accountID, zalo.GroupInfo{GroupID: gid, Name: gid}, "", false, "", nil))
+				}
+			}
+		}
+		var qrURL string
+		if qrs, err := s.zaloMgr.GetQR(ctx, accountID, []string{uid}); err == nil {
+			qrURL = s.signMediaURL(accountID, qrs[uid], false)
+		}
+		return u, mutualGroups, qrURL, isOnline, lastOnlineAt
 	}
-	if aliases, err := s.zaloMgr.GetAliasList(r.Context(), accountID); err == nil {
-		if al, ok := aliases[uid]; ok && al != "" {
-			// Populate alias from DB or alias list below
-			_ = al
+
+	if !forceRefresh {
+		contactDTO, mutualGroups, found, beforeFP := s.loadPersistedFriendDetail(r.Context(), accountID, uid)
+		if cachedOnly || found {
+			if !cachedOnly {
+				s.triggerDetailBgRefresh(r.Context(), accountID, uid, "friend_detail", func(ctx context.Context) {
+					_, _, _, _, _ = fetchUpstream(ctx)
+					if _, _, _, afterFP := s.loadPersistedFriendDetail(ctx, accountID, uid); afterFP != beforeFP {
+						s.broadcastFriendEvent(accountID, uid, "detail_updated")
+					}
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"contact":       contactDTO,
+				"mutual_groups": mutualGroups,
+			})
+			return
 		}
 	}
+
+	u, mutualGroups, qrURL, isOnline, lastOnlineAt := fetchUpstream(r.Context())
 
 	var alias, dbZaloName string
-	var isClose, isBlocked, isFeedBlocked, isOnline int
-	var lastOnlineAt int64
-	_ = s.db.SQL().QueryRowContext(r.Context(), `
+	var isClose, isBlocked, isFeedBlocked, dbOnline int
+	var dbLastOnlineAt int64
+	err := s.db.SQL().QueryRowContext(r.Context(), `
 		SELECT alias, zalo_name, is_close_friend, is_blocked, is_feed_blocked, is_online, last_online_at
 		FROM zalo_contacts WHERE account_id = ? AND user_id = ?
-	`, accountID, uid).Scan(&alias, &dbZaloName, &isClose, &isBlocked, &isFeedBlocked, &isOnline, &lastOnlineAt)
-
-	if online, err := s.zaloMgr.LastOnline(r.Context(), accountID, uid); err == nil {
-		isOnline = boolToIntVal(online.IsOnline)
-		if online.LastOnlineAt > 0 {
-			lastOnlineAt = online.LastOnlineAt
-		}
+	`, accountID, uid).Scan(&alias, &dbZaloName, &isClose, &isBlocked, &isFeedBlocked, &dbOnline, &dbLastOnlineAt)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		s.logger.Debug("load friend contact metadata failed", paramAccountID, accountID, keyUserID, uid, "error", err)
 	}
-
-	mutualIDs, _ := s.zaloMgr.GetRelatedFriendGroup(r.Context(), accountID, uid)
-	mutualGroups := make([]map[string]any, 0, len(mutualIDs))
-	if len(mutualIDs) > 0 {
-		if groups, err := s.zaloMgr.GetGroupInfo(r.Context(), accountID, mutualIDs); err == nil {
-			for _, g := range groups {
-				mutualGroups = append(mutualGroups, s.toGroupDTO(accountID, g, "", false, "", nil))
-			}
-		} else {
-			for _, gid := range mutualIDs {
-				mutualGroups = append(mutualGroups, s.toGroupDTO(accountID, zalo.GroupInfo{GroupID: gid, Name: gid}, "", false, "", nil))
-			}
-		}
-	}
-
-	var qrURL string
-	if qrs, err := s.zaloMgr.GetQR(r.Context(), accountID, []string{uid}); err == nil {
-		qrURL = s.signMediaURL(accountID, qrs[uid], false)
+	if lastOnlineAt == 0 {
+		isOnline = dbOnline
+		lastOnlineAt = dbLastOnlineAt
 	}
 
 	contactDTO := s.toContactDTO(accountID, u, alias, dbZaloName, isClose == 1, isBlocked == 1, isFeedBlocked == 1, isOnline == 1, lastOnlineAt)

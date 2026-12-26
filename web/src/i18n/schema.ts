@@ -720,6 +720,11 @@ export interface Messages {
     deliveryDelivered: string;
     deliverySeen: string;
     deliveryFailed: string;
+    sendFailedNotice: string;
+    retrySendAction: string;
+    discardFailedAction: string;
+    resyncingNotice: string;
+    loadMoreThreadsAction: string;
     seenByLabel: string;
     quotedByLabel: string;
     forwardedTitle: string;

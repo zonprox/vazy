@@ -6,6 +6,7 @@ import (
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
@@ -35,8 +36,8 @@ import (
 const (
 	mediaProxySalt           = "vazy-media-proxy-v1"
 	mediaProxyInfo           = "media-proxy-hmac"
-	mediaProxyDefaultTTL     = 15 * time.Minute
-	mediaProxyExpBucket      = 5 * time.Minute
+	mediaProxyDefaultTTL     = 2 * time.Hour
+	mediaProxyExpBucket      = 1 * time.Hour
 	mediaProxyMaxBytes       = 25 << 20 // 25 MiB default
 	mediaProxyRangeBytes     = 50 << 20 // 50 MiB range streaming
 	mediaCacheMaxEntries     = 1024
@@ -574,7 +575,11 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 		prepare: func(h http.Header) {
 			h.Set("Content-Type", mimeType)
 			h.Set("X-Content-Type-Options", "nosniff")
-			h.Set("Cache-Control", "private, max-age=600, immutable")
+			if forceAttachment {
+				h.Set("Cache-Control", "private, max-age=600, immutable")
+			} else {
+				h.Set("Cache-Control", "private, max-age=3600, immutable")
+			}
 			h.Set("Accept-Ranges", "bytes")
 			h.Set("Content-Length", strconv.FormatInt(contentLen, 10))
 			if hasRange {
@@ -946,13 +951,196 @@ func writeInlineMediaResponse(w http.ResponseWriter, detectedMIME string, body [
 	h := w.Header()
 	h.Set("Content-Type", detectedMIME)
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Cache-Control", "private, max-age=600, immutable")
+	h.Set("Cache-Control", "private, max-age=3600, immutable")
 	h.Set("Accept-Ranges", "bytes")
 	h.Set("Content-Length", strconv.Itoa(len(body)))
 	h.Set("Content-Security-Policy", "default-src 'none'")
 	h.Del("Content-Disposition")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+func ifNoneMatchMatches(headerVal, etag string) bool {
+	if etag == "" || strings.TrimSpace(headerVal) == "" {
+		return false
+	}
+	norm := func(s string) string {
+		s = strings.TrimSpace(s)
+		s = strings.TrimPrefix(s, "W/")
+		return strings.TrimSpace(s)
+	}
+	want := norm(etag)
+	for part := range strings.SplitSeq(headerVal, ",") {
+		cand := norm(part)
+		if cand == "*" || cand == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleMediaBlob(w http.ResponseWriter, r *http.Request) {
+	if s.mediaVault == nil {
+		writeError(w, http.StatusServiceUnavailable, "media_vault_unavailable", "Media archive vault unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	blobID := strings.TrimSpace(r.PathValue("blob_id"))
+	if blobID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_blob_id", "blob_id is required")
+		return
+	}
+
+	var (
+		blobAcct   string
+		shaHex     string
+		originURL  string
+		mimeType   string
+		byteSize   int64
+		storageKey string
+	)
+	err := s.db.SQL().QueryRowContext(r.Context(), `
+		SELECT account_id, sha256, origin_url, mime_type, byte_size, storage_key
+		FROM media_blobs
+		WHERE id = ? AND (account_id = ? OR account_id = '') AND status = 'stored'
+		LIMIT 1
+	`, blobID, accountID).Scan(&blobAcct, &shaHex, &originURL, &mimeType, &byteSize, &storageKey)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && strings.TrimSpace(storageKey) == "") {
+		writeError(w, http.StatusNotFound, "blob_not_found", "Archived media blob not found")
+		return
+	}
+	if err != nil {
+		s.writeInternalError(w, "blob_lookup_failed", "Failed to load media blob", err)
+		return
+	}
+
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = mimeOctetStream
+	}
+	dl := strings.TrimSpace(r.URL.Query().Get("dl")) == "1"
+	forceAttachment := dl || isForceAttachmentRiskyMIME(mimeType)
+	if !dl && !isSafeInlineMediaMIME(mimeType) && !isForceAttachmentRiskyMIME(mimeType) {
+		writeError(w, http.StatusUnsupportedMediaType, "disallowed_media_type", "Unsupported media content type")
+		return
+	}
+
+	staticOnly := strings.TrimSpace(r.URL.Query().Get("static")) == "1"
+	rangeHeader := strings.TrimSpace(r.Header.Get("Range"))
+
+	var etag string
+	if strings.TrimSpace(shaHex) != "" {
+		if staticOnly {
+			etag = `"` + strings.TrimSpace(shaHex) + `-static"`
+		} else {
+			etag = `"` + strings.TrimSpace(shaHex) + `"`
+		}
+	}
+	if etag != "" && rangeHeader == "" && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		h := w.Header()
+		h.Set("ETag", etag)
+		h.Set("Cache-Control", "private, max-age=86400, immutable")
+		h.Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	if staticOnly && rangeHeader == "" && strings.EqualFold(mimeType, mimeImagePNG) && byteSize <= mediacodec.StickerAPNGMaxZIPBytes {
+		var buf bytes.Buffer
+		if readErr := s.mediaVault.ReadRange(r.Context(), storageKey, blobAcct, shaHex, byteSize, 0, -1, &buf); readErr != nil {
+			if errors.Is(readErr, mediavault.ErrBlobNotFound) {
+				s.markBlobEvicted(r.Context(), blobID)
+				writeError(w, http.StatusNotFound, "blob_not_found", "Archived media blob not found")
+				return
+			}
+			s.logger.Warn("media blob static read failed", "blob_id", blobID, "error", readErr)
+			writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived media")
+			return
+		}
+		outBytes := buf.Bytes()
+		if mediacodec.IsAnimatedPNG(outBytes) || mediacodec.IsHorizontalSpritePNG(outBytes) {
+			if extracted, exErr := mediacodec.ExtractStaticPNGFromAPNG(outBytes); exErr == nil {
+				outBytes = extracted
+			}
+		}
+		s.touchBlobAccessAsync(r.Context(), blobID)
+		h := w.Header()
+		h.Set("Content-Type", mimeImagePNG)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Cache-Control", "private, max-age=86400, immutable")
+		if etag != "" {
+			h.Set("ETag", etag)
+		}
+		h.Set("Accept-Ranges", "bytes")
+		h.Set("Content-Length", strconv.Itoa(len(outBytes)))
+		h.Set("Content-Security-Policy", "default-src 'none'")
+		h.Del("Content-Disposition")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(outBytes)
+		return
+	}
+
+	start, end, hasRange, rangeErr := mediavault.ParseByteRange(rangeHeader, byteSize)
+	if rangeErr != nil {
+		if errors.Is(rangeErr, mediavault.ErrRangeUnsatisfiable) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", byteSize))
+			writeError(w, http.StatusRequestedRangeNotSatisfiable, "range_not_satisfiable", "Requested range not satisfiable")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_range", "Invalid Range header")
+		return
+	}
+
+	statusCode := http.StatusOK
+	contentLen := byteSize
+	if hasRange {
+		statusCode = http.StatusPartialContent
+		contentLen = end - start + 1
+	}
+
+	lw := &lazyArchiveResponseWriter{
+		w:      w,
+		status: statusCode,
+		prepare: func(h http.Header) {
+			h.Set("Content-Type", mimeType)
+			h.Set("X-Content-Type-Options", "nosniff")
+			h.Set("Cache-Control", "private, max-age=86400, immutable")
+			if etag != "" {
+				h.Set("ETag", etag)
+			}
+			h.Set("Accept-Ranges", "bytes")
+			h.Set("Content-Length", strconv.FormatInt(contentLen, 10))
+			if hasRange {
+				h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, byteSize))
+			}
+			if forceAttachment {
+				h.Set("Content-Disposition", buildSafeAttachmentDisposition(originURL))
+				h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+			} else {
+				h.Set("Content-Security-Policy", "default-src 'none'")
+				h.Del("Content-Disposition")
+			}
+		},
+	}
+
+	readErr := s.mediaVault.ReadRange(r.Context(), storageKey, blobAcct, shaHex, byteSize, start, end, lw)
+	if readErr != nil {
+		if !lw.wroteHeader && errors.Is(readErr, mediavault.ErrBlobNotFound) {
+			s.markBlobEvicted(r.Context(), blobID)
+			writeError(w, http.StatusNotFound, "blob_not_found", "Archived media blob not found")
+			return
+		}
+		if !lw.wroteHeader {
+			s.logger.Warn("media blob read failed", "blob_id", blobID, "error", readErr)
+			writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived media")
+		}
+		return
+	}
+	lw.finalizeEmpty()
+	s.touchBlobAccessAsync(r.Context(), blobID)
 }
 
 func (s *Server) writeMediaProxyFetchError(w http.ResponseWriter, accountID, targetHost string, err error) {
@@ -984,7 +1172,11 @@ func (s *Server) writeMediaProxyStream(w http.ResponseWriter, accountID, targetH
 	h := w.Header()
 	h.Set("Content-Type", detectedMIME)
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Cache-Control", "private, max-age=600, immutable")
+	if forceAttachment {
+		h.Set("Cache-Control", "private, max-age=600, immutable")
+	} else {
+		h.Set("Cache-Control", "private, max-age=3600, immutable")
+	}
 	if streamRes.AcceptRanges != "" {
 		h.Set("Accept-Ranges", streamRes.AcceptRanges)
 	} else {

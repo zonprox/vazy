@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -330,8 +331,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/sync", s.authedMutationAPI(s.handleSyncZaloAccount))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/sync/history", s.authedMutationAPI(s.handleSyncZaloHistory))
 
-	// Personal Zalo Media Proxy & Resign
+	// Personal Zalo Media Proxy, Blob Archive & Resign
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/media/proxy", s.authedAPI(s.handleMediaProxy))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/media/blob/{blob_id}", s.authedAPI(s.handleMediaBlob))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/media/resign", s.authedMutationAPI(s.handleMediaResign))
 
 	// Personal Zalo Chat, Rich Messaging, Upload Gateway & Media Pickers
@@ -492,6 +494,7 @@ func (s *Server) registerRoutes() {
 	// Unified Inbox
 	s.mux.HandleFunc("GET /api/v1/inbox/threads", s.authedAPI(s.handleListInboxThreads))
 	s.mux.HandleFunc("GET /api/v1/inbox/recalled", s.authedAPI(s.handleListRecalledMessages))
+	s.mux.HandleFunc("GET /api/v1/inbox/threads/{account_id}/{thread_id}", s.authedAPI(s.handleGetInboxThread))
 	s.mux.HandleFunc("GET /api/v1/inbox/threads/{account_id}/{thread_id}/messages", s.authedAPI(s.handleListThreadMessages))
 	s.mux.HandleFunc("POST /api/v1/inbox/threads/{account_id}/{thread_id}/messages", s.authedMutationAPI(s.handleSendThreadMessage))
 	s.mux.HandleFunc("POST /api/v1/inbox/threads/{account_id}/{thread_id}/ai-draft", s.authedMutationAPI(s.handleDraftThreadReplies))
@@ -513,8 +516,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/kb/documents/{id}", s.authedMutationAPI(s.handleDeleteKBDocument))
 	s.mux.HandleFunc("POST /api/v1/assistant/chat", s.authedMutationAPI(s.handleAssistantChat))
 
-	// Realtime WebSocket Event Hub
+	// Realtime WebSocket & SSE Event Hub
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEventsWS)
+	s.mux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
 
 	// Guard unknown /api/ and /webhooks/ routes from falling through to SPA HTML
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
@@ -582,7 +586,85 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.bgCtx != nil && s.bgCtx.Err() != nil {
+		writeError(w, http.StatusServiceUnavailable, "server_closing", "Server shutting down")
+		return
+	}
+
 	s.wsHub.ServeWS(w, r, verified.SessionHash, verified.ExpiresAt)
+}
+
+func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
+	s.headers.ApplySecurityHeaders(w, false)
+	w.Header().Set("Cache-Control", "no-store")
+
+	if !s.enforceFetchMetadata(w, r) {
+		s.logger.Warn("events stream rejected by fetch metadata",
+			"sec_fetch_site", r.Header.Get("Sec-Fetch-Site"),
+			"proto", r.Proto,
+		)
+		return
+	}
+
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !s.isOriginAllowed(r, origin) {
+		s.logger.Warn("events stream rejected by origin allowlist",
+			"host", r.Host,
+			"proto", r.Proto,
+		)
+		writeError(w, http.StatusForbidden, "origin_rejected", "Stream origin not allowed")
+		return
+	}
+
+	token := s.readSessionToken(r)
+	verified, err := s.auth.AuthenticateSession(r.Context(), token, r.UserAgent())
+	if err != nil {
+		s.logger.Warn("events stream rejected: unauthorized",
+			"has_token", token != "",
+			"https", s.isHTTPSRequest(r),
+			"proto", r.Proto,
+		)
+		writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
+		return
+	}
+
+	if s.bgCtx != nil && s.bgCtx.Err() != nil {
+		writeError(w, http.StatusServiceUnavailable, "server_closing", "Server shutting down")
+		return
+	}
+
+	rawAfterSeq := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if rawAfterSeq == "" {
+		rawAfterSeq = strings.TrimSpace(r.URL.Query().Get("after_seq"))
+	}
+	var (
+		afterSeq    uint64
+		hasAfterSeq bool
+	)
+	if rawAfterSeq != "" {
+		parsed, parseErr := strconv.ParseUint(rawAfterSeq, 10, 64)
+		if parseErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_after_seq", "Invalid after_seq parameter")
+			return
+		}
+		afterSeq = parsed
+		hasAfterSeq = true
+	}
+	clientEpoch := strings.TrimSpace(r.URL.Query().Get("epoch"))
+
+	streamCtx, streamCancel := context.WithCancel(r.Context())
+	defer streamCancel()
+	if s.bgCtx != nil {
+		bgDone := s.bgCtx.Done()
+		go func() {
+			select {
+			case <-bgDone:
+				streamCancel()
+			case <-streamCtx.Done():
+			}
+		}()
+	}
+
+	s.wsHub.ServeSSE(w, r.WithContext(streamCtx), verified.SessionHash, verified.ExpiresAt, afterSeq, hasAfterSeq, clientEpoch)
 }
 
 // --- Middleware wrappers ---

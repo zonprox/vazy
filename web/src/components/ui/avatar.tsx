@@ -28,6 +28,40 @@ function AvatarImage({
   decoding = "async",
   ...props
 }: AvatarPrimitive.Image.Props) {
+  const eager = loading === "eager" || typeof IntersectionObserver === "undefined";
+  const [inView, setInView] = React.useState(eager);
+  const anchorRef = React.useRef<HTMLSpanElement | null>(null);
+
+  React.useEffect(() => {
+    if (eager || inView) return;
+    const node = anchorRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting || entry.intersectionRatio > 0) {
+            setInView(true);
+            observer.disconnect();
+            break;
+          }
+        }
+      },
+      { rootMargin: "200px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [eager, inView]);
+
+  if (!inView) {
+    return (
+      <span
+        ref={anchorRef}
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+      />
+    );
+  }
+
   return (
     <AvatarPrimitive.Image
       data-slot="avatar-image"

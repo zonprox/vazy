@@ -1437,7 +1437,7 @@ connected:
 				if ev.SubType == "conv_sync" {
 					gotSyncEv = true
 				}
-			case EventDelete, EventTyping, EventDelivered, EventUploadProgress, EventStatusChange:
+			case EventDelete, EventTyping, EventDelivered, EventUploadProgress, EventStatusChange, EventSyncBatch:
 			}
 		case <-deadline:
 			t.Fatalf("timed out waiting WS pipeline events: rich=%v undo=%v liveReact=%v oldReact=%v seen=%v sync=%v uc=%d friend=%d/13 group=%d/21",

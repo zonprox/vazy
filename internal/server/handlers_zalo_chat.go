@@ -83,7 +83,7 @@ func (s *Server) handleFetchCloudHistory(w http.ResponseWriter, r *http.Request)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		keyMessages: msgs,
-		"has_more":  fetched > 0,
+		keyHasMore:  fetched > 0,
 	})
 }
 
@@ -129,7 +129,7 @@ func (s *Server) handleFetchOlderHistory(w http.ResponseWriter, r *http.Request)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		keyMessages: msgs,
-		"has_more":  len(msgs) >= limit,
+		keyHasMore:  len(msgs) >= limit,
 	})
 }
 
@@ -305,8 +305,8 @@ func (s *Server) handleSendVideo(w http.ResponseWriter, r *http.Request) {
 
 	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
 	dto := s.persistAndBroadcastOutboundMessage(
-		r.Context(), accountID, threadID, threadType, zaloMsgID, kindVideo, "", "",
-		nil, nil, []richMessageAttachment{{
+		r.Context(), accountID, threadID, threadType, zaloMsgID, kindVideo, "",
+		[]richMessageAttachment{{
 			Kind:       kindVideo,
 			URL:        rawVideo,
 			ThumbURL:   rawThumb,
@@ -316,7 +316,7 @@ func (s *Server) handleSendVideo(w http.ResponseWriter, r *http.Request) {
 			Width:      req.Width,
 			Height:     req.Height,
 			DurationMs: req.DurationMs,
-		}}, req.TTLMs, 0, scope.Mode != policy.ModeIgnore,
+		}}, req.TTLMs, scope.Mode != policy.ModeIgnore,
 	)
 	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
 }
@@ -363,14 +363,14 @@ func (s *Server) handleSendVoice(w http.ResponseWriter, r *http.Request) {
 
 	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
 	dto := s.persistAndBroadcastOutboundMessage(
-		r.Context(), accountID, threadID, threadType, zaloMsgID, kindAudio, "", "",
-		nil, nil, []richMessageAttachment{{
+		r.Context(), accountID, threadID, threadType, zaloMsgID, kindAudio, "",
+		[]richMessageAttachment{{
 			Kind:       kindAudio,
 			URL:        rawVoice,
 			FileSize:   req.FileSize,
 			DurationMs: req.DurationMs,
 			MIME:       mimeAudioAAC,
-		}}, int64(req.TTLMs), 0, scope.Mode != policy.ModeIgnore,
+		}}, int64(req.TTLMs), scope.Mode != policy.ModeIgnore,
 	)
 	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
 }
@@ -430,15 +430,15 @@ func (s *Server) handleSendLink(w http.ResponseWriter, r *http.Request) {
 		contentText = strings.TrimSpace(req.Href)
 	}
 	dto := s.persistAndBroadcastOutboundMessage(
-		r.Context(), accountID, threadID, threadType, zaloMsgID, keyLink, contentText, "",
-		nil, nil, []richMessageAttachment{{
+		r.Context(), accountID, threadID, threadType, zaloMsgID, keyLink, contentText,
+		[]richMessageAttachment{{
 			Kind:        keyLink,
 			Href:        req.Href,
 			URL:         req.Href,
 			ThumbURL:    rawThumb,
 			Title:       req.Title,
 			Description: req.Desc,
-		}}, req.TTLMs, 0, scope.Mode != policy.ModeIgnore,
+		}}, req.TTLMs, scope.Mode != policy.ModeIgnore,
 	)
 	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
 }
@@ -493,8 +493,8 @@ func (s *Server) handleSendSticker(w http.ResponseWriter, r *http.Request) {
 
 	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
 	dto := s.persistAndBroadcastOutboundMessage(
-		r.Context(), accountID, threadID, threadType, zaloMsgID, kindSticker, "", "",
-		nil, nil, []richMessageAttachment{{
+		r.Context(), accountID, threadID, threadType, zaloMsgID, kindSticker, "",
+		[]richMessageAttachment{{
 			Kind:       kindSticker,
 			URL:        rawStickerURL,
 			ThumbURL:   rawThumbURL,
@@ -503,7 +503,7 @@ func (s *Server) handleSendSticker(w http.ResponseWriter, r *http.Request) {
 			DurationMs: computeStickerFrameDelayMs(req.TotalFrames, req.Duration),
 			StickerID:  req.ID,
 			StickerCat: req.CatID,
-		}}, req.TTLMs, 0, scope.Mode != policy.ModeIgnore,
+		}}, req.TTLMs, scope.Mode != policy.ModeIgnore,
 	)
 	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
 }
@@ -548,12 +548,12 @@ func (s *Server) handleSendCard(w http.ResponseWriter, r *http.Request) {
 
 	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
 	dto := s.persistAndBroadcastOutboundMessage(
-		r.Context(), accountID, threadID, threadType, zaloMsgID, "card", "", "",
-		nil, nil, []richMessageAttachment{{
+		r.Context(), accountID, threadID, threadType, zaloMsgID, "card", "",
+		[]richMessageAttachment{{
 			Kind:    "card",
 			Title:   req.UserID,
 			Payload: map[string]any{keyUserID: req.UserID, keyPhoneNumber: req.PhoneNumber},
-		}}, req.TTLMs, 0, scope.Mode != policy.ModeIgnore,
+		}}, req.TTLMs, scope.Mode != policy.ModeIgnore,
 	)
 	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
 }
@@ -600,8 +600,8 @@ func (s *Server) handleSendBankCard(w http.ResponseWriter, r *http.Request) {
 
 	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
 	dto := s.persistAndBroadcastOutboundMessage(
-		r.Context(), accountID, threadID, threadType, zaloMsgID, "bank_card", req.Note, "",
-		nil, nil, []richMessageAttachment{{
+		r.Context(), accountID, threadID, threadType, zaloMsgID, "bank_card", req.Note,
+		[]richMessageAttachment{{
 			Kind:  "bank_card",
 			Title: req.HolderName,
 			Payload: map[string]any{
@@ -611,7 +611,7 @@ func (s *Server) handleSendBankCard(w http.ResponseWriter, r *http.Request) {
 				"amount":      req.Amount,
 				keyNote:       req.Note,
 			},
-		}}, 0, 0, scope.Mode != policy.ModeIgnore,
+		}}, 0, scope.Mode != policy.ModeIgnore,
 	)
 	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
 }
@@ -677,8 +677,8 @@ func (s *Server) handleForwardMessage(w http.ResponseWriter, r *http.Request) {
 			}
 			scope, _, _ := s.policyEng.GetScope(ctx, accountID, tid, tt)
 			_ = s.persistAndBroadcastOutboundMessage(
-				ctx, accountID, tid, tt, mid, keyText, forwardText, "",
-				nil, nil, nil, req.TTLMs, 0, scope.Mode != policy.ModeIgnore,
+				ctx, accountID, tid, tt, mid, keyText, forwardText,
+				nil, req.TTLMs, scope.Mode != policy.ModeIgnore,
 			)
 		}
 		return nil
@@ -727,6 +727,7 @@ func (s *Server) handleAddReaction(w http.ResponseWriter, r *http.Request) {
 		s.writeZaloDomainError(w, "reaction_failed", err)
 		return
 	}
+	spec := api.LookupReaction(req.Icon)
 	s.wsHub.Broadcast(ai.RealtimeEvent{
 		Type:      wsEventMessageUpdated,
 		AccountID: accountID,
@@ -734,8 +735,12 @@ func (s *Server) handleAddReaction(w http.ResponseWriter, r *http.Request) {
 		Payload: map[string]any{
 			keyThreadID:  req.ThreadID,
 			keyZaloMsgID: msgID,
+			keyCliMsgID:  cliMsgID,
+			keySenderUID: keySelf,
+			"by_self":    true,
 			keyAction:    "reaction",
 			"r_icon":     req.Icon,
+			"r_type":     spec.RType,
 		},
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

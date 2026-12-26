@@ -216,7 +216,7 @@ export default function TasksView() {
 
   React.useEffect(() => {
     return subscribeEvents((event) => {
-      if (event.type === "task.followup") {
+      if (event.type === "task.followup" || event.type === "task.upserted") {
         const rawTask = event.payload.task;
         if (
           rawTask &&
@@ -225,22 +225,40 @@ export default function TasksView() {
           typeof rawTask.id === "string" &&
           rawTask.id
         ) {
-          const followedId = rawTask.id;
-          setFollowupTaskIds((prev) => {
-            const next = new Set(prev);
-            next.add(followedId);
-            return next;
+          const taskObj = rawTask as TaskDTO;
+          if (activeAccountId && taskObj.account_id && taskObj.account_id !== activeAccountId) {
+            return;
+          }
+          if (event.type === "task.followup") {
+            setFollowupTaskIds((prev) => {
+              const next = new Set(prev);
+              next.add(taskObj.id);
+              return next;
+            });
+          }
+          const cacheKey = `tasks:${activeAccountId ?? "all"}`;
+          React.startTransition(() => {
+            setTasks((prev) => {
+              const exists = prev.some((item) => item.id === taskObj.id);
+              const next = exists
+                ? prev.map((item) => (item.id === taskObj.id ? taskObj : item))
+                : [taskObj, ...prev];
+              setCached(cacheKey, next, 30_000);
+              return next;
+            });
           });
+          return;
         }
         invalidateCache("tasks:");
         void loadTasks();
         return;
       }
-      if (event.type === "task.upserted" || event.type === "zalo.board_updated") {
+      if (event.type === "zalo.board_updated" || event.type === "system.resync_required") {
+        invalidateCache("tasks:");
         void loadTasks();
       }
     });
-  }, [subscribeEvents, loadTasks]);
+  }, [subscribeEvents, activeAccountId, loadTasks]);
 
   const summary = React.useMemo(() => {
     let active = 0;

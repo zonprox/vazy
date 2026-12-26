@@ -100,11 +100,16 @@ func TestMediaProxySignerAndVerification(t *testing.T) {
 		t.Fatalf("unexpected signed URL %q", signed)
 	}
 
-	// Deterministic 5-minute bucket keeps URLs cacheable across repeated reloads within the same window.
-	signer.SetNowFunc(func() time.Time { return now.Add(30 * time.Second) })
+	// Deterministic 1-hour bucket keeps URLs cacheable across repeated reloads within the same window.
+	signer.SetNowFunc(func() time.Time { return now.Add(30 * time.Minute) })
 	signedSameBucket := signer.SignURL("acct-1", "https://cdn.example.com/photo.png", false)
 	if signedSameBucket != signed {
-		t.Fatalf("expected deterministic bucketed URL within 5m window, got %q != %q", signedSameBucket, signed)
+		t.Fatalf("expected deterministic bucketed URL within 1h window, got %q != %q", signedSameBucket, signed)
+	}
+	signer.SetNowFunc(func() time.Time { return now.Add(61 * time.Minute) })
+	signedNextBucket := signer.SignURL("acct-1", "https://cdn.example.com/photo.png", false)
+	if signedNextBucket == signed {
+		t.Fatalf("expected new signed URL in next 1h bucket, got identical %q", signedNextBucket)
 	}
 	signer.SetNowFunc(func() time.Time { return now })
 
@@ -128,8 +133,8 @@ func TestMediaProxySignerAndVerification(t *testing.T) {
 		t.Fatalf("tampered VerifyToken err = %v, want ErrMediaTokenInvalid", err)
 	}
 
-	// Expired after 15m TTL.
-	signer.SetNowFunc(func() time.Time { return now.Add(16 * time.Minute) })
+	// Expired after 2h TTL.
+	signer.SetNowFunc(func() time.Time { return now.Add(2*time.Hour + time.Minute) })
 	if _, err := signer.VerifyToken(tok, "acct-1"); !errors.Is(err, ErrMediaTokenExpired) {
 		t.Fatalf("expired VerifyToken err = %v, want ErrMediaTokenExpired", err)
 	}
@@ -309,7 +314,7 @@ func TestMediaProxyHTTPStreamingRangeSSRFAndResign(t *testing.T) {
 		t.Fatalf("PNG stream failed: status=%d len=%d", resp.StatusCode, len(body))
 	}
 	if resp.Header.Get("X-Content-Type-Options") != "nosniff" ||
-		resp.Header.Get("Cache-Control") != "private, max-age=600, immutable" ||
+		resp.Header.Get("Cache-Control") != "private, max-age=3600, immutable" ||
 		resp.Header.Get("Accept-Ranges") != "bytes" ||
 		resp.Header.Get("Content-Type") != "image/png" ||
 		resp.Header.Get("Content-Disposition") != "" {
@@ -397,7 +402,7 @@ func TestMediaProxyHTTPStreamingRangeSSRFAndResign(t *testing.T) {
 
 	// 6. Expired token rejected (403) then recovered via POST /media/resign.
 	baseNow := time.Now().UTC()
-	srv.mediaSigner.SetNowFunc(func() time.Time { return baseNow.Add(-30 * time.Minute) })
+	srv.mediaSigner.SetNowFunc(func() time.Time { return baseNow.Add(-3 * time.Hour) })
 	expiredProxy := srv.mediaSigner.SignURL(acctA, "https://cdn.zadn.vn/photo.png", true)
 	srv.mediaSigner.SetNowFunc(time.Now)
 
@@ -885,5 +890,82 @@ func TestArchiveFirstMediaProxyStorageAPIAndRecalledViews(t *testing.T) {
 	pUpgraded, ok := srv.mediaSigner.UnwrapProxyPayload(upgradeBody.URLs[legacyProxyURL], acctA, true)
 	if !ok || pUpgraded.BlobID != blobImgID {
 		t.Fatalf("expected resign with msg_id to upgrade legacy proxy URL with BlobID=%s, got ok=%v payload=%+v", blobImgID, ok, pUpgraded)
+	}
+
+	// 8. Stable archived blob route: GET /api/v1/zalo/accounts/{id}/media/blob/{blob_id}.
+	blobPath := "/api/v1/zalo/accounts/" + acctA + "/media/blob/" + blobImgID
+	unauthBlobReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+blobPath, nil)
+	unauthBlobResp, err := ts.Client().Do(unauthBlobReq)
+	if err != nil {
+		t.Fatalf("GET unauth blob: %v", err)
+	}
+	_ = unauthBlobResp.Body.Close()
+	if unauthBlobResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth blob status=%d, want 401", unauthBlobResp.StatusCode)
+	}
+
+	// Cross-account access to acctA's private blob MUST be rejected with 404.
+	crossBlobResp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/zalo/accounts/"+acctB+"/media/blob/"+blobImgID, cookie, "")
+	_ = crossBlobResp.Body.Close()
+	if crossBlobResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-account blob status=%d, want 404", crossBlobResp.StatusCode)
+	}
+
+	// Valid blob fetch serves immutable 86400s Cache-Control + ETag, and If-None-Match returns 304.
+	blobResp := doAuthedJSON(t, http.MethodGet, ts.URL+blobPath, cookie, "")
+	blobBytes, _ := io.ReadAll(blobResp.Body)
+	_ = blobResp.Body.Close()
+	wantETag := `"` + sealedImg.SHA256 + `"`
+	if blobResp.StatusCode != http.StatusOK || !bytes.Equal(blobBytes, archivedImg) ||
+		blobResp.Header.Get("Cache-Control") != "private, max-age=86400, immutable" ||
+		blobResp.Header.Get("ETag") != wantETag {
+		t.Fatalf("GET blob unexpected response: status=%d cc=%q etag=%q body=%q",
+			blobResp.StatusCode, blobResp.Header.Get("Cache-Control"), blobResp.Header.Get("ETag"), blobBytes)
+	}
+
+	req304, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+blobPath, nil)
+	req304.AddCookie(cookie)
+	req304.Header.Set("If-None-Match", wantETag)
+	resp304, err := ts.Client().Do(req304)
+	if err != nil {
+		t.Fatalf("GET blob 304: %v", err)
+	}
+	_ = resp304.Body.Close()
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Fatalf("GET blob If-None-Match status=%d, want 304", resp304.StatusCode)
+	}
+
+	// Range request on blob route returns 206 Partial Content.
+	reqBlobRange, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+blobPath, nil)
+	reqBlobRange.AddCookie(cookie)
+	reqBlobRange.Header.Set("Range", "bytes=10-15")
+	respBlobRange, err := ts.Client().Do(reqBlobRange)
+	if err != nil {
+		t.Fatalf("GET blob range: %v", err)
+	}
+	blobRangeBytes, _ := io.ReadAll(respBlobRange.Body)
+	_ = respBlobRange.Body.Close()
+	if respBlobRange.StatusCode != http.StatusPartialContent || string(blobRangeBytes) != "ABCDEF" ||
+		respBlobRange.Header.Get("Content-Range") != "bytes 10-15/36" {
+		t.Fatalf("GET blob range failed: status=%d cr=%q body=%q",
+			respBlobRange.StatusCode, respBlobRange.Header.Get("Content-Range"), blobRangeBytes)
+	}
+
+	// Risky MIME on blob route enforces attachment + sandbox CSP.
+	svgBlobResp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/zalo/accounts/"+acctA+"/media/blob/"+blobSVGID, cookie, "")
+	_ = svgBlobResp.Body.Close()
+	if svgBlobResp.StatusCode != http.StatusOK ||
+		!strings.HasPrefix(svgBlobResp.Header.Get("Content-Disposition"), "attachment;") ||
+		svgBlobResp.Header.Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("GET blob risky MIME headers wrong: status=%d disp=%q csp=%q",
+			svgBlobResp.StatusCode, svgBlobResp.Header.Get("Content-Disposition"), svgBlobResp.Header.Get("Content-Security-Policy"))
+	}
+
+	// Global sticker blob (account_id='') is accessible across accounts and supports ?static=1.
+	globalStkResp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/zalo/accounts/"+acctB+"/media/blob/"+blobStkID+"?static=1", cookie, "")
+	globalStkBytes, _ := io.ReadAll(globalStkResp.Body)
+	_ = globalStkResp.Body.Close()
+	if globalStkResp.StatusCode != http.StatusOK || !bytes.Equal(globalStkBytes, animStk) {
+		t.Fatalf("GET global sticker blob failed: status=%d body=%q", globalStkResp.StatusCode, globalStkBytes)
 	}
 }

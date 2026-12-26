@@ -37,19 +37,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
 import {
-  ContextMenu,
-  ContextMenuCheckboxItem,
-  ContextMenuContent,
-  ContextMenuGroup,
-  ContextMenuItem,
-  ContextMenuLabel,
-  ContextMenuSeparator,
-  ContextMenuSub,
-  ContextMenuSubContent,
-  ContextMenuSubTrigger,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
-import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
@@ -75,6 +62,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useVirtualList } from "@/hooks/use-virtual-list";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber, formatShortTime } from "@/i18n/formatters";
 import type { InboxThreadDTO } from "@/lib/api";
@@ -93,6 +81,14 @@ import {
   type TypingState,
 } from "./types";
 
+export type ThreadMenuAnchor = HTMLElement | { getBoundingClientRect: () => DOMRect };
+
+const EMPTY_LABELS: ZaloLabelDTO[] = [];
+
+type VirtualThreadEntry =
+  | { kind: "heading"; id: string; text: string }
+  | { kind: "thread"; id: string; thread: InboxThreadDTO; posInSet: number };
+
 interface ThreadRailProps {
   threads: InboxThreadDTO[];
   loading: boolean;
@@ -110,6 +106,9 @@ interface ThreadRailProps {
   syncingHistory: boolean;
   canSyncHistory: boolean;
   preserveRecalled?: boolean | undefined;
+  hasMoreThreads?: boolean;
+  loadingMoreThreads?: boolean;
+  onLoadMoreThreads?: (manual?: boolean) => void;
   nowMs: number;
   onQueryChange: (next: string) => void;
   onBucketChange: (next: ThreadBucket) => void;
@@ -134,7 +133,6 @@ function ThreadActionItems({
   thread,
   labels,
   muted,
-  mode,
   onPinToggle,
   onMutePreset,
   onUnreadToggle,
@@ -147,7 +145,6 @@ function ThreadActionItems({
   thread: InboxThreadDTO;
   labels: ZaloLabelDTO[];
   muted: boolean;
-  mode: "context" | "dropdown";
   onPinToggle: (thread: InboxThreadDTO) => void;
   onMutePreset: (thread: InboxThreadDTO, preset: MutePreset | "unmute") => void;
   onUnreadToggle: (thread: InboxThreadDTO) => void;
@@ -162,138 +159,6 @@ function ThreadActionItems({
   const threadLabels = new Set(thread.labels ?? []);
 
   const ttlLabel = (key: (typeof AUTO_DELETE_TTL_OPTIONS)[number]["key"]) => t.inbox[key];
-
-  if (mode === "context") {
-    return (
-      <>
-        <ContextMenuGroup>
-          <ContextMenuItem onClick={() => onPinToggle(thread)}>
-            {thread.is_pinned ? <PinOffIcon aria-hidden="true" /> : <PinIcon aria-hidden="true" />}
-            <span>{thread.is_pinned ? t.inbox.unpinAction : t.inbox.pinAction}</span>
-          </ContextMenuItem>
-          <ContextMenuItem onClick={() => onUnreadToggle(thread)}>
-            {isUnread ? <MailOpenIcon aria-hidden="true" /> : <MailCheckIcon aria-hidden="true" />}
-            <span>{isUnread ? t.inbox.markReadAction : t.inbox.markUnreadAction}</span>
-          </ContextMenuItem>
-
-          {muted ? (
-            <ContextMenuItem onClick={() => onMutePreset(thread, "unmute")}>
-              <BellIcon aria-hidden="true" />
-              <span>{t.inbox.unmuteAction}</span>
-            </ContextMenuItem>
-          ) : (
-            <ContextMenuSub>
-              <ContextMenuSubTrigger>
-                <BellOffIcon aria-hidden="true" />
-                <span>{t.inbox.muteAction}</span>
-              </ContextMenuSubTrigger>
-              <ContextMenuSubContent>
-                <ContextMenuGroup>
-                  <ContextMenuItem onClick={() => onMutePreset(thread, "1h")}>
-                    {t.inbox.mute1h}
-                  </ContextMenuItem>
-                  <ContextMenuItem onClick={() => onMutePreset(thread, "4h")}>
-                    {t.inbox.mute4h}
-                  </ContextMenuItem>
-                  <ContextMenuItem onClick={() => onMutePreset(thread, "8am")}>
-                    {t.inbox.mute8am}
-                  </ContextMenuItem>
-                  <ContextMenuItem onClick={() => onMutePreset(thread, "forever")}>
-                    {t.inbox.muteForever}
-                  </ContextMenuItem>
-                </ContextMenuGroup>
-              </ContextMenuSubContent>
-            </ContextMenuSub>
-          )}
-
-          {labels.length > 0 ? (
-            <ContextMenuSub>
-              <ContextMenuSubTrigger>
-                <TagIcon aria-hidden="true" />
-                <span>{t.inbox.labelsAction}</span>
-              </ContextMenuSubTrigger>
-              <ContextMenuSubContent>
-                <ContextMenuGroup>
-                  {labels.map((lbl) => {
-                    const checked =
-                      threadLabels.has(String(lbl.id)) || lbl.conversations.includes(thread.thread_id);
-                    return (
-                      <ContextMenuCheckboxItem
-                        key={lbl.id}
-                        checked={checked}
-                        onCheckedChange={() => onToggleThreadLabel(thread, lbl)}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className={cn("size-2 shrink-0 rounded-full", getLabelDotClass(lbl.color))}
-                        />
-                        <span className="truncate">{lbl.text}</span>
-                      </ContextMenuCheckboxItem>
-                    );
-                  })}
-                </ContextMenuGroup>
-              </ContextMenuSubContent>
-            </ContextMenuSub>
-          ) : null}
-
-          <ContextMenuSub>
-            <ContextMenuSubTrigger>
-              <TimerIcon aria-hidden="true" />
-              <span>{t.inbox.autoDeleteAction}</span>
-            </ContextMenuSubTrigger>
-            <ContextMenuSubContent>
-              <ContextMenuGroup>
-                {AUTO_DELETE_TTL_OPTIONS.map((opt) => (
-                  <ContextMenuItem
-                    key={opt.value}
-                    onClick={() => onAutoDeleteChange(thread, opt.value)}
-                  >
-                    <span className="flex-1">{ttlLabel(opt.key)}</span>
-                    {(thread.auto_delete_ttl_ms ?? 0) === opt.value ? (
-                      <CheckIcon aria-hidden="true" />
-                    ) : null}
-                  </ContextMenuItem>
-                ))}
-              </ContextMenuGroup>
-            </ContextMenuSubContent>
-          </ContextMenuSub>
-        </ContextMenuGroup>
-
-        <ContextMenuSeparator />
-
-        <ContextMenuGroup>
-          <ContextMenuItem onClick={() => onArchiveToggle(thread)}>
-            {resolveThreadBucket(thread) === "other" ? (
-              <ArchiveRestoreIcon aria-hidden="true" />
-            ) : (
-              <ArchiveIcon aria-hidden="true" />
-            )}
-            <span>
-              {resolveThreadBucket(thread) === "other"
-                ? t.inbox.moveToPriorityAction
-                : t.inbox.moveToOtherAction}
-            </span>
-          </ContextMenuItem>
-          <ContextMenuItem onClick={() => onHideToggle(thread)}>
-            {thread.is_hidden ? <EyeIcon aria-hidden="true" /> : <EyeOffIcon aria-hidden="true" />}
-            <span>{thread.is_hidden ? t.inbox.unhideAction : t.inbox.hideAction}</span>
-          </ContextMenuItem>
-        </ContextMenuGroup>
-
-        {!thread.is_my_cloud ? (
-          <>
-            <ContextMenuSeparator />
-            <ContextMenuGroup>
-              <ContextMenuItem variant="destructive" onClick={() => onDeleteChat(thread)}>
-                <Trash2Icon aria-hidden="true" />
-                <span>{t.inbox.deleteChatAction}</span>
-              </ContextMenuItem>
-            </ContextMenuGroup>
-          </>
-        ) : null}
-      </>
-    );
-  }
 
   return (
     <>
@@ -428,6 +293,7 @@ function ThreadActionItems({
 
 const ThreadRow = React.memo(function ThreadRow({
   thread,
+  threadKey,
   active,
   online,
   muted,
@@ -435,18 +301,11 @@ const ThreadRow = React.memo(function ThreadRow({
   preserveRecalled,
   accountColorTag,
   labels,
-  accountLabels,
   onSelect,
-  onPinToggle,
-  onMutePreset,
-  onUnreadToggle,
-  onArchiveToggle,
-  onHideToggle,
-  onAutoDeleteChange,
-  onToggleThreadLabel,
-  onDeleteChat,
+  onOpenMenu,
 }: {
   thread: InboxThreadDTO;
+  threadKey: string;
   active: boolean;
   online: boolean;
   muted: boolean;
@@ -454,16 +313,8 @@ const ThreadRow = React.memo(function ThreadRow({
   preserveRecalled: boolean;
   accountColorTag?: string | undefined;
   labels: ZaloLabelDTO[];
-  accountLabels: ZaloLabelDTO[];
-  onSelect: () => void;
-  onPinToggle: (thread: InboxThreadDTO) => void;
-  onMutePreset: (thread: InboxThreadDTO, preset: MutePreset | "unmute") => void;
-  onUnreadToggle: (thread: InboxThreadDTO) => void;
-  onArchiveToggle: (thread: InboxThreadDTO) => void;
-  onHideToggle: (thread: InboxThreadDTO) => void;
-  onAutoDeleteChange: (thread: InboxThreadDTO, ttlMs: number) => void;
-  onToggleThreadLabel: (thread: InboxThreadDTO, label: ZaloLabelDTO) => void;
-  onDeleteChat: (thread: InboxThreadDTO) => void;
+  onSelect: (threadKey: string) => void;
+  onOpenMenu: (threadKey: string, anchor: ThreadMenuAnchor) => void;
 }) {
   const { locale, t } = useI18n();
   const unreadCount = thread.unread_count ?? 0;
@@ -482,248 +333,213 @@ const ThreadRow = React.memo(function ThreadRow({
   const safeAvatarUrl = sanitizeImageSrc(thread.avatar_url);
 
   return (
-    <ContextMenu>
-      <ContextMenuTrigger className="thread-row-deferred group/thread-row relative flex items-center">
-        <Item
-          size="xs"
-          variant={active ? "muted" : "default"}
-          render={
-            <button
-              type="button"
-              aria-current={active ? "true" : undefined}
-              onClick={onSelect}
-              className="w-full pe-9 text-start"
-            />
-          }
-          className={cn(
-            "min-h-11 cursor-pointer items-start hover:bg-muted/70",
-            active && "ring-1 ring-border/70",
-          )}
-        >
-          <ItemMedia>
-            <Avatar className="size-10 shrink-0">
-              {safeAvatarUrl ? <AvatarImage src={safeAvatarUrl} alt="" /> : null}
-              <AvatarFallback>
-                {thread.is_my_cloud ? (
-                  <CloudIcon aria-hidden="true" />
-                ) : (
-                  initialsFromName(title)
-                )}
-              </AvatarFallback>
-              {online && thread.thread_type === "user" && !thread.is_my_cloud ? (
-                <AvatarBadge className="bg-status-live" aria-label={t.inbox.onlineNow} />
-              ) : null}
-            </Avatar>
-          </ItemMedia>
-          <ItemContent className="min-w-0">
-            <div className="flex w-full items-center justify-between gap-2">
-              <ItemTitle className="min-w-0 flex-1 truncate">
-                {thread.is_pinned ? (
-                  <PinIcon
-                    aria-hidden="true"
-                    className="size-3 shrink-0 text-muted-foreground"
-                  />
-                ) : null}
-                {thread.thread_type === "group" ? (
-                  <UsersIcon
-                    aria-hidden="true"
-                    className="size-3 shrink-0 text-muted-foreground"
-                  />
-                ) : null}
-                {thread.is_my_cloud || thread.thread_type !== "user" ? (
-                  <span className="truncate">{title}</span>
-                ) : (
-                  <ContactName
-                    displayName={thread.display_name}
-                    alias={thread.alias}
-                    originalName={thread.original_name}
-                    fallback={thread.thread_id}
-                    focusable={false}
-                  />
-                )}
-              </ItemTitle>
-              <time className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                {formatShortTime(thread.last_sent_at, locale)}
-              </time>
-            </div>
-
-            <div className="flex items-center justify-between gap-2">
-              <ItemDescription
-                className={cn(
-                  "line-clamp-1 flex-1 text-xs",
-                  typing && "font-medium text-brand",
-                  unread && !typing && "font-medium text-foreground",
-                )}
-              >
-                {typing ? (
-                  t.inbox.typingNotice
-                ) : thread.last_message_encrypted ? (
-                  <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
-                    <LockIcon className="size-3 shrink-0" aria-hidden="true" />
-                    <span className="truncate">{t.inbox.encryptedMessagePreview}</span>
-                  </span>
-                ) : thread.last_message_recalled ? (
-                  preserveRecalled ? (
-                    <span className="inline-flex min-w-0 items-center gap-1">
-                      <Undo2Icon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      <span className="shrink-0 font-medium text-muted-foreground">
-                        {t.inbox.recalledPrefix}
-                      </span>
-                      <span className="truncate">
-                        {thread.last_message === "[Call]" ||
-                        (thread.last_message ?? "").trim().toLowerCase() === "sendbubblemessage"
-                          ? t.inbox.callPreviewLabel
-                          : thread.last_message || t.inbox.recalledNotice}
-                      </span>
-                    </span>
-                  ) : (
-                    <span className="italic text-muted-foreground">{t.inbox.recalledNotice}</span>
-                  )
-                ) : thread.last_message === "[Call]" ||
-                  (thread.last_message ?? "").trim().toLowerCase() === "sendbubblemessage" ? (
-                  t.inbox.callPreviewLabel
-                ) : (
-                  thread.last_message || "—"
-                )}
-              </ItemDescription>
-              <div className="flex shrink-0 items-center gap-1">
-                {muted ? (
-                  <BellOffIcon
-                    role="img"
-                    aria-label={t.inbox.mutedBadge}
-                    className="size-3.5 text-muted-foreground"
-                  />
-                ) : null}
-                {(thread.auto_delete_ttl_ms ?? 0) > 0 ? (
-                  <TimerIcon
-                    role="img"
-                    aria-label={t.inbox.autoDeleteBadge}
-                    className="size-3.5 text-muted-foreground"
-                  />
-                ) : null}
-                {unread ? (
-                  unreadCount > 0 ? (
-                    <Badge
-                      variant="brand-solid"
-                      className="min-w-5 justify-center px-1.5 tabular-nums"
-                      aria-label={interpolate(t.inbox.unreadCount, {
-                        count: unreadCount,
-                      })}
-                    >
-                      {formatNumber(unreadCount, locale)}
-                    </Badge>
-                  ) : (
-                    <span
-                      role="img"
-                      aria-label={interpolate(t.inbox.unreadCount, { count: 1 })}
-                      className="size-2.5 shrink-0 rounded-full bg-brand"
-                    />
-                  )
-                ) : null}
-              </div>
-            </div>
-
-            <div className="mt-0.5 flex flex-wrap items-center gap-1">
-              <AccountBadge label={thread.account_label} colorTag={accountColorTag} />
-              {thread.mode === "autonomous" ? (
-                <Badge variant="secondary">
-                  <BotIcon data-icon="inline-start" aria-hidden="true" />
-                  <span>{t.scopes.modeAutonomous}</span>
-                </Badge>
-              ) : thread.mode === "copilot" ? (
-                <Badge variant="secondary">
-                  <SparklesIcon data-icon="inline-start" aria-hidden="true" />
-                  <span>{t.scopes.modeCopilot}</span>
-                </Badge>
-              ) : null}
-              {thread.pending_approvals > 0 ? (
-                <Badge
-                  variant="secondary"
-                  aria-label={interpolate(t.nav.pendingBadge, {
-                    count: thread.pending_approvals,
-                  })}
-                  className="tabular-nums"
-                >
-                  {formatNumber(thread.pending_approvals, locale)}
-                </Badge>
-              ) : null}
-              {labels.slice(0, 2).map((lbl) => (
-                <Badge
-                  key={lbl.id}
-                  variant="outline"
-                  className={cn("gap-1", getLabelBadgeClass(lbl.color))}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={cn("size-1.5 rounded-full", getLabelDotClass(lbl.color))}
-                  />
-                  <span className="max-w-20 truncate">{lbl.text}</span>
-                </Badge>
-              ))}
-            </div>
-          </ItemContent>
-        </Item>
-
-        <div className="absolute end-1.5 top-2">
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={interpolate(t.common.actionsForAria, { name: title })}
-                  className="opacity-80 hover:opacity-100 focus-visible:opacity-100 sm:opacity-0 sm:group-hover/thread-row:opacity-100 sm:group-focus-within/thread-row:opacity-100"
+    <div
+      className="group/thread-row relative flex items-center"
+      onContextMenu={(e) => {
+        e.preventDefault();
+        const x = e.clientX;
+        const y = e.clientY;
+        onOpenMenu(threadKey, {
+          getBoundingClientRect: () => new DOMRect(x, y, 0, 0),
+        });
+      }}
+    >
+      <Item
+        size="xs"
+        variant={active ? "muted" : "default"}
+        render={
+          <button
+            type="button"
+            aria-current={active ? "true" : undefined}
+            onClick={() => onSelect(threadKey)}
+            className="w-full pe-9 text-start"
+          />
+        }
+        className={cn(
+          "min-h-11 cursor-pointer items-start hover:bg-muted/70",
+          active && "ring-1 ring-border/70",
+        )}
+      >
+        <ItemMedia>
+          <Avatar className="size-10 shrink-0">
+            {safeAvatarUrl ? <AvatarImage src={safeAvatarUrl} alt="" /> : null}
+            <AvatarFallback>
+              {thread.is_my_cloud ? (
+                <CloudIcon aria-hidden="true" />
+              ) : (
+                initialsFromName(title)
+              )}
+            </AvatarFallback>
+            {online && thread.thread_type === "user" && !thread.is_my_cloud ? (
+              <AvatarBadge className="bg-status-live" aria-label={t.inbox.onlineNow} />
+            ) : null}
+          </Avatar>
+        </ItemMedia>
+        <ItemContent className="min-w-0">
+          <div className="flex w-full items-center justify-between gap-2">
+            <ItemTitle className="min-w-0 flex-1 truncate">
+              {thread.is_pinned ? (
+                <PinIcon
+                  aria-hidden="true"
+                  className="size-3 shrink-0 text-muted-foreground"
                 />
-              }
-            >
-              <MoreHorizontalIcon aria-hidden="true" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-56">
-              <DropdownMenuGroup>
-                <DropdownMenuLabel className="truncate">{title}</DropdownMenuLabel>
-              </DropdownMenuGroup>
-              <DropdownMenuSeparator />
-              <ThreadActionItems
-                thread={thread}
-                labels={accountLabels}
-                muted={muted}
-                mode="dropdown"
-                onPinToggle={onPinToggle}
-                onMutePreset={onMutePreset}
-                onUnreadToggle={onUnreadToggle}
-                onArchiveToggle={onArchiveToggle}
-                onHideToggle={onHideToggle}
-                onAutoDeleteChange={onAutoDeleteChange}
-                onToggleThreadLabel={onToggleThreadLabel}
-                onDeleteChat={onDeleteChat}
-              />
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </ContextMenuTrigger>
+              ) : null}
+              {thread.thread_type === "group" ? (
+                <UsersIcon
+                  aria-hidden="true"
+                  className="size-3 shrink-0 text-muted-foreground"
+                />
+              ) : null}
+              {thread.is_my_cloud || thread.thread_type !== "user" ? (
+                <span className="truncate">{title}</span>
+              ) : (
+                <ContactName
+                  displayName={thread.display_name}
+                  alias={thread.alias}
+                  originalName={thread.original_name}
+                  fallback={thread.thread_id}
+                  focusable={false}
+                />
+              )}
+            </ItemTitle>
+            <time className="shrink-0 text-xs text-muted-foreground tabular-nums">
+              {formatShortTime(thread.last_sent_at, locale)}
+            </time>
+          </div>
 
-      <ContextMenuContent className="w-56">
-        <ContextMenuGroup>
-          <ContextMenuLabel className="truncate">{title}</ContextMenuLabel>
-        </ContextMenuGroup>
-        <ContextMenuSeparator />
-        <ThreadActionItems
-          thread={thread}
-          labels={accountLabels}
-          muted={muted}
-          mode="context"
-          onPinToggle={onPinToggle}
-          onMutePreset={onMutePreset}
-          onUnreadToggle={onUnreadToggle}
-          onArchiveToggle={onArchiveToggle}
-          onHideToggle={onHideToggle}
-          onAutoDeleteChange={onAutoDeleteChange}
-          onToggleThreadLabel={onToggleThreadLabel}
-          onDeleteChat={onDeleteChat}
-        />
-      </ContextMenuContent>
-    </ContextMenu>
+          <div className="flex items-center justify-between gap-2">
+            <ItemDescription
+              className={cn(
+                "line-clamp-1 flex-1 text-xs",
+                typing && "font-medium text-brand",
+                unread && !typing && "font-medium text-foreground",
+              )}
+            >
+              {typing ? (
+                t.inbox.typingNotice
+              ) : thread.last_message_encrypted ? (
+                <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
+                  <LockIcon className="size-3 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{t.inbox.encryptedMessagePreview}</span>
+                </span>
+              ) : thread.last_message_recalled ? (
+                preserveRecalled ? (
+                  <span className="inline-flex min-w-0 items-center gap-1">
+                    <Undo2Icon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span className="shrink-0 font-medium text-muted-foreground">
+                      {t.inbox.recalledPrefix}
+                    </span>
+                    <span className="truncate">
+                      {thread.last_message === "[Call]" ||
+                      (thread.last_message ?? "").trim().toLowerCase() === "sendbubblemessage"
+                        ? t.inbox.callPreviewLabel
+                        : thread.last_message || t.inbox.recalledNotice}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="italic text-muted-foreground">{t.inbox.recalledNotice}</span>
+                )
+              ) : thread.last_message === "[Call]" ||
+                (thread.last_message ?? "").trim().toLowerCase() === "sendbubblemessage" ? (
+                t.inbox.callPreviewLabel
+              ) : (
+                thread.last_message || "—"
+              )}
+            </ItemDescription>
+            <div className="flex shrink-0 items-center gap-1">
+              {muted ? (
+                <BellOffIcon
+                  role="img"
+                  aria-label={t.inbox.mutedBadge}
+                  className="size-3.5 text-muted-foreground"
+                />
+              ) : null}
+              {(thread.auto_delete_ttl_ms ?? 0) > 0 ? (
+                <TimerIcon
+                  role="img"
+                  aria-label={t.inbox.autoDeleteBadge}
+                  className="size-3.5 text-muted-foreground"
+                />
+              ) : null}
+              {unread ? (
+                unreadCount > 0 ? (
+                  <Badge
+                    variant="brand-solid"
+                    className="min-w-5 justify-center px-1.5 tabular-nums"
+                    aria-label={interpolate(t.inbox.unreadCount, {
+                      count: unreadCount,
+                    })}
+                  >
+                    {formatNumber(unreadCount, locale)}
+                  </Badge>
+                ) : (
+                  <span
+                    role="img"
+                    aria-label={interpolate(t.inbox.unreadCount, { count: 1 })}
+                    className="size-2.5 shrink-0 rounded-full bg-brand"
+                  />
+                )
+              ) : null}
+            </div>
+          </div>
+
+          <div className="mt-0.5 flex flex-wrap items-center gap-1">
+            <AccountBadge label={thread.account_label} colorTag={accountColorTag} />
+            {thread.mode === "autonomous" ? (
+              <Badge variant="secondary">
+                <BotIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.scopes.modeAutonomous}</span>
+              </Badge>
+            ) : thread.mode === "copilot" ? (
+              <Badge variant="secondary">
+                <SparklesIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.scopes.modeCopilot}</span>
+              </Badge>
+            ) : null}
+            {thread.pending_approvals > 0 ? (
+              <Badge
+                variant="secondary"
+                aria-label={interpolate(t.nav.pendingBadge, {
+                  count: thread.pending_approvals,
+                })}
+                className="tabular-nums"
+              >
+                {formatNumber(thread.pending_approvals, locale)}
+              </Badge>
+            ) : null}
+            {labels.slice(0, 2).map((lbl) => (
+              <Badge
+                key={lbl.id}
+                variant="outline"
+                className={cn("gap-1", getLabelBadgeClass(lbl.color))}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn("size-1.5 rounded-full", getLabelDotClass(lbl.color))}
+                />
+                <span className="max-w-20 truncate">{lbl.text}</span>
+              </Badge>
+            ))}
+          </div>
+        </ItemContent>
+      </Item>
+
+      <div className="absolute end-1.5 top-2">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={interpolate(t.common.actionsForAria, { name: title })}
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenMenu(threadKey, e.currentTarget);
+          }}
+          className="opacity-80 hover:opacity-100 focus-visible:opacity-100 sm:opacity-0 sm:group-hover/thread-row:opacity-100 sm:group-focus-within/thread-row:opacity-100"
+        >
+          <MoreHorizontalIcon aria-hidden="true" />
+        </Button>
+      </div>
+    </div>
   );
 });
 
@@ -744,6 +560,9 @@ export function ThreadRail({
   syncingHistory,
   canSyncHistory,
   preserveRecalled = true,
+  hasMoreThreads = false,
+  loadingMoreThreads = false,
+  onLoadMoreThreads,
   nowMs,
   onQueryChange,
   onBucketChange,
@@ -765,6 +584,28 @@ export function ThreadRail({
 }: ThreadRailProps) {
   const { locale, t } = useI18n();
   const deferredQuery = React.useDeferredValue(query);
+  const [menuTarget, setMenuTarget] = React.useState<{
+    threadKey: string;
+    thread: InboxThreadDTO;
+    anchor: ThreadMenuAnchor;
+  } | null>(null);
+
+  const threadByKey = React.useMemo(() => {
+    const map = new Map<string, InboxThreadDTO>();
+    for (const th of threads) {
+      map.set(`${th.account_id}:${th.thread_id}`, th);
+    }
+    return map;
+  }, [threads]);
+
+  const handleOpenRowMenu = React.useCallback(
+    (threadKey: string, anchor: ThreadMenuAnchor) => {
+      const th = threadByKey.get(threadKey);
+      if (!th) return;
+      setMenuTarget({ threadKey, thread: th, anchor });
+    },
+    [threadByKey],
+  );
 
   const allUniqueLabels = React.useMemo(() => {
     const map = new Map<string, { key: string; accountId: string; label: ZaloLabelDTO }>();
@@ -819,7 +660,7 @@ export function ThreadRail({
           if (th.thread_type !== "group") return false;
         } else if (filter === "labels" && selectedLabelEntry !== null) {
           if (th.account_id !== selectedLabelEntry.accountId) return false;
-          const accLabels = labelsByAccount[th.account_id] ?? [];
+          const accLabels = labelsByAccount[th.account_id] ?? EMPTY_LABELS;
           const threadLabels = mergeThreadLabels(th, accLabels);
           if (!threadLabels.some((lbl) => lbl.id === selectedLabelEntry.label.id)) return false;
         }
@@ -875,52 +716,97 @@ export function ThreadRail({
     [visibleThreads],
   );
 
-  const renderSection = (items: InboxThreadDTO[], heading: string) => {
-    if (items.length === 0) return null;
-    return (
-      <div className="flex flex-col gap-1">
-        {heading ? (
-          <p className="px-2 pt-1 text-xs font-medium text-muted-foreground">{heading}</p>
-        ) : null}
-        <ul aria-label={heading || t.inbox.threadsHeading} className="flex flex-col gap-1">
-          {items.map((th) => {
-            const key = `${th.account_id}:${th.thread_id}`;
-            const accountLabels = labelsByAccount[th.account_id] ?? [];
-            const rowLabels = mergeThreadLabels(th, accountLabels);
-            const online = Boolean(onlineByAccountUser[`${th.account_id}:${th.thread_id}`]);
-            const muted = isThreadMuted(th.mute_until, nowMs);
-            const typingEntry = typingByThreadKey[key];
-            const typing = typingEntry && typingEntry.expiresAt > nowMs ? typingEntry : undefined;
+  const labelsByThreadKey = React.useMemo(() => {
+    const map = new Map<string, ZaloLabelDTO[]>();
+    for (const th of visibleThreads) {
+      const accountLabels = labelsByAccount[th.account_id] ?? EMPTY_LABELS;
+      if (accountLabels.length === 0 && (!th.labels || th.labels.length === 0)) {
+        map.set(`${th.account_id}:${th.thread_id}`, EMPTY_LABELS);
+      } else {
+        const merged = mergeThreadLabels(th, accountLabels);
+        map.set(`${th.account_id}:${th.thread_id}`, merged.length > 0 ? merged : EMPTY_LABELS);
+      }
+    }
+    return map;
+  }, [visibleThreads, labelsByAccount]);
 
-            return (
-              <li key={key}>
-                <ThreadRow
-                  thread={th}
-                  active={key === selectedKey}
-                  online={online}
-                  muted={muted}
-                  typing={typing}
-                  preserveRecalled={preserveRecalled}
-                  accountColorTag={accountColorById?.[th.account_id]}
-                  labels={rowLabels}
-                  accountLabels={accountLabels}
-                  onSelect={() => onSelectThread(key)}
-                  onPinToggle={onPinToggle}
-                  onMutePreset={onMutePreset}
-                  onUnreadToggle={onUnreadToggle}
-                  onArchiveToggle={onArchiveToggle}
-                  onHideToggle={onHideToggle}
-                  onAutoDeleteChange={onAutoDeleteChange}
-                  onToggleThreadLabel={onToggleThreadLabel}
-                  onDeleteChat={onDeleteChat}
-                />
-              </li>
-            );
-          })}
-        </ul>
-      </div>
-    );
-  };
+  const { virtualItems, totalThreadCount } = React.useMemo(() => {
+    const list: VirtualThreadEntry[] = [];
+    let pos = 0;
+    if (pinnedThreads.length > 0) {
+      list.push({ kind: "heading", id: "heading-pinned", text: t.inbox.pinnedSection });
+      for (const th of pinnedThreads) {
+        pos += 1;
+        list.push({
+          kind: "thread",
+          id: `${th.account_id}:${th.thread_id}`,
+          thread: th,
+          posInSet: pos,
+        });
+      }
+    }
+    if (regularThreads.length > 0) {
+      if (pinnedThreads.length > 0) {
+        list.push({ kind: "heading", id: "heading-recent", text: t.inbox.recentSection });
+      }
+      for (const th of regularThreads) {
+        pos += 1;
+        list.push({
+          kind: "thread",
+          id: `${th.account_id}:${th.thread_id}`,
+          thread: th,
+          posInSet: pos,
+        });
+      }
+    }
+    return { virtualItems: list, totalThreadCount: pos };
+  }, [pinnedThreads, regularThreads, t.inbox.pinnedSection, t.inbox.recentSection]);
+
+  const getVirtualItemKey = React.useCallback((entry: VirtualThreadEntry) => entry.id, []);
+  const estimateVirtualItemSize = React.useCallback(
+    (entry: VirtualThreadEntry) => (entry.kind === "heading" ? 28 : 78),
+    [],
+  );
+
+  const virtual = useVirtualList({
+    items: virtualItems,
+    getItemKey: getVirtualItemKey,
+    estimateSize: estimateVirtualItemSize,
+    gapPx: 4,
+    overscan: 6,
+  });
+
+  React.useEffect(() => {
+    if (!hasMoreThreads || loadingMoreThreads || loading || !onLoadMoreThreads) return;
+    if (virtual.totalHeight <= 0) return;
+    if (virtual.scrollTop + virtual.clientHeight >= virtual.totalHeight - 240) {
+      onLoadMoreThreads(false);
+    }
+  }, [
+    hasMoreThreads,
+    loadingMoreThreads,
+    loading,
+    onLoadMoreThreads,
+    virtual.scrollTop,
+    virtual.clientHeight,
+    virtual.totalHeight,
+  ]);
+
+  const menuTargetThread = menuTarget
+    ? (threadByKey.get(menuTarget.threadKey) ?? menuTarget.thread)
+    : null;
+  const menuTargetTitle = menuTargetThread
+    ? menuTargetThread.is_my_cloud
+      ? t.inbox.myCloudTitle
+      : menuTargetThread.thread_type === "user"
+        ? formatContactNameText({
+            displayName: menuTargetThread.display_name,
+            alias: menuTargetThread.alias,
+            originalName: menuTargetThread.original_name,
+            fallback: menuTargetThread.thread_id,
+          })
+        : menuTargetThread.display_name || menuTargetThread.thread_id
+    : "";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2.5">
@@ -1172,7 +1058,7 @@ export function ThreadRail({
         </Item>
       ) : null}
 
-      {/* Thread List */}
+      {/* Virtualized Thread List */}
       {loading && threads.length === 0 ? (
         <SectionLoadingSkeleton variant="list" rows={6} className="py-1" />
       ) : filter === "hidden" && !hiddenUnlocked ? (
@@ -1225,16 +1111,108 @@ export function ThreadRail({
           </EmptyContent>
         </Empty>
       ) : (
-        <ScrollArea className="min-h-0 flex-1 pe-1">
-          <div className="flex flex-col gap-3 pb-2">
-            {renderSection(pinnedThreads, t.inbox.pinnedSection)}
-            {renderSection(
-              regularThreads,
-              pinnedThreads.length > 0 ? t.inbox.recentSection : "",
-            )}
+        <ScrollArea viewportRef={virtual.viewportRef} className="min-h-0 flex-1 pe-1">
+          <div ref={virtual.spacerRef} className="virtual-list-spacer relative w-full pb-2">
+            <div
+              ref={virtual.windowRef}
+              role="list"
+              aria-label={t.inbox.threadsHeading}
+              className="virtual-list-window flex flex-col gap-1"
+            >
+              {virtual.visibleItems.map(({ item, key }) => {
+                if (item.kind === "heading") {
+                  return (
+                    <div
+                      key={key}
+                      ref={virtual.measureItem(key)}
+                      role="presentation"
+                      className="px-2 pt-1 text-xs font-medium text-muted-foreground"
+                    >
+                      {item.text}
+                    </div>
+                  );
+                }
+                const th = item.thread;
+                const threadKey = `${th.account_id}:${th.thread_id}`;
+                const rowLabels = labelsByThreadKey.get(threadKey) ?? EMPTY_LABELS;
+                const online = Boolean(onlineByAccountUser[threadKey]);
+                const muted = isThreadMuted(th.mute_until, nowMs);
+                const typingEntry = typingByThreadKey[threadKey];
+                const typing =
+                  typingEntry && typingEntry.expiresAt > nowMs ? typingEntry : undefined;
+
+                return (
+                  <div
+                    key={key}
+                    ref={virtual.measureItem(key)}
+                    role="listitem"
+                    aria-setsize={totalThreadCount}
+                    aria-posinset={item.posInSet}
+                  >
+                    <ThreadRow
+                      thread={th}
+                      threadKey={threadKey}
+                      active={threadKey === selectedKey}
+                      online={online}
+                      muted={muted}
+                      typing={typing}
+                      preserveRecalled={preserveRecalled}
+                      accountColorTag={accountColorById?.[th.account_id]}
+                      labels={rowLabels}
+                      onSelect={onSelectThread}
+                      onOpenMenu={handleOpenRowMenu}
+                    />
+                  </div>
+                );
+              })}
+            </div>
           </div>
+
+          {hasMoreThreads && onLoadMoreThreads ? (
+            <div className="flex justify-center py-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={loadingMoreThreads}
+                onClick={() => onLoadMoreThreads(true)}
+              >
+                {loadingMoreThreads ? <Spinner data-icon="inline-start" /> : null}
+                <span>{t.inbox.loadMoreThreadsAction}</span>
+              </Button>
+            </div>
+          ) : null}
         </ScrollArea>
       )}
+
+      <DropdownMenu
+        open={menuTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setMenuTarget(null);
+        }}
+      >
+        {menuTarget && menuTargetThread ? (
+          <DropdownMenuContent anchor={menuTarget.anchor} align="end" className="w-56">
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="truncate">{menuTargetTitle}</DropdownMenuLabel>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+            <ThreadActionItems
+              thread={menuTargetThread}
+              labels={labelsByAccount[menuTargetThread.account_id] ?? EMPTY_LABELS}
+              muted={isThreadMuted(menuTargetThread.mute_until, nowMs)}
+              onPinToggle={onPinToggle}
+              onMutePreset={onMutePreset}
+              onUnreadToggle={onUnreadToggle}
+              onArchiveToggle={onArchiveToggle}
+              onHideToggle={onHideToggle}
+              onAutoDeleteChange={onAutoDeleteChange}
+              onToggleThreadLabel={onToggleThreadLabel}
+              onDeleteChat={onDeleteChat}
+            />
+          </DropdownMenuContent>
+        ) : null}
+      </DropdownMenu>
     </div>
   );
 }

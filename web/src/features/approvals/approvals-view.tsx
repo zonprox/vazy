@@ -148,11 +148,66 @@ export default function ApprovalsView() {
 
   React.useEffect(() => {
     return subscribeEvents((event) => {
-      if (event.type === "approval.created" || event.type === "approval.resolved") {
+      const key = `approvals:${activeAccountId ?? "all"}`;
+      if (event.type === "approval.created") {
+        const rawApproval = event.payload.approval;
+        if (
+          rawApproval &&
+          typeof rawApproval === "object" &&
+          "id" in rawApproval &&
+          typeof rawApproval.id === "string" &&
+          rawApproval.id
+        ) {
+          const appObj = rawApproval as ApprovalDTO;
+          if (activeAccountId && appObj.account_id && appObj.account_id !== activeAccountId) {
+            return;
+          }
+          React.startTransition(() => {
+            setItems((prev) => {
+              const exists = prev.some((item) => item.id === appObj.id);
+              const next = exists
+                ? prev.map((item) => (item.id === appObj.id ? appObj : item))
+                : [appObj, ...prev];
+              setCached(key, next, 30_000);
+              return next;
+            });
+          });
+          return;
+        }
+        invalidateCache("approvals:");
+        void loadApprovals();
+        return;
+      }
+      if (event.type === "approval.resolved") {
+        const resolvedId =
+          typeof event.payload.id === "string"
+            ? event.payload.id
+            : event.payload.approval &&
+                typeof event.payload.approval === "object" &&
+                typeof (event.payload.approval as { id?: unknown }).id === "string"
+              ? (event.payload.approval as { id: string }).id
+              : "";
+        if (resolvedId) {
+          setEditing((prev) => (prev?.id === resolvedId ? null : prev));
+          React.startTransition(() => {
+            setItems((prev) => {
+              const next = prev.filter((item) => item.id !== resolvedId);
+              setCached(key, next, 30_000);
+              return next;
+            });
+          });
+          return;
+        }
+        invalidateCache("approvals:");
+        void loadApprovals();
+        return;
+      }
+      if (event.type === "system.resync_required") {
+        invalidateCache("approvals:");
         void loadApprovals();
       }
     });
-  }, [subscribeEvents, loadApprovals]);
+  }, [subscribeEvents, activeAccountId, loadApprovals]);
 
   const presentTypes = React.useMemo(() => {
     const counts = new Map<ApprovalDTO["action_type"], number>();

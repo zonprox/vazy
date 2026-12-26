@@ -44,7 +44,7 @@ import {
   type ZaloGroupInviteDTO,
   zaloApi,
 } from "@/lib/api-zalo";
-import { fetchCached, getCached, invalidateCache } from "@/lib/swr-cache";
+import { fetchCached, getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 
 const FindTab = React.lazy(() =>
@@ -350,15 +350,126 @@ export default function ContactsView() {
       if (event.account_id && event.account_id !== currentId) return;
 
       if (event.type === "zalo.friend_event") {
+        const subType = typeof event.payload.sub_type === "string" ? event.payload.sub_type : "";
+        const targetUid =
+          typeof event.payload.target_uid === "string" && event.payload.target_uid
+            ? event.payload.target_uid
+            : typeof event.payload.thread_id === "string"
+              ? event.payload.thread_id
+              : "";
+        const payloadContact =
+          event.payload.contact && typeof event.payload.contact === "object"
+            ? (event.payload.contact as ZaloContactDTO)
+            : null;
+        const friendsKey = `contacts:${currentId}:friends`;
+
+        if (payloadContact && payloadContact.user_id) {
+          React.startTransition(() => {
+            setFriends((prev) => {
+              const exists = prev.some((c) => c.user_id === payloadContact.user_id);
+              const next = exists
+                ? prev.map((c) => (c.user_id === payloadContact.user_id ? payloadContact : c))
+                : [payloadContact, ...prev];
+              setCached(friendsKey, next, 60_000);
+              return next;
+            });
+          });
+          return;
+        }
+        if (subType === "remove" && targetUid) {
+          React.startTransition(() => {
+            setFriends((prev) => {
+              const next = prev.filter((c) => c.user_id !== targetUid);
+              setCached(friendsKey, next, 60_000);
+              return next;
+            });
+          });
+          return;
+        }
+        if ((subType === "block" || subType === "unblock") && targetUid) {
+          const isBlocked = subType === "block";
+          React.startTransition(() => {
+            setFriends((prev) => {
+              const next = prev.map((c) =>
+                c.user_id === targetUid ? { ...c, is_blocked: isBlocked } : c,
+              );
+              setCached(friendsKey, next, 60_000);
+              return next;
+            });
+          });
+          return;
+        }
+        if (subType === "alias" && targetUid && typeof event.payload.alias === "string") {
+          const nextAlias = event.payload.alias;
+          React.startTransition(() => {
+            setFriends((prev) => {
+              const next = prev.map((c) =>
+                c.user_id === targetUid ? { ...c, alias: nextAlias } : c,
+              );
+              setCached(friendsKey, next, 60_000);
+              return next;
+            });
+          });
+          return;
+        }
+
         invalidateCache(`contacts:${currentId}:`);
         void loadFriendsData(true);
         if (loadedTabsRef.current.has("requests")) {
           void loadRequestsData(true);
         }
       } else if (event.type === "zalo.group_event") {
+        const subType = typeof event.payload.sub_type === "string" ? event.payload.sub_type : "";
+        const groupId = typeof event.payload.thread_id === "string" ? event.payload.thread_id : "";
+        const payloadGroup =
+          event.payload.group && typeof event.payload.group === "object"
+            ? (event.payload.group as ZaloGroupDTO)
+            : null;
+        const groupsKey = `groups:${currentId}:list`;
+
+        if (payloadGroup && payloadGroup.group_id) {
+          React.startTransition(() => {
+            setGroups((prev) => {
+              const exists = prev.some((g) => g.group_id === payloadGroup.group_id);
+              const next = exists
+                ? prev.map((g) => (g.group_id === payloadGroup.group_id ? payloadGroup : g))
+                : [payloadGroup, ...prev];
+              setCached(groupsKey, next, 60_000);
+              return next;
+            });
+          });
+          return;
+        }
+        if ((subType === "disperse" || subType === "leave" || subType === "kicked") && groupId) {
+          React.startTransition(() => {
+            setGroups((prev) => {
+              const next = prev.filter((g) => g.group_id !== groupId);
+              setCached(groupsKey, next, 60_000);
+              return next;
+            });
+          });
+          return;
+        }
+        if (subType === "update" && groupId && typeof event.payload.name === "string") {
+          const nextName = event.payload.name;
+          React.startTransition(() => {
+            setGroups((prev) => {
+              const next = prev.map((g) =>
+                g.group_id === groupId ? { ...g, name: nextName } : g,
+              );
+              setCached(groupsKey, next, 60_000);
+              return next;
+            });
+          });
+          return;
+        }
+
         invalidateCache(`groups:${currentId}:`);
         void loadGroupsData(true);
-      } else if (event.type === "zalo.sync_progress" && event.payload.done === true) {
+      } else if (
+        (event.type === "zalo.sync_progress" && event.payload.done === true) ||
+        event.type === "system.resync_required"
+      ) {
         invalidateCache(`contacts:${currentId}:`);
         invalidateCache(`groups:${currentId}:`);
         void loadFriendsData(true);

@@ -24,6 +24,7 @@ const (
 	keyMessagesSynced = "messages_synced"
 	keyMembers        = "members"
 	eventConvUpdated  = "zalo.conversation_updated"
+	eventSyncBatch    = "zalo.sync_batch"
 	bucketPriority    = "priority"
 	bucketOther       = "other"
 )
@@ -375,6 +376,28 @@ func (s *Server) broadcastSyncProgress(accountID, mode, phase string, done bool,
 	})
 }
 
+func (s *Server) broadcastSyncBatch(accountID, mode, phase string, threadIDs []string, extra map[string]any) {
+	if s.wsHub == nil {
+		return
+	}
+	if threadIDs == nil {
+		threadIDs = []string{}
+	}
+	payload := map[string]any{
+		keyAccountID: accountID,
+		keyMode:      mode,
+		"phase":      phase,
+		"thread_ids": threadIDs,
+	}
+	maps.Copy(payload, extra)
+	s.wsHub.Broadcast(ai.RealtimeEvent{
+		Type:      eventSyncBatch,
+		AccountID: accountID,
+		Timestamp: time.Now().UTC().UnixMilli(),
+		Payload:   payload,
+	})
+}
+
 func (s *Server) tryStartSyncJob(accountID, mode string) (started bool, existingMode string) {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
@@ -441,7 +464,11 @@ func (s *Server) runAsyncAccountSync(bgCtx context.Context, accountID string) {
 		})
 		return
 	}
+	dirThreadIDs := make([]string, 0, len(threads))
 	for _, th := range threads {
+		if th.ThreadID != "" {
+			dirThreadIDs = append(dirThreadIDs, th.ThreadID)
+		}
 		if ensureErr := s.policyEng.EnsureThreadKnown(ctx, accountID, th.ThreadID, th.ThreadType, th.Name, th.AvatarURL); ensureErr != nil {
 			s.logger.Warn("failed to upsert synced thread scope", paramAccountID, accountID, keyThreadID, th.ThreadID, "error", ensureErr)
 		}
@@ -453,6 +480,9 @@ func (s *Server) runAsyncAccountSync(bgCtx context.Context, accountID string) {
 		Timestamp: time.Now().UTC().UnixMilli(),
 		Payload:   map[string]any{keyThreadsSynced: len(threads)},
 	})
+	s.broadcastSyncBatch(accountID, syncModeDirectory, "directory", dirThreadIDs, map[string]any{
+		keyThreadsSynced: len(threads),
+	})
 
 	hydrated := 0
 	if mgr, ok := s.zaloMgr.(*zalo.Manager); ok {
@@ -460,10 +490,14 @@ func (s *Server) runAsyncAccountSync(bgCtx context.Context, accountID string) {
 			keyThreadsSynced: len(threads),
 		})
 		mgr.SyncConversationStates(ctx, accountID)
+		s.broadcastSyncBatch(accountID, syncModeDirectory, "states", nil, nil)
 		s.broadcastSyncProgress(accountID, syncModeDirectory, "hydrating", false, map[string]any{
 			keyThreadsSynced: len(threads),
 		})
 		hydrated = mgr.HydrateUnnamedThreads(ctx, accountID, 120)
+		s.broadcastSyncBatch(accountID, syncModeDirectory, "hydrating", nil, map[string]any{
+			keyHydrated: hydrated,
+		})
 	}
 	s.ensureSyncedConversationScopes(ctx, accountID)
 

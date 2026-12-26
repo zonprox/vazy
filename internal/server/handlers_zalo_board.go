@@ -2,56 +2,111 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"vazy/internal/ai"
 	"vazy/internal/zalo"
 )
 
-func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
-	if s.zaloMgr == nil {
-		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+const (
+	detailBgRefreshCooldown = 30 * time.Second
+	detailBgRefreshTimeout  = 15 * time.Second
+)
+
+type detailRefreshKey struct {
+	srv     *Server
+	account string
+	thread  string
+	section string
+}
+
+var detailRefreshState = struct {
+	mu       sync.Mutex
+	inFlight map[detailRefreshKey]bool
+	lastAt   map[detailRefreshKey]time.Time
+}{
+	inFlight: make(map[detailRefreshKey]bool),
+	lastAt:   make(map[detailRefreshKey]time.Time),
+}
+
+func parseDetailQueryFlags(r *http.Request) (cachedOnly bool, forceRefresh bool) {
+	q := r.URL.Query()
+	c := strings.TrimSpace(q.Get("cached_only"))
+	rf := strings.TrimSpace(q.Get("refresh"))
+	return c == "1" || strings.EqualFold(c, "true"), rf == "1" || strings.EqualFold(rf, "true")
+}
+
+func (s *Server) triggerDetailBgRefresh(parentCtx context.Context, accountID, threadID, section string, fn func(ctx context.Context)) {
+	if s == nil || s.bgCtx == nil || s.bgCtx.Err() != nil {
 		return
 	}
-	accountID := strings.TrimSpace(r.PathValue("id"))
-	threadID := strings.TrimSpace(r.PathValue("tid"))
-	if !s.accountExists(r.Context(), accountID) {
-		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+	key := detailRefreshKey{
+		srv:     s,
+		account: strings.TrimSpace(accountID),
+		thread:  strings.TrimSpace(threadID),
+		section: section,
+	}
+	now := time.Now()
+
+	detailRefreshState.mu.Lock()
+	if detailRefreshState.inFlight[key] {
+		detailRefreshState.mu.Unlock()
 		return
 	}
-
-	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
-	if tt == threadTypeGroup {
-		if _, err := s.zaloMgr.GetBoardList(r.Context(), accountID, threadID); err != nil {
-			s.logger.Debug("GetBoardList upstream fallback to DB", paramAccountID, accountID, keyThreadID, threadID, "error", err)
-		}
-	} else {
-		if _, err := s.zaloMgr.GetFriendBoardList(r.Context(), accountID, threadID); err != nil {
-			s.logger.Debug("GetFriendBoardList upstream fallback to DB", paramAccountID, accountID, keyThreadID, threadID, "error", err)
-		}
-		if _, err := s.zaloMgr.GetReminders(r.Context(), accountID, threadID, threadTypeUser); err != nil {
-			s.logger.Debug("GetReminders upstream fallback to DB", paramAccountID, accountID, keyThreadID, threadID, "error", err)
+	if last, ok := detailRefreshState.lastAt[key]; ok && now.Sub(last) < detailBgRefreshCooldown {
+		detailRefreshState.mu.Unlock()
+		return
+	}
+	if len(detailRefreshState.lastAt) > 512 {
+		for k, ts := range detailRefreshState.lastAt {
+			if now.Sub(ts) > 5*time.Minute && !detailRefreshState.inFlight[k] {
+				delete(detailRefreshState.lastAt, k)
+			}
 		}
 	}
+	detailRefreshState.inFlight[key] = true
+	detailRefreshState.lastAt[key] = now
+	detailRefreshState.mu.Unlock()
 
-	rows, err := s.db.SQL().QueryContext(r.Context(), `
+	detached := context.WithoutCancel(parentCtx)
+	s.bgWG.Go(func() {
+		defer func() {
+			detailRefreshState.mu.Lock()
+			delete(detailRefreshState.inFlight, key)
+			detailRefreshState.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(detached, detailBgRefreshTimeout)
+		defer cancel()
+		if s.bgCtx.Err() != nil {
+			return
+		}
+		fn(ctx)
+	})
+}
+
+func (s *Server) loadPersistedBoards(ctx context.Context, accountID, threadID string) ([]map[string]any, string, error) {
+	rows, err := s.db.SQL().QueryContext(ctx, `
 		SELECT account_id, thread_id, board_id, board_type, title, creator_uid,
 		       is_pinned, is_closed, start_at, repeat_mode, payload_json, updated_at
 		FROM zalo_boards
 		WHERE account_id = ? AND thread_id = ?
-		ORDER BY is_pinned DESC, updated_at DESC LIMIT 100
+		ORDER BY is_pinned DESC, updated_at DESC, board_id ASC
+		LIMIT 100
 	`, accountID, threadID)
 	if err != nil {
-		s.writeInternalError(w, "boards_list_failed", "Failed to load boards", err)
-		return
+		return nil, "", err
 	}
 	defer func() { _ = rows.Close() }()
 
 	out := make([]map[string]any, 0)
+	fpHash := sha256.New()
 	for rows.Next() {
 		var (
 			aid, tid, bid, btype, title, creator, payloadJSON string
@@ -59,13 +114,15 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 			startAt, updatedAt                                int64
 		)
 		if err := rows.Scan(&aid, &tid, &bid, &btype, &title, &creator, &isPinned, &isClosed, &startAt, &repeatMode, &payloadJSON, &updatedAt); err != nil {
-			s.writeInternalError(w, "boards_scan_failed", "Failed to scan boards", err)
-			return
+			return nil, "", err
 		}
 		var payload map[string]any
 		if json.Unmarshal([]byte(payloadJSON), &payload) != nil || payload == nil {
 			payload = map[string]any{}
 		}
+		_, _ = fpHash.Write([]byte(bid + "\x00" + btype + "\x00" + title + "\x00" + creator + "\x00" +
+			strconv.Itoa(isPinned) + "\x00" + strconv.Itoa(isClosed) + "\x00" +
+			strconv.FormatInt(startAt, 10) + "\x00" + strconv.Itoa(repeatMode) + "\x00" + payloadJSON + "\n"))
 		out = append(out, map[string]any{
 			paramAccountID: aid,
 			keyThreadID:    tid,
@@ -82,6 +139,64 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	return out, hex.EncodeToString(fpHash.Sum(nil)), nil
+}
+
+func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+
+	cachedOnly, forceRefresh := parseDetailQueryFlags(r)
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	fetchUpstream := func(ctx context.Context) {
+		if tt == threadTypeGroup {
+			if _, err := s.zaloMgr.GetBoardList(ctx, accountID, threadID); err != nil {
+				s.logger.Debug("GetBoardList upstream fallback to DB", paramAccountID, accountID, keyThreadID, threadID, "error", err)
+			}
+			return
+		}
+		if _, err := s.zaloMgr.GetFriendBoardList(ctx, accountID, threadID); err != nil {
+			s.logger.Debug("GetFriendBoardList upstream fallback to DB", paramAccountID, accountID, keyThreadID, threadID, "error", err)
+		}
+		if _, err := s.zaloMgr.GetReminders(ctx, accountID, threadID, threadTypeUser); err != nil {
+			s.logger.Debug("GetReminders upstream fallback to DB", paramAccountID, accountID, keyThreadID, threadID, "error", err)
+		}
+	}
+
+	if !forceRefresh {
+		persisted, beforeFP, err := s.loadPersistedBoards(r.Context(), accountID, threadID)
+		if err != nil {
+			s.writeInternalError(w, "boards_list_failed", "Failed to load boards", err)
+			return
+		}
+		if cachedOnly || len(persisted) > 0 {
+			if !cachedOnly {
+				s.triggerDetailBgRefresh(r.Context(), accountID, threadID, "boards", func(ctx context.Context) {
+					fetchUpstream(ctx)
+					if _, afterFP, aErr := s.loadPersistedBoards(ctx, accountID, threadID); aErr == nil && afterFP != beforeFP {
+						s.broadcastBoardUpdated(accountID, threadID, "refresh")
+					}
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"boards": persisted})
+			return
+		}
+	}
+
+	fetchUpstream(r.Context())
+
+	out, _, err := s.loadPersistedBoards(r.Context(), accountID, threadID)
+	if err != nil {
 		s.writeInternalError(w, "boards_list_failed", "Failed to load boards", err)
 		return
 	}

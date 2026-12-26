@@ -14,6 +14,8 @@ import (
 	"vazy/internal/zalo/ws"
 )
 
+const syncModeHistory = "history"
+
 func toAPIQuote(q *QuoteSpec) *api.QuoteSpec {
 	if q == nil {
 		return nil
@@ -492,6 +494,18 @@ func (m *Manager) SyncOldMessages(ctx context.Context, accountID string) (SyncOl
 				m.applyHistoricalControlContent(ctx, accountID, selfUID, content, threadType == defaultThreadGroup)
 			}
 			res.MessagesSynced += batchCount
+			if batchCount > 0 || content.HasControlActivity() {
+				m.emitEvent(ctx, IncomingEvent{
+					AccountID:   accountID,
+					Type:        EventSyncBatch,
+					BatchMode:   syncModeHistory,
+					BatchPhase:  "messages",
+					ThreadIDs:   collectWireBatchThreadIDs(content, selfUID),
+					BatchCount:  batchCount,
+					TotalSynced: res.MessagesSynced,
+					TimestampMs: m.currentTime().UnixMilli(),
+				})
+			}
 			nextCursor := oldestWireMessageID(content, threadType)
 			if nextCursor == "" || nextCursor == lastID {
 				break
@@ -516,6 +530,9 @@ func (m *Manager) SyncOldMessages(ctx context.Context, accountID string) (SyncOl
 		if uErr != nil || len(content.Reactions) == 0 {
 			continue
 		}
+		reactThreadSeen := make(map[string]struct{}, len(content.Reactions))
+		reactThreadIDs := make([]string, 0, len(content.Reactions))
+		batchReactions := 0
 		for _, r := range content.Reactions {
 			sender := string(r.UIDFrom)
 			if sender == "0" {
@@ -523,11 +540,46 @@ func (m *Manager) SyncOldMessages(ctx context.Context, accountID string) (SyncOl
 			}
 			m.applyMessageReactionDB(ctx, accountID, string(r.MsgID), string(r.CliMsgID), sender, r.Icon, r.RType, int64(r.TS))
 			res.ReactionsSynced++
+			batchReactions++
+			tid := string(r.IDTo)
+			if r.GroupID != "" {
+				tid = string(r.GroupID)
+			} else if threadType == defaultThreadUser && tid == selfUID && sender != "" && sender != selfUID {
+				tid = sender
+			}
+			if tid != "" {
+				if _, dup := reactThreadSeen[tid]; !dup {
+					reactThreadSeen[tid] = struct{}{}
+					reactThreadIDs = append(reactThreadIDs, tid)
+				}
+			}
+		}
+		if batchReactions > 0 {
+			m.emitEvent(ctx, IncomingEvent{
+				AccountID:   accountID,
+				Type:        EventSyncBatch,
+				BatchMode:   syncModeHistory,
+				BatchPhase:  "reactions",
+				ThreadIDs:   reactThreadIDs,
+				BatchCount:  batchReactions,
+				TotalSynced: res.MessagesSynced,
+				TimestampMs: m.currentTime().UnixMilli(),
+			})
 		}
 	}
 
 	// Hydrate any unnamed conversations/scopes discovered via conversation states or old-message pulls.
-	m.HydrateUnnamedThreads(ctx, accountID, 120)
+	if hydrated := m.HydrateUnnamedThreads(ctx, accountID, 120); hydrated > 0 {
+		m.emitEvent(ctx, IncomingEvent{
+			AccountID:   accountID,
+			Type:        EventSyncBatch,
+			BatchMode:   syncModeHistory,
+			BatchPhase:  "hydrating",
+			BatchCount:  hydrated,
+			TotalSynced: res.MessagesSynced,
+			TimestampMs: m.currentTime().UnixMilli(),
+		})
+	}
 
 	// Fetch cloud history for My Cloud + up to 10 active recent threads.
 	targets := m.loadTopCloudSyncTargets(ctx, accountID, send2MeID)
@@ -546,6 +598,18 @@ func (m *Manager) SyncOldMessages(ctx context.Context, accountID string) (SyncOl
 		}
 		res.CloudSynced += fetched
 		res.MessagesSynced += fetched
+		if fetched > 0 {
+			m.emitEvent(ctx, IncomingEvent{
+				AccountID:   accountID,
+				Type:        EventSyncBatch,
+				BatchMode:   syncModeHistory,
+				BatchPhase:  "cloud",
+				ThreadIDs:   []string{target.threadID},
+				BatchCount:  fetched,
+				TotalSynced: res.MessagesSynced,
+				TimestampMs: m.currentTime().UnixMilli(),
+			})
+		}
 	}
 
 	m.logger.Info("zalo old messages synced",
@@ -556,6 +620,36 @@ func (m *Manager) SyncOldMessages(ctx context.Context, accountID string) (SyncOl
 		"cloud_synced", res.CloudSynced,
 	)
 	return res, nil
+}
+
+func collectWireBatchThreadIDs(content wire.WSContentWire, selfUID string) []string {
+	seen := make(map[string]struct{}, len(content.Msgs)+len(content.GroupMsgs))
+	out := make([]string, 0, len(content.Msgs)+len(content.GroupMsgs))
+	addTID := func(tid string) {
+		tid = strings.TrimSpace(tid)
+		if tid == "" {
+			return
+		}
+		if _, dup := seen[tid]; !dup {
+			seen[tid] = struct{}{}
+			out = append(out, tid)
+		}
+	}
+	for _, msg := range content.Msgs {
+		sender := string(msg.UIDFrom)
+		if sender == "0" {
+			sender = selfUID
+		}
+		tid := string(msg.IDTo)
+		if sender != "" && sender != selfUID {
+			tid = sender
+		}
+		addTID(tid)
+	}
+	for _, msg := range content.GroupMsgs {
+		addTID(string(msg.IDTo))
+	}
+	return out
 }
 
 type cloudSyncTarget struct {

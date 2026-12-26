@@ -611,6 +611,80 @@ CREATE INDEX IF NOT EXISTS idx_tasks_followup
     WHERE status IN ('new', 'in_progress', 'waiting', 'overdue');
 `,
 	},
+	{
+		version: 3,
+		sql: `
+ALTER TABLE zalo_conversations ADD COLUMN last_msg_type TEXT NOT NULL DEFAULT '';
+
+UPDATE zalo_conversations
+SET
+    last_msg_type = COALESCE(
+        NULLIF(last_msg_type, ''),
+        (SELECT m.msg_type FROM messages m
+         WHERE m.account_id = zalo_conversations.account_id
+           AND m.thread_id = zalo_conversations.thread_id
+           AND m.is_deleted_local = 0
+           AND LOWER(m.msg_type) NOT IN ('chat.delete', 'chat.del', 'chat.undo', 'chat.reaction')
+         ORDER BY m.sent_at DESC LIMIT 1),
+        ''
+    ),
+    last_msg_preview = CASE
+        WHEN last_msg_preview = '' THEN COALESCE((
+            SELECT m.content_text FROM messages m
+            WHERE m.account_id = zalo_conversations.account_id
+              AND m.thread_id = zalo_conversations.thread_id
+              AND m.is_deleted_local = 0
+              AND LOWER(m.msg_type) NOT IN ('chat.delete', 'chat.del', 'chat.undo', 'chat.reaction')
+            ORDER BY m.sent_at DESC LIMIT 1
+        ), '')
+        ELSE last_msg_preview
+    END,
+    last_msg_at = CASE
+        WHEN last_msg_at = 0 THEN COALESCE((
+            SELECT m.sent_at FROM messages m
+            WHERE m.account_id = zalo_conversations.account_id
+              AND m.thread_id = zalo_conversations.thread_id
+              AND m.is_deleted_local = 0
+              AND LOWER(m.msg_type) NOT IN ('chat.delete', 'chat.del', 'chat.undo', 'chat.reaction')
+            ORDER BY m.sent_at DESC LIMIT 1
+        ), 0)
+        ELSE last_msg_at
+    END
+WHERE last_msg_type = '' OR last_msg_preview = '' OR last_msg_at = 0;
+
+UPDATE zalo_conversations
+SET display_name = COALESCE(
+    NULLIF(NULLIF(NULLIF(TRIM((
+        SELECT zg.name FROM zalo_groups zg
+        WHERE zg.account_id = zalo_conversations.account_id AND zg.group_id = zalo_conversations.thread_id
+    )), ''), thread_id), 'Group ' || thread_id),
+    (SELECT COALESCE(
+        NULLIF(NULLIF(TRIM(zct.alias), ''), zalo_conversations.thread_id),
+        NULLIF(NULLIF(TRIM(zct.display_name), ''), zalo_conversations.thread_id),
+        NULLIF(NULLIF(TRIM(zct.zalo_name), ''), zalo_conversations.thread_id)
+    ) FROM zalo_contacts zct
+      WHERE zct.account_id = zalo_conversations.account_id AND zct.user_id = zalo_conversations.thread_id),
+    NULLIF(NULLIF(TRIM((
+        SELECT tp.display_name FROM thread_policies tp
+        WHERE tp.account_id = zalo_conversations.account_id AND tp.thread_id = zalo_conversations.thread_id
+    )), ''), thread_id),
+    (SELECT NULLIF(NULLIF(TRIM(m.sender_name), ''), zalo_conversations.thread_id)
+     FROM messages m
+     WHERE m.account_id = zalo_conversations.account_id
+       AND m.thread_id = zalo_conversations.thread_id
+       AND m.sender_uid = zalo_conversations.thread_id
+       AND m.is_self = 0
+       AND TRIM(m.sender_name) != ''
+       AND TRIM(m.sender_name) != zalo_conversations.thread_id
+     ORDER BY m.sent_at DESC LIMIT 1),
+    display_name
+)
+WHERE TRIM(display_name) = '' OR TRIM(display_name) = thread_id OR TRIM(display_name) = ('Group ' || thread_id);
+
+CREATE INDEX IF NOT EXISTS idx_zalo_conv_inbox_cursor
+    ON zalo_conversations(account_id, is_hidden, is_my_cloud DESC, is_pinned DESC, pin_order ASC, last_msg_at DESC, updated_at DESC, thread_id ASC);
+`,
+	},
 }
 
 func (d *DB) migrate(ctx context.Context) error {

@@ -2453,7 +2453,7 @@ func (m *Manager) persistAndDispatchIncomingEvent(ctx context.Context, ev Incomi
 	ev.RecalledAt = recalledAt
 	ev.RecalledBy = recalledBy
 
-	m.upsertConversationFromMessage(ctx, ev.AccountID, ev.ThreadID, ev.ThreadType, ev.ZaloMsgID, ev.CliMsgID, ev.SenderUID, ev.SenderName, preview, ev.TimestampMs, isHistorical, ev.IsSelf, isRecalled)
+	m.upsertConversationFromMessage(ctx, ev.AccountID, ev.ThreadID, ev.ThreadType, ev.ZaloMsgID, ev.CliMsgID, ev.SenderUID, ev.SenderName, ev.MsgType, preview, ev.TimestampMs, isHistorical, ev.IsSelf, isRecalled)
 
 	if len(ev.Attachments) > 0 && !ev.IsEncrypted {
 		if sink := m.getMediaArchiveSink(); sink != nil {
@@ -2728,7 +2728,7 @@ func marshalHistoricalAttachmentsJSON(atts []AttachmentMeta) string {
 
 func (m *Manager) upsertConversationFromMessage(
 	ctx context.Context,
-	accountID, threadID, threadType, zaloMsgID, cliMsgID, senderUID, senderName, preview string,
+	accountID, threadID, threadType, zaloMsgID, cliMsgID, senderUID, senderName, msgType, preview string,
 	msgAt int64,
 	isHistorical, isSelf, isRecalled bool,
 ) {
@@ -2737,6 +2737,10 @@ func (m *Manager) upsertConversationFromMessage(
 	}
 	if threadType != defaultThreadGroup {
 		threadType = defaultThreadUser
+	}
+	cleanMsgType := strings.TrimSpace(msgType)
+	if cleanMsgType == "" {
+		cleanMsgType = msgTypeText
 	}
 	displayName := ""
 	if threadType == defaultThreadUser && !isSelf {
@@ -2754,8 +2758,8 @@ func (m *Manager) upsertConversationFromMessage(
 	if _, err := m.db.SQL().ExecContext(ctx, `
 		INSERT INTO zalo_conversations (
 			account_id, thread_id, thread_type, display_name, unread_count, last_msg_id, last_cli_msg_id,
-			last_sender_uid, last_msg_preview, last_msg_at, last_message_recalled, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			last_sender_uid, last_msg_type, last_msg_preview, last_msg_at, last_message_recalled, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, thread_id) DO UPDATE SET
 			thread_type = CASE WHEN excluded.thread_type = 'group' THEN 'group' ELSE zalo_conversations.thread_type END,
 			display_name = CASE
@@ -2766,6 +2770,7 @@ func (m *Manager) upsertConversationFromMessage(
 			last_msg_id = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_id ELSE zalo_conversations.last_msg_id END,
 			last_cli_msg_id = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_cli_msg_id ELSE zalo_conversations.last_cli_msg_id END,
 			last_sender_uid = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_sender_uid ELSE zalo_conversations.last_sender_uid END,
+			last_msg_type = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_type ELSE zalo_conversations.last_msg_type END,
 			last_msg_preview = CASE WHEN excluded.last_msg_at >= zalo_conversations.last_msg_at THEN excluded.last_msg_preview ELSE zalo_conversations.last_msg_preview END,
 			last_message_recalled = CASE
 				WHEN excluded.last_msg_at > zalo_conversations.last_msg_at THEN excluded.last_message_recalled
@@ -2774,7 +2779,7 @@ func (m *Manager) upsertConversationFromMessage(
 			END,
 			last_msg_at = MAX(zalo_conversations.last_msg_at, excluded.last_msg_at),
 			updated_at = excluded.updated_at
-	`, accountID, threadID, threadType, displayName, unreadInc, zaloMsgID, cliMsgID, senderUID, trimmedPreview, msgAt, boolToInt(isRecalled), now, unreadInc); err != nil {
+	`, accountID, threadID, threadType, displayName, unreadInc, zaloMsgID, cliMsgID, senderUID, cleanMsgType, trimmedPreview, msgAt, boolToInt(isRecalled), now, unreadInc); err != nil {
 		m.logger.Warn("failed to upsert zalo_conversation from message", "account_id", accountID, "thread_id", threadID, "error", err)
 		return
 	}
@@ -3020,7 +3025,7 @@ func (m *Manager) refreshConversationLastMessageWithExec(ctx context.Context, qe
 		return nil
 	}
 	now := m.currentTime().Unix()
-	zMsgID, cliID, senderUID, preview, sentAt, lastRecalled, found, err := m.queryLatestVisibleMessageWithQuery(ctx, qe, accountID, threadID)
+	zMsgID, cliID, senderUID, msgType, preview, sentAt, lastRecalled, found, err := m.queryLatestVisibleMessageWithQuery(ctx, qe, accountID, threadID)
 	if err != nil {
 		return err
 	}
@@ -3030,20 +3035,20 @@ func (m *Manager) refreshConversationLastMessageWithExec(ctx context.Context, qe
 	if found {
 		_, err = qe.ExecContext(ctx, `
 			UPDATE zalo_conversations
-			SET last_msg_id = ?, last_cli_msg_id = ?, last_sender_uid = ?, last_msg_preview = ?, last_msg_at = ?, last_message_recalled = ?, updated_at = ?
+			SET last_msg_id = ?, last_cli_msg_id = ?, last_sender_uid = ?, last_msg_type = ?, last_msg_preview = ?, last_msg_at = ?, last_message_recalled = ?, updated_at = ?
 			WHERE account_id = ? AND thread_id = ?
-		`, zMsgID, cliID, senderUID, preview, sentAt, boolToInt(lastRecalled), now, accountID, threadID)
+		`, zMsgID, cliID, senderUID, msgType, preview, sentAt, boolToInt(lastRecalled), now, accountID, threadID)
 		return err
 	}
 	_, err = qe.ExecContext(ctx, `
 		UPDATE zalo_conversations
-		SET last_msg_id = '', last_cli_msg_id = '', last_msg_preview = '', last_message_recalled = 0, updated_at = ?
+		SET last_msg_id = '', last_cli_msg_id = '', last_msg_type = '', last_msg_preview = '', last_message_recalled = 0, updated_at = ?
 		WHERE account_id = ? AND thread_id = ?
 	`, now, accountID, threadID)
 	return err
 }
 
-func (m *Manager) queryLatestVisibleMessageWithQuery(ctx context.Context, qe sqlQueryExecer, accountID, threadID string) (string, string, string, string, int64, bool, bool, error) {
+func (m *Manager) queryLatestVisibleMessageWithQuery(ctx context.Context, qe sqlQueryExecer, accountID, threadID string) (string, string, string, string, string, int64, bool, bool, error) {
 	rows, err := qe.QueryContext(ctx, `
 		SELECT zalo_msg_id, cli_msg_id, sender_uid, msg_type, content_text, attachments_json, is_recalled, sent_at
 		FROM messages
@@ -3052,7 +3057,7 @@ func (m *Manager) queryLatestVisibleMessageWithQuery(ctx context.Context, qe sql
 		LIMIT 10
 	`, accountID, threadID)
 	if err != nil {
-		return "", "", "", "", 0, false, false, err
+		return "", "", "", "", "", 0, false, false, err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
@@ -3089,12 +3094,12 @@ func (m *Manager) queryLatestVisibleMessageWithQuery(ctx context.Context, qe sql
 				}
 			}
 		}
-		return zm, cm, su, preview, sa, isRecalled == 1, true, nil
+		return zm, cm, su, mt, preview, sa, isRecalled == 1, true, nil
 	}
 	if err := rows.Err(); err != nil {
-		return "", "", "", "", 0, false, false, err
+		return "", "", "", "", "", 0, false, false, err
 	}
-	return "", "", "", "", 0, false, false, nil
+	return "", "", "", "", "", 0, false, false, nil
 }
 
 func (m *Manager) applyMessageReactionDB(ctx context.Context, accountID, zaloMsgID, cliMsgID, senderUID, icon string, rType int, ts int64) {
@@ -3269,7 +3274,8 @@ func (m *Manager) handleSyncV2Event(ctx context.Context, rt *accountRuntime, sel
 func (m *Manager) setRuntimeStatus(ctx context.Context, rt *accountRuntime, status AccountStatus, reason string) {
 	now := m.currentTime().Unix()
 	rt.mu.Lock()
-	if rt.status == status && (rt.lastError == reason || status == StatusPausedDuplicateSession) {
+	prevStatus := rt.status
+	if prevStatus == status && (rt.lastError == reason || status == StatusPausedDuplicateSession) {
 		rt.mu.Unlock()
 		return
 	}
@@ -3279,6 +3285,26 @@ func (m *Manager) setRuntimeStatus(ctx context.Context, rt *accountRuntime, stat
 		rt.enabled = false
 	}
 	rt.mu.Unlock()
+
+	if prevStatus != status {
+		sanitizedReason := logging.SanitizeString(reason)
+		switch status {
+		case StatusPausedDuplicateSession, StatusRateLimited, StatusError:
+			m.logger.Warn("zalo account status changed",
+				"account_id", rt.accountID,
+				"prev_status", string(prevStatus),
+				"new_status", string(status),
+				"reason", sanitizedReason,
+			)
+		case StatusConnected, StatusDisconnected, StatusConnecting, StatusQRPending:
+			m.logger.Info("zalo account status changed",
+				"account_id", rt.accountID,
+				"prev_status", string(prevStatus),
+				"new_status", string(status),
+				"reason", sanitizedReason,
+			)
+		}
+	}
 
 	switch status {
 	case StatusConnected:

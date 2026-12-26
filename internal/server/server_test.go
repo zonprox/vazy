@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1225,5 +1226,641 @@ func TestPersonalChatScopeUpdatePersistenceAndNotFound(t *testing.T) {
 	if !getRes.Found || getRes.Scope.TaskCreationMode != policy.TaskCreationConfirm ||
 		getRes.Scope.CustomPrompt != "Trả lời ngắn gọn, lịch sự" {
 		t.Fatalf("unexpected GET personal scope: found=%v scope=%+v", getRes.Found, getRes.Scope)
+	}
+}
+
+func setupTestServerWithBroker(t *testing.T, zaloMgr zalo.AccountManager) (*storage.DB, *httptest.Server, *WSHub, *ai.Agent) {
+	t.Helper()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "server_m2.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 42)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	authSvc, err := auth.NewService(t.Context(), db, auth.Options{RequireSetupCode: false, SetupOutput: io.Discard})
+	if err != nil {
+		t.Fatalf("auth.NewService: %v", err)
+	}
+	policyEng, _ := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	taskSvc, _ := task.NewService(db, zaloMgr, nil)
+	appQ, _ := approval.NewQueue(db, zaloMgr, policyEng, taskSvc, nil)
+	reg, _ := ai.NewRegistry(t.Context(), db, vault, "")
+	wsHub := NewWSHub(slog.New(slog.DiscardHandler))
+	agent, err := ai.NewAgent(db, reg, policyEng, appQ, taskSvc, zaloMgr, nil, nil, nil, ai.AgentConfig{EventSink: wsHub.Broadcast})
+	if err != nil {
+		t.Fatalf("ai.NewAgent: %v", err)
+	}
+	srv, err := New(Dependencies{
+		Config: config.Config{
+			ListenAddr:     "127.0.0.1:8080",
+			MasterKey:      masterKey,
+			AllowedOrigins: []string{"http://127.0.0.1:8080"},
+			Timezone:       "Asia/Ho_Chi_Minh",
+		},
+		DB:        db,
+		Auth:      authSvc,
+		ZaloMgr:   zaloMgr,
+		PolicyEng: policyEng,
+		Approvals: appQ,
+		Tasks:     taskSvc,
+		Agent:     agent,
+		Registry:  reg,
+		WSHub:     wsHub,
+		StaticFS:  fstest.MapFS{"index.html": {Data: []byte(`<!doctype html><html><body></body></html>`)}},
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		ts.Close()
+	})
+	return db, ts, wsHub, agent
+}
+
+func TestInboxThreadsCursorDeltaETagAndSingleThread(t *testing.T) {
+	t.Parallel()
+
+	db, ts := setupTestServer(t, nil)
+	cookie := setupAuthedTestSession(t, ts.URL)
+
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, created_at, updated_at)
+		VALUES ('acct-m2', 'self-m2', 'Main', 'imei', 'ua', ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_contacts (account_id, user_id, zalo_name, display_name, is_friend, updated_at)
+		VALUES
+			('acct-m2', 'u-p1', 'Friend One', 'Friend One', 1, ?),
+			('acct-m2', 'u-p2', 'Friend Two', 'Friend Two', 1, ?),
+			('acct-m2', 'u-p3', 'Friend Three', 'Friend Three', 1, ?),
+			('acct-m2', 'u-o1', 'Stranger One', 'Stranger One', 0, ?),
+			('acct-m2', 'u-o2', 'Stranger Two', 'Stranger Two', 0, ?)
+	`, now, now, now, now, now); err != nil {
+		t.Fatalf("seed contacts: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_conversations (
+			account_id, thread_id, thread_type, display_name, is_my_cloud, is_pinned, pin_order,
+			is_hidden, last_msg_type, last_msg_preview, last_msg_at, updated_at
+		) VALUES
+			('acct-m2', 'u-cloud', 'user', 'My Cloud', 1, 1, 0, 0, 'text', 'cloud note', 1700000001000, 1700000001),
+			('acct-m2', 'u-p1', 'user', 'Friend One', 0, 1, 1, 0, 'text', 'pinned msg', 1700000002000, 1700000002),
+			('acct-m2', 'u-p2', 'user', 'Friend Two', 0, 0, 0, 0, 'text', 'hi two', 1700000006000, 1700000006),
+			('acct-m2', 'u-p3', 'user', 'Friend Three', 0, 0, 0, 0, 'text', 'hi three', 1700000005000, 1700000005),
+			('acct-m2', 'u-o1', 'user', 'Stranger One', 0, 0, 0, 0, 'text', 'stranger 1', 1700000004000, 1700000004),
+			('acct-m2', 'u-o2', 'user', 'Stranger Two', 0, 0, 0, 0, 'text', 'stranger 2', 1700000003000, 1700000003),
+			('acct-m2', 'u-hidden', 'user', 'Secret', 0, 0, 0, 1, 'text', 'hidden msg', 1700000007000, 1700000007)
+	`); err != nil {
+		t.Fatalf("seed conversations: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_labels (account_id, label_id, text, color, conversations_json, version, updated_at)
+		VALUES ('acct-m2', 'lbl-vip', 'VIP', '#ff0000', '["u-p3","u-o2"]', 1, ?)
+	`, now); err != nil {
+		t.Fatalf("seed label: %v", err)
+	}
+
+	type pageResp struct {
+		Threads []struct {
+			ThreadID string `json:"thread_id"`
+			Bucket   string `json:"bucket"`
+		} `json:"threads"`
+		NextCursor   string `json:"next_cursor"`
+		HasMore      bool   `json:"has_more"`
+		ServerTimeMs int64  `json:"server_time_ms"`
+	}
+
+	// 1. Keyset cursor pagination (limit=2) returns all 6 visible threads across 3 pages with zero overlap.
+	seenIDs := make([]string, 0, 6)
+	var cursor string
+	var firstETag string
+	for pageIdx := range 3 {
+		u := "/api/v1/inbox/threads?account_id=acct-m2&limit=2"
+		if cursor != "" {
+			u += "&cursor=" + cursor
+		}
+		resp := doAuthedJSON(t, http.MethodGet, ts.URL+u, cookie, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("page %d status=%d, want 200", pageIdx, resp.StatusCode)
+		}
+		if pageIdx == 0 {
+			firstETag = resp.Header.Get("ETag")
+			if firstETag == "" {
+				t.Fatal("expected non-empty ETag on /api/v1/inbox/threads")
+			}
+		}
+		var pr pageResp
+		if err := json.UnmarshalRead(resp.Body, &pr); err != nil {
+			_ = resp.Body.Close()
+			t.Fatalf("decode page %d: %v", pageIdx, err)
+		}
+		_ = resp.Body.Close()
+		if pr.ServerTimeMs <= 0 {
+			t.Fatalf("page %d expected positive server_time_ms", pageIdx)
+		}
+		wantMore := pageIdx < 2
+		if pr.HasMore != wantMore || len(pr.Threads) != 2 {
+			t.Fatalf("page %d len=%d has_more=%v, want 2 / %v", pageIdx, len(pr.Threads), pr.HasMore, wantMore)
+		}
+		for _, th := range pr.Threads {
+			seenIDs = append(seenIDs, th.ThreadID)
+		}
+		cursor = pr.NextCursor
+	}
+	wantOrder := []string{"u-cloud", "u-p1", "u-p2", "u-p3", "u-o1", "u-o2"}
+	if strings.Join(seenIDs, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("cursor paginated order = %v, want %v", seenIDs, wantOrder)
+	}
+
+	// 2. If-None-Match returns 304 Not Modified.
+	req304, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/inbox/threads?account_id=acct-m2&limit=2", nil)
+	req304.AddCookie(cookie)
+	req304.Header.Set("If-None-Match", firstETag)
+	resp304, err := ts.Client().Do(req304)
+	if err != nil {
+		t.Fatalf("GET 304: %v", err)
+	}
+	_ = resp304.Body.Close()
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Fatalf("If-None-Match status=%d, want 304", resp304.StatusCode)
+	}
+
+	// 3. SQL-level filter=other + limit=2 returns non-empty Other threads immediately.
+	respOther := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/threads?account_id=acct-m2&filter=other&limit=2", cookie, "")
+	var otherPR pageResp
+	_ = json.UnmarshalRead(respOther.Body, &otherPR)
+	_ = respOther.Body.Close()
+	if len(otherPR.Threads) != 2 || otherPR.HasMore || otherPR.Threads[0].ThreadID != "u-o1" || otherPR.Threads[1].ThreadID != "u-o2" {
+		t.Fatalf("SQL filter=other failed: %+v", otherPR)
+	}
+
+	// 4. SQL-level label_id=lbl-vip + limit=2 returns exactly the 2 labeled threads.
+	respLbl := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/threads?account_id=acct-m2&label_id=lbl-vip&limit=2", cookie, "")
+	var lblPR pageResp
+	_ = json.UnmarshalRead(respLbl.Body, &lblPR)
+	_ = respLbl.Body.Close()
+	if len(lblPR.Threads) != 2 || lblPR.Threads[0].ThreadID != "u-p3" || lblPR.Threads[1].ThreadID != "u-o2" {
+		t.Fatalf("SQL label_id filter failed: %+v", lblPR)
+	}
+
+	// 5. Delta updated_after uses inclusive second boundary for updated_at to avoid missing same-second metadata updates.
+	respDeltaSameSec := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/threads?account_id=acct-m2&updated_after=1700000005999", cookie, "")
+	var deltaSameSecPR pageResp
+	_ = json.UnmarshalRead(respDeltaSameSec.Body, &deltaSameSecPR)
+	_ = respDeltaSameSec.Body.Close()
+	if len(deltaSameSecPR.Threads) != 2 || deltaSameSecPR.Threads[0].ThreadID != "u-p2" || deltaSameSecPR.Threads[1].ThreadID != "u-p3" {
+		t.Fatalf("updated_after same-second inclusive delta failed: %+v", deltaSameSecPR)
+	}
+
+	respDelta := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/threads?account_id=acct-m2&updated_after=1700000006000", cookie, "")
+	var deltaPR pageResp
+	_ = json.UnmarshalRead(respDelta.Body, &deltaPR)
+	_ = respDelta.Body.Close()
+	if len(deltaPR.Threads) != 1 || deltaPR.Threads[0].ThreadID != "u-p2" {
+		t.Fatalf("updated_after delta failed: %+v", deltaPR)
+	}
+
+	// 6. Single-thread endpoint enforces hidden PIN and returns thread DTO.
+	respHiddenNoPin := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/threads/acct-m2/u-hidden", cookie, "")
+	_ = respHiddenNoPin.Body.Close()
+	if respHiddenNoPin.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET hidden thread without PIN status=%d, want 403", respHiddenNoPin.StatusCode)
+	}
+	reqHiddenPin, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/inbox/threads/acct-m2/u-hidden", nil)
+	reqHiddenPin.AddCookie(cookie)
+	reqHiddenPin.Header.Set("X-Zalo-Hidden-Pin", "1234")
+	respHiddenPin, err := ts.Client().Do(reqHiddenPin)
+	if err != nil {
+		t.Fatalf("GET hidden thread with PIN: %v", err)
+	}
+	_ = respHiddenPin.Body.Close()
+	if respHiddenPin.StatusCode != http.StatusOK {
+		t.Fatalf("GET hidden thread with PIN status=%d, want 200", respHiddenPin.StatusCode)
+	}
+	respMissing := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/threads/acct-m2/nonexistent", cookie, "")
+	_ = respMissing.Body.Close()
+	if respMissing.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET missing thread status=%d, want 404", respMissing.StatusCode)
+	}
+}
+
+func TestThreadMessagesPaginationBeforeAfterClientMsgIDAndReactionPayload(t *testing.T) {
+	t.Parallel()
+
+	mockMgr := &stubDetailZaloMgr{}
+	db, ts, wsHub, agent := setupTestServerWithBroker(t, mockMgr)
+	cookie := setupAuthedTestSession(t, ts.URL)
+
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, created_at, updated_at)
+		VALUES ('acct-msg', 'self-uid', 'Main', 'imei', 'ua', ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_contacts (account_id, user_id, zalo_name, display_name, alias, is_friend, updated_at)
+		VALUES ('acct-msg', 'peer-1', 'Nguyen Van A', 'Anh A', 'Anh A Alias', 1, ?)
+	`, now); err != nil {
+		t.Fatalf("seed contact: %v", err)
+	}
+	for i := 1; i <= 60; i++ {
+		id := "m-" + strconv.Itoa(i)
+		sentAt := int64(i * 1000)
+		if _, err := db.SQL().ExecContext(t.Context(), `
+			INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name, msg_type, content_text, sent_at, created_at)
+			VALUES (?, 'acct-msg', 'peer-1', ?, ?, 'peer-1', 'Nguyen Van A', 'text', ?, ?, ?)
+		`, id, "z-"+id, "c-"+id, "msg "+strconv.Itoa(i), sentAt, now); err != nil {
+			t.Fatalf("seed message %d: %v", i, err)
+		}
+	}
+
+	type msgPage struct {
+		Messages []struct {
+			ID          string         `json:"id"`
+			ZaloMsgID   string         `json:"zalo_msg_id"`
+			ClientMsgID string         `json:"client_msg_id"`
+			SentAt      int64          `json:"sent_at"`
+			ReplyQuote  map[string]any `json:"reply_quote"`
+		} `json:"messages"`
+		HasMore bool `json:"has_more"`
+	}
+
+	// 1. Default limit=50 returns messages 11..60 with has_more=true.
+	resp1 := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/threads/acct-msg/peer-1/messages", cookie, "")
+	var p1 msgPage
+	_ = json.UnmarshalRead(resp1.Body, &p1)
+	_ = resp1.Body.Close()
+	if !p1.HasMore || len(p1.Messages) != 50 || p1.Messages[0].SentAt != 11000 || p1.Messages[49].SentAt != 60000 {
+		t.Fatalf("default messages page wrong: len=%d has_more=%v first=%d last=%d", len(p1.Messages), p1.HasMore, p1.Messages[0].SentAt, p1.Messages[len(p1.Messages)-1].SentAt)
+	}
+
+	// 2. before_sent_at=11000 returns messages 1..10 with has_more=false.
+	resp2 := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/threads/acct-msg/peer-1/messages?before_sent_at=11000", cookie, "")
+	var p2 msgPage
+	_ = json.UnmarshalRead(resp2.Body, &p2)
+	_ = resp2.Body.Close()
+	if p2.HasMore || len(p2.Messages) != 10 || p2.Messages[0].SentAt != 1000 || p2.Messages[9].SentAt != 10000 {
+		t.Fatalf("before_sent_at page wrong: len=%d has_more=%v", len(p2.Messages), p2.HasMore)
+	}
+
+	// 3. after_sent_at=58000 returns messages 59..60 with has_more=false.
+	resp3 := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/threads/acct-msg/peer-1/messages?after_sent_at=58000", cookie, "")
+	var p3 msgPage
+	_ = json.UnmarshalRead(resp3.Body, &p3)
+	_ = resp3.Body.Close()
+	if p3.HasMore || len(p3.Messages) != 2 || p3.Messages[0].SentAt != 59000 || p3.Messages[1].SentAt != 60000 {
+		t.Fatalf("after_sent_at page wrong: len=%d has_more=%v", len(p3.Messages), p3.HasMore)
+	}
+
+	// Subscribe to broker to inspect emitted realtime payloads.
+	subCtx, subCancel := context.WithCancel(t.Context())
+	defer subCancel()
+	sub := wsHub.Broker().subscribe(0, false, "", "test-sess", subCancel)
+	defer wsHub.Broker().unsubscribe(sub.sub)
+
+	// 4. POST /messages echoes client_msg_id & enriches reply_quote in HTTP 201 and WS payload.
+	sendResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/inbox/threads/acct-msg/peer-1/messages", cookie,
+		`{"text":"Reply text","client_msg_id":"opt-client-99","quote_msg_id":"z-m-60"}`)
+	if sendResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST message status=%d, want 201", sendResp.StatusCode)
+	}
+	var sendOut struct {
+		Message struct {
+			ClientMsgID string         `json:"client_msg_id"`
+			ReplyQuote  map[string]any `json:"reply_quote"`
+		} `json:"message"`
+	}
+	_ = json.UnmarshalRead(sendResp.Body, &sendOut)
+	_ = sendResp.Body.Close()
+	if sendOut.Message.ClientMsgID != "opt-client-99" ||
+		sendOut.Message.ReplyQuote["sender_alias"] != "Anh A Alias" ||
+		sendOut.Message.ReplyQuote["sender_original_name"] != "Nguyen Van A" {
+		t.Fatalf("unexpected outbound DTO: %+v", sendOut.Message)
+	}
+
+	// Verify last_msg_type persisted in zalo_conversations.
+	var lastMsgType string
+	_ = db.SQL().QueryRowContext(t.Context(), `SELECT last_msg_type FROM zalo_conversations WHERE account_id = 'acct-msg' AND thread_id = 'peer-1'`).Scan(&lastMsgType)
+	if lastMsgType != "text" {
+		t.Fatalf("last_msg_type = %q, want 'text'", lastMsgType)
+	}
+
+	// Verify WS zalo.message event carries client_msg_id.
+	var gotWSMessage bool
+	for range 3 {
+		select {
+		case rec := <-sub.sub.send:
+			var ev RealtimeWireEvent
+			_ = json.Unmarshal(rec.raw, &ev)
+			if ev.Type == "zalo.message" && ev.Payload["client_msg_id"] == "opt-client-99" {
+				gotWSMessage = true
+			}
+		case <-time.After(time.Second):
+		}
+		if gotWSMessage {
+			break
+		}
+	}
+	if !gotWSMessage {
+		t.Fatal("expected zalo.message WS event carrying client_msg_id=opt-client-99")
+	}
+
+	// 5. POST reaction emits sender_uid='self', by_self=true, r_icon, r_type=-1 for NONE.
+	reactResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/zalo/accounts/acct-msg/messages/z-m-60/reaction", cookie,
+		`{"thread_id":"peer-1","thread_type":"user","icon":"NONE"}`)
+	_ = reactResp.Body.Close()
+	if reactResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST reaction status=%d, want 200", reactResp.StatusCode)
+	}
+	select {
+	case rec := <-sub.sub.send:
+		var ev RealtimeWireEvent
+		_ = json.Unmarshal(rec.raw, &ev)
+		if ev.Type != wsEventMessageUpdated || ev.Payload["sender_uid"] != "self" || ev.Payload["by_self"] != true ||
+			ev.Payload["r_icon"] != "NONE" || ev.Payload["r_type"] != float64(-1) {
+			t.Fatalf("unexpected reaction WS payload: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected reaction WS event")
+	}
+
+	// 6. Agent.HandleZaloEvent emits enriched zalo.message and zalo.sync_batch.
+	if err := agent.HandleZaloEvent(t.Context(), zalo.IncomingEvent{
+		AccountID:   "acct-msg",
+		Type:        zalo.EventMessage,
+		ThreadID:    "peer-1",
+		ThreadType:  "user",
+		ZaloMsgID:   "z-in-enriched",
+		CliMsgID:    "c-in-enriched",
+		SenderUID:   "peer-1",
+		SenderName:  "Nguyen Van A",
+		MsgType:     "text",
+		Text:        "Incoming enriched",
+		TimestampMs: time.Now().UTC().UnixMilli(),
+		ReplyQuote: &zalo.QuoteSpec{
+			MsgID:     "z-m-60",
+			CliMsgID:  "c-m-60",
+			OwnerUID:  "peer-1",
+			Timestamp: 60000,
+			Text:      "msg 60",
+		},
+	}); err != nil {
+		t.Fatalf("HandleZaloEvent EventMessage: %v", err)
+	}
+	select {
+	case rec := <-sub.sub.send:
+		var ev RealtimeWireEvent
+		_ = json.Unmarshal(rec.raw, &ev)
+		rq, _ := ev.Payload["reply_quote"].(map[string]any)
+		if ev.Type != "zalo.message" || ev.Payload["delivery_status"] != "sent" ||
+			ev.Payload["sender_alias"] != "Anh A Alias" || ev.Payload["sender_original_name"] != "Nguyen Van A" ||
+			rq == nil || rq["sender_alias"] != "Anh A Alias" {
+			t.Fatalf("expected enriched incoming zalo.message payload, got %+v", ev.Payload)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected enriched incoming zalo.message event")
+	}
+
+	if err := agent.HandleZaloEvent(t.Context(), zalo.IncomingEvent{
+		AccountID:   "acct-msg",
+		Type:        zalo.EventSyncBatch,
+		BatchMode:   "history",
+		BatchPhase:  "messages",
+		ThreadIDs:   []string{"peer-1"},
+		BatchCount:  12,
+		TotalSynced: 12,
+	}); err != nil {
+		t.Fatalf("HandleZaloEvent EventSyncBatch: %v", err)
+	}
+	select {
+	case rec := <-sub.sub.send:
+		var ev RealtimeWireEvent
+		_ = json.Unmarshal(rec.raw, &ev)
+		if ev.Type != "zalo.sync_batch" || ev.Payload["phase"] != "messages" || ev.Payload["messages_synced"] != float64(12) {
+			t.Fatalf("unexpected zalo.sync_batch event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected zalo.sync_batch event")
+	}
+	_ = subCtx
+}
+
+type stubDetailZaloMgr struct {
+	stubDomainZaloMgr
+	boardCalls   atomic.Int64
+	userCalls    atomic.Int64
+	groupCalls   atomic.Int64
+	memberCalls  atomic.Int64
+	pendingCalls atomic.Int64
+	blockedCalls atomic.Int64
+	groupMembers []string
+}
+
+func (m *stubDetailZaloMgr) AddReactionWithOptions(_ context.Context, _ string, _ zalo.AddReactionRequest) (string, error) {
+	return "react-1", nil
+}
+
+func (m *stubDetailZaloMgr) GetBoardList(_ context.Context, _, _ string) ([]zalo.BoardItem, error) {
+	m.boardCalls.Add(1)
+	return []zalo.BoardItem{{ID: "b-1", Type: "note", Title: "Pinned Note"}}, nil
+}
+
+func (m *stubDetailZaloMgr) GetFriendBoardList(_ context.Context, _, _ string) ([]zalo.BoardItem, error) {
+	m.boardCalls.Add(1)
+	return []zalo.BoardItem{{ID: "b-1", Type: "note", Title: "Pinned Note"}}, nil
+}
+
+func (m *stubDetailZaloMgr) GetReminders(_ context.Context, _, _, _ string) ([]zalo.ReminderInfo, error) {
+	return nil, nil
+}
+
+func (m *stubDetailZaloMgr) GetUserInfo(_ context.Context, _ string, uids []string) ([]zalo.UserInfo, error) {
+	m.userCalls.Add(1)
+	return []zalo.UserInfo{{UID: uids[0], Name: "Friend Cached", ZaloName: "Friend Cached", IsFriend: true}}, nil
+}
+
+func (m *stubDetailZaloMgr) GetAliasList(_ context.Context, _ string) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
+func (m *stubDetailZaloMgr) LastOnline(_ context.Context, _, uid string) (zalo.LastOnlineInfo, error) {
+	return zalo.LastOnlineInfo{UID: uid, IsOnline: false, LastOnlineAt: 1700000000}, nil
+}
+
+func (m *stubDetailZaloMgr) GetRelatedFriendGroup(_ context.Context, _, _ string) ([]string, error) {
+	return nil, nil
+}
+
+func (m *stubDetailZaloMgr) GetQR(_ context.Context, _ string, _ []string) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
+func (m *stubDetailZaloMgr) GetGroupInfo(_ context.Context, _ string, groupIDs []string) ([]zalo.GroupInfo, error) {
+	m.groupCalls.Add(1)
+	return []zalo.GroupInfo{{
+		GroupID:     groupIDs[0],
+		Name:        "Team Group",
+		TotalMember: len(m.groupMembers),
+		MemberUIDs:  m.groupMembers,
+	}}, nil
+}
+
+func (m *stubDetailZaloMgr) GetGroupMembersInfo(_ context.Context, _ string, memberUIDs []string) ([]zalo.UserInfo, error) {
+	m.memberCalls.Add(1)
+	out := make([]zalo.UserInfo, 0, len(memberUIDs))
+	for _, uid := range memberUIDs {
+		out = append(out, zalo.UserInfo{UID: uid, Name: "Member " + uid, ZaloName: "Member " + uid})
+	}
+	return out, nil
+}
+
+func (m *stubDetailZaloMgr) GetGroupLinkDetail(_ context.Context, _, groupID string) (zalo.GroupLinkInfo, error) {
+	return zalo.GroupLinkInfo{GroupID: groupID, Link: "", Enabled: false}, nil
+}
+
+func (m *stubDetailZaloMgr) GetPendingGroupMembers(_ context.Context, _, _ string) ([]string, error) {
+	m.pendingCalls.Add(1)
+	return []string{"u-pend-1"}, nil
+}
+
+func (m *stubDetailZaloMgr) GetGroupBlockedMember(_ context.Context, _, _ string, _, _ int) ([]string, error) {
+	m.blockedCalls.Add(1)
+	return []string{"u-blk-1"}, nil
+}
+
+func TestDBFirstThreadDetailsThrottledAndDeltaOnly(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubDetailZaloMgr{groupMembers: []string{"u-mem-1"}}
+	db, ts, wsHub, _ := setupTestServerWithBroker(t, stub)
+	cookie := setupAuthedTestSession(t, ts.URL)
+
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, created_at, updated_at)
+		VALUES ('acct-det', 'self-det', 'Main', 'imei', 'ua', ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_contacts (account_id, user_id, zalo_name, display_name, is_friend, last_online_at, updated_at)
+		VALUES ('acct-det', 'u-fr-1', 'Friend Cached', 'Friend Cached', 1, 1700000000, ?)
+	`, now); err != nil {
+		t.Fatalf("seed contact: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_groups (account_id, group_id, name, total_members, updated_at)
+		VALUES ('acct-det', 'g-1', 'Team Group', 1, ?),
+		       ('acct-det', 'g-empty-members', 'Empty Members Group', 2, ?)
+	`, now, now); err != nil {
+		t.Fatalf("seed groups: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_group_members (account_id, group_id, user_id, role, display_name, status, updated_at)
+		VALUES
+			('acct-det', 'g-1', 'u-mem-1', 'member', 'Member u-mem-1', 'active', ?),
+			('acct-det', 'g-1', 'u-pend-1', 'member', 'Pending User', 'pending', ?),
+			('acct-det', 'g-1', 'u-blk-1', 'member', 'Blocked User', 'blocked', ?)
+	`, now, now, now); err != nil {
+		t.Fatalf("seed group members: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_boards (account_id, thread_id, board_id, board_type, title, updated_at)
+		VALUES ('acct-det', 'g-1', 'b-1', 'note', 'Pinned Note', ?)
+	`, now); err != nil {
+		t.Fatalf("seed board: %v", err)
+	}
+
+	// 1. ?cached_only=1 serves SQLite immediately with ZERO upstream calls.
+	for _, path := range []string{
+		"/api/v1/zalo/accounts/acct-det/threads/g-1/boards?cached_only=1",
+		"/api/v1/zalo/accounts/acct-det/friends/u-fr-1?cached_only=1",
+		"/api/v1/zalo/accounts/acct-det/groups/g-1?cached_only=1",
+		"/api/v1/zalo/accounts/acct-det/groups/g-1/pending?cached_only=1",
+		"/api/v1/zalo/accounts/acct-det/groups/g-1/blocked?cached_only=1",
+	} {
+		resp := doAuthedJSON(t, http.MethodGet, ts.URL+path, cookie, "")
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d, want 200", path, resp.StatusCode)
+		}
+	}
+	if stub.boardCalls.Load()+stub.userCalls.Load()+stub.groupCalls.Load()+stub.pendingCalls.Load()+stub.blockedCalls.Load() != 0 {
+		t.Fatal("cached_only=1 must not invoke any upstream Zalo calls")
+	}
+
+	// Subscribe to broker to verify NO delta broadcasts occur when upstream returns identical persisted data.
+	subCtx, subCancel := context.WithCancel(t.Context())
+	defer subCancel()
+	sub := wsHub.Broker().subscribe(0, false, "", "test-det", subCancel)
+	defer wsHub.Broker().unsubscribe(sub.sub)
+	_ = subCtx
+
+	// 2. Default DB-first requests trigger throttled background refresh ONCE per 30s cooldown.
+	for range 2 {
+		for _, path := range []string{
+			"/api/v1/zalo/accounts/acct-det/threads/g-1/boards",
+			"/api/v1/zalo/accounts/acct-det/friends/u-fr-1",
+			"/api/v1/zalo/accounts/acct-det/groups/g-1",
+			"/api/v1/zalo/accounts/acct-det/groups/g-1/pending",
+			"/api/v1/zalo/accounts/acct-det/groups/g-1/blocked",
+		} {
+			resp := doAuthedJSON(t, http.MethodGet, ts.URL+path, cookie, "")
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s status=%d, want 200", path, resp.StatusCode)
+			}
+		}
+	}
+	// Wait briefly for background refreshes to settle via closed-server or short deadline poll.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if stub.boardCalls.Load() == 1 && stub.userCalls.Load() == 1 && stub.groupCalls.Load() == 1 &&
+			stub.pendingCalls.Load() == 1 && stub.blockedCalls.Load() == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if stub.boardCalls.Load() != 1 || stub.userCalls.Load() != 1 || stub.groupCalls.Load() != 1 ||
+		stub.pendingCalls.Load() != 1 || stub.blockedCalls.Load() != 1 {
+		t.Fatalf("expected throttled 1 call each, got boards=%d user=%d group=%d pending=%d blocked=%d",
+			stub.boardCalls.Load(), stub.userCalls.Load(), stub.groupCalls.Load(), stub.pendingCalls.Load(), stub.blockedCalls.Load())
+	}
+
+	// Verify 0 spurious delta broadcasts occurred since persisted rows didn't change.
+	select {
+	case rec := <-sub.sub.send:
+		t.Fatalf("expected 0 broadcasts when persisted rows unchanged, got %s", string(rec.raw))
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 3. Group with total_members > 0 and 0 cached members fetches live upstream on default call.
+	beforeEmptyMembers := stub.memberCalls.Load()
+	respEmptyMem := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/zalo/accounts/acct-det/groups/g-empty-members", cookie, "")
+	var gmOut struct {
+		Group struct {
+			Members []map[string]any `json:"members"`
+		} `json:"group"`
+	}
+	_ = json.UnmarshalRead(respEmptyMem.Body, &gmOut)
+	_ = respEmptyMem.Body.Close()
+	if respEmptyMem.StatusCode != http.StatusOK || len(gmOut.Group.Members) != 1 || stub.memberCalls.Load() != beforeEmptyMembers+1 {
+		t.Fatalf("expected live fetch for group with 0 cached members, got status=%d members=%+v memberCalls=%d (before=%d)",
+			respEmptyMem.StatusCode, gmOut.Group.Members, stub.memberCalls.Load(), beforeEmptyMembers)
 	}
 }

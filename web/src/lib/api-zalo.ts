@@ -1,7 +1,10 @@
 import {
+  api,
   requestJSON,
   unwrapList,
+  type InboxMessagesPageResponse,
   type InboxThreadDTO,
+  type InboxThreadsPageResponse,
   type MessageAttachmentDTO,
   type MessageDTO,
   type MessageMentionDTO,
@@ -10,6 +13,21 @@ import {
 
 function acctBase(accountId: string): string {
   return `/api/v1/zalo/accounts/${encodeURIComponent(accountId)}`;
+}
+
+export interface DetailQueryOptions {
+  cachedOnly?: boolean;
+  refresh?: boolean;
+  signal?: AbortSignal;
+}
+
+function detailQueryString(opts?: DetailQueryOptions): string {
+  if (!opts) return "";
+  const params = new URLSearchParams();
+  if (opts.cachedOnly) params.set("cached_only", "1");
+  if (opts.refresh) params.set("refresh", "1");
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
 }
 
 // ============================================================================
@@ -109,6 +127,7 @@ export interface SendRichMessageRequest {
   urgency?: 0 | 1 | 2;
   ttl_ms?: number;
   attachments?: MessageAttachmentDTO[];
+  client_msg_id?: string;
 }
 
 export interface UploadResultDTO {
@@ -450,6 +469,39 @@ export const zaloApi = {
         "threads",
       );
     },
+
+    listThreadsPage: (
+      accountId: string | null,
+      options?: {
+        filter?: ThreadListFilter;
+        labelId?: number;
+        limit?: number;
+        cursor?: string;
+        before_sent_at?: number;
+        updated_after?: number;
+        pin?: string;
+        etag?: string;
+        signal?: AbortSignal;
+      },
+    ): Promise<InboxThreadsPageResponse> => api.inbox.listThreadsPage(accountId, options),
+
+    getThread: (
+      accountId: string,
+      threadId: string,
+      options?: { pin?: string; signal?: AbortSignal },
+    ): Promise<InboxThreadDTO> => api.inbox.getThread(accountId, threadId, options),
+
+    listMessagesPage: (
+      accountId: string,
+      threadId: string,
+      options?: {
+        limit?: number;
+        before_sent_at?: number;
+        after_sent_at?: number;
+        signal?: AbortSignal;
+      },
+    ): Promise<InboxMessagesPageResponse> =>
+      api.inbox.listMessagesPage(accountId, threadId, options),
 
     sendRichMessage: (accountId: string, threadId: string, body: SendRichMessageRequest) =>
       requestJSON<{ message: MessageDTO; takeover_until?: number }>(
@@ -839,12 +891,15 @@ export const zaloApi = {
         { method: "POST", body: "{}" },
       ),
 
-    getDetail: (accountId: string, userId: string) =>
+    getDetail: (accountId: string, userId: string, opts?: DetailQueryOptions) =>
       requestJSON<{
         contact: ZaloContactDTO;
         mutual_groups: ZaloGroupDTO[];
         qr_url?: string;
-      }>(`${acctBase(accountId)}/friends/${encodeURIComponent(userId)}`),
+      }>(
+        `${acctBase(accountId)}/friends/${encodeURIComponent(userId)}${detailQueryString(opts)}`,
+        opts?.signal ? { signal: opts.signal } : {},
+      ),
 
     removeFriend: (accountId: string, userId: string) =>
       requestJSON<void>(`${acctBase(accountId)}/friends/${encodeURIComponent(userId)}`, {
@@ -903,9 +958,10 @@ export const zaloApi = {
         body: JSON.stringify(body),
       }),
 
-    getDetail: (accountId: string, groupId: string) =>
+    getDetail: (accountId: string, groupId: string, opts?: DetailQueryOptions) =>
       requestJSON<{ group: ZaloGroupDTO }>(
-        `${acctBase(accountId)}/groups/${encodeURIComponent(groupId)}`,
+        `${acctBase(accountId)}/groups/${encodeURIComponent(groupId)}${detailQueryString(opts)}`,
+        opts?.signal ? { signal: opts.signal } : {},
       ),
 
     update: (
@@ -971,10 +1027,11 @@ export const zaloApi = {
         { method: "PUT", body: JSON.stringify({ user_id: newOwnerUid }) },
       ),
 
-    listPending: async (accountId: string, groupId: string) =>
+    listPending: async (accountId: string, groupId: string, opts?: DetailQueryOptions) =>
       unwrapList<ZaloGroupMemberDTO>(
         await requestJSON<unknown>(
-          `${acctBase(accountId)}/groups/${encodeURIComponent(groupId)}/pending`,
+          `${acctBase(accountId)}/groups/${encodeURIComponent(groupId)}/pending${detailQueryString(opts)}`,
+          opts?.signal ? { signal: opts.signal } : {},
         ),
         "members",
       ),
@@ -989,10 +1046,11 @@ export const zaloApi = {
         { method: "POST", body: JSON.stringify(body) },
       ),
 
-    listBlocked: async (accountId: string, groupId: string) =>
+    listBlocked: async (accountId: string, groupId: string, opts?: DetailQueryOptions) =>
       unwrapList<ZaloGroupMemberDTO>(
         await requestJSON<unknown>(
-          `${acctBase(accountId)}/groups/${encodeURIComponent(groupId)}/blocked`,
+          `${acctBase(accountId)}/groups/${encodeURIComponent(groupId)}/blocked${detailQueryString(opts)}`,
+          opts?.signal ? { signal: opts.signal } : {},
         ),
         "members",
       ),
@@ -1064,10 +1122,11 @@ export const zaloApi = {
   },
 
   boards: {
-    list: async (accountId: string, threadId: string) =>
+    list: async (accountId: string, threadId: string, opts?: DetailQueryOptions) =>
       unwrapList<ZaloBoardItemDTO>(
         await requestJSON<unknown>(
-          `${acctBase(accountId)}/threads/${encodeURIComponent(threadId)}/boards`,
+          `${acctBase(accountId)}/threads/${encodeURIComponent(threadId)}/boards${detailQueryString(opts)}`,
+          opts?.signal ? { signal: opts.signal } : {},
         ),
         "boards",
       ),

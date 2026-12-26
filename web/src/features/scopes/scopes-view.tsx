@@ -52,7 +52,7 @@ import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
-import { api, type ScopeDTO, type ThreadMode } from "@/lib/api";
+import { api, type ScopeDTO, type TaskCreationMode, type ThreadMode } from "@/lib/api";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 import {
@@ -135,9 +135,97 @@ export default function ScopesView() {
 
   React.useEffect(() => {
     return subscribeEvents((event) => {
+      if (event.type === "zalo.scopes_updated") {
+        const evAid =
+          event.account_id ??
+          (typeof event.payload.account_id === "string" ? event.payload.account_id : "");
+        const evTid = typeof event.payload.thread_id === "string" ? event.payload.thread_id : "";
+        const payloadScope =
+          event.payload.scope && typeof event.payload.scope === "object"
+            ? (event.payload.scope as ScopeDTO)
+            : null;
+        const evMode =
+          typeof event.payload.mode === "string" ? (event.payload.mode as ThreadMode) : null;
+        const hasValidMode =
+          evMode === "ignore" ||
+          evMode === "observe" ||
+          evMode === "copilot" ||
+          evMode === "autonomous";
+        const evTakeoverUntil =
+          typeof event.payload.takeover_until === "number"
+            ? event.payload.takeover_until
+            : null;
+        const evAllowAutoTask =
+          typeof event.payload.allow_auto_task === "boolean"
+            ? event.payload.allow_auto_task
+            : null;
+        const evTaskCreationMode: TaskCreationMode | null =
+          event.payload.task_creation_mode === "auto" ||
+          event.payload.task_creation_mode === "confirm"
+            ? event.payload.task_creation_mode
+            : null;
+
+        if (payloadScope && payloadScope.account_id && payloadScope.thread_id) {
+          if (activeAccountId && payloadScope.account_id !== activeAccountId) return;
+          const key = `scopes:${activeAccountId ?? "all"}`;
+          React.startTransition(() => {
+            setScopes((prev) => {
+              const exists = prev.some(
+                (s) =>
+                  s.account_id === payloadScope.account_id &&
+                  s.thread_id === payloadScope.thread_id,
+              );
+              const next = exists
+                ? prev.map((s) =>
+                    s.account_id === payloadScope.account_id &&
+                    s.thread_id === payloadScope.thread_id
+                      ? payloadScope
+                      : s,
+                  )
+                : [payloadScope, ...prev];
+              setCached(key, next, 60_000);
+              return next;
+            });
+          });
+          return;
+        }
+        if (
+          evAid &&
+          evTid &&
+          (hasValidMode ||
+            evTakeoverUntil !== null ||
+            evAllowAutoTask !== null ||
+            evTaskCreationMode !== null)
+        ) {
+          if (activeAccountId && evAid !== activeAccountId) return;
+          const key = `scopes:${activeAccountId ?? "all"}`;
+          React.startTransition(() => {
+            setScopes((prev) => {
+              const next = prev.map((s) =>
+                s.account_id === evAid && s.thread_id === evTid
+                  ? {
+                      ...s,
+                      ...(hasValidMode ? { mode: evMode } : {}),
+                      ...(evTakeoverUntil !== null ? { takeover_until: evTakeoverUntil } : {}),
+                      ...(evAllowAutoTask !== null ? { allow_auto_task: evAllowAutoTask } : {}),
+                      ...(evTaskCreationMode !== null
+                        ? { task_creation_mode: evTaskCreationMode }
+                        : {}),
+                    }
+                  : s,
+              );
+              setCached(key, next, 60_000);
+              return next;
+            });
+          });
+          return;
+        }
+      }
+
       if (
         event.type === "zalo.scopes_updated" ||
-        (event.type === "zalo.sync_progress" && event.payload.done === true)
+        (event.type === "zalo.sync_progress" && event.payload.done === true) ||
+        event.type === "system.resync_required"
       ) {
         if (wsReloadTimerRef.current !== undefined) {
           clearTimeout(wsReloadTimerRef.current);
@@ -148,7 +236,7 @@ export default function ScopesView() {
         }, 180);
       }
     });
-  }, [subscribeEvents, loadScopes]);
+  }, [subscribeEvents, activeAccountId, loadScopes]);
 
   const connectedTargetAccounts = React.useMemo(
     () =>

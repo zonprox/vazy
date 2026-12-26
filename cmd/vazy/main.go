@@ -366,9 +366,11 @@ func runServe() error {
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
+		BaseContext:       func(net.Listener) context.Context { return runCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	httpSrv.RegisterOnShutdown(srv.Close)
 
 	errCh := make(chan error, 1)
 	go func() {

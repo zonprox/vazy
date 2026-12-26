@@ -2,11 +2,15 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -176,6 +180,133 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) loadPersistedGroupDetail(ctx context.Context, accountID, groupID string) (dto map[string]any, totalMembers int, activeMemberCount int, found bool, fingerprint string, err error) {
+	var (
+		name, desc, avatarURL, creatorUID            string
+		adminsJSON, settingsJSON, inviteLink, globID string
+		groupType, inviteEnabled, totalMem, maxMem   int
+	)
+	qErr := s.db.SQL().QueryRowContext(ctx, `
+		SELECT name, description, group_type, avatar_url, creator_uid,
+		       admin_uids_json, settings_json, invite_link, invite_link_enabled,
+		       total_members, max_members, global_id
+		FROM zalo_groups
+		WHERE account_id = ? AND group_id = ?
+		LIMIT 1
+	`, accountID, groupID).Scan(
+		&name, &desc, &groupType, &avatarURL, &creatorUID,
+		&adminsJSON, &settingsJSON, &inviteLink, &inviteEnabled,
+		&totalMem, &maxMem, &globID,
+	)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return nil, 0, 0, false, "", nil
+	}
+	if qErr != nil {
+		return nil, 0, 0, false, "", qErr
+	}
+
+	var admins []string
+	if adminsJSON != "" && adminsJSON != "[]" {
+		_ = json.Unmarshal([]byte(adminsJSON), &admins)
+	}
+	var settings map[string]any
+	if settingsJSON != "" && settingsJSON != "{}" {
+		_ = json.Unmarshal([]byte(settingsJSON), &settings)
+	}
+
+	fpHash := sha256.New()
+	_, _ = fpHash.Write([]byte(
+		groupID + "\x00" + name + "\x00" + desc + "\x00" + strconv.Itoa(groupType) + "\x00" +
+			avatarURL + "\x00" + creatorUID + "\x00" + adminsJSON + "\x00" + settingsJSON + "\x00" +
+			inviteLink + "\x00" + strconv.Itoa(inviteEnabled) + "\x00" +
+			strconv.Itoa(totalMem) + "\x00" + strconv.Itoa(maxMem) + "\x00" + globID + "\n",
+	))
+
+	rows, mErr := s.db.SQL().QueryContext(ctx, `
+		SELECT zgm.user_id, zgm.role, zgm.display_name, zgm.avatar_url,
+		       COALESCE(zc.alias, ''), COALESCE(zc.zalo_name, ''), COALESCE(zc.display_name, ''), COALESCE(zc.avatar_url, '')
+		FROM zalo_group_members zgm
+		LEFT JOIN zalo_contacts zc ON zc.account_id = zgm.account_id AND zc.user_id = zgm.user_id
+		WHERE zgm.account_id = ? AND zgm.group_id = ? AND zgm.status = 'active'
+		ORDER BY zgm.user_id ASC
+	`, accountID, groupID)
+	if mErr != nil {
+		return nil, 0, 0, false, "", mErr
+	}
+	defer func() { _ = rows.Close() }()
+
+	var members []map[string]any
+	for rows.Next() {
+		var uid, role, mName, mAvatar, alias, zName, cName, cAvatar string
+		if rows.Scan(&uid, &role, &mName, &mAvatar, &alias, &zName, &cName, &cAvatar) != nil || uid == "" {
+			continue
+		}
+		if uid == creatorUID {
+			role = keyOwner
+		} else if slices.Contains(admins, uid) {
+			role = "deputy"
+		}
+		originalName := strings.TrimSpace(zName)
+		if originalName == "" && strings.TrimSpace(alias) == "" {
+			if cand := strings.TrimSpace(cName); cand != "" && cand != uid {
+				originalName = cand
+			} else if cand := strings.TrimSpace(mName); cand != "" && cand != uid {
+				originalName = cand
+			}
+		}
+		dname := strings.TrimSpace(alias)
+		if dname == "" {
+			dname = strings.TrimSpace(cName)
+		}
+		if dname == "" {
+			dname = strings.TrimSpace(mName)
+		}
+		if dname == "" {
+			dname = originalName
+		}
+		if dname == "" {
+			dname = uid
+		}
+		av := mAvatar
+		if av == "" {
+			av = cAvatar
+		}
+		memberDTO := map[string]any{
+			keyUserID:      uid,
+			keyRole:        role,
+			keyDisplayName: dname,
+			keyAvatarURL:   s.signMediaURL(accountID, av, false),
+			keyStatus:      "active",
+		}
+		if strings.TrimSpace(alias) != "" {
+			memberDTO[keyAlias] = strings.TrimSpace(alias)
+		}
+		if originalName != "" {
+			memberDTO[keyOriginalName] = originalName
+		}
+		members = append(members, memberDTO)
+		_, _ = fpHash.Write([]byte("m:" + uid + "\x00" + role + "\x00" + dname + "\x00" + av + "\n"))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, 0, false, "", err
+	}
+
+	g := zalo.GroupInfo{
+		GroupID:     groupID,
+		Name:        name,
+		Description: desc,
+		GroupType:   groupType,
+		AvatarURL:   avatarURL,
+		CreatorUID:  creatorUID,
+		AdminUIDs:   admins,
+		TotalMember: totalMem,
+		MaxMember:   maxMem,
+		GlobalID:    globID,
+		Settings:    settings,
+	}
+	return s.toGroupDTO(accountID, g, inviteLink, inviteEnabled == 1, desc, members), totalMem, len(members), true, hex.EncodeToString(fpHash.Sum(nil)), nil
+}
+
 func (s *Server) handleGetGroupDetail(w http.ResponseWriter, r *http.Request) {
 	if s.zaloMgr == nil {
 		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
@@ -187,76 +318,115 @@ func (s *Server) handleGetGroupDetail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
 		return
 	}
-	groups, err := s.zaloMgr.GetGroupInfo(r.Context(), accountID, []string{groupID})
+
+	cachedOnly, forceRefresh := parseDetailQueryFlags(r)
+	fetchUpstreamAndPersist := func(ctx context.Context) (zalo.GroupInfo, []map[string]any, string, bool, error) {
+		groups, err := s.zaloMgr.GetGroupInfo(ctx, accountID, []string{groupID})
+		if err != nil {
+			return zalo.GroupInfo{}, nil, "", false, err
+		}
+		if len(groups) == 0 {
+			return zalo.GroupInfo{}, nil, "", false, nil
+		}
+		g := groups[0]
+		var members []map[string]any
+		if len(g.MemberUIDs) > 0 {
+			users, mErr := s.zaloMgr.GetGroupMembersInfo(ctx, accountID, g.MemberUIDs)
+			userMap := make(map[string]zalo.UserInfo, len(users))
+			if mErr == nil {
+				for _, u := range users {
+					userMap[u.UID] = u
+				}
+			}
+			contactNames := s.loadContactNamesMap(ctx, accountID)
+			for _, uid := range g.MemberUIDs {
+				u := userMap[uid]
+				c := contactNames[uid]
+				role := roleMember
+				if uid == g.CreatorUID {
+					role = keyOwner
+				} else if slices.Contains(g.AdminUIDs, uid) {
+					role = "deputy"
+				}
+				originalName := strings.TrimSpace(u.ZaloName)
+				if originalName == "" {
+					originalName = c.originalName
+				}
+				if originalName == "" && c.alias == "" && strings.TrimSpace(u.Name) != "" && strings.TrimSpace(u.Name) != uid {
+					originalName = strings.TrimSpace(u.Name)
+				}
+				dname := c.alias
+				if dname == "" {
+					dname = strings.TrimSpace(u.Name)
+				}
+				if dname == "" {
+					dname = c.displayName
+				}
+				if dname == "" {
+					dname = originalName
+				}
+				if dname == "" {
+					dname = uid
+				}
+				memberDTO := map[string]any{
+					keyUserID:      uid,
+					keyRole:        role,
+					keyDisplayName: dname,
+					keyAvatarURL:   s.signMediaURL(accountID, u.AvatarURL, false),
+					keyStatus:      "active",
+				}
+				if c.alias != "" {
+					memberDTO[keyAlias] = c.alias
+				}
+				if originalName != "" {
+					memberDTO[keyOriginalName] = originalName
+				}
+				members = append(members, memberDTO)
+			}
+		}
+		var linkURL string
+		var linkEnabled bool
+		if linkInfo, lErr := s.zaloMgr.GetGroupLinkDetail(ctx, accountID, groupID); lErr == nil {
+			linkURL = linkInfo.Link
+			linkEnabled = linkInfo.Enabled
+		}
+		return g, members, linkURL, linkEnabled, nil
+	}
+
+	if !forceRefresh {
+		dto, totalMem, activeMemCount, found, beforeFP, err := s.loadPersistedGroupDetail(r.Context(), accountID, groupID)
+		if err != nil {
+			s.writeInternalError(w, "group_detail_failed", "Failed to load group details", err)
+			return
+		}
+		if cachedOnly && !found {
+			writeError(w, http.StatusNotFound, "group_not_found", "Group not found")
+			return
+		}
+		if cachedOnly || (found && (totalMem == 0 || activeMemCount > 0)) {
+			if !cachedOnly {
+				s.triggerDetailBgRefresh(r.Context(), accountID, groupID, "group_detail", func(ctx context.Context) {
+					if _, _, _, _, uErr := fetchUpstreamAndPersist(ctx); uErr != nil {
+						return
+					}
+					if _, _, _, _, afterFP, aErr := s.loadPersistedGroupDetail(ctx, accountID, groupID); aErr == nil && afterFP != beforeFP {
+						s.broadcastGroupEvent(accountID, groupID, "update")
+					}
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{threadTypeGroup: dto})
+			return
+		}
+	}
+
+	g, members, linkURL, linkEnabled, err := fetchUpstreamAndPersist(r.Context())
 	if err != nil {
 		s.writeZaloDomainError(w, "group_detail_failed", err)
 		return
 	}
-	if len(groups) == 0 {
+	if g.GroupID == "" {
 		writeError(w, http.StatusNotFound, "group_not_found", "Group not found")
 		return
-	}
-	g := groups[0]
-	var members []map[string]any
-	if len(g.MemberUIDs) > 0 {
-		users, mErr := s.zaloMgr.GetGroupMembersInfo(r.Context(), accountID, g.MemberUIDs)
-		userMap := make(map[string]zalo.UserInfo, len(users))
-		if mErr == nil {
-			for _, u := range users {
-				userMap[u.UID] = u
-			}
-		}
-		contactNames := s.loadContactNamesMap(r.Context(), accountID)
-		for _, uid := range g.MemberUIDs {
-			u := userMap[uid]
-			c := contactNames[uid]
-			role := "member"
-			if uid == g.CreatorUID {
-				role = keyOwner
-			} else if slices.Contains(g.AdminUIDs, uid) {
-				role = "deputy"
-			}
-			originalName := strings.TrimSpace(u.ZaloName)
-			if originalName == "" {
-				originalName = c.originalName
-			}
-			if originalName == "" && c.alias == "" && strings.TrimSpace(u.Name) != "" && strings.TrimSpace(u.Name) != uid {
-				originalName = strings.TrimSpace(u.Name)
-			}
-			dname := c.alias
-			if dname == "" {
-				dname = strings.TrimSpace(u.Name)
-			}
-			if dname == "" {
-				dname = c.displayName
-			}
-			if dname == "" {
-				dname = originalName
-			}
-			if dname == "" {
-				dname = uid
-			}
-			memberDTO := map[string]any{
-				keyUserID:      uid,
-				"role":         role,
-				keyDisplayName: dname,
-				keyAvatarURL:   s.signMediaURL(accountID, u.AvatarURL, false),
-				keyStatus:      "active",
-			}
-			if c.alias != "" {
-				memberDTO[keyAlias] = c.alias
-			}
-			if originalName != "" {
-				memberDTO[keyOriginalName] = originalName
-			}
-			members = append(members, memberDTO)
-		}
-	}
-	var linkURL string
-	var linkEnabled bool
-	if linkInfo, lErr := s.zaloMgr.GetGroupLinkDetail(r.Context(), accountID, groupID); lErr == nil {
-		linkURL = linkInfo.Link
-		linkEnabled = linkInfo.Enabled
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		threadTypeGroup: s.toGroupDTO(accountID, g, linkURL, linkEnabled, g.Description, members),
@@ -532,6 +702,74 @@ func (s *Server) handleTransferGroupOwner(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) loadPersistedGroupStatusMembers(ctx context.Context, accountID, groupID, status string) ([]map[string]any, string, error) {
+	rows, err := s.db.SQL().QueryContext(ctx, `
+		SELECT zgm.user_id, zgm.display_name, zgm.avatar_url,
+		       COALESCE(zc.alias, ''), COALESCE(zc.zalo_name, ''), COALESCE(zc.display_name, ''), COALESCE(zc.avatar_url, '')
+		FROM zalo_group_members zgm
+		LEFT JOIN zalo_contacts zc ON zc.account_id = zgm.account_id AND zc.user_id = zgm.user_id
+		WHERE zgm.account_id = ? AND zgm.group_id = ? AND zgm.status = ?
+		ORDER BY zgm.user_id ASC
+	`, accountID, groupID, status)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]map[string]any, 0)
+	fpHash := sha256.New()
+	for rows.Next() {
+		var uid, mName, mAvatar, alias, zName, cName, cAvatar string
+		if rows.Scan(&uid, &mName, &mAvatar, &alias, &zName, &cName, &cAvatar) != nil || uid == "" {
+			continue
+		}
+		originalName := strings.TrimSpace(zName)
+		if originalName == "" && strings.TrimSpace(alias) == "" {
+			if cand := strings.TrimSpace(cName); cand != "" && cand != uid {
+				originalName = cand
+			} else if cand := strings.TrimSpace(mName); cand != "" && cand != uid {
+				originalName = cand
+			}
+		}
+		name := strings.TrimSpace(alias)
+		if name == "" {
+			name = strings.TrimSpace(cName)
+		}
+		if name == "" {
+			name = strings.TrimSpace(mName)
+		}
+		if name == "" {
+			name = originalName
+		}
+		if name == "" {
+			name = uid
+		}
+		av := mAvatar
+		if av == "" {
+			av = cAvatar
+		}
+		memberDTO := map[string]any{
+			keyUserID:      uid,
+			keyRole:        roleMember,
+			keyDisplayName: name,
+			keyAvatarURL:   s.signMediaURL(accountID, av, false),
+			keyStatus:      status,
+		}
+		if strings.TrimSpace(alias) != "" {
+			memberDTO[keyAlias] = strings.TrimSpace(alias)
+		}
+		if originalName != "" {
+			memberDTO[keyOriginalName] = originalName
+		}
+		out = append(out, memberDTO)
+		_, _ = fpHash.Write([]byte(uid + "\x00" + name + "\x00" + av + "\n"))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	return out, hex.EncodeToString(fpHash.Sum(nil)), nil
+}
+
 func (s *Server) handleListPendingMembers(w http.ResponseWriter, r *http.Request) {
 	if s.zaloMgr == nil {
 		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
@@ -543,6 +781,30 @@ func (s *Server) handleListPendingMembers(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
 		return
 	}
+
+	cachedOnly, forceRefresh := parseDetailQueryFlags(r)
+	if !forceRefresh {
+		persisted, beforeFP, err := s.loadPersistedGroupStatusMembers(r.Context(), accountID, groupID, "pending")
+		if err != nil {
+			s.writeInternalError(w, "pending_members_failed", "Failed to load pending members", err)
+			return
+		}
+		if cachedOnly || len(persisted) > 0 {
+			if !cachedOnly {
+				s.triggerDetailBgRefresh(r.Context(), accountID, groupID, "group_pending", func(ctx context.Context) {
+					if _, uErr := s.zaloMgr.GetPendingGroupMembers(ctx, accountID, groupID); uErr != nil {
+						return
+					}
+					if _, afterFP, aErr := s.loadPersistedGroupStatusMembers(ctx, accountID, groupID, "pending"); aErr == nil && afterFP != beforeFP {
+						s.broadcastGroupEvent(accountID, groupID, "join_request")
+					}
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{keyMembers: persisted, keySupported: true})
+			return
+		}
+	}
+
 	uids, err := s.zaloMgr.GetPendingGroupMembers(r.Context(), accountID, groupID)
 	if err != nil {
 		if isGroupAdminOnlyWireError(err) {
@@ -594,6 +856,30 @@ func (s *Server) handleListBlockedMembers(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
 		return
 	}
+
+	cachedOnly, forceRefresh := parseDetailQueryFlags(r)
+	if !forceRefresh {
+		persisted, beforeFP, err := s.loadPersistedGroupStatusMembers(r.Context(), accountID, groupID, "blocked")
+		if err != nil {
+			s.writeInternalError(w, "blocked_members_failed", "Failed to load blocked members", err)
+			return
+		}
+		if cachedOnly || len(persisted) > 0 {
+			if !cachedOnly {
+				s.triggerDetailBgRefresh(r.Context(), accountID, groupID, "group_blocked", func(ctx context.Context) {
+					if _, uErr := s.zaloMgr.GetGroupBlockedMember(ctx, accountID, groupID, 1, 50); uErr != nil {
+						return
+					}
+					if _, afterFP, aErr := s.loadPersistedGroupStatusMembers(ctx, accountID, groupID, "blocked"); aErr == nil && afterFP != beforeFP {
+						s.broadcastGroupEvent(accountID, groupID, "block_member")
+					}
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{keyMembers: persisted, keySupported: true})
+			return
+		}
+	}
+
 	uids, err := s.zaloMgr.GetGroupBlockedMember(r.Context(), accountID, groupID, 1, 50)
 	if err != nil {
 		if isGroupAdminOnlyWireError(err) {
@@ -917,7 +1203,7 @@ func (s *Server) resolveGroupMemberDTOs(r *http.Request, accountID string, uids 
 		}
 		memberDTO := map[string]any{
 			keyUserID:      uid,
-			"role":         "member",
+			keyRole:        roleMember,
 			keyDisplayName: name,
 			keyAvatarURL:   s.signMediaURL(accountID, u.AvatarURL, false),
 			keyStatus:      status,
