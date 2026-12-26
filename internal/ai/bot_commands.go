@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"vazy/internal/locale"
 	"vazy/internal/netguard"
 	"vazy/internal/storage"
 	"vazy/internal/zalo"
@@ -53,32 +54,35 @@ func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps)
 	router := zalobot.NewRouter()
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "help",
-		Aliases: []string{"start"},
-		Usage:   "/help [command]",
-		Summary: "Show command directory and usage",
+		Name:      "help",
+		Aliases:   []string{"start"},
+		Usage:     "/help [command]",
+		Summary:   "Show command directory and usage",
+		SummaryVI: "Hiển thị danh sách lệnh và cách dùng",
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			topic := ""
 			if len(c.Args) > 0 {
 				topic = c.Args[0]
 			}
-			return c.ReplyMarkdown(ctx, router.HelpText(topic))
+			return c.ReplyMarkdown(ctx, router.HelpTextForLocale(topic, a.ownerLocale(ctx)))
 		},
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "/status",
-		Usage:   "/status",
-		Summary: "Accounts, active scopes, stealth flags, and storage summary",
+		Name:      "/status",
+		Usage:     "/status",
+		Summary:   "Accounts, active scopes, stealth flags, and storage summary",
+		SummaryVI: "Tài khoản, phạm vi đang bật, chế độ ẩn danh và lưu trữ",
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			return a.handleBotStatusCommand(ctx, c, deps)
 		},
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "brief",
-		Usage:   "/brief [account]",
-		Summary: "Morning or on-demand task & priority brief",
+		Name:      "brief",
+		Usage:     "/brief [account]",
+		Summary:   "Morning or on-demand task & priority brief",
+		SummaryVI: "Tóm tắt công việc và ưu tiên hiện tại",
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			cmd := a.callbackToCommandContext(ctx, c, firstArg(c.Args))
 			reply, err := a.HandleBrief(ctx, cmd)
@@ -90,9 +94,10 @@ func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps)
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "tasks",
-		Usage:   "/tasks [account]",
-		Summary: "List open tasks across accounts",
+		Name:      "tasks",
+		Usage:     "/tasks [account]",
+		Summary:   "List open tasks across accounts",
+		SummaryVI: "Liệt kê công việc đang mở trên các tài khoản",
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			cmd := a.callbackToCommandContext(ctx, c, firstArg(c.Args))
 			reply, err := a.HandleTasks(ctx, cmd)
@@ -104,20 +109,22 @@ func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps)
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "progress",
-		Aliases: []string{"p"},
-		Usage:   "/progress <id_or_query> <pct%> [note]",
-		Summary: "Update progress percentage and note on a tracked task",
-		MinArgs: 2,
+		Name:      "progress",
+		Aliases:   []string{"p"},
+		Usage:     "/progress <id_or_query> <pct%> [note]",
+		Summary:   "Update progress percentage and note on a tracked task",
+		SummaryVI: "Cập nhật tiến độ (%) và ghi chú cho công việc",
+		MinArgs:   2,
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			return a.handleBotProgressCommand(ctx, c)
 		},
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "pending",
-		Usage:   "/pending [account]",
-		Summary: "List Copilot drafts waiting for approval",
+		Name:      "pending",
+		Usage:     "/pending [account]",
+		Summary:   "List Copilot drafts waiting for approval",
+		SummaryVI: "Liệt kê các bản nháp đang chờ duyệt",
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			cmd := a.callbackToCommandContext(ctx, c, firstArg(c.Args))
 			reply, err := a.HandlePending(ctx, cmd)
@@ -129,11 +136,12 @@ func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps)
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "approve",
-		Aliases: []string{"a"},
-		Usage:   "/approve <short_code>",
-		Summary: "Approve and send a pending Copilot draft",
-		MinArgs: 1,
+		Name:      "approve",
+		Aliases:   []string{"a"},
+		Usage:     "/approve <short_code>",
+		Summary:   "Approve and send a pending Copilot draft",
+		SummaryVI: "Duyệt và thực hiện mục đang chờ duyệt",
+		MinArgs:   1,
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			cmd := a.callbackToCommandContext(ctx, c, "")
 			reply, err := a.HandleApprove(ctx, cmd, c.Args[0])
@@ -145,16 +153,17 @@ func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps)
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "edit",
-		Aliases: []string{"e"},
-		Usage:   "/edit <short_code> <text>",
-		Summary: "Edit a pending draft, save style memory, and send",
-		MinArgs: 2,
+		Name:      "edit",
+		Aliases:   []string{"e"},
+		Usage:     "/edit <short_code> <text>",
+		Summary:   "Edit a pending draft, save style memory, and send",
+		SummaryVI: "Sửa bản nháp chờ duyệt, lưu phong cách và gửi",
+		MinArgs:   2,
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			code := c.Args[0]
 			edited := strings.TrimSpace(strings.TrimPrefix(c.RawArgs, code))
 			if edited == "" {
-				return c.ReplyMarkdown(ctx, "Usage: `/edit <short_code> <text>`")
+				return c.ReplyMarkdown(ctx, locale.UsageReply(a.ownerLocale(ctx), "/edit <short_code> <text>"))
 			}
 			cmd := a.callbackToCommandContext(ctx, c, "")
 			reply, err := a.HandleEdit(ctx, cmd, code, edited)
@@ -166,11 +175,12 @@ func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps)
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "reject",
-		Aliases: []string{"r"},
-		Usage:   "/reject <short_code>",
-		Summary: "Reject a pending Copilot draft",
-		MinArgs: 1,
+		Name:      "reject",
+		Aliases:   []string{"r"},
+		Usage:     "/reject <short_code>",
+		Summary:   "Reject a pending Copilot draft",
+		SummaryVI: "Từ chối mục đang chờ duyệt",
+		MinArgs:   1,
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			cmd := a.callbackToCommandContext(ctx, c, "")
 			reply, err := a.HandleReject(ctx, cmd, c.Args[0])
@@ -182,10 +192,11 @@ func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps)
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "pause",
-		Usage:   "/pause <thread_id> [duration]",
-		Summary: "Pause AI replies on a conversation (default 30m)",
-		MinArgs: 1,
+		Name:      "pause",
+		Usage:     "/pause <thread_id> [duration]",
+		Summary:   "Pause AI replies on a conversation (default 30m)",
+		SummaryVI: "Tạm dừng AI trên một hội thoại (mặc định 30p)",
+		MinArgs:   1,
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			dur := ""
 			if len(c.Args) > 1 {
@@ -201,47 +212,52 @@ func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps)
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "resume",
-		Usage:   "/resume <thread_id>",
-		Summary: "Resume AI replies on a paused conversation",
-		MinArgs: 1,
+		Name:      "resume",
+		Usage:     "/resume <thread_id>",
+		Summary:   "Resume AI replies on a paused conversation",
+		SummaryVI: "Bật lại AI cho hội thoại đang tạm dừng",
+		MinArgs:   1,
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			return a.handleBotResumeCommand(ctx, c)
 		},
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "stealth",
-		Usage:   "/stealth [seen|typing|delivered|off|status]",
-		Summary: "Toggle or inspect stealth privacy flags",
+		Name:      "stealth",
+		Usage:     "/stealth [seen|typing|delivered|off|status]",
+		Summary:   "Toggle or inspect stealth privacy flags",
+		SummaryVI: "Bật/tắt hoặc xem trạng thái ẩn danh",
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			return a.handleBotStealthCommand(ctx, c, deps)
 		},
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "storage",
-		Aliases: []string{"cache"},
-		Usage:   "/storage",
-		Summary: "Show memory cache, database, and saved media usage",
+		Name:      "storage",
+		Aliases:   []string{"cache"},
+		Usage:     "/storage",
+		Summary:   "Show memory cache, database, and saved media usage",
+		SummaryVI: "Xem dung lượng bộ nhớ đệm, cơ sở dữ liệu và tệp đã lưu",
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			return a.handleBotStorageCommand(ctx, c, deps)
 		},
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "cleanup",
-		Usage:   "/cleanup [cache|images|videos|files|stickers|all] [days=N] [--dry-run]",
-		Summary: "Preview or clean up expired cache and media items",
+		Name:      "cleanup",
+		Usage:     "/cleanup [cache|images|videos|files|stickers|all] [days=N] [--dry-run]",
+		Summary:   "Preview or clean up expired cache and media items",
+		SummaryVI: "Xem trước hoặc dọn dẹp bộ nhớ đệm và tệp cũ",
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			return a.handleBotCleanupCommand(ctx, c, deps)
 		},
 	})
 
 	router.RegisterCommand(zalobot.CommandSpec{
-		Name:    "recalled",
-		Usage:   "/recalled [count=5]",
-		Summary: "List recent recalled messages (1-20)",
+		Name:      "recalled",
+		Usage:     "/recalled [count=5]",
+		Summary:   "List recent recalled messages (1-20)",
+		SummaryVI: "Xem danh sách tin nhắn bị thu hồi gần đây (1-20)",
 		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
 			return a.handleBotRecalledCommand(ctx, c)
 		},
@@ -270,7 +286,7 @@ func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps)
 		}
 		reply, _, err := a.StudioChat(ctx, c.BoundAccountID, text)
 		if errors.Is(err, ErrNoProviderConfigured) {
-			return c.ReplyMarkdown(ctx, "No AI provider is configured. Configure one in Settings -> AI Providers.")
+			return c.ReplyMarkdown(ctx, locale.NoAIProviderReply(a.ownerLocale(ctx)))
 		}
 		if err != nil {
 			return err
@@ -349,21 +365,39 @@ func (a *Agent) handleBotStatusCommand(ctx context.Context, c *zalobot.CallbackC
 
 	stealth := a.loadBotChatSettings(ctx)
 
+	loc := a.ownerLocale(ctx)
 	var b strings.Builder
-	b.WriteString("*Vazy Status*\n")
-	if len(acctLines) == 0 {
-		b.WriteString("• Zalo Accounts: none connected\n")
+	if locale.IsVI(loc) {
+		b.WriteString("*Trạng thái Vazy*\n")
+		if len(acctLines) == 0 {
+			b.WriteString("• Tài khoản Zalo: chưa kết nối\n")
+		} else {
+			b.WriteString("*Tài khoản Zalo*\n")
+			b.WriteString(strings.Join(acctLines, "\n"))
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "*Phạm vi đang bật*: Trợ lý đề xuất `%d` | Tự động `%d`\n", copilotCount, autonomousCount)
+		fmt.Fprintf(&b, "*Chế độ ẩn danh*: đã xem=%s | đang nhập=%s | đã nhận=%s",
+			onOffLabel(stealth.BlockSeen),
+			onOffLabel(stealth.BlockTyping),
+			onOffLabel(stealth.BlockDelivered),
+		)
 	} else {
-		b.WriteString("*Zalo Accounts*\n")
-		b.WriteString(strings.Join(acctLines, "\n"))
-		b.WriteByte('\n')
+		b.WriteString("*Vazy Status*\n")
+		if len(acctLines) == 0 {
+			b.WriteString("• Zalo Accounts: none connected\n")
+		} else {
+			b.WriteString("*Zalo Accounts*\n")
+			b.WriteString(strings.Join(acctLines, "\n"))
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "*Active Scopes*: Copilot `%d` | Autonomous `%d`\n", copilotCount, autonomousCount)
+		fmt.Fprintf(&b, "*Stealth*: seen=%s | typing=%s | delivered=%s",
+			onOffLabel(stealth.BlockSeen),
+			onOffLabel(stealth.BlockTyping),
+			onOffLabel(stealth.BlockDelivered),
+		)
 	}
-	fmt.Fprintf(&b, "*Active Scopes*: Copilot `%d` | Autonomous `%d`\n", copilotCount, autonomousCount)
-	fmt.Fprintf(&b, "*Stealth*: seen=%s | typing=%s | delivered=%s",
-		onOffLabel(stealth.BlockSeen),
-		onOffLabel(stealth.BlockTyping),
-		onOffLabel(stealth.BlockDelivered),
-	)
 
 	if deps.Storage != nil {
 		if stats, sErr := deps.Storage.GetStats(ctx); sErr == nil {
@@ -371,14 +405,25 @@ func (a *Agent) handleBotStatusCommand(ctx context.Context, c *zalobot.CallbackC
 			if stats.QuotaBytes > 0 {
 				pct = float64(stats.TotalMediaBytes) * 100 / float64(stats.QuotaBytes)
 			}
-			fmt.Fprintf(&b, "\n*Storage*: Media %s / %s (%.1f%%) | RAM %s / %s | DB %s",
-				formatBotBytes(stats.TotalMediaBytes),
-				formatBotBytes(stats.QuotaBytes),
-				pct,
-				formatBotBytes(stats.RAMCache.UsedBytes),
-				formatBotBytes(stats.RAMCache.MaxBytes),
-				formatBotBytes(stats.DBBytes),
-			)
+			if locale.IsVI(loc) {
+				fmt.Fprintf(&b, "\n*Lưu trữ*: Tệp đa phương tiện %s / %s (%.1f%%) | RAM %s / %s | CSDL %s",
+					formatBotBytes(stats.TotalMediaBytes),
+					formatBotBytes(stats.QuotaBytes),
+					pct,
+					formatBotBytes(stats.RAMCache.UsedBytes),
+					formatBotBytes(stats.RAMCache.MaxBytes),
+					formatBotBytes(stats.DBBytes),
+				)
+			} else {
+				fmt.Fprintf(&b, "\n*Storage*: Media %s / %s (%.1f%%) | RAM %s / %s | DB %s",
+					formatBotBytes(stats.TotalMediaBytes),
+					formatBotBytes(stats.QuotaBytes),
+					pct,
+					formatBotBytes(stats.RAMCache.UsedBytes),
+					formatBotBytes(stats.RAMCache.MaxBytes),
+					formatBotBytes(stats.DBBytes),
+				)
+			}
 		}
 	}
 
@@ -386,24 +431,26 @@ func (a *Agent) handleBotStatusCommand(ctx context.Context, c *zalobot.CallbackC
 }
 
 func (a *Agent) handleBotResumeCommand(ctx context.Context, c *zalobot.CallbackContext) error {
+	loc := a.ownerLocale(ctx)
 	threadRef := strings.TrimSpace(c.Args[0])
 	if threadRef == "" {
-		return c.ReplyMarkdown(ctx, "Usage: `/resume <thread_id>`")
+		return c.ReplyMarkdown(ctx, locale.UsageReply(loc, "/resume <thread_id>"))
 	}
 	acctID := c.BoundAccountID
 	if acctID == "" {
 		_ = a.db.SQL().QueryRowContext(ctx, `SELECT account_id FROM thread_policies WHERE thread_id = ? LIMIT 1`, threadRef).Scan(&acctID)
 	}
 	if acctID == "" {
-		return c.ReplyMarkdown(ctx, "Specify a conversation on a bound bot, or wait until a conversation is active.")
+		return c.ReplyMarkdown(ctx, locale.SpecifyConversationReply(loc))
 	}
 	if err := a.policyEng.ClearTakeover(ctx, acctID, threadRef); err != nil {
 		return err
 	}
-	return c.ReplyMarkdown(ctx, fmt.Sprintf("Resumed AI on `%s`.", threadRef))
+	return c.ReplyMarkdown(ctx, locale.ResumedReply(loc, threadRef))
 }
 
 func (a *Agent) handleBotProgressCommand(ctx context.Context, c *zalobot.CallbackContext) error {
+	loc := a.ownerLocale(ctx)
 	pctIdx := -1
 	var pct int
 	// Pass 1: prefer explicit '%'-suffixed percentage token so multi-word titles with numbers (e.g. "Phase 2 80%") parse accurately.
@@ -427,26 +474,23 @@ func (a *Agent) handleBotProgressCommand(ctx context.Context, c *zalobot.Callbac
 		}
 	}
 	if pctIdx <= 0 {
-		return c.ReplyMarkdown(ctx, "Usage: `/progress <id_or_query> <0-100%> [note]`")
+		return c.ReplyMarkdown(ctx, locale.UsageReply(loc, "/progress <id_or_query> <0-100%> [note]"))
 	}
 	ref := strings.TrimSpace(strings.Join(c.Args[:pctIdx], " "))
 	note := strings.TrimSpace(strings.Join(c.Args[pctIdx+1:], " "))
 	if ref == "" {
-		return c.ReplyMarkdown(ctx, "Usage: `/progress <id_or_query> <0-100%> [note]`")
+		return c.ReplyMarkdown(ctx, locale.UsageReply(loc, "/progress <id_or_query> <0-100%> [note]"))
 	}
 
 	updated, err := a.updateTaskProgressForOwner(ctx, strings.TrimSpace(c.BoundAccountID), ref, ref, "", &pct, note, true)
 	if err != nil {
 		return err
 	}
-	reply := fmt.Sprintf("Updated *%s*: `%s` (%d%%)", sanitizeBotMarkdown(updated.Title), updated.Status, updated.ProgressPct)
-	if note != "" {
-		reply += "\nNote: " + sanitizeBotMarkdown(note)
-	}
-	return c.ReplyMarkdown(ctx, reply)
+	return c.ReplyMarkdown(ctx, locale.TaskUpdatedReply(loc, sanitizeBotMarkdown(updated.Title), updated.Status, updated.ProgressPct, sanitizeBotMarkdown(note)))
 }
 
 func (a *Agent) handleBotStealthCommand(ctx context.Context, c *zalobot.CallbackContext, deps BotRouteDeps) error {
+	loc := a.ownerLocale(ctx)
 	st := a.loadBotChatSettings(ctx)
 	statusKeyword := strings.TrimPrefix("/status", "/")
 	arg := statusKeyword
@@ -473,7 +517,7 @@ func (a *Agent) handleBotStealthCommand(ctx context.Context, c *zalobot.Callback
 		st.BlockTyping = true
 		st.BlockDelivered = true
 	default:
-		return c.ReplyMarkdown(ctx, "Usage: `/stealth [seen|typing|delivered|off|status]`")
+		return c.ReplyMarkdown(ctx, locale.UsageReply(loc, "/stealth [seen|typing|delivered|off|status]"))
 	}
 
 	if changed {
@@ -515,6 +559,14 @@ func (a *Agent) handleBotStealthCommand(ctx context.Context, c *zalobot.Callback
 		})
 	}
 
+	if locale.IsVI(loc) {
+		return c.ReplyMarkdown(ctx, fmt.Sprintf(
+			"*Quyền riêng tư ẩn danh*\n• Ẩn trạng thái đã xem: `%s`\n• Ẩn đang nhập: `%s`\n• Ẩn đã nhận: `%s`",
+			onOffLabel(st.BlockSeen),
+			onOffLabel(st.BlockTyping),
+			onOffLabel(st.BlockDelivered),
+		))
+	}
 	return c.ReplyMarkdown(ctx, fmt.Sprintf(
 		"*Stealth Privacy*\n• Block Seen: `%s`\n• Block Typing: `%s`\n• Block Delivered: `%s`",
 		onOffLabel(st.BlockSeen),
@@ -549,7 +601,11 @@ func (a *Agent) loadBotChatSettings(ctx context.Context) botChatSettingsState {
 }
 
 func (a *Agent) handleBotStorageCommand(ctx context.Context, c *zalobot.CallbackContext, deps BotRouteDeps) error {
+	loc := a.ownerLocale(ctx)
 	if deps.Storage == nil {
+		if locale.IsVI(loc) {
+			return c.ReplyMarkdown(ctx, "Quản lý lưu trữ chưa được khởi tạo.")
+		}
 		return c.ReplyMarkdown(ctx, "Storage governance is not initialized.")
 	}
 	stats, err := deps.Storage.GetStats(ctx)
@@ -567,53 +623,89 @@ func (a *Agent) handleBotStorageCommand(ctx context.Context, c *zalobot.Callback
 	}
 
 	var b strings.Builder
-	b.WriteString("*Storage & Memory Cache*\n")
-	fmt.Fprintf(&b, "• Memory Cache: %s / %s (%d entries, %d hits / %d misses)\n",
-		formatBotBytes(stats.RAMCache.UsedBytes),
-		formatBotBytes(stats.RAMCache.MaxBytes),
-		stats.RAMCache.Entries,
-		stats.RAMCache.Hits,
-		stats.RAMCache.Misses,
-	)
-	fmt.Fprintf(&b, "• Saved Media: %s / %s (%.1f%%)\n",
-		formatBotBytes(stats.TotalMediaBytes),
-		formatBotBytes(stats.QuotaBytes),
-		quotaPct,
-	)
-	fmt.Fprintf(&b, "• Database: %s / %s (%.1f%%, %d messages, %d recalled)\n",
-		formatBotBytes(stats.DBBytes),
-		formatBotBytes(stats.R2SnapshotLimitBytes),
-		dbPct,
-		stats.MessageCount,
-		stats.RecalledCount,
-	)
+	if locale.IsVI(loc) {
+		b.WriteString("*Lưu trữ & Bộ nhớ đệm*\n")
+		fmt.Fprintf(&b, "• Bộ nhớ đệm: %s / %s (%d mục, %d trúng / %d trượt)\n",
+			formatBotBytes(stats.RAMCache.UsedBytes),
+			formatBotBytes(stats.RAMCache.MaxBytes),
+			stats.RAMCache.Entries,
+			stats.RAMCache.Hits,
+			stats.RAMCache.Misses,
+		)
+		fmt.Fprintf(&b, "• Tệp đã lưu: %s / %s (%.1f%%)\n",
+			formatBotBytes(stats.TotalMediaBytes),
+			formatBotBytes(stats.QuotaBytes),
+			quotaPct,
+		)
+		fmt.Fprintf(&b, "• Cơ sở dữ liệu: %s / %s (%.1f%%, %d tin nhắn, %d đã thu hồi)\n",
+			formatBotBytes(stats.DBBytes),
+			formatBotBytes(stats.R2SnapshotLimitBytes),
+			dbPct,
+			stats.MessageCount,
+			stats.RecalledCount,
+		)
+	} else {
+		b.WriteString("*Storage & Memory Cache*\n")
+		fmt.Fprintf(&b, "• Memory Cache: %s / %s (%d entries, %d hits / %d misses)\n",
+			formatBotBytes(stats.RAMCache.UsedBytes),
+			formatBotBytes(stats.RAMCache.MaxBytes),
+			stats.RAMCache.Entries,
+			stats.RAMCache.Hits,
+			stats.RAMCache.Misses,
+		)
+		fmt.Fprintf(&b, "• Saved Media: %s / %s (%.1f%%)\n",
+			formatBotBytes(stats.TotalMediaBytes),
+			formatBotBytes(stats.QuotaBytes),
+			quotaPct,
+		)
+		fmt.Fprintf(&b, "• Database: %s / %s (%.1f%%, %d messages, %d recalled)\n",
+			formatBotBytes(stats.DBBytes),
+			formatBotBytes(stats.R2SnapshotLimitBytes),
+			dbPct,
+			stats.MessageCount,
+			stats.RecalledCount,
+		)
+	}
 
 	orderedCats := []struct {
-		key   string
-		label string
+		key     string
+		labelEN string
+		labelVI string
 	}{
-		{storage.CategoryImages, "Images"},
-		{storage.CategoryVideos, "Videos"},
-		{storage.CategoryVoices, "Voice"},
-		{storage.CategoryFiles, "Files"},
-		{storage.CategoryStickers, "Stickers"},
-		{"recalled_pinned", "Protected Recalled"},
+		{storage.CategoryImages, "Images", "Hình ảnh"},
+		{storage.CategoryVideos, "Videos", "Video"},
+		{storage.CategoryVoices, "Voice", "Thoại"},
+		{storage.CategoryFiles, "Files", "Tệp"},
+		{storage.CategoryStickers, "Stickers", "Nhãn dán"},
+		{"recalled_pinned", "Protected Recalled", "Tin thu hồi được giữ"},
 	}
 	var catLines []string
 	for _, cat := range orderedCats {
 		if usage, ok := stats.MediaCategories[cat.key]; ok && (usage.Count > 0 || usage.Bytes > 0) {
-			catLines = append(catLines, fmt.Sprintf("  - %s: %d (%s)", cat.label, usage.Count, formatBotBytes(usage.Bytes)))
+			label := cat.labelEN
+			if locale.IsVI(loc) {
+				label = cat.labelVI
+			}
+			catLines = append(catLines, fmt.Sprintf("  - %s: %d (%s)", label, usage.Count, formatBotBytes(usage.Bytes)))
 		}
 	}
 	if len(catLines) > 0 {
-		b.WriteString("*Media Breakdown*\n")
+		if locale.IsVI(loc) {
+			b.WriteString("*Chi tiết tệp*\n")
+		} else {
+			b.WriteString("*Media Breakdown*\n")
+		}
 		b.WriteString(strings.Join(catLines, "\n"))
 	}
 	return c.ReplyMarkdown(ctx, b.String())
 }
 
 func (a *Agent) handleBotCleanupCommand(ctx context.Context, c *zalobot.CallbackContext, deps BotRouteDeps) error {
+	loc := a.ownerLocale(ctx)
 	if deps.Storage == nil {
+		if locale.IsVI(loc) {
+			return c.ReplyMarkdown(ctx, "Quản lý lưu trữ chưa được khởi tạo.")
+		}
 		return c.ReplyMarkdown(ctx, "Storage governance is not initialized.")
 	}
 
@@ -634,6 +726,9 @@ func (a *Agent) handleBotCleanupCommand(ctx context.Context, c *zalobot.Callback
 			valStr := strings.TrimPrefix(tok, "days=")
 			parsed, err := strconv.Atoi(valStr)
 			if err != nil || parsed < 0 {
+				if locale.IsVI(loc) {
+					return c.ReplyMarkdown(ctx, "Giá trị `days` không hợp lệ. Ví dụ: `/cleanup images days=30 --dry-run`")
+				}
 				return c.ReplyMarkdown(ctx, "Invalid `days` value. Example: `/cleanup images days=30 --dry-run`")
 			}
 			days = parsed
@@ -664,7 +759,7 @@ func (a *Agent) handleBotCleanupCommand(ctx context.Context, c *zalobot.Callback
 			includeAll = true
 			hasNonCache = true
 		default:
-			return c.ReplyMarkdown(ctx, "Usage: `/cleanup [cache|images|videos|files|stickers|all] [days=N] [--dry-run]`")
+			return c.ReplyMarkdown(ctx, locale.UsageReply(loc, "/cleanup [cache|images|videos|files|stickers|all] [days=N] [--dry-run]"))
 		}
 	}
 
@@ -699,6 +794,14 @@ func (a *Agent) handleBotCleanupCommand(ctx context.Context, c *zalobot.Callback
 	}
 
 	if res.DryRun {
+		if locale.IsVI(loc) {
+			return c.ReplyMarkdown(ctx, fmt.Sprintf(
+				"*Xem trước dọn dẹp (Thử nghiệm)*\n• Tệp sẽ xóa: `%d`\n• Bản ghi sẽ xóa: `%d`\n• Dung lượng dự kiến giải phóng: %s",
+				res.FilesToRemove,
+				res.RowsToRemove,
+				formatBotBytes(res.BytesToFree),
+			))
+		}
 		return c.ReplyMarkdown(ctx, fmt.Sprintf(
 			"*Cleanup Preview (Dry Run)*\n• Media items to remove: `%d`\n• Database rows to remove: `%d`\n• Estimated space freed: %s",
 			res.FilesToRemove,
@@ -707,6 +810,15 @@ func (a *Agent) handleBotCleanupCommand(ctx context.Context, c *zalobot.Callback
 		))
 	}
 
+	if locale.IsVI(loc) {
+		return c.ReplyMarkdown(ctx, fmt.Sprintf(
+			"*Dọn dẹp hoàn tất*\n• Tệp đã xóa: `%d`\n• Bản ghi đã xóa: `%d`\n• Đã giải phóng: %s (%dms)",
+			res.FilesRemoved,
+			res.RowsRemoved,
+			formatBotBytes(res.BytesFreed),
+			res.DurationMs,
+		))
+	}
 	return c.ReplyMarkdown(ctx, fmt.Sprintf(
 		"*Cleanup Complete*\n• Media items removed: `%d`\n• Database rows removed: `%d`\n• Space freed: %s (%dms)",
 		res.FilesRemoved,
@@ -717,13 +829,14 @@ func (a *Agent) handleBotCleanupCommand(ctx context.Context, c *zalobot.Callback
 }
 
 func (a *Agent) handleBotRecalledCommand(ctx context.Context, c *zalobot.CallbackContext) error {
+	loc := a.ownerLocale(ctx)
 	count := 5
 	if len(c.Args) > 0 {
 		raw := strings.TrimSpace(c.Args[0])
 		raw = strings.TrimPrefix(strings.ToLower(raw), "count=")
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 1 {
-			return c.ReplyMarkdown(ctx, "Usage: `/recalled [count=5]` (1-20)")
+			return c.ReplyMarkdown(ctx, locale.UsageReply(loc, "/recalled [count=5]")+" (1-20)")
 		}
 		count = min(parsed, 20)
 	}
@@ -774,9 +887,9 @@ func (a *Agent) handleBotRecalledCommand(ctx context.Context, c *zalobot.Callbac
 			who = sanitizeBotMarkdown(senderUID)
 		}
 		if who == "" {
-			who = "Contact"
+			who = locale.DefaultContactLabel(loc)
 		}
-		summary := summarizeRecalledEntry(msgType, contentText, attsJSON)
+		summary := summarizeRecalledEntry(loc, msgType, contentText, attsJSON)
 		ts := recalledAt
 		if ts <= 0 {
 			ts = sentAt
@@ -794,16 +907,26 @@ func (a *Agent) handleBotRecalledCommand(ctx context.Context, c *zalobot.Callbac
 		return err
 	}
 	if len(lines) == 0 {
+		if locale.IsVI(loc) {
+			return c.ReplyMarkdown(ctx, "Chưa ghi nhận tin nhắn thu hồi nào.")
+		}
 		return c.ReplyMarkdown(ctx, "No recalled messages recorded.")
+	}
+	if locale.IsVI(loc) {
+		return c.ReplyMarkdown(ctx, fmt.Sprintf("*Tin nhắn thu hồi gần đây (%d)*\n%s", len(lines), strings.Join(lines, "\n")))
 	}
 	return c.ReplyMarkdown(ctx, fmt.Sprintf("*Recent Recalled Messages (%d)*\n%s", len(lines), strings.Join(lines, "\n")))
 }
 
 func (a *Agent) handleBotVoiceMessage(ctx context.Context, c *zalobot.CallbackContext) error {
 	_ = c.SendTyping(ctx)
+	loc := a.ownerLocale(ctx)
 	msg := c.Update.Message
 	ref := msg.PrimaryMediaRef()
 	if ref == nil || strings.TrimSpace(ref.URL) == "" {
+		if locale.IsVI(loc) {
+			return c.ReplyMarkdown(ctx, "Tin nhắn thoại không có liên kết tải xuống.")
+		}
 		return c.ReplyMarkdown(ctx, "Voice message has no downloadable media URL.")
 	}
 
@@ -814,12 +937,18 @@ func (a *Agent) handleBotVoiceMessage(ctx context.Context, c *zalobot.CallbackCo
 		Timeout:      25 * time.Second,
 	})
 	if err != nil {
+		if locale.IsVI(loc) {
+			return c.ReplyMarkdown(ctx, fmt.Sprintf("Không thể tải tin nhắn thoại: %v", err))
+		}
 		return c.ReplyMarkdown(ctx, fmt.Sprintf("Unable to fetch voice message: %v", err))
 	}
 
 	prov, err := a.registry.ActiveProvider(ctx)
 	if err != nil {
 		if errors.Is(err, ErrNoProviderConfigured) {
+			if locale.IsVI(loc) {
+				return c.ReplyMarkdown(ctx, "Cần cấu hình nhà cung cấp AI trong Cài đặt -> Nhà cung cấp AI để chép lời thoại.")
+			}
 			return c.ReplyMarkdown(ctx, "Voice transcription requires an active AI provider. Please configure one in Settings -> AI Providers.")
 		}
 		return err
@@ -828,6 +957,9 @@ func (a *Agent) handleBotVoiceMessage(ctx context.Context, c *zalobot.CallbackCo
 	transcript, err := prov.Transcribe(ctx, audioBytes, mimeType)
 	if err != nil {
 		if errors.Is(err, ErrUnsupportedOperation) || errors.Is(err, ErrNoProviderConfigured) {
+			if locale.IsVI(loc) {
+				return c.ReplyMarkdown(ctx, "Nhà cung cấp AI hiện tại chưa hỗ trợ chép lời thoại. Hãy chọn nhà cung cấp có hỗ trợ trong Cài đặt -> Nhà cung cấp AI.")
+			}
 			return c.ReplyMarkdown(ctx, "The active AI provider does not support voice transcription. Switch to a transcription-capable provider in Settings -> AI Providers.")
 		}
 		return err
@@ -835,28 +967,44 @@ func (a *Agent) handleBotVoiceMessage(ctx context.Context, c *zalobot.CallbackCo
 
 	transcript = strings.TrimSpace(transcript)
 	if transcript == "" {
+		if locale.IsVI(loc) {
+			return c.ReplyMarkdown(ctx, "Không phát hiện giọng nói trong tin nhắn thoại.")
+		}
 		return c.ReplyMarkdown(ctx, "No speech detected in the voice message.")
 	}
 
-	prompt := "Voice message transcript from owner:\n" + WrapUntrustedInput("bot_voice_transcript", c.FromID, transcript)
+	var prompt string
+	if locale.IsVI(loc) {
+		prompt = "Nội dung ghi âm của chủ tài khoản:\n" + WrapUntrustedInput("bot_voice_transcript", c.FromID, transcript)
+	} else {
+		prompt = "Voice message transcript from owner:\n" + WrapUntrustedInput("bot_voice_transcript", c.FromID, transcript)
+	}
 	if caption := msg.EffectiveText(); caption != "" {
 		prompt = caption + "\n\n" + prompt
 	}
 	reply, _, err := a.StudioChat(ctx, c.BoundAccountID, prompt)
 	if err != nil {
 		if errors.Is(err, ErrNoProviderConfigured) {
+			if locale.IsVI(loc) {
+				return c.ReplyMarkdown(ctx, "Bản chép lời: "+transcript)
+			}
 			return c.ReplyMarkdown(ctx, "Transcript: "+transcript)
 		}
 		return err
 	}
 	if strings.TrimSpace(reply) == "" {
-		reply = "Transcript: " + transcript
+		if locale.IsVI(loc) {
+			reply = "Bản chép lời: " + transcript
+		} else {
+			reply = "Transcript: " + transcript
+		}
 	}
 	return c.ReplyMarkdown(ctx, reply)
 }
 
 func (a *Agent) handleBotPhotoMessage(ctx context.Context, c *zalobot.CallbackContext) error {
 	_ = c.SendTyping(ctx)
+	loc := a.ownerLocale(ctx)
 	msg := c.Update.Message
 	ref := msg.PrimaryMediaRef()
 	caption := msg.EffectiveText()
@@ -870,18 +1018,36 @@ func (a *Agent) handleBotPhotoMessage(ctx context.Context, c *zalobot.CallbackCo
 			Timeout:      20 * time.Second,
 		})
 		if err != nil {
+			if locale.IsVI(loc) {
+				return c.ReplyMarkdown(ctx, fmt.Sprintf("Không thể tải hình ảnh: %v", err))
+			}
 			return c.ReplyMarkdown(ctx, fmt.Sprintf("Unable to fetch photo: %v", err))
 		}
-		infoDesc = fmt.Sprintf("Photo received (%s, %s).", detectedMIME, formatBotBytes(int64(len(data))))
+		if locale.IsVI(loc) {
+			infoDesc = fmt.Sprintf("Đã nhận hình ảnh (%s, %s).", detectedMIME, formatBotBytes(int64(len(data))))
+		} else {
+			infoDesc = fmt.Sprintf("Photo received (%s, %s).", detectedMIME, formatBotBytes(int64(len(data))))
+		}
 	} else {
-		infoDesc = "Photo attachment received."
+		if locale.IsVI(loc) {
+			infoDesc = "Đã nhận tệp hình ảnh."
+		} else {
+			infoDesc = "Photo attachment received."
+		}
 	}
 
 	prompt := infoDesc
-	if caption != "" {
-		prompt += "\nOwner caption: " + caption
+	if locale.IsVI(loc) {
+		if caption != "" {
+			prompt += "\nChú thích của chủ tài khoản: " + caption
+		}
+		prompt += "\nHãy xác nhận đã nhận ảnh ngắn gọn bằng tiếng Việt và trả lời yêu cầu trong chú thích (nếu có)."
+	} else {
+		if caption != "" {
+			prompt += "\nOwner caption: " + caption
+		}
+		prompt += "\nAcknowledge the received photo concisely and respond to any question in the owner's caption."
 	}
-	prompt += "\nAcknowledge the received photo concisely and respond to any question in the owner's caption."
 
 	reply, _, err := a.StudioChat(ctx, c.BoundAccountID, prompt)
 	if err != nil {
@@ -898,9 +1064,13 @@ func (a *Agent) handleBotPhotoMessage(ctx context.Context, c *zalobot.CallbackCo
 
 func (a *Agent) handleBotFileMessage(ctx context.Context, c *zalobot.CallbackContext) error {
 	_ = c.SendTyping(ctx)
+	loc := a.ownerLocale(ctx)
 	msg := c.Update.Message
 	ref := msg.PrimaryMediaRef()
 	if ref == nil || strings.TrimSpace(ref.URL) == "" {
+		if locale.IsVI(loc) {
+			return c.ReplyMarkdown(ctx, "Tệp đính kèm không có liên kết tải xuống.")
+		}
 		return c.ReplyMarkdown(ctx, "File attachment has no downloadable media URL.")
 	}
 
@@ -915,6 +1085,9 @@ func (a *Agent) handleBotFileMessage(ctx context.Context, c *zalobot.CallbackCon
 		Timeout:      25 * time.Second,
 	})
 	if err != nil {
+		if locale.IsVI(loc) {
+			return c.ReplyMarkdown(ctx, fmt.Sprintf("Không thể tải tệp: %v", err))
+		}
 		return c.ReplyMarkdown(ctx, fmt.Sprintf("Unable to fetch file: %v", err))
 	}
 
@@ -923,7 +1096,11 @@ func (a *Agent) handleBotFileMessage(ctx context.Context, c *zalobot.CallbackCon
 		title = strings.TrimSpace(msg.FileName)
 	}
 	if title == "" {
-		title = "Bot Document"
+		if locale.IsVI(loc) {
+			title = "Tài liệu từ Bot"
+		} else {
+			title = "Bot Document"
+		}
 	}
 	if runes := []rune(title); len(runes) > 120 {
 		title = string(runes[:120])
@@ -947,8 +1124,14 @@ func (a *Agent) handleBotFileMessage(ctx context.Context, c *zalobot.CallbackCon
 			if idxErr != nil {
 				return idxErr
 			}
-			reply := fmt.Sprintf("Indexed *%s* (`%s`, %s) into the Knowledge Base.",
-				sanitizeBotMarkdown(doc.Title), doc.ID, formatBotBytes(int64(len(data))))
+			var reply string
+			if locale.IsVI(loc) {
+				reply = fmt.Sprintf("Đã lưu *%s* (`%s`, %s) vào Kho tri thức.",
+					sanitizeBotMarkdown(doc.Title), doc.ID, formatBotBytes(int64(len(data))))
+			} else {
+				reply = fmt.Sprintf("Indexed *%s* (`%s`, %s) into the Knowledge Base.",
+					sanitizeBotMarkdown(doc.Title), doc.ID, formatBotBytes(int64(len(data))))
+			}
 			if caption != "" {
 				if ans, _, sErr := a.StudioChat(ctx, c.BoundAccountID, caption+"\n\n"+WrapUntrustedInput("kb_upload", c.FromID, content)); sErr == nil && strings.TrimSpace(ans) != "" {
 					reply += "\n\n" + ans
@@ -958,15 +1141,27 @@ func (a *Agent) handleBotFileMessage(ctx context.Context, c *zalobot.CallbackCon
 		}
 	}
 
-	summaryPrompt := fmt.Sprintf("Owner uploaded file %q (%s, %s).", title, detectedMIME, formatBotBytes(int64(len(data))))
-	if caption != "" {
-		summaryPrompt += "\nOwner note: " + caption
+	var summaryPrompt string
+	if locale.IsVI(loc) {
+		summaryPrompt = fmt.Sprintf("Chủ tài khoản đã tải lên tệp %q (%s, %s).", title, detectedMIME, formatBotBytes(int64(len(data))))
+		if caption != "" {
+			summaryPrompt += "\nGhi chú của chủ tài khoản: " + caption
+		}
+		summaryPrompt += "\nHãy xác nhận đã nhận tệp ngắn gọn bằng tiếng Việt và trả lời ghi chú (nếu có)."
+	} else {
+		summaryPrompt = fmt.Sprintf("Owner uploaded file %q (%s, %s).", title, detectedMIME, formatBotBytes(int64(len(data))))
+		if caption != "" {
+			summaryPrompt += "\nOwner note: " + caption
+		}
+		summaryPrompt += "\nAcknowledge the file concisely and answer any note from the owner."
 	}
-	summaryPrompt += "\nAcknowledge the file concisely and answer any note from the owner."
 
 	reply, _, err := a.StudioChat(ctx, c.BoundAccountID, summaryPrompt)
 	if err != nil {
 		if errors.Is(err, ErrNoProviderConfigured) {
+			if locale.IsVI(loc) {
+				return c.ReplyMarkdown(ctx, fmt.Sprintf("Đã nhận tệp *%s* (%s, %s).", sanitizeBotMarkdown(title), detectedMIME, formatBotBytes(int64(len(data)))))
+			}
 			return c.ReplyMarkdown(ctx, fmt.Sprintf("Received file *%s* (%s, %s).", sanitizeBotMarkdown(title), detectedMIME, formatBotBytes(int64(len(data)))))
 		}
 		return err
@@ -981,9 +1176,9 @@ func (a *Agent) botMediaFetcher() *netguard.Fetcher {
 	return netguard.NewFetcher()
 }
 
-func summarizeRecalledEntry(msgType, contentText, attsJSON string) string {
+func summarizeRecalledEntry(loc, msgType, contentText, attsJSON string) string {
 	if zalo.IsEncryptedMsgType(msgType) {
-		return "[Encrypted message]"
+		return locale.EncryptedMessagePlaceholder(loc)
 	}
 	if trimmed := strings.TrimSpace(contentText); trimmed != "" {
 		clean := sanitizeBotMarkdown(trimmed)
@@ -1014,7 +1209,7 @@ func summarizeRecalledEntry(msgType, contentText, attsJSON string) string {
 			}
 		}
 	}
-	return "[Recalled message]"
+	return locale.RecalledMessagePlaceholder(loc)
 }
 
 func sanitizeBotMarkdown(s string) string {

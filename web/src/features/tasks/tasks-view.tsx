@@ -1,8 +1,10 @@
 import * as React from "react";
 import {
   BellRingIcon,
+  ChevronDownIcon,
   CircleCheckIcon,
   EyeIcon,
+  ListChecksIcon,
   ListTodoIcon,
   LockIcon,
   MessageSquareIcon,
@@ -38,6 +40,7 @@ import { SearchInput } from "@/components/search-input";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -105,6 +108,7 @@ import {
 } from "@/i18n/formatters";
 import { api, type TaskDTO, type TaskPriority, type TaskStatus } from "@/lib/api";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
+import { cn } from "@/lib/utils";
 import { useWorkspace } from "@/lib/workspace-context";
 
 type TaskViewMode = "board" | "table";
@@ -163,9 +167,14 @@ export default function TasksView() {
   const [followupTaskIds, setFollowupTaskIds] = React.useState<Set<string>>(() => new Set());
   const [titleError, setTitleError] = React.useState(false);
   const [titleTouched, setTitleTouched] = React.useState(false);
+  const [selectMode, setSelectMode] = React.useState(false);
+  const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
+  const [bulkDeleteOpen, setBulkDeleteOpen] = React.useState(false);
+  const [bulkBusy, setBulkBusy] = React.useState(false);
 
   const reqIdRef = React.useRef(0);
   const busyTaskIdsRef = React.useRef(new Set<string>());
+  const lastSelectedIdRef = React.useRef<string | null>(null);
 
   const accountColorMap = React.useMemo(
     () => new Map(accounts.map((a) => [a.id, a.color_tag])),
@@ -183,32 +192,35 @@ export default function TasksView() {
   const [dueAtInput, setDueAtInput] = React.useState("");
   const [note, setNote] = React.useState("");
 
-  const loadTasks = React.useCallback(async () => {
-    const reqId = ++reqIdRef.current;
-    const key = `tasks:${activeAccountId ?? "all"}`;
-    const cached = getCached<TaskDTO[]>(key);
-    if (cached) {
-      setTasks(cached.data);
-      setLoading(false);
-    } else {
-      setTasks([]);
-      setLoading(true);
-    }
-    setLoadError(null);
-    try {
-      const list = await api.tasks.list(activeAccountId);
-      if (reqId !== reqIdRef.current) return;
-      setCached(key, list, 30_000);
-      setTasks(list);
-    } catch (err) {
-      if (reqId !== reqIdRef.current) return;
-      setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
-    } finally {
-      if (reqId === reqIdRef.current) {
+  const loadTasks = React.useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const reqId = ++reqIdRef.current;
+      const key = `tasks:${activeAccountId ?? "all"}`;
+      const cached = getCached<TaskDTO[]>(key);
+      if (cached) {
+        setTasks(cached.data);
         setLoading(false);
+      } else if (!opts?.silent) {
+        setTasks([]);
+        setLoading(true);
       }
-    }
-  }, [activeAccountId, t.common.errorGeneric]);
+      setLoadError(null);
+      try {
+        const list = await api.tasks.list(activeAccountId);
+        if (reqId !== reqIdRef.current) return;
+        setCached(key, list, 30_000);
+        setTasks(list);
+      } catch (err) {
+        if (reqId !== reqIdRef.current) return;
+        setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
+      } finally {
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [activeAccountId, t.common.errorGeneric],
+  );
 
   React.useEffect(() => {
     void loadTasks();
@@ -246,6 +258,30 @@ export default function TasksView() {
               setCached(cacheKey, next, 30_000);
               return next;
             });
+          });
+          return;
+        }
+        invalidateCache("tasks:");
+        void loadTasks();
+        return;
+      }
+      if (event.type === "task.deleted") {
+        const deletedTaskId =
+          typeof event.payload.task_id === "string" ? event.payload.task_id : "";
+        if (deletedTaskId) {
+          const cacheKey = `tasks:${activeAccountId ?? "all"}`;
+          React.startTransition(() => {
+            setTasks((prev) => {
+              const next = prev.filter((item) => item.id !== deletedTaskId);
+              setCached(cacheKey, next, 30_000);
+              return next;
+            });
+          });
+          setSelectedIds((prev) => {
+            if (!prev.has(deletedTaskId)) return prev;
+            const next = new Set(prev);
+            next.delete(deletedTaskId);
+            return next;
           });
           return;
         }
@@ -299,12 +335,268 @@ export default function TasksView() {
     setPage(1);
   }, [deferredQuery, priorityFilter, statusFilter, activeAccountId]);
 
+  React.useEffect(() => {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+    lastSelectedIdRef.current = null;
+  }, [activeAccountId]);
+
+  React.useEffect(() => {
+    const present = new Set(tasks.map((item) => item.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (present.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    if (!loading && tasks.length === 0) {
+      setSelectMode(false);
+      lastSelectedIdRef.current = null;
+    }
+  }, [tasks, loading]);
+
+  React.useEffect(() => {
+    if (!selectMode) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (dialogOpen || deleteId !== null || bulkDeleteOpen || bulkBusy) return;
+      if (selectedIds.size > 0) {
+        setSelectedIds(new Set());
+        lastSelectedIdRef.current = null;
+      } else {
+        setSelectMode(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [selectMode, dialogOpen, deleteId, bulkDeleteOpen, bulkBusy, selectedIds.size]);
+
   const totalTablePages = Math.max(1, Math.ceil(filteredTasks.length / TABLE_PAGE_SIZE));
   const safePage = Math.min(page, totalTablePages);
   const pagedTableTasks = React.useMemo(
     () => filteredTasks.slice((safePage - 1) * TABLE_PAGE_SIZE, safePage * TABLE_PAGE_SIZE),
     [filteredTasks, safePage],
   );
+  const boardVisibleTasks = React.useMemo(
+    () => filteredTasks.filter((item) => item.status !== "archived"),
+    [filteredTasks],
+  );
+  const currentVisibleTasks = viewMode === "table" ? pagedTableTasks : boardVisibleTasks;
+  const selectedCount = selectedIds.size;
+  const visibleSelectedCount = React.useMemo(
+    () => currentVisibleTasks.reduce((acc, item) => (selectedIds.has(item.id) ? acc + 1 : acc), 0),
+    [currentVisibleTasks, selectedIds],
+  );
+  const allVisibleSelected =
+    currentVisibleTasks.length > 0 && visibleSelectedCount === currentVisibleTasks.length;
+  const someVisibleSelected = visibleSelectedCount > 0 && !allVisibleSelected;
+  const allFilteredSelected =
+    filteredTasks.length > 0 && filteredTasks.every((item) => selectedIds.has(item.id));
+
+  const toggleSelectMode = () => {
+    if (bulkBusy) return;
+    if (selectMode) {
+      setSelectMode(false);
+      setSelectedIds(new Set());
+      lastSelectedIdRef.current = null;
+    } else {
+      setSelectMode(true);
+    }
+  };
+
+  const toggleTaskSelection = (id: string, orderedList: TaskDTO[], shiftKey = false) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastSelectedIdRef.current) {
+        const startIdx = orderedList.findIndex((item) => item.id === lastSelectedIdRef.current);
+        const endIdx = orderedList.findIndex((item) => item.id === id);
+        if (startIdx !== -1 && endIdx !== -1) {
+          const [from, to] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+          const shouldSelect = !prev.has(id);
+          for (let idx = from; idx <= to; idx += 1) {
+            const target = orderedList[idx];
+            if (!target) continue;
+            if (shouldSelect) next.add(target.id);
+            else next.delete(target.id);
+          }
+          return next;
+        }
+      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    lastSelectedIdRef.current = id;
+  };
+
+  const handleToggleVisibleSelection = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const item of currentVisibleTasks) next.delete(item.id);
+      } else {
+        for (const item of currentVisibleTasks) next.add(item.id);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleColumnSelection = (colTasks: TaskDTO[]) => {
+    if (colTasks.length === 0) return;
+    const allColSelected = colTasks.every((item) => selectedIds.has(item.id));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allColSelected) {
+        for (const item of colTasks) next.delete(item.id);
+      } else {
+        for (const item of colTasks) next.add(item.id);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectAllFiltered = () => {
+    setSelectedIds(new Set(filteredTasks.map((item) => item.id)));
+  };
+
+  const handleClearSelection = () => {
+    setSelectedIds(new Set());
+    lastSelectedIdRef.current = null;
+  };
+
+  const handleBulkUpdateStatus = async (nextStatus: TaskStatus) => {
+    if (bulkBusy || selectedIds.size === 0) return;
+    const ids = [...selectedIds];
+    setBulkBusy(true);
+    try {
+      const res = await api.tasks.bulk({
+        action: "update_status",
+        ids,
+        status: nextStatus,
+      });
+      invalidateCache("tasks:");
+      if (res.failed.length > 0) {
+        toast.add({
+          title: interpolate(t.tasks.bulkPartialToast, {
+            succeeded: formatNumber(res.succeeded.length, locale),
+            failed: formatNumber(res.failed.length, locale),
+          }),
+          type: "warning",
+        });
+      } else if (res.succeeded.length > 0) {
+        toast.add({
+          title: interpolate(t.tasks.bulkUpdatedToast, {
+            count: formatNumber(res.succeeded.length, locale),
+          }),
+          type: "success",
+        });
+      }
+      setSelectedIds(new Set());
+      lastSelectedIdRef.current = null;
+      await loadTasks({ silent: true });
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkUpdatePriority = async (nextPriority: TaskPriority) => {
+    if (bulkBusy || selectedIds.size === 0) return;
+    const ids = [...selectedIds];
+    setBulkBusy(true);
+    try {
+      const res = await api.tasks.bulk({
+        action: "update_priority",
+        ids,
+        priority: nextPriority,
+      });
+      invalidateCache("tasks:");
+      if (res.failed.length > 0) {
+        toast.add({
+          title: interpolate(t.tasks.bulkPartialToast, {
+            succeeded: formatNumber(res.succeeded.length, locale),
+            failed: formatNumber(res.failed.length, locale),
+          }),
+          type: "warning",
+        });
+      } else if (res.succeeded.length > 0) {
+        toast.add({
+          title: interpolate(t.tasks.bulkUpdatedToast, {
+            count: formatNumber(res.succeeded.length, locale),
+          }),
+          type: "success",
+        });
+      }
+      setSelectedIds(new Set());
+      lastSelectedIdRef.current = null;
+      await loadTasks({ silent: true });
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    if (bulkBusy || selectedIds.size === 0) return;
+    const ids = [...selectedIds];
+    setBulkBusy(true);
+    try {
+      const res = await api.tasks.bulk({
+        action: "delete",
+        ids,
+      });
+      const succeededSet = new Set(res.succeeded);
+      invalidateCache("tasks:");
+      if (succeededSet.size > 0) {
+        setTasks((prev) => prev.filter((item) => !succeededSet.has(item.id)));
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of succeededSet) next.delete(id);
+          return next;
+        });
+      }
+      setBulkDeleteOpen(false);
+      if (res.failed.length > 0) {
+        toast.add({
+          title: interpolate(t.tasks.bulkPartialToast, {
+            succeeded: formatNumber(res.succeeded.length, locale),
+            failed: formatNumber(res.failed.length, locale),
+          }),
+          type: "warning",
+        });
+        await loadTasks({ silent: true });
+      } else if (res.succeeded.length > 0) {
+        toast.add({
+          title: interpolate(t.tasks.bulkDeletedToast, {
+            count: formatNumber(res.succeeded.length, locale),
+          }),
+          type: "success",
+        });
+      }
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   const openCreate = () => {
     setEditing(null);
@@ -618,11 +910,26 @@ export default function TasksView() {
                 </Badge>
               </div>
             ) : null}
+            {tasks.length > 0 ? (
+              <Button
+                type="button"
+                variant={selectMode ? "secondary" : "outline"}
+                size="sm"
+                disabled={bulkBusy}
+                aria-pressed={selectMode}
+                onClick={toggleSelectMode}
+              >
+                <ListChecksIcon data-icon="inline-start" aria-hidden="true" />
+                <span>
+                  {selectMode ? t.tasks.exitSelectModeAction : t.tasks.selectModeAction}
+                </span>
+              </Button>
+            ) : null}
             <Button
               type="button"
               variant="outline"
               size="sm"
-              disabled={loading}
+              disabled={loading || bulkBusy}
               onClick={() => void loadTasks()}
             >
               {loading ? (
@@ -636,7 +943,7 @@ export default function TasksView() {
               type="button"
               variant="brand"
               size="sm"
-              disabled={accounts.length === 0}
+              disabled={accounts.length === 0 || bulkBusy}
               onClick={openCreate}
             >
               <PlusIcon data-icon="inline-start" aria-hidden="true" />
@@ -742,6 +1049,149 @@ export default function TasksView() {
             </div>
           </div>
 
+          {selectMode && filteredTasks.length > 0 ? (
+            <Card
+              size="sm"
+              className="mt-4"
+              role="region"
+              aria-label={t.tasks.selectionToolbarAria}
+            >
+              <CardContent className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <Checkbox
+                    checked={allVisibleSelected}
+                    indeterminate={someVisibleSelected}
+                    disabled={bulkBusy}
+                    aria-label={t.tasks.selectAllVisibleAria}
+                    onCheckedChange={handleToggleVisibleSelection}
+                  />
+                  <Badge
+                    variant={selectedCount > 0 ? "secondary" : "outline"}
+                    className="tabular-nums"
+                  >
+                    {interpolate(t.tasks.selectedCountLabel, {
+                      count: formatNumber(selectedCount, locale),
+                    })}
+                  </Badge>
+                  {allVisibleSelected &&
+                  filteredTasks.length > currentVisibleTasks.length &&
+                  !allFilteredSelected ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      disabled={bulkBusy}
+                      onClick={handleSelectAllFiltered}
+                    >
+                      {interpolate(t.tasks.selectAllFilteredAction, {
+                        count: formatNumber(filteredTasks.length, locale),
+                      })}
+                    </Button>
+                  ) : null}
+                  {selectedCount > 0 ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      disabled={bulkBusy}
+                      onClick={handleClearSelection}
+                    >
+                      {t.tasks.clearSelectionAction}
+                    </Button>
+                  ) : null}
+                </div>
+
+                <div className="ms-auto flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={selectedCount === 0 || bulkBusy}
+                    onClick={() => void handleBulkUpdateStatus("done")}
+                  >
+                    {bulkBusy ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <CircleCheckIcon data-icon="inline-start" aria-hidden="true" />
+                    )}
+                    <span>{t.tasks.bulkMarkDoneAction}</span>
+                  </Button>
+
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={selectedCount === 0 || bulkBusy}
+                        />
+                      }
+                    >
+                      <span>{t.tasks.bulkStatusAction}</span>
+                      <ChevronDownIcon data-icon="inline-end" aria-hidden="true" />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuGroup>
+                        {(
+                          ["new", "in_progress", "waiting", "done", "overdue", "archived"] as const
+                        ).map((st) => (
+                          <DropdownMenuItem
+                            key={st}
+                            disabled={bulkBusy}
+                            onClick={() => void handleBulkUpdateStatus(st)}
+                          >
+                            <span>{t.tasks.statuses[st]}</span>
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuGroup>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={selectedCount === 0 || bulkBusy}
+                        />
+                      }
+                    >
+                      <span>{t.tasks.bulkPriorityAction}</span>
+                      <ChevronDownIcon data-icon="inline-end" aria-hidden="true" />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuGroup>
+                        {(["urgent", "high", "medium", "low"] as const).map((pr) => (
+                          <DropdownMenuItem
+                            key={pr}
+                            disabled={bulkBusy}
+                            onClick={() => void handleBulkUpdatePriority(pr)}
+                          >
+                            <span>{t.tasks.priorities[pr]}</span>
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuGroup>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    disabled={selectedCount === 0 || bulkBusy}
+                    onClick={() => setBulkDeleteOpen(true)}
+                  >
+                    <TrashIcon data-icon="inline-start" aria-hidden="true" />
+                    <span>{t.tasks.bulkDeleteAction}</span>
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+          ) : null}
+
           <TabsContent value="board" className="flex flex-col gap-4 pt-4">
             {filteredTasks.length === 0 && hasActiveFilters ? (
               renderNoFilterMatches()
@@ -772,11 +1222,29 @@ export default function TasksView() {
                 <div className="grid w-full min-w-0 grid-flow-col auto-cols-[minmax(16.5rem,1fr)] gap-4 overflow-x-auto overscroll-x-contain pb-2 scroll-fade-x">
                   {BOARD_STATUSES.map((colStatus) => {
                     const colTasks = filteredTasks.filter((item) => item.status === colStatus);
+                    const colSelectedCount = colTasks.reduce(
+                      (acc, item) => (selectedIds.has(item.id) ? acc + 1 : acc),
+                      0,
+                    );
+                    const allColSelected =
+                      colTasks.length > 0 && colSelectedCount === colTasks.length;
+                    const someColSelected = colSelectedCount > 0 && !allColSelected;
                     return (
                       <Card key={colStatus} variant="surface" size="sm" className="min-w-0">
                         <CardHeader>
-                          <CardTitle render={<h2 />} className="text-sm">
-                            {t.tasks.statuses[colStatus]}
+                          <CardTitle render={<h2 />} className="flex items-center gap-2 text-sm">
+                            {selectMode && colTasks.length > 0 ? (
+                              <Checkbox
+                                checked={allColSelected}
+                                indeterminate={someColSelected}
+                                disabled={bulkBusy}
+                                aria-label={interpolate(t.tasks.selectColumnAria, {
+                                  status: t.tasks.statuses[colStatus],
+                                })}
+                                onCheckedChange={() => handleToggleColumnSelection(colTasks)}
+                              />
+                            ) : null}
+                            <span>{t.tasks.statuses[colStatus]}</span>
                           </CardTitle>
                           <CardAction>
                             <Badge
@@ -814,15 +1282,62 @@ export default function TasksView() {
                               );
                               const followupCount = task.followup_count ?? 0;
                               const hasFollowup = followupCount > 0 || followupTaskIds.has(task.id);
+                              const isSelected = selectMode && selectedIds.has(task.id);
                               return (
-                                <Card key={task.id} size="sm">
+                                <Card
+                                  key={task.id}
+                                  size="sm"
+                                  className={cn(
+                                    selectMode && "cursor-pointer",
+                                    isSelected && "border-primary ring-2 ring-primary/40",
+                                  )}
+                                  onClick={(e) => {
+                                    if (!selectMode || bulkBusy) return;
+                                    const target = e.target as HTMLElement | null;
+                                    if (
+                                      target?.closest(
+                                        "button, a, input, textarea, [role='checkbox'], [role='menuitem']",
+                                      )
+                                    ) {
+                                      return;
+                                    }
+                                    toggleTaskSelection(task.id, colTasks, e.shiftKey);
+                                  }}
+                                >
                                   <CardHeader>
-                                    <CardTitle render={<h3 />} className="min-w-0 text-sm leading-snug">
+                                    <CardTitle
+                                      render={<h3 />}
+                                      className="flex min-w-0 items-center gap-2 text-sm leading-snug"
+                                    >
+                                      {selectMode ? (
+                                        <Checkbox
+                                          checked={isSelected}
+                                          disabled={bulkBusy}
+                                          aria-label={interpolate(t.tasks.selectTaskAria, {
+                                            title: task.title,
+                                          })}
+                                          onClick={(e) => {
+                                            if (e.shiftKey) {
+                                              e.preventDefault();
+                                              toggleTaskSelection(task.id, colTasks, true);
+                                            }
+                                          }}
+                                          onCheckedChange={() =>
+                                            toggleTaskSelection(task.id, colTasks)
+                                          }
+                                        />
+                                      ) : null}
                                       <Button
                                         type="button"
                                         variant="ghost"
                                         size="sm"
-                                        onClick={() => openEdit(task)}
+                                        onClick={(e) => {
+                                          if (selectMode) {
+                                            toggleTaskSelection(task.id, colTasks, e.shiftKey);
+                                          } else {
+                                            openEdit(task);
+                                          }
+                                        }}
                                         className="h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0"
                                       >
                                         {task.title}
@@ -928,6 +1443,17 @@ export default function TasksView() {
                   <Table aria-label={t.tasks.title} className="density-compact">
                     <TableHeader>
                       <TableRow>
+                        {selectMode ? (
+                          <TableHead className="w-10">
+                            <Checkbox
+                              checked={allVisibleSelected}
+                              indeterminate={someVisibleSelected}
+                              disabled={bulkBusy}
+                              aria-label={t.tasks.selectAllVisibleAria}
+                              onCheckedChange={handleToggleVisibleSelection}
+                            />
+                          </TableHead>
+                        ) : null}
                         <TableHead>{t.tasks.titleField}</TableHead>
                         <TableHead>{t.tasks.accountField}</TableHead>
                         <TableHead>{t.tasks.statusField}</TableHead>
@@ -948,15 +1474,58 @@ export default function TasksView() {
                         );
                         const followupCount = task.followup_count ?? 0;
                         const hasFollowup = followupCount > 0 || followupTaskIds.has(task.id);
+                        const isSelected = selectMode && selectedIds.has(task.id);
                         return (
-                          <TableRow key={task.id}>
+                          <TableRow
+                            key={task.id}
+                            data-state={isSelected ? "selected" : undefined}
+                            className={cn(selectMode && "cursor-pointer")}
+                            onClick={(e) => {
+                              if (!selectMode || bulkBusy) return;
+                              const target = e.target as HTMLElement | null;
+                              if (
+                                target?.closest(
+                                  "button, a, input, textarea, [role='checkbox'], [role='menuitem']",
+                                )
+                              ) {
+                                return;
+                              }
+                              toggleTaskSelection(task.id, pagedTableTasks, e.shiftKey);
+                            }}
+                          >
+                            {selectMode ? (
+                              <TableCell>
+                                <Checkbox
+                                  checked={isSelected}
+                                  disabled={bulkBusy}
+                                  aria-label={interpolate(t.tasks.selectTaskAria, {
+                                    title: task.title,
+                                  })}
+                                  onClick={(e) => {
+                                    if (e.shiftKey) {
+                                      e.preventDefault();
+                                      toggleTaskSelection(task.id, pagedTableTasks, true);
+                                    }
+                                  }}
+                                  onCheckedChange={() =>
+                                    toggleTaskSelection(task.id, pagedTableTasks)
+                                  }
+                                />
+                              </TableCell>
+                            ) : null}
                             <TableCell>
                               <div className="flex flex-wrap items-center gap-2">
                                 <Button
                                   type="button"
                                   variant="ghost"
                                   size="sm"
-                                  onClick={() => openEdit(task)}
+                                  onClick={(e) => {
+                                    if (selectMode) {
+                                      toggleTaskSelection(task.id, pagedTableTasks, e.shiftKey);
+                                    } else {
+                                      openEdit(task);
+                                    }
+                                  }}
                                   className="h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0"
                                 >
                                   {task.title}
@@ -1373,6 +1942,22 @@ export default function TasksView() {
         description={t.common.confirmDeleteDescription}
         busy={deleting}
         onConfirm={confirmDelete}
+      />
+
+      <ConfirmAlertDialog
+        open={bulkDeleteOpen}
+        onOpenChange={(open) => {
+          if (!open && !bulkBusy) {
+            setBulkDeleteOpen(false);
+          }
+        }}
+        title={interpolate(t.tasks.bulkDeleteConfirmTitle, {
+          count: formatNumber(selectedCount, locale),
+        })}
+        description={t.tasks.bulkDeleteConfirmDescription}
+        confirmLabel={t.tasks.bulkDeleteAction}
+        busy={bulkBusy}
+        onConfirm={handleConfirmBulkDelete}
       />
     </div>
   );

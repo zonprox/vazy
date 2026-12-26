@@ -1864,3 +1864,143 @@ func TestDBFirstThreadDetailsThrottledAndDeltaOnly(t *testing.T) {
 			respEmptyMem.StatusCode, gmOut.Group.Members, stub.memberCalls.Load(), beforeEmptyMembers)
 	}
 }
+
+func TestBulkApprovalsAndTasksHTTPHandlers(t *testing.T) {
+	t.Parallel()
+
+	db, ts := setupTestServer(t, nil)
+	cookie := setupAdminCookieForTest(t, ts)
+
+	acctID := uuid.NewV7().String()
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, label, imei, user_agent, status, enabled, created_at, updated_at)
+		VALUES (?, 'Work', 'imei-bulk', 'ua', 'connected', 1, ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+
+	// Seed 3 approvals directly via approval.Queue.
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	if err != nil {
+		t.Fatalf("policy.NewEngine: %v", err)
+	}
+	taskSvc, err := task.NewService(db, nil, nil)
+	if err != nil {
+		t.Fatalf("task.NewService: %v", err)
+	}
+	appQ, err := approval.NewQueue(db, nil, pol, taskSvc, nil)
+	if err != nil {
+		t.Fatalf("approval.NewQueue: %v", err)
+	}
+
+	enqTaskApproval := func(title string) approval.Item {
+		t.Helper()
+		it, err := appQ.Enqueue(t.Context(), approval.EnqueueInput{
+			AccountID:  acctID,
+			ThreadID:   "t-bulk",
+			ActionType: approval.ActionCreateTask,
+			Payload: map[string]any{
+				"thread_type": "user",
+				"title":       title,
+				"priority":    "medium",
+			},
+			Confidence:  0.9,
+			SourceQuote: title,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue %q: %v", title, err)
+		}
+		return it
+	}
+	apApprove := enqTaskApproval("Duyệt công việc 1")
+	apReject := enqTaskApproval("Từ chối công việc 2")
+	apDelete := enqTaskApproval("Xóa công việc 3")
+	apSingleDel := enqTaskApproval("Xóa lẻ công việc 4")
+
+	// Validation: empty ids & invalid action fail with 400.
+	respBad := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/approvals/bulk", cookie, `{"action":"reject","ids":[]}`)
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty bulk approvals status=%d, want 400", respBad.StatusCode)
+	}
+	respBadAct := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/approvals/bulk", cookie, `{"action":"drop","ids":["x"]}`)
+	_ = respBadAct.Body.Close()
+	if respBadAct.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid bulk approvals action status=%d, want 400", respBadAct.StatusCode)
+	}
+
+	// Bulk approve (ActionCreateTask -> creates task in DB).
+	respBulkApp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/approvals/bulk", cookie,
+		`{"action":"approve","ids":["`+apApprove.ID+`"]}`)
+	var bulkAppRes approval.BulkResult
+	_ = json.UnmarshalRead(respBulkApp.Body, &bulkAppRes)
+	_ = respBulkApp.Body.Close()
+	if respBulkApp.StatusCode != http.StatusOK || len(bulkAppRes.Succeeded) != 1 || len(bulkAppRes.Failed) != 0 {
+		t.Fatalf("bulk approve = (%d, %+v), want 200 with 1 succeeded", respBulkApp.StatusCode, bulkAppRes)
+	}
+
+	// Bulk reject.
+	respBulkRej := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/approvals/bulk", cookie,
+		`{"action":"reject","ids":["`+apReject.ID+`"]}`)
+	var bulkRejRes approval.BulkResult
+	_ = json.UnmarshalRead(respBulkRej.Body, &bulkRejRes)
+	_ = respBulkRej.Body.Close()
+	if respBulkRej.StatusCode != http.StatusOK || len(bulkRejRes.Succeeded) != 1 {
+		t.Fatalf("bulk reject = (%d, %+v), want 200 with 1 succeeded", respBulkRej.StatusCode, bulkRejRes)
+	}
+
+	// Bulk delete.
+	respBulkDel := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/approvals/bulk", cookie,
+		`{"action":"delete","ids":["`+apDelete.ID+`"]}`)
+	var bulkDelRes approval.BulkResult
+	_ = json.UnmarshalRead(respBulkDel.Body, &bulkDelRes)
+	_ = respBulkDel.Body.Close()
+	if respBulkDel.StatusCode != http.StatusOK || len(bulkDelRes.Succeeded) != 1 {
+		t.Fatalf("bulk delete approval = (%d, %+v), want 200 with 1 succeeded", respBulkDel.StatusCode, bulkDelRes)
+	}
+
+	// Single DELETE /api/v1/approvals/{id}.
+	respSingleDel := doAuthedJSON(t, http.MethodDelete, ts.URL+"/api/v1/approvals/"+apSingleDel.ID, cookie, "")
+	_ = respSingleDel.Body.Close()
+	if respSingleDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE approval status=%d, want 204", respSingleDel.StatusCode)
+	}
+
+	// Now create 2 more tasks and test POST /api/v1/tasks/bulk (update_status, update_priority, delete).
+	t1, err := taskSvc.CreateTask(t.Context(), task.CreateInput{AccountID: acctID, Title: "Việc A"})
+	if err != nil {
+		t.Fatalf("CreateTask A: %v", err)
+	}
+	t2, err := taskSvc.CreateTask(t.Context(), task.CreateInput{AccountID: acctID, Title: "Việc B"})
+	if err != nil {
+		t.Fatalf("CreateTask B: %v", err)
+	}
+
+	respTaskStatus := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/tasks/bulk", cookie,
+		`{"action":"update_status","status":"done","ids":["`+t1.ID+`","`+t2.ID+`"]}`)
+	var taskStatusRes task.BulkResult
+	_ = json.UnmarshalRead(respTaskStatus.Body, &taskStatusRes)
+	_ = respTaskStatus.Body.Close()
+	if respTaskStatus.StatusCode != http.StatusOK || len(taskStatusRes.Succeeded) != 2 {
+		t.Fatalf("bulk task update_status = (%d, %+v)", respTaskStatus.StatusCode, taskStatusRes)
+	}
+
+	respTaskPrio := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/tasks/bulk", cookie,
+		`{"action":"update_priority","priority":"urgent","ids":["`+t1.ID+`"]}`)
+	var taskPrioRes task.BulkResult
+	_ = json.UnmarshalRead(respTaskPrio.Body, &taskPrioRes)
+	_ = respTaskPrio.Body.Close()
+	if respTaskPrio.StatusCode != http.StatusOK || len(taskPrioRes.Succeeded) != 1 {
+		t.Fatalf("bulk task update_priority = (%d, %+v)", respTaskPrio.StatusCode, taskPrioRes)
+	}
+
+	respTaskDel := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/tasks/bulk", cookie,
+		`{"action":"delete","ids":["`+t1.ID+`","`+t2.ID+`"]}`)
+	var taskDelRes task.BulkResult
+	_ = json.UnmarshalRead(respTaskDel.Body, &taskDelRes)
+	_ = respTaskDel.Body.Close()
+	if respTaskDel.StatusCode != http.StatusOK || len(taskDelRes.Succeeded) != 2 {
+		t.Fatalf("bulk task delete = (%d, %+v)", respTaskDel.StatusCode, taskDelRes)
+	}
+}

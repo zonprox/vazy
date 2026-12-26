@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"vazy/internal/locale"
 )
 
 // Filter evaluates whether an incoming Zalo Bot message matches a routing predicate.
@@ -105,6 +107,7 @@ type CallbackContext struct {
 	BoundAccountID string
 	FromID         string
 	ChatID         string
+	Locale         string
 	RawText        string
 	Command        string
 	Args           []string
@@ -210,12 +213,13 @@ func (c *CallbackContext) requireOutbound() error {
 
 // CommandSpec defines a declarative slash command registered on Router.
 type CommandSpec struct {
-	Name    string
-	Aliases []string
-	Usage   string
-	Summary string
-	MinArgs int
-	Handler func(ctx context.Context, c *CallbackContext) error
+	Name      string
+	Aliases   []string
+	Usage     string
+	Summary   string
+	SummaryVI string
+	MinArgs   int
+	Handler   func(ctx context.Context, c *CallbackContext) error
 }
 
 type messageRoute struct {
@@ -287,11 +291,24 @@ func (r *Router) RegisterMessage(filter Filter, fn func(ctx context.Context, c *
 	})
 }
 
-// HelpText auto-generates help documentation from registered CommandSpecs.
+// HelpText auto-generates English help documentation from registered CommandSpecs.
 func (r *Router) HelpText(topic string) string {
+	return r.HelpTextForLocale(topic, locale.EN)
+}
+
+// HelpTextForLocale auto-generates localized help documentation ("en" or "vi") from registered CommandSpecs.
+func (r *Router) HelpTextForLocale(topic, loc string) string {
 	if r == nil {
 		return ""
 	}
+	loc = locale.Normalize(loc)
+	pickSummary := func(spec CommandSpec) string {
+		if locale.IsVI(loc) && strings.TrimSpace(spec.SummaryVI) != "" {
+			return spec.SummaryVI
+		}
+		return spec.Summary
+	}
+
 	if trimmed := strings.TrimSpace(topic); trimmed != "" {
 		cmd := normalizeCommandName(trimmed)
 		if spec, ok := r.commands[cmd]; ok {
@@ -302,22 +319,29 @@ func (r *Router) HelpText(topic string) string {
 			var b strings.Builder
 			fmt.Fprintf(&b, "*%s*\n", usage)
 			if len(spec.Aliases) > 0 {
-				fmt.Fprintf(&b, "Aliases: %s\n", strings.Join(spec.Aliases, ", "))
+				if locale.IsVI(loc) {
+					fmt.Fprintf(&b, "Lệnh tắt: %s\n", strings.Join(spec.Aliases, ", "))
+				} else {
+					fmt.Fprintf(&b, "Aliases: %s\n", strings.Join(spec.Aliases, ", "))
+				}
 			}
-			if strings.TrimSpace(spec.Summary) != "" {
-				b.WriteString(spec.Summary)
+			if summary := strings.TrimSpace(pickSummary(spec)); summary != "" {
+				b.WriteString(summary)
 			}
 			return strings.TrimSpace(b.String())
 		}
-		return fmt.Sprintf("Unknown command `%s`.\n\n%s", cmd, r.HelpText(""))
+		return locale.UnknownCommandWithHelp(loc, cmd, r.HelpTextForLocale("", loc))
 	}
 
 	if len(r.commandSpecs) == 0 {
-		return "*Vazy Bot Commands*\nNo commands registered."
+		if locale.IsVI(loc) {
+			return locale.HelpHeading(loc) + "\nChưa có lệnh nào được đăng ký."
+		}
+		return locale.HelpHeading(loc) + "\nNo commands registered."
 	}
 
 	var b strings.Builder
-	b.WriteString("*Vazy Bot Commands*\n")
+	b.WriteString(locale.HelpHeading(loc) + "\n")
 	for _, spec := range r.commandSpecs {
 		usage := spec.Usage
 		if usage == "" {
@@ -327,8 +351,8 @@ func (r *Router) HelpText(topic string) string {
 		if len(spec.Aliases) > 0 {
 			aliasNote = fmt.Sprintf(" (%s)", strings.Join(spec.Aliases, ", "))
 		}
-		if strings.TrimSpace(spec.Summary) != "" {
-			fmt.Fprintf(&b, "• `%s`%s — %s\n", usage, aliasNote, spec.Summary)
+		if summary := strings.TrimSpace(pickSummary(spec)); summary != "" {
+			fmt.Fprintf(&b, "• `%s`%s — %s\n", usage, aliasNote, summary)
 		} else {
 			fmt.Fprintf(&b, "• `%s`%s\n", usage, aliasNote)
 		}
@@ -341,6 +365,7 @@ func (r *Router) Dispatch(ctx context.Context, c *CallbackContext) error {
 	if r == nil || c == nil {
 		return nil
 	}
+	loc := locale.Normalize(c.Locale)
 	if c.Command != "" {
 		cmd := normalizeCommandName(c.Command)
 		c.Command = cmd
@@ -350,7 +375,7 @@ func (r *Router) Dispatch(ctx context.Context, c *CallbackContext) error {
 				if usage == "" {
 					usage = spec.Name
 				}
-				return c.ReplyMarkdown(ctx, fmt.Sprintf("Usage: `%s`", usage))
+				return c.ReplyMarkdown(ctx, locale.UsageReply(loc, usage))
 			}
 			return spec.Handler(ctx, c)
 		}
@@ -359,7 +384,7 @@ func (r *Router) Dispatch(ctx context.Context, c *CallbackContext) error {
 			if len(c.Args) > 0 {
 				topic = c.Args[0]
 			}
-			return c.ReplyMarkdown(ctx, r.HelpText(topic))
+			return c.ReplyMarkdown(ctx, r.HelpTextForLocale(topic, loc))
 		}
 	}
 
@@ -371,7 +396,7 @@ func (r *Router) Dispatch(ctx context.Context, c *CallbackContext) error {
 	}
 
 	if c.Command != "" {
-		return c.ReplyMarkdown(ctx, fmt.Sprintf("Unknown command `%s`. Send `/help` for available commands.", c.Command))
+		return c.ReplyMarkdown(ctx, locale.UnknownCommandReply(loc, c.Command))
 	}
 	return nil
 }

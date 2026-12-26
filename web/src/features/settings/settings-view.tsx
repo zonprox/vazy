@@ -34,6 +34,7 @@ import {
 } from "@/components/ui/empty";
 import {
   Field,
+  FieldContent,
   FieldDescription,
   FieldError,
   FieldGroup,
@@ -329,8 +330,11 @@ export default function SettingsView() {
 
                 <Separator />
 
-                <Field orientation="horizontal" className="items-center justify-between">
-                  <FieldTitle id="settings-lang-label">{t.settings.languageFieldLabel}</FieldTitle>
+                <Field orientation="horizontal" className="items-start justify-between gap-4">
+                  <FieldContent>
+                    <FieldTitle id="settings-lang-label">{t.settings.languageFieldLabel}</FieldTitle>
+                    <FieldDescription>{t.settings.languageFieldHint}</FieldDescription>
+                  </FieldContent>
                   <ToggleGroup
                     size="sm"
                     variant="outline"

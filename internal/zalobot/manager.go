@@ -15,6 +15,7 @@ import (
 	"time"
 	"uuid"
 
+	"vazy/internal/locale"
 	"vazy/internal/logging"
 	"vazy/internal/storage"
 )
@@ -699,68 +700,81 @@ func (m *BotManager) SendNotification(ctx context.Context, accountID string, tex
 
 // NotifyFriendRequest sends an account-tagged friend request alert to verified bot owners.
 func (m *BotManager) NotifyFriendRequest(ctx context.Context, accountID, senderName, senderUID, message string) error {
-	tag := m.accountTag(ctx, accountID)
+	loc := locale.LoadOwnerLocale(ctx, m.db)
+	tag := m.accountTag(ctx, accountID, loc)
 	who := sanitizeAlertText(senderName)
 	if who == "" {
 		who = sanitizeAlertText(senderUID)
 	}
 	if who == "" {
-		who = "Unknown user"
+		if locale.IsVI(loc) {
+			who = "Người dùng ẩn danh"
+		} else {
+			who = "Unknown user"
+		}
 	}
-	msg := fmt.Sprintf("*New Friend Request* %s\nFrom: %s (`%s`)", tag, who, sanitizeAlertText(senderUID))
-	if trimmed := sanitizeAlertText(message); trimmed != "" {
-		msg += "\nMessage: " + trimmed
-	}
+	msg := locale.FriendRequestAlert(loc, tag, who, sanitizeAlertText(senderUID), sanitizeAlertText(message))
 	return m.SendNotification(ctx, accountID, msg, "markdown")
 }
 
 // NotifyGroupInvite sends an account-tagged group invitation alert to verified bot owners.
 func (m *BotManager) NotifyGroupInvite(ctx context.Context, accountID, groupName, groupID, inviterUID string) error {
-	tag := m.accountTag(ctx, accountID)
+	loc := locale.LoadOwnerLocale(ctx, m.db)
+	tag := m.accountTag(ctx, accountID, loc)
 	name := sanitizeAlertText(groupName)
 	if name == "" {
 		name = sanitizeAlertText(groupID)
 	}
-	msg := fmt.Sprintf("*Group Invite* %s\nGroup: %s (`%s`)\nInvited by: `%s`", tag, name, sanitizeAlertText(groupID), sanitizeAlertText(inviterUID))
+	msg := locale.GroupInviteAlert(loc, tag, name, sanitizeAlertText(groupID), sanitizeAlertText(inviterUID))
 	return m.SendNotification(ctx, accountID, msg, "markdown")
 }
 
 // NotifyMention sends an account-tagged high-priority @mention alert to verified bot owners.
 func (m *BotManager) NotifyMention(ctx context.Context, accountID, threadName, threadID, senderName, text string) error {
-	tag := m.accountTag(ctx, accountID)
+	loc := locale.LoadOwnerLocale(ctx, m.db)
+	tag := m.accountTag(ctx, accountID, loc)
 	thread := sanitizeAlertText(threadName)
 	if thread == "" {
 		thread = sanitizeAlertText(threadID)
 	}
 	sender := sanitizeAlertText(senderName)
 	if sender == "" {
-		sender = "Participant"
+		if locale.IsVI(loc) {
+			sender = "Thành viên"
+		} else {
+			sender = "Participant"
+		}
 	}
 	snippet := sanitizeAlertText(text)
 	if len([]rune(snippet)) > 240 {
 		snippet = string([]rune(snippet)[:237]) + "..."
 	}
-	msg := fmt.Sprintf("*Mention Alert* %s\nThread: %s\nFrom: %s\n%s", tag, thread, sender, snippet)
+	msg := locale.MentionAlert(loc, tag, thread, sender, snippet)
 	return m.SendNotification(ctx, accountID, msg, "markdown")
 }
 
 // NotifyUpcomingReminder sends an account-tagged upcoming reminder alert to verified bot owners.
 func (m *BotManager) NotifyUpcomingReminder(ctx context.Context, accountID, threadID, title string, startAt int64) error {
-	tag := m.accountTag(ctx, accountID)
-	msg := fmt.Sprintf("*Upcoming Reminder* %s\nTitle: %s\nThread: `%s`", tag, sanitizeAlertText(title), sanitizeAlertText(threadID))
+	loc := locale.LoadOwnerLocale(ctx, m.db)
+	tag := m.accountTag(ctx, accountID, loc)
+	dueStr := ""
 	if startAt > 0 {
 		tsSec := startAt
 		if tsSec > 1_000_000_000_000 {
 			tsSec /= 1000
 		}
-		msg += fmt.Sprintf("\nDue: %s", time.Unix(tsSec, 0).UTC().Format("2006-01-02 15:04 UTC"))
+		dueStr = time.Unix(tsSec, 0).UTC().Format("2006-01-02 15:04 UTC")
 	}
+	msg := locale.UpcomingReminderAlert(loc, tag, sanitizeAlertText(title), sanitizeAlertText(threadID), dueStr)
 	return m.SendNotification(ctx, accountID, msg, "markdown")
 }
 
-func (m *BotManager) accountTag(ctx context.Context, accountID string) string {
+func (m *BotManager) accountTag(ctx context.Context, accountID, loc string) string {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
+		if locale.IsVI(loc) {
+			return "[Tất cả tài khoản]"
+		}
 		return "[All Accounts]"
 	}
 	var label string

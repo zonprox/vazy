@@ -251,6 +251,13 @@ func runServe() error {
 			Payload:   map[string]any{"task": t},
 		})
 	})
+	taskSvc.SetDeleteListener(func(_ context.Context, taskID, accountID string) {
+		wsHub.Broadcast(ai.RealtimeEvent{
+			Type:      "task.deleted",
+			AccountID: accountID,
+			Payload:   map[string]any{"task_id": taskID},
+		})
+	})
 
 	approvals, err := approval.NewQueue(db, zaloMgr, policyEng, taskSvc, nil)
 	if err != nil {

@@ -501,12 +501,15 @@ func (s *Server) registerRoutes() {
 
 	// Approval Queue
 	s.mux.HandleFunc("GET /api/v1/approvals", s.authedAPI(s.handleListApprovals))
+	s.mux.HandleFunc("POST /api/v1/approvals/bulk", s.authedMutationAPI(s.handleBulkApprovals))
 	s.mux.HandleFunc("POST /api/v1/approvals/{id}/approve", s.authedMutationAPI(s.handleApprove))
 	s.mux.HandleFunc("POST /api/v1/approvals/{id}/reject", s.authedMutationAPI(s.handleReject))
+	s.mux.HandleFunc("DELETE /api/v1/approvals/{id}", s.authedMutationAPI(s.handleDeleteApproval))
 
 	// Task Hub
 	s.mux.HandleFunc("GET /api/v1/tasks", s.authedAPI(s.handleListTasks))
 	s.mux.HandleFunc("POST /api/v1/tasks", s.authedMutationAPI(s.handleCreateTask))
+	s.mux.HandleFunc("POST /api/v1/tasks/bulk", s.authedMutationAPI(s.handleBulkTasks))
 	s.mux.HandleFunc("PATCH /api/v1/tasks/{id}", s.authedMutationAPI(s.handleUpdateTask))
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}", s.authedMutationAPI(s.handleDeleteTask))
 

@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -560,4 +561,88 @@ func TestSchedulerOwnerFollowupsAndZeroContactOutreachSynctest(t *testing.T) {
 		cancel()
 		<-doneCh
 	})
+}
+
+func TestSchedulerVietnameseLocaleAndBulkOperations(t *testing.T) {
+	t.Parallel()
+
+	db, acct1, _ := setupTaskTestDB(t)
+	svc, err := NewService(db, nil, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO admin_accounts (id, username, display_name, password_hash, preferred_locale, created_at, updated_at)
+		VALUES (1, 'admin', 'Admin', 'hash', 'vi', ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("insert admin vi: %v", err)
+	}
+
+	t1, err := svc.CreateTask(t.Context(), CreateInput{AccountID: acct1, Title: "Gửi báo giá quý 4", Priority: "high"})
+	if err != nil {
+		t.Fatalf("CreateTask 1: %v", err)
+	}
+	t2, err := svc.CreateTask(t.Context(), CreateInput{AccountID: acct1, Title: "Kiểm tra hợp đồng", Priority: "medium"})
+	if err != nil {
+		t.Fatalf("CreateTask 2: %v", err)
+	}
+
+	// Verify Vietnamese digest & auto status note.
+	digest, err := svc.BuildDigest(t.Context(), "Điểm tin buổi sáng", acct1)
+	if err != nil {
+		t.Fatalf("BuildDigest vi: %v", err)
+	}
+	if !strings.Contains(digest, "(2 đang mở)") || !strings.Contains(digest, "Mới") {
+		t.Fatalf("expected Vietnamese digest formatting, got: %q", digest)
+	}
+
+	// Verify BulkUpdate rejects invalid status fail-fast.
+	badStatus := "not_a_status"
+	if _, err := svc.BulkUpdate(t.Context(), []string{t1.ID}, UpdateInput{Status: &badStatus}); !errors.Is(err, ErrInvalidTask) {
+		t.Fatalf("expected ErrInvalidTask for invalid bulk status, got %v", err)
+	}
+
+	// Verify BulkUpdate status=done updates both tasks, marks 100%, and records Vietnamese auto status note.
+	doneStatus := "done"
+	updRes, err := svc.BulkUpdate(t.Context(), []string{t1.ID, t2.ID, "missing-id", t1.ID}, UpdateInput{Status: &doneStatus})
+	if err != nil {
+		t.Fatalf("BulkUpdate done: %v", err)
+	}
+	if len(updRes.Succeeded) != 2 || len(updRes.Failed) != 1 || updRes.Failed[0].Code != "task_not_found" {
+		t.Fatalf("unexpected BulkUpdate result: %+v", updRes)
+	}
+	got1, err := svc.GetTask(t.Context(), t1.ID)
+	if err != nil || got1.Status != "done" || got1.ProgressPct != 100 {
+		t.Fatalf("expected t1 done 100%%, got (%+v, %v)", got1, err)
+	}
+	var hasCreatedVI, hasDoneVI bool
+	for _, upd := range got1.Updates {
+		if upd.Note == "Đã tạo công việc" {
+			hasCreatedVI = true
+		}
+		if strings.Contains(upd.Note, "Trạng thái: Hoàn thành (100%)") {
+			hasDoneVI = true
+		}
+	}
+	if !hasCreatedVI || !hasDoneVI {
+		t.Fatalf("expected Vietnamese created + done auto status notes, got updates=%+v", got1.Updates)
+	}
+
+	// Verify BulkDelete deletes tasks, fires delete listener, and reports missing IDs cleanly.
+	var deletedIDs []string
+	svc.SetDeleteListener(func(_ context.Context, taskID, _ string) {
+		deletedIDs = append(deletedIDs, taskID)
+	})
+	delRes := svc.BulkDelete(t.Context(), []string{t1.ID, t2.ID, "nonexistent-task"})
+	if len(delRes.Succeeded) != 2 || len(delRes.Failed) != 1 || delRes.Failed[0].Code != "task_not_found" {
+		t.Fatalf("unexpected BulkDelete result: %+v", delRes)
+	}
+	if len(deletedIDs) != 2 {
+		t.Fatalf("expected 2 delete listener callbacks, got %d", len(deletedIDs))
+	}
+	remaining, err := svc.ListTasks(t.Context(), acct1)
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining tasks, got %d (err=%v)", len(remaining), err)
+	}
 }

@@ -3,12 +3,15 @@ import {
   CheckCheckIcon,
   CheckIcon,
   Link2Icon,
+  ListChecksIcon,
   PencilIcon,
   RefreshCwIcon,
   SearchIcon,
+  TrashIcon,
   XIcon,
 } from "lucide-react";
 import { AccountBadge } from "@/components/account-badge";
+import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
 import { CopyButton } from "@/components/copy-button";
 import { ListPagination } from "@/components/list-pagination";
@@ -37,6 +40,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { CodeBlock, CodeBlockContent } from "@/components/ui/code-block";
 import {
   Empty,
@@ -69,7 +73,7 @@ import {
   formatRelativeTime,
   toIsoDateTime,
 } from "@/i18n/formatters";
-import { ApiError, api, type ApprovalDTO } from "@/lib/api";
+import { ApiError, api, type ApprovalDTO, type BulkApprovalAction } from "@/lib/api";
 import { ZALO_REACTIONS } from "@/lib/api-zalo";
 import {
   extractApprovalDraftText as extractDraftText,
@@ -78,6 +82,7 @@ import {
   isApprovalTextEditableAction as isTextEditableAction,
 } from "@/lib/approval-utils";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
+import { cn } from "@/lib/utils";
 import { useWorkspace } from "@/lib/workspace-context";
 
 type ActionFilter = "all" | ApprovalDTO["action_type"];
@@ -106,41 +111,89 @@ export default function ApprovalsView() {
   const [busyActions, setBusyActions] = React.useState<Record<string, BusyAction>>({});
   const [editing, setEditing] = React.useState<ApprovalDTO | null>(null);
   const [editedText, setEditedText] = React.useState("");
+  const [selectMode, setSelectMode] = React.useState(false);
+  const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
+  const [bulkConfirmAction, setBulkConfirmAction] = React.useState<BulkApprovalAction | null>(null);
+  const [bulkBusy, setBulkBusy] = React.useState(false);
 
   const reqIdRef = React.useRef(0);
   const busyIdsRef = React.useRef(new Set<string>());
+  const lastSelectedIdRef = React.useRef<string | null>(null);
 
-  const loadApprovals = React.useCallback(async () => {
-    const reqId = ++reqIdRef.current;
-    const key = `approvals:${activeAccountId ?? "all"}`;
-    const cached = getCached<ApprovalDTO[]>(key);
-    if (cached) {
-      setItems(cached.data);
-      setLoading(false);
-    } else {
-      setItems([]);
-      setLoading(true);
-    }
-    setLoadError(null);
-    try {
-      const list = await api.approvals.list(activeAccountId, "pending");
-      if (reqId !== reqIdRef.current) return;
-      setCached(key, list, 30_000);
-      setItems(list);
-    } catch (err) {
-      if (reqId !== reqIdRef.current) return;
-      setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
-    } finally {
-      if (reqId === reqIdRef.current) {
+  const loadApprovals = React.useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const reqId = ++reqIdRef.current;
+      const key = `approvals:${activeAccountId ?? "all"}`;
+      const cached = getCached<ApprovalDTO[]>(key);
+      if (cached) {
+        setItems(cached.data);
         setLoading(false);
+      } else if (!opts?.silent) {
+        setItems([]);
+        setLoading(true);
       }
-    }
-  }, [activeAccountId, t.common.errorGeneric]);
+      setLoadError(null);
+      try {
+        const list = await api.approvals.list(activeAccountId, "pending");
+        if (reqId !== reqIdRef.current) return;
+        setCached(key, list, 30_000);
+        setItems(list);
+      } catch (err) {
+        if (reqId !== reqIdRef.current) return;
+        setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
+      } finally {
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [activeAccountId, t.common.errorGeneric],
+  );
 
   React.useEffect(() => {
     setActionFilter("all");
     setPage(1);
+    setSelectMode(false);
+    setSelectedIds(new Set());
+    lastSelectedIdRef.current = null;
   }, [activeAccountId]);
+
+  React.useEffect(() => {
+    const present = new Set(items.map((item) => item.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (present.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    if (!loading && items.length === 0) {
+      setSelectMode(false);
+      lastSelectedIdRef.current = null;
+    }
+  }, [items, loading]);
+
+  React.useEffect(() => {
+    if (!selectMode) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (editing !== null || bulkConfirmAction !== null || bulkBusy) return;
+      if (selectedIds.size > 0) {
+        setSelectedIds(new Set());
+        lastSelectedIdRef.current = null;
+      } else {
+        setSelectMode(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [selectMode, editing, bulkConfirmAction, bulkBusy, selectedIds.size]);
 
   React.useEffect(() => {
     void loadApprovals();
@@ -265,6 +318,123 @@ export default function ApprovalsView() {
     [filteredItems, safePage],
   );
 
+  const selectedCount = selectedIds.size;
+  const pageSelectedCount = React.useMemo(
+    () => pagedItems.reduce((acc, item) => (selectedIds.has(item.id) ? acc + 1 : acc), 0),
+    [pagedItems, selectedIds],
+  );
+  const allPageSelected = pagedItems.length > 0 && pageSelectedCount === pagedItems.length;
+  const somePageSelected = pageSelectedCount > 0 && !allPageSelected;
+  const allFilteredSelected =
+    filteredItems.length > 0 && filteredItems.every((item) => selectedIds.has(item.id));
+
+  const toggleSelectMode = () => {
+    if (bulkBusy) return;
+    if (selectMode) {
+      setSelectMode(false);
+      setSelectedIds(new Set());
+      lastSelectedIdRef.current = null;
+    } else {
+      setSelectMode(true);
+    }
+  };
+
+  const toggleItemSelection = (id: string, shiftKey = false) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastSelectedIdRef.current) {
+        const startIdx = pagedItems.findIndex((item) => item.id === lastSelectedIdRef.current);
+        const endIdx = pagedItems.findIndex((item) => item.id === id);
+        if (startIdx !== -1 && endIdx !== -1) {
+          const [from, to] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+          const shouldSelect = !prev.has(id);
+          for (let idx = from; idx <= to; idx += 1) {
+            const target = pagedItems[idx];
+            if (!target) continue;
+            if (shouldSelect) next.add(target.id);
+            else next.delete(target.id);
+          }
+          return next;
+        }
+      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    lastSelectedIdRef.current = id;
+  };
+
+  const handleTogglePageSelection = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allPageSelected) {
+        for (const item of pagedItems) next.delete(item.id);
+      } else {
+        for (const item of pagedItems) next.add(item.id);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectAllFiltered = () => {
+    setSelectedIds(new Set(filteredItems.map((item) => item.id)));
+  };
+
+  const handleClearSelection = () => {
+    setSelectedIds(new Set());
+    lastSelectedIdRef.current = null;
+  };
+
+  const handleBulkConfirm = async () => {
+    if (!bulkConfirmAction || bulkBusy || selectedIds.size === 0) return;
+    const action = bulkConfirmAction;
+    const ids = [...selectedIds];
+    setBulkBusy(true);
+    try {
+      const res = await api.approvals.bulk(action, ids);
+      const succeededSet = new Set(res.succeeded);
+      invalidateCache("approvals:");
+      if (succeededSet.size > 0) {
+        setItems((prev) => prev.filter((item) => !succeededSet.has(item.id)));
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of succeededSet) next.delete(id);
+          return next;
+        });
+        setEditing((prev) => (prev && succeededSet.has(prev.id) ? null : prev));
+      }
+      await refreshPendingCount();
+      setBulkConfirmAction(null);
+      if (res.failed.length > 0) {
+        toast.add({
+          title: interpolate(t.approvals.bulkPartialToast, {
+            succeeded: formatNumber(res.succeeded.length, locale),
+            failed: formatNumber(res.failed.length, locale),
+          }),
+          type: "warning",
+        });
+        void loadApprovals({ silent: true });
+      } else if (res.succeeded.length > 0) {
+        const template =
+          action === "approve"
+            ? t.approvals.bulkApprovedToast
+            : action === "reject"
+              ? t.approvals.bulkRejectedToast
+              : t.approvals.bulkDeletedToast;
+        toast.add({
+          title: interpolate(template, {
+            count: formatNumber(res.succeeded.length, locale),
+          }),
+          type: action === "reject" ? "info" : "success",
+        });
+      }
+    } catch (err) {
+      handleResolveError(err);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const handleResolveError = (err: unknown) => {
     if (err instanceof ApiError && err.status === 409) {
       invalidateCache("approvals:");
@@ -334,20 +504,37 @@ export default function ApprovalsView() {
         title={t.approvals.title}
         subtitle={t.approvals.subtitle}
         actions={
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={loading}
-            onClick={() => void loadApprovals()}
-          >
-            {loading ? (
-              <Spinner data-icon="inline-start" />
-            ) : (
-              <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
-            )}
-            <span>{t.common.refresh}</span>
-          </Button>
+          <>
+            {items.length > 0 ? (
+              <Button
+                type="button"
+                variant={selectMode ? "secondary" : "outline"}
+                size="sm"
+                disabled={bulkBusy}
+                aria-pressed={selectMode}
+                onClick={toggleSelectMode}
+              >
+                <ListChecksIcon data-icon="inline-start" aria-hidden="true" />
+                <span>
+                  {selectMode ? t.approvals.exitSelectModeAction : t.approvals.selectModeAction}
+                </span>
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loading || bulkBusy}
+              onClick={() => void loadApprovals()}
+            >
+              {loading ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+              )}
+              <span>{t.common.refresh}</span>
+            </Button>
+          </>
         }
       />
 
@@ -391,6 +578,100 @@ export default function ApprovalsView() {
             </ToggleGroup>
           ) : null}
         </div>
+      ) : null}
+
+      {selectMode && filteredItems.length > 0 ? (
+        <Card
+          size="sm"
+          role="region"
+          aria-label={t.approvals.selectionToolbarAria}
+        >
+          <CardContent className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Checkbox
+                checked={allPageSelected}
+                indeterminate={somePageSelected}
+                disabled={bulkBusy}
+                aria-label={t.approvals.selectAllPageAria}
+                onCheckedChange={handleTogglePageSelection}
+              />
+              <Badge variant={selectedCount > 0 ? "secondary" : "outline"} className="tabular-nums">
+                {interpolate(t.approvals.selectedCountLabel, {
+                  count: formatNumber(selectedCount, locale),
+                })}
+              </Badge>
+              {allPageSelected && filteredItems.length > pagedItems.length && !allFilteredSelected ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={bulkBusy}
+                  onClick={handleSelectAllFiltered}
+                >
+                  {interpolate(t.approvals.selectAllFilteredAction, {
+                    count: formatNumber(filteredItems.length, locale),
+                  })}
+                </Button>
+              ) : null}
+              {selectedCount > 0 ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={bulkBusy}
+                  onClick={handleClearSelection}
+                >
+                  {t.approvals.clearSelectionAction}
+                </Button>
+              ) : null}
+            </div>
+
+            <div className="ms-auto flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="brand"
+                size="sm"
+                disabled={selectedCount === 0 || bulkBusy}
+                onClick={() => setBulkConfirmAction("approve")}
+              >
+                {bulkBusy && bulkConfirmAction === "approve" ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <CheckIcon data-icon="inline-start" aria-hidden="true" />
+                )}
+                <span>{t.approvals.bulkApproveAction}</span>
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={selectedCount === 0 || bulkBusy}
+                onClick={() => setBulkConfirmAction("reject")}
+              >
+                {bulkBusy && bulkConfirmAction === "reject" ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <XIcon data-icon="inline-start" aria-hidden="true" />
+                )}
+                <span>{t.approvals.bulkRejectAction}</span>
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                disabled={selectedCount === 0 || bulkBusy}
+                onClick={() => setBulkConfirmAction("delete")}
+              >
+                {bulkBusy && bulkConfirmAction === "delete" ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <TrashIcon data-icon="inline-start" aria-hidden="true" />
+                )}
+                <span>{t.approvals.bulkDeleteAction}</span>
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
       ) : null}
 
       {loadError ? (
@@ -500,17 +781,55 @@ export default function ApprovalsView() {
               const createdIso = toIsoDateTime(item.created_at);
               const expiresIso = toIsoDateTime(item.expires_at);
               const startTimeIso = toIsoDateTime(startTime);
+              const isSelected = selectMode && selectedIds.has(item.id);
+              const cardBusy = isBusy || bulkBusy;
 
               return (
-                <Card key={item.id}>
+                <Card
+                  key={item.id}
+                  className={cn(
+                    selectMode && "cursor-pointer",
+                    isSelected && "border-primary ring-2 ring-primary/40",
+                  )}
+                  onClick={(e) => {
+                    if (!selectMode || bulkBusy) return;
+                    const target = e.target as HTMLElement | null;
+                    if (
+                      target?.closest(
+                        "button, a, input, textarea, [role='checkbox'], [role='menuitem']",
+                      )
+                    ) {
+                      return;
+                    }
+                    toggleItemSelection(item.id, e.shiftKey);
+                  }}
+                >
                   <CardHeader>
-                    <CardTitle render={<h2 />} className="min-w-0 truncate">
-                      <ContactName
-                        displayName={item.thread_name}
-                        alias={item.thread_alias}
-                        originalName={item.thread_original_name}
-                        fallback={item.thread_id}
-                      />
+                    <CardTitle render={<h2 />} className="flex min-w-0 items-center gap-2.5">
+                      {selectMode ? (
+                        <Checkbox
+                          checked={isSelected}
+                          disabled={bulkBusy}
+                          aria-label={interpolate(t.approvals.selectItemAria, {
+                            code: item.short_code,
+                          })}
+                          onClick={(e) => {
+                            if (e.shiftKey) {
+                              e.preventDefault();
+                              toggleItemSelection(item.id, true);
+                            }
+                          }}
+                          onCheckedChange={() => toggleItemSelection(item.id)}
+                        />
+                      ) : null}
+                      <span className="min-w-0 truncate">
+                        <ContactName
+                          displayName={item.thread_name}
+                          alias={item.thread_alias}
+                          originalName={item.thread_original_name}
+                          fallback={item.thread_id}
+                        />
+                      </span>
                     </CardTitle>
                     <CardDescription className="tabular-nums">
                       {interpolate(t.approvals.confidenceLabel, {
@@ -694,7 +1013,7 @@ export default function ApprovalsView() {
                       type="button"
                       variant="brand"
                       size="sm"
-                      disabled={isBusy}
+                      disabled={cardBusy}
                       onClick={() => void handleApprove(item)}
                     >
                       {busyAction === "approve" ? (
@@ -710,7 +1029,7 @@ export default function ApprovalsView() {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={isBusy}
+                        disabled={cardBusy}
                         onClick={() => {
                           setEditing(item);
                           setEditedText(draft);
@@ -725,7 +1044,7 @@ export default function ApprovalsView() {
                       type="button"
                       variant="destructive"
                       size="sm"
-                      disabled={isBusy}
+                      disabled={cardBusy}
                       className="ms-auto"
                       onClick={() => void handleReject(item)}
                     >
@@ -829,6 +1148,44 @@ export default function ApprovalsView() {
           </ResponsiveDialogFooter>
         </ResponsiveDialogContent>
       </ResponsiveDialog>
+      <ConfirmAlertDialog
+        open={bulkConfirmAction !== null}
+        onOpenChange={(open) => {
+          if (!open && !bulkBusy) {
+            setBulkConfirmAction(null);
+          }
+        }}
+        title={
+          bulkConfirmAction === "approve"
+            ? interpolate(t.approvals.bulkApproveConfirmTitle, {
+                count: formatNumber(selectedCount, locale),
+              })
+            : bulkConfirmAction === "reject"
+              ? interpolate(t.approvals.bulkRejectConfirmTitle, {
+                  count: formatNumber(selectedCount, locale),
+                })
+              : interpolate(t.approvals.bulkDeleteConfirmTitle, {
+                  count: formatNumber(selectedCount, locale),
+                })
+        }
+        description={
+          bulkConfirmAction === "approve"
+            ? t.approvals.bulkApproveConfirmDescription
+            : bulkConfirmAction === "reject"
+              ? t.approvals.bulkRejectConfirmDescription
+              : t.approvals.bulkDeleteConfirmDescription
+        }
+        confirmLabel={
+          bulkConfirmAction === "approve"
+            ? t.approvals.bulkApproveAction
+            : bulkConfirmAction === "reject"
+              ? t.approvals.bulkRejectAction
+              : t.approvals.bulkDeleteAction
+        }
+        variant={bulkConfirmAction === "approve" ? "brand" : "destructive"}
+        busy={bulkBusy}
+        onConfirm={handleBulkConfirm}
+      />
     </div>
   );
 }

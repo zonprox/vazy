@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"vazy/internal/locale"
 )
 
 const unauthorizedAuditCooldown = time.Minute
@@ -52,12 +54,14 @@ func (m *BotManager) processUpdate(ctx context.Context, botID string, upd Update
 		if text == "" && !hasMedia {
 			return
 		}
+		ownerLoc := locale.LoadOwnerLocale(ctx, m.db)
 		cmd, args, rawArgs, _ := parseSlashCommand(text)
 		cbCtx := &CallbackContext{
 			BotID:          botID,
 			BoundAccountID: boundAccountID,
 			FromID:         fromID,
 			ChatID:         chatID,
+			Locale:         ownerLoc,
 			RawText:        text,
 			Command:        cmd,
 			Args:           args,
@@ -67,7 +71,11 @@ func (m *BotManager) processUpdate(ctx context.Context, botID string, upd Update
 		}
 		if err := router.Dispatch(ctx, cbCtx); err != nil {
 			m.logger.Error("zalobot router failed", "bot_id", botID, "error", err)
-			if sendErr := cbCtx.ReplyText(ctx, "Error: "+err.Error()); sendErr != nil {
+			errPrefix := "Error: "
+			if locale.IsVI(ownerLoc) {
+				errPrefix = "Lỗi: "
+			}
+			if sendErr := cbCtx.ReplyText(ctx, errPrefix+err.Error()); sendErr != nil {
 				m.logger.Warn("failed to send zalobot error reply", "bot_id", botID, "error", sendErr)
 			}
 		}
@@ -86,14 +94,23 @@ func (m *BotManager) processUpdate(ctx context.Context, botID string, upd Update
 		RawText:        text,
 	}
 
+	ownerLoc := locale.LoadOwnerLocale(ctx, m.db)
 	var reply string
 	if handler == nil {
-		reply = "Vazy Bot is still starting up. Please try again in a moment."
+		if locale.IsVI(ownerLoc) {
+			reply = "Vazy Bot đang khởi động. Vui lòng thử lại sau giây lát."
+		} else {
+			reply = "Vazy Bot is still starting up. Please try again in a moment."
+		}
 	} else {
 		reply, err = dispatchCommand(ctx, handler, cmdCtx, text)
 		if err != nil {
 			m.logger.Error("zalobot command handler failed", "bot_id", botID, "error", err)
-			reply = "Error: " + err.Error()
+			if locale.IsVI(ownerLoc) {
+				reply = "Lỗi: " + err.Error()
+			} else {
+				reply = "Error: " + err.Error()
+			}
 		}
 	}
 

@@ -504,6 +504,151 @@ func (q *Queue) Reject(ctx context.Context, id, resolvedBy string) (Item, error)
 	return updated, nil
 }
 
+// BulkFailure describes why a single item failed during a bulk approval operation.
+type BulkFailure struct {
+	ID    string `json:"id"`
+	Code  string `json:"code"`
+	Error string `json:"error"`
+}
+
+// BulkResult summarizes succeeded and failed IDs for bulk approval operations.
+type BulkResult struct {
+	Succeeded []string      `json:"succeeded"`
+	Failed    []BulkFailure `json:"failed"`
+}
+
+// Delete permanently removes an approval item from approval_queue and notifies listeners.
+func (q *Queue) Delete(ctx context.Context, id string) (Item, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Item{}, ErrApprovalNotFound
+	}
+
+	item, err := q.Get(ctx, id)
+	if err != nil {
+		return Item{}, err
+	}
+
+	tx, err := q.db.BeginImmediate(ctx)
+	if err != nil {
+		return Item{}, fmt.Errorf("begin delete approval tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM approval_queue WHERE id = ?`, id)
+	if err != nil {
+		return Item{}, fmt.Errorf("delete approval: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Item{}, ErrApprovalNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return Item{}, err
+	}
+	q.db.MarkDirty()
+
+	item.Status = "deleted"
+	if q.onEvent != nil {
+		q.onEvent(ctx, "approval.resolved", item)
+	}
+	return item, nil
+}
+
+// BulkReject rejects multiple pending approval items, returning per-item results.
+func (q *Queue) BulkReject(ctx context.Context, ids []string, resolvedBy string) BulkResult {
+	cleanIDs := dedupeTrimIDs(ids)
+	res := BulkResult{
+		Succeeded: make([]string, 0, len(cleanIDs)),
+		Failed:    make([]BulkFailure, 0),
+	}
+	for _, id := range cleanIDs {
+		if _, err := q.Reject(ctx, id, resolvedBy); err != nil {
+			res.Failed = append(res.Failed, BulkFailure{
+				ID:    id,
+				Code:  classifyApprovalError(err),
+				Error: err.Error(),
+			})
+			continue
+		}
+		res.Succeeded = append(res.Succeeded, id)
+	}
+	return res
+}
+
+// BulkApprove approves multiple pending approval items using full digest verification per item.
+func (q *Queue) BulkApprove(ctx context.Context, ids []string, resolvedBy string) BulkResult {
+	cleanIDs := dedupeTrimIDs(ids)
+	res := BulkResult{
+		Succeeded: make([]string, 0, len(cleanIDs)),
+		Failed:    make([]BulkFailure, 0),
+	}
+	for _, id := range cleanIDs {
+		if _, err := q.Approve(ctx, id, resolvedBy, ""); err != nil {
+			res.Failed = append(res.Failed, BulkFailure{
+				ID:    id,
+				Code:  classifyApprovalError(err),
+				Error: err.Error(),
+			})
+			continue
+		}
+		res.Succeeded = append(res.Succeeded, id)
+	}
+	return res
+}
+
+// BulkDelete permanently deletes multiple approval queue items, returning per-item results.
+func (q *Queue) BulkDelete(ctx context.Context, ids []string) BulkResult {
+	cleanIDs := dedupeTrimIDs(ids)
+	res := BulkResult{
+		Succeeded: make([]string, 0, len(cleanIDs)),
+		Failed:    make([]BulkFailure, 0),
+	}
+	for _, id := range cleanIDs {
+		if _, err := q.Delete(ctx, id); err != nil {
+			res.Failed = append(res.Failed, BulkFailure{
+				ID:    id,
+				Code:  classifyApprovalError(err),
+				Error: err.Error(),
+			})
+			continue
+		}
+		res.Succeeded = append(res.Succeeded, id)
+	}
+	return res
+}
+
+func dedupeTrimIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func classifyApprovalError(err error) string {
+	switch {
+	case errors.Is(err, ErrApprovalNotFound):
+		return "approval_not_found"
+	case errors.Is(err, ErrAlreadyResolved):
+		return "approval_already_resolved"
+	case errors.Is(err, ErrDigestMismatch):
+		return "approval_digest_mismatch"
+	case errors.Is(err, ErrInvalidApproval):
+		return "invalid_approval"
+	default:
+		return "approval_failed"
+	}
+}
+
 // RejectByShortCode rejects an approval by its short_code.
 func (q *Queue) RejectByShortCode(ctx context.Context, shortCode, boundAccountID, resolvedBy string) (Item, error) {
 	item, err := q.GetByShortCode(ctx, shortCode, boundAccountID)

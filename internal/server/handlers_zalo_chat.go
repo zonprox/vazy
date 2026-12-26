@@ -892,7 +892,7 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 			Payload: map[string]any{
 				keyThreadID:        req.ThreadID,
 				keyZaloMsgID:       msgID,
-				keyAction:          "delete",
+				keyAction:          actionDelete,
 				"is_deleted_local": true,
 			},
 		})

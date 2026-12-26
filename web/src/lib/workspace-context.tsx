@@ -517,6 +517,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         });
         break;
       }
+      case "task.deleted":
+        invalidateCache("tasks:");
+        break;
       case "zalo.message":
       case "zalo.message_updated":
       case "zalo.board_updated":

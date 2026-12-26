@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/text/unicode/norm"
 
+	"vazy/internal/locale"
 	"vazy/internal/storage"
 	"vazy/internal/zalo"
 )
@@ -137,12 +138,29 @@ type UpdateInput struct {
 // EventListener receives notifications when tasks are created or updated.
 type EventListener func(ctx context.Context, t Task)
 
+// DeleteListener receives notifications when a task is deleted.
+type DeleteListener func(ctx context.Context, taskID, accountID string)
+
+// BulkFailure describes why a single task failed during a bulk task operation.
+type BulkFailure struct {
+	ID    string `json:"id"`
+	Code  string `json:"code"`
+	Error string `json:"error"`
+}
+
+// BulkResult summarizes succeeded and failed IDs for bulk task operations.
+type BulkResult struct {
+	Succeeded []string      `json:"succeeded"`
+	Failed    []BulkFailure `json:"failed"`
+}
+
 // Service manages tasks, deduplication, privacy ACL queries, and optional Zalo reminders.
 type Service struct {
 	db       *storage.DB
 	zaloMgr  zalo.AccountManager
 	now      func() time.Time
 	onUpsert EventListener
+	onDelete DeleteListener
 }
 
 // NewService constructs a task Service backed by db and an optional zalo.AccountManager.
@@ -163,6 +181,11 @@ func NewService(db *storage.DB, zaloMgr zalo.AccountManager, nowFn func() time.T
 // SetEventListener sets a callback invoked whenever a task is created or updated.
 func (s *Service) SetEventListener(fn EventListener) {
 	s.onUpsert = fn
+}
+
+// SetDeleteListener sets a callback invoked whenever a task is deleted.
+func (s *Service) SetDeleteListener(fn DeleteListener) {
+	s.onDelete = fn
 }
 
 // CreateTask creates a new task and optional initial update row, syncing a Zalo reminder if requested.
@@ -199,6 +222,7 @@ func (s *Service) CreateTask(ctx context.Context, in CreateInput) (Task, error) 
 
 	taskID := uuid.NewV7().String()
 	now := s.now().UTC().Unix()
+	ownerLoc := locale.LoadOwnerLocale(ctx, s.db)
 
 	var reminderID string
 	if in.SyncReminder && s.zaloMgr != nil && strings.TrimSpace(in.SourceThreadID) != "" && in.DueAt > 0 {
@@ -235,7 +259,7 @@ func (s *Service) CreateTask(ctx context.Context, in CreateInput) (Task, error) 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO task_updates (id, task_id, author_role, note, progress_pct, created_at)
 		VALUES (?, ?, ?, ?, 0, ?)
-	`, uuid.NewV7().String(), taskID, authorRole, "Task created", now); err != nil {
+	`, uuid.NewV7().String(), taskID, authorRole, locale.TaskCreatedNote(ownerLoc), now); err != nil {
 		return Task{}, fmt.Errorf("insert initial task update: %w", err)
 	}
 
@@ -508,6 +532,7 @@ func (s *Service) UpdateTask(ctx context.Context, taskID string, in UpdateInput)
 	}
 
 	now := s.now().UTC().Unix()
+	ownerLoc := locale.LoadOwnerLocale(ctx, s.db)
 	tx, err := s.db.BeginImmediate(ctx)
 	if err != nil {
 		return Task{}, fmt.Errorf("begin update task tx: %w", err)
@@ -533,7 +558,7 @@ func (s *Service) UpdateTask(ctx context.Context, taskID string, in UpdateInput)
 	}
 	if noteText != "" || in.Status != nil || in.ProgressPct != nil {
 		if noteText == "" {
-			noteText = fmt.Sprintf("Status: %s (%d%%)", cur.Status, cur.ProgressPct)
+			noteText = locale.TaskAutoStatusNote(ownerLoc, cur.Status, cur.ProgressPct)
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO task_updates (id, task_id, author_role, note, progress_pct, created_at)
@@ -607,7 +632,92 @@ func (s *Service) DeleteTask(ctx context.Context, taskID string) error {
 			DELETE FROM zalo_boards WHERE account_id = ? AND thread_id = ? AND board_id = ? AND board_type = 'reminder'
 		`, cur.AccountID, cur.SourceThreadID, cur.ZaloReminderID)
 	}
+	if s.onDelete != nil {
+		s.onDelete(ctx, cur.ID, cur.AccountID)
+	}
 	return nil
+}
+
+// BulkDelete deletes multiple tasks (and their linked Zalo reminders), returning per-item results.
+func (s *Service) BulkDelete(ctx context.Context, ids []string) BulkResult {
+	cleanIDs := dedupeTrimTaskIDs(ids)
+	res := BulkResult{
+		Succeeded: make([]string, 0, len(cleanIDs)),
+		Failed:    make([]BulkFailure, 0),
+	}
+	for _, id := range cleanIDs {
+		if err := s.DeleteTask(ctx, id); err != nil {
+			code := "task_delete_failed"
+			if errors.Is(err, ErrTaskNotFound) {
+				code = "task_not_found"
+			}
+			res.Failed = append(res.Failed, BulkFailure{
+				ID:    id,
+				Code:  code,
+				Error: err.Error(),
+			})
+			continue
+		}
+		res.Succeeded = append(res.Succeeded, id)
+	}
+	return res
+}
+
+// BulkUpdate applies a validated status or priority update across multiple tasks.
+func (s *Service) BulkUpdate(ctx context.Context, ids []string, in UpdateInput) (BulkResult, error) {
+	if in.Status != nil {
+		st := strings.TrimSpace(*in.Status)
+		if !slices.Contains(validStatuses, st) {
+			return BulkResult{}, fmt.Errorf("%w: invalid status %q", ErrInvalidTask, st)
+		}
+	}
+	if in.Priority != nil {
+		pr := strings.TrimSpace(*in.Priority)
+		if !slices.Contains(validPriorities, pr) {
+			return BulkResult{}, fmt.Errorf("%w: invalid priority %q", ErrInvalidTask, pr)
+		}
+	}
+	cleanIDs := dedupeTrimTaskIDs(ids)
+	res := BulkResult{
+		Succeeded: make([]string, 0, len(cleanIDs)),
+		Failed:    make([]BulkFailure, 0),
+	}
+	for _, id := range cleanIDs {
+		if _, err := s.UpdateTask(ctx, id, in); err != nil {
+			code := "task_update_failed"
+			switch {
+			case errors.Is(err, ErrTaskNotFound):
+				code = "task_not_found"
+			case errors.Is(err, ErrInvalidTask):
+				code = "invalid_task"
+			}
+			res.Failed = append(res.Failed, BulkFailure{
+				ID:    id,
+				Code:  code,
+				Error: err.Error(),
+			})
+			continue
+		}
+		res.Succeeded = append(res.Succeeded, id)
+	}
+	return res, nil
+}
+
+func dedupeTrimTaskIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 // SyncFromBoardReminder synchronizes a Zalo Board reminder change into the local tasks table

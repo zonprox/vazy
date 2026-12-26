@@ -606,6 +606,7 @@ export interface WSEventEnvelope {
     | "approval.created"
     | "approval.resolved"
     | "task.upserted"
+    | "task.deleted"
     | "task.followup"
     | "bot.status"
     | "settings.chat_updated"
@@ -615,6 +616,20 @@ export interface WSEventEnvelope {
   timestamp: number;
   payload: Record<string, unknown>;
 }
+
+export interface BulkFailureDTO {
+  id: string;
+  code: string;
+  error: string;
+}
+
+export interface BulkResultDTO {
+  succeeded: string[];
+  failed: BulkFailureDTO[];
+}
+
+export type BulkApprovalAction = "approve" | "reject" | "delete";
+export type BulkTaskAction = "delete" | "update_status" | "update_priority";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -1075,6 +1090,15 @@ export const api = {
         method: "POST",
         body: "{}",
       }),
+    remove: (id: string) =>
+      requestJSON<void>(`/api/v1/approvals/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+    bulk: (action: BulkApprovalAction, ids: string[]) =>
+      requestJSON<BulkResultDTO>("/api/v1/approvals/bulk", {
+        method: "POST",
+        body: JSON.stringify({ action, ids }),
+      }),
   },
 
   tasks: {
@@ -1116,6 +1140,16 @@ export const api = {
     remove: (id: string) =>
       requestJSON<void>(`/api/v1/tasks/${encodeURIComponent(id)}`, {
         method: "DELETE",
+      }),
+    bulk: (body: {
+      action: BulkTaskAction;
+      ids: string[];
+      status?: TaskStatus;
+      priority?: TaskPriority;
+    }) =>
+      requestJSON<BulkResultDTO>("/api/v1/tasks/bulk", {
+        method: "POST",
+        body: JSON.stringify(body),
       }),
   },
 

@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"vazy/internal/locale"
 	"vazy/internal/logging"
 )
 
@@ -141,13 +142,15 @@ func (s *Scheduler) Step(ctx context.Context) {
 	hhmm := now.Format("15:04")
 	nowUnix := now.UTC().Unix()
 
+	loc := locale.LoadOwnerLocale(ctx, s.tasks.db)
+
 	// 1. Overdue commitment detection & nudge.
 	nudgedThisStep := make(map[string]struct{})
 	if overdue, err := s.tasks.MarkOverdueAndList(ctx, nowUnix); err == nil && len(overdue) > 0 {
 		for _, t := range overdue {
 			nudgedThisStep[t.ID] = struct{}{}
 			if s.notifier != nil && s.canNudgeOverdue(t.ID, now.Unix()) {
-				msg := fmt.Sprintf("*Overdue Task* [%s]\n• %s (status: %s)", sanitizeBotMarkdown(safeAccountLabel(t.AccountLabel)), sanitizeBotMarkdown(t.Title), t.Status)
+				msg := locale.OverdueTaskAlert(loc, sanitizeBotMarkdown(safeAccountLabel(loc, t.AccountLabel)), sanitizeBotMarkdown(t.Title), t.Status)
 				if err := s.notifier.SendNotification(ctx, t.AccountID, msg, "markdown"); err != nil {
 					s.logger.Debug("overdue nudge notification skipped", "task_id", t.ID, "error", err)
 				} else {
@@ -166,7 +169,7 @@ func (s *Scheduler) Step(ctx context.Context) {
 			if !s.canNudgeFollowup(t.ID, now.Unix()) {
 				continue
 			}
-			msg := formatOwnerFollowupMessage(t)
+			msg := formatOwnerFollowupMessage(loc, t)
 			delivered := false
 			if s.notifier != nil {
 				if err := s.notifier.SendNotification(ctx, t.AccountID, msg, "markdown"); err != nil {
@@ -190,7 +193,7 @@ func (s *Scheduler) Step(ctx context.Context) {
 
 	// 3. Morning Brief (>= configured HH:MM local time, once per YYYY-MM-DD).
 	if hhmm >= s.morning && s.markDaily(&s.lastMorning, dayKey) {
-		if brief, err := s.BuildDigest(ctx, "Morning Brief", ""); err == nil && brief != "" && s.notifier != nil {
+		if brief, err := s.BuildDigest(ctx, locale.MorningBriefHeading(loc), ""); err == nil && brief != "" && s.notifier != nil {
 			if err := s.notifier.SendNotification(ctx, "", brief, "markdown"); err != nil {
 				s.logger.Debug("morning brief notification skipped", "error", err)
 			}
@@ -199,7 +202,7 @@ func (s *Scheduler) Step(ctx context.Context) {
 
 	// 3. EOD Digest (>= configured HH:MM local time, once per YYYY-MM-DD).
 	if hhmm >= s.eod && s.markDaily(&s.lastEOD, dayKey) {
-		if digest, err := s.BuildDigest(ctx, "EOD Digest", ""); err == nil && digest != "" && s.notifier != nil {
+		if digest, err := s.BuildDigest(ctx, locale.EODDigestHeading(loc), ""); err == nil && digest != "" && s.notifier != nil {
 			if err := s.notifier.SendNotification(ctx, "", digest, "markdown"); err != nil {
 				s.logger.Debug("eod digest notification skipped", "error", err)
 			}
@@ -209,23 +212,24 @@ func (s *Scheduler) Step(ctx context.Context) {
 
 // BuildDigest formats a concise multi-account brief/digest for owner delivery.
 func (s *Service) BuildDigest(ctx context.Context, heading, accountID string) (string, error) {
+	loc := locale.LoadOwnerLocale(ctx, s.db)
 	items, err := s.QueryForOwner(ctx, accountID, false)
 	if err != nil {
 		return "", err
 	}
 	if len(items) == 0 {
-		return fmt.Sprintf("*%s*\nNo open tasks.", heading), nil
+		return locale.DigestEmpty(loc, heading), nil
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "*%s* (%d open)\n", heading, len(items))
+	b.WriteString(locale.DigestHeader(loc, heading, len(items)))
 	limit := min(len(items), 15)
 	for i := range limit {
 		t := items[i]
-		fmt.Fprintf(&b, "• [%s] %s — %s (%d%%)\n", sanitizeBotMarkdown(safeAccountLabel(t.AccountLabel)), sanitizeBotMarkdown(t.Title), t.Status, t.ProgressPct)
+		fmt.Fprintf(&b, "• [%s] %s — %s (%d%%)\n", sanitizeBotMarkdown(safeAccountLabel(loc, t.AccountLabel)), sanitizeBotMarkdown(t.Title), locale.TaskStatusLabel(loc, t.Status), t.ProgressPct)
 	}
 	if len(items) > limit {
-		fmt.Fprintf(&b, "…and %d more.", len(items)-limit)
+		b.WriteString(locale.DigestMore(loc, len(items)-limit))
 	}
 	return strings.TrimSpace(b.String()), nil
 }
@@ -289,9 +293,9 @@ func recordNudgeLocked(m map[string]int64, taskID string, nowUnix int64) {
 	m[taskID] = nowUnix
 }
 
-func safeAccountLabel(label string) string {
+func safeAccountLabel(loc, label string) string {
 	if strings.TrimSpace(label) == "" {
-		return "Account"
+		return locale.DefaultAccountLabel(loc)
 	}
 	return label
 }
@@ -305,12 +309,14 @@ func sanitizeBotMarkdown(s string) string {
 	return clean
 }
 
-func formatOwnerFollowupMessage(t Task) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "*Task Progress Check-In* [%s]\n• %s (%s, %d%%)", sanitizeBotMarkdown(safeAccountLabel(t.AccountLabel)), sanitizeBotMarkdown(t.Title), t.Status, t.ProgressPct)
-	if threadName := strings.TrimSpace(t.SourceThreadName); threadName != "" {
-		fmt.Fprintf(&b, "\nFrom: %s", sanitizeBotMarkdown(threadName))
-	}
-	fmt.Fprintf(&b, "\nID: `%s` — Reply `/progress %s <0-100%%> [note]` to update.", t.ID, t.ID)
-	return b.String()
+func formatOwnerFollowupMessage(loc string, t Task) string {
+	return locale.TaskFollowupAlert(
+		loc,
+		sanitizeBotMarkdown(safeAccountLabel(loc, t.AccountLabel)),
+		sanitizeBotMarkdown(t.Title),
+		t.Status,
+		t.ProgressPct,
+		sanitizeBotMarkdown(strings.TrimSpace(t.SourceThreadName)),
+		t.ID,
+	)
 }

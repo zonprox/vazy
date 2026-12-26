@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -2103,6 +2104,64 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"approval": item})
 }
 
+func (s *Server) handleDeleteApproval(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	item, err := s.approvals.Delete(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, approval.ErrApprovalNotFound) {
+			writeError(w, http.StatusNotFound, "approval_not_found", err.Error())
+			return
+		}
+		s.writeInternalError(w, "approval_delete_failed", "Failed to delete approval", err)
+		return
+	}
+	s.recordAudit(r.Context(), "approval.deleted", item.AccountID, "Deleted approval "+item.ShortCode)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+const (
+	maxBulkApprovalIDs = 200
+	maxBulkTaskIDs     = 500
+	actionDelete       = "delete"
+)
+
+func (s *Server) handleBulkApprovals(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action string   `json:"action"`
+		IDs    []string `json:"ids"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if len(req.IDs) == 0 {
+		writeError(w, http.StatusBadRequest, "empty_ids", "At least one approval ID is required")
+		return
+	}
+	if len(req.IDs) > maxBulkApprovalIDs {
+		writeError(w, http.StatusBadRequest, "too_many_ids", fmt.Sprintf("At most %d approval IDs may be processed per request", maxBulkApprovalIDs))
+		return
+	}
+
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	var res approval.BulkResult
+	switch action {
+	case "reject":
+		res = s.approvals.BulkReject(r.Context(), req.IDs, "webui:admin")
+		s.recordAudit(r.Context(), "approval.bulk_rejected", "", fmt.Sprintf("Bulk rejected %d approvals (%d failed)", len(res.Succeeded), len(res.Failed)))
+	case actionDelete:
+		res = s.approvals.BulkDelete(r.Context(), req.IDs)
+		s.recordAudit(r.Context(), "approval.bulk_deleted", "", fmt.Sprintf("Bulk deleted %d approvals (%d failed)", len(res.Succeeded), len(res.Failed)))
+	case "approve":
+		res = s.approvals.BulkApprove(r.Context(), req.IDs, "webui:admin")
+		s.recordAudit(r.Context(), "approval.bulk_approved", "", fmt.Sprintf("Bulk approved %d approvals (%d failed)", len(res.Succeeded), len(res.Failed)))
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_action", "action must be 'approve', 'reject', or 'delete'")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 // --- Task Hub ---
 
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
@@ -2202,6 +2261,75 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleBulkTasks(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action   string   `json:"action"`
+		IDs      []string `json:"ids"`
+		Status   *string  `json:"status"`
+		Priority *string  `json:"priority"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if len(req.IDs) == 0 {
+		writeError(w, http.StatusBadRequest, "empty_ids", "At least one task ID is required")
+		return
+	}
+	if len(req.IDs) > maxBulkTaskIDs {
+		writeError(w, http.StatusBadRequest, "too_many_ids", fmt.Sprintf("At most %d task IDs may be processed per request", maxBulkTaskIDs))
+		return
+	}
+
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case actionDelete:
+		res := s.tasks.BulkDelete(r.Context(), req.IDs)
+		s.recordAudit(r.Context(), "task.bulk_deleted", "", fmt.Sprintf("Bulk deleted %d tasks (%d failed)", len(res.Succeeded), len(res.Failed)))
+		writeJSON(w, http.StatusOK, res)
+	case "update_status":
+		if req.Status == nil || strings.TrimSpace(*req.Status) == "" {
+			writeError(w, http.StatusBadRequest, "invalid_task", "status is required for update_status")
+			return
+		}
+		res, err := s.tasks.BulkUpdate(r.Context(), req.IDs, task.UpdateInput{
+			Status:     req.Status,
+			AuthorRole: keyOwner,
+		})
+		if err != nil {
+			if errors.Is(err, task.ErrInvalidTask) {
+				writeError(w, http.StatusBadRequest, "invalid_task", err.Error())
+				return
+			}
+			s.writeInternalError(w, "task_bulk_update_failed", "Failed to update tasks", err)
+			return
+		}
+		s.recordAudit(r.Context(), "task.bulk_updated", "", fmt.Sprintf("Bulk updated status to %s on %d tasks (%d failed)", strings.TrimSpace(*req.Status), len(res.Succeeded), len(res.Failed)))
+		writeJSON(w, http.StatusOK, res)
+	case "update_priority":
+		if req.Priority == nil || strings.TrimSpace(*req.Priority) == "" {
+			writeError(w, http.StatusBadRequest, "invalid_task", "priority is required for update_priority")
+			return
+		}
+		res, err := s.tasks.BulkUpdate(r.Context(), req.IDs, task.UpdateInput{
+			Priority:   req.Priority,
+			AuthorRole: keyOwner,
+		})
+		if err != nil {
+			if errors.Is(err, task.ErrInvalidTask) {
+				writeError(w, http.StatusBadRequest, "invalid_task", err.Error())
+				return
+			}
+			s.writeInternalError(w, "task_bulk_update_failed", "Failed to update tasks", err)
+			return
+		}
+		s.recordAudit(r.Context(), "task.bulk_updated", "", fmt.Sprintf("Bulk updated priority to %s on %d tasks (%d failed)", strings.TrimSpace(*req.Priority), len(res.Succeeded), len(res.Failed)))
+		writeJSON(w, http.StatusOK, res)
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_action", "action must be 'delete', 'update_status', or 'update_priority'")
+	}
 }
 
 // --- Knowledge Base & Assistant Studio ---

@@ -21,6 +21,7 @@ import (
 	"vazy/internal/storage"
 	"vazy/internal/task"
 	"vazy/internal/zalo"
+	"vazy/internal/zalobot"
 )
 
 func TestCoalescerSlidingWindowAndMaxCapSynctest(t *testing.T) {
@@ -825,14 +826,14 @@ func TestAIToolPartitioningAndWSEventPipeline(t *testing.T) {
 	`, acct1, now, acct1, now)
 
 	// 1. Contact tool partitioning: DM vs Group.
-	dmTools := buildContactTools(policy.Scope{AccountID: acct1, ThreadID: "u-1", ThreadType: "user"})
+	dmTools := buildContactTools(policy.Scope{AccountID: acct1, ThreadID: "u-1", ThreadType: "user"}, "en")
 	for _, td := range dmTools {
 		switch td.Name {
 		case "list_quick_messages", "get_contact_profile", "get_group_summary", "list_group_board", "create_poll", "create_note":
 			t.Fatalf("forbidden tool %q exposed on DM contact thread", td.Name)
 		}
 	}
-	groupTools := buildContactTools(policy.Scope{AccountID: acct1, ThreadID: "g-1", ThreadType: "group"})
+	groupTools := buildContactTools(policy.Scope{AccountID: acct1, ThreadID: "g-1", ThreadType: "group"}, "en")
 	seenGroupTool := map[string]bool{}
 	for _, td := range groupTools {
 		seenGroupTool[td.Name] = true
@@ -2155,5 +2156,216 @@ func TestFYIGateNaNClampAndTaskCreationModes(t *testing.T) {
 	fakeZ.mu.Unlock()
 	if sentCount != 0 {
 		t.Fatalf("expected 0 outbound Zalo messages, got %d", sentCount)
+	}
+}
+
+func TestTaskLanguageSystemAndVietnameseLocalization(t *testing.T) {
+	t.Parallel()
+
+	// 1. Verify ResolveTaskLanguage truth table across all (replyLang, ownerLocale) combinations.
+	cases := []struct {
+		replyLang   string
+		ownerLocale string
+		want        string
+	}{
+		{policy.ReplyLanguageAuto, "vi", policy.ReplyLanguageVI},
+		{policy.ReplyLanguageVI, "vi", policy.ReplyLanguageVI},
+		{policy.ReplyLanguageEN, "vi", policy.ReplyLanguageVI},
+		{policy.ReplyLanguageAuto, "en", policy.ReplyLanguageAuto},
+		{policy.ReplyLanguageVI, "en", policy.ReplyLanguageVI},
+		{policy.ReplyLanguageEN, "en", policy.ReplyLanguageEN},
+	}
+	for _, tc := range cases {
+		if got := ResolveTaskLanguage(tc.replyLang, tc.ownerLocale); got != tc.want {
+			t.Errorf("ResolveTaskLanguage(%q, %q) = %q, want %q", tc.replyLang, tc.ownerLocale, got, tc.want)
+		}
+	}
+
+	// 2. Verify Triage prompt enforces Vietnamese summary when ownerLocale=vi (even with ReplyLanguage=auto).
+	viTriagePrompt := buildTriagePrompt(TriageRequest{
+		Channel:        "zalo_user",
+		RelationRole:   "client",
+		ThreadType:     "user",
+		ReplyLanguage:  policy.ReplyLanguageAuto,
+		OwnerLocale:    "vi",
+		UntrustedInput: "Anh ơi chiều nay gửi báo giá API giúp em nhé",
+	})
+	if !strings.Contains(viTriagePrompt, "ALWAYS write \"summary\" in natural Vietnamese") {
+		t.Fatalf("expected strict Vietnamese summary rule in triage prompt, got: %s", viTriagePrompt)
+	}
+
+	autoEnTriagePrompt := buildTriagePrompt(TriageRequest{
+		Channel:        "zalo_user",
+		RelationRole:   "client",
+		ThreadType:     "user",
+		ReplyLanguage:  policy.ReplyLanguageAuto,
+		OwnerLocale:    "en",
+		UntrustedInput: "Nhớ kiểm tra hợp đồng trước 5h nhé",
+	})
+	if !strings.Contains(autoEnTriagePrompt, "NEVER translate Vietnamese messages into English") {
+		t.Fatalf("expected anti-translation rule in auto triage prompt, got: %s", autoEnTriagePrompt)
+	}
+
+	// 3. Verify Contact system prompt & upsert_task schema inject Vietnamese rules when preferred_locale='vi'.
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "ai-lang.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 21)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO admin_accounts (id, username, display_name, password_hash, preferred_locale, created_at, updated_at)
+		VALUES (1, 'admin', 'Admin', 'hash', 'vi', ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("insert admin: %v", err)
+	}
+	acctID := uuid.NewV7().String()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, enabled, created_at, updated_at)
+		VALUES (?, 'self-vi', 'Công việc', 'imei-vi', 'ua', 'connected', 1, ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", time.Now)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	mode := policy.ModeCopilot
+	allowTask := true
+	if _, err := pol.UpsertScope(t.Context(), acctID, "u-client-vi", policy.ScopeUpdate{
+		Mode:          &mode,
+		AllowAutoTask: &allowTask,
+	}); err != nil {
+		t.Fatalf("UpsertScope: %v", err)
+	}
+
+	fakeZ := &fakeZaloMgr{}
+	taskSvc, err := task.NewService(db, fakeZ, time.Now)
+	if err != nil {
+		t.Fatalf("task.NewService: %v", err)
+	}
+	appQ, err := approval.NewQueue(db, fakeZ, pol, taskSvc, time.Now)
+	if err != nil {
+		t.Fatalf("approval.NewQueue: %v", err)
+	}
+	prov := &fakeProvider{
+		triageResult: TriageResult{
+			Intent:     "task_request",
+			NeedsReply: true,
+			HasTask:    true,
+			Confidence: 0.9,
+			Summary:    "Gửi báo giá dự án",
+		},
+		reasonResponses: []ReasonResponse{
+			{
+				ToolCalls: []ToolCall{
+					{
+						ID:   "t1",
+						Name: "upsert_task",
+						Arguments: map[string]any{
+							"title":       "Gửi báo giá dự án",
+							"description": "Khách hàng yêu cầu gửi báo giá trong chiều nay",
+							"priority":    "high",
+						},
+					},
+					{
+						ID:   "t2",
+						Name: "draft_reply",
+						Arguments: map[string]any{
+							"text": "Dạ chiều nay em gửi báo giá cho anh nhé.",
+						},
+					},
+				},
+			},
+			{
+				Text: "Đã kiểm tra xong danh sách công việc.",
+			},
+		},
+	}
+	reg, err := NewRegistry(t.Context(), db, vault, "")
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	reg.SetOverrideProvider(prov)
+
+	agent, err := NewAgent(db, reg, pol, appQ, taskSvc, fakeZ, nil, nil, nil, AgentConfig{})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+
+	agent.ProcessBatchNow(t.Context(), CoalescedBatch{
+		AccountID:  acctID,
+		ThreadID:   "u-client-vi",
+		ThreadType: "user",
+		Combined:   "Em ơi chiều nay gửi báo giá dự án giúp anh nhé",
+		Events: []zalo.IncomingEvent{{
+			AccountID: acctID, Type: zalo.EventMessage, ThreadID: "u-client-vi", ThreadType: "user",
+			ZaloMsgID: "zm-vi-1", SenderUID: "u-client-vi", SenderName: "Anh Nam",
+			Text: "Em ơi chiều nay gửi báo giá dự án giúp anh nhé", TimestampMs: now * 1000,
+		}},
+	})
+
+	prov.mu.Lock()
+	triageReq := prov.lastTriageReq
+	reasonReq := prov.lastReasonReq
+	prov.mu.Unlock()
+
+	if triageReq.OwnerLocale != "vi" || triageReq.ReplyLanguage != policy.ReplyLanguageAuto {
+		t.Fatalf("expected triageReq to carry OwnerLocale=vi and ReplyLanguage=auto, got %+v", triageReq)
+	}
+	if !strings.Contains(reasonReq.SystemInstruction, "TASK & TOOL LANGUAGE RULE (MANDATORY)") ||
+		!strings.Contains(reasonReq.SystemInstruction, "natural Vietnamese") {
+		t.Fatalf("expected Vietnamese task & tool language rule in contact system prompt, got: %s", reasonReq.SystemInstruction)
+	}
+
+	var foundUpsertTask bool
+	for _, td := range reasonReq.Tools {
+		if td.Name == "upsert_task" {
+			foundUpsertTask = true
+			if !strings.Contains(td.Description, "natural Vietnamese") {
+				t.Fatalf("expected Vietnamese hint in upsert_task description, got: %q", td.Description)
+			}
+			props, _ := td.Parameters[schemaProps].(map[string]any)
+			titleProp, _ := props[keyTitle].(map[string]any)
+			if desc, _ := titleProp[keyDescription].(string); !strings.Contains(desc, "natural Vietnamese") {
+				t.Fatalf("expected Vietnamese hint in upsert_task.title schema description, got: %q", desc)
+			}
+		}
+	}
+	if !foundUpsertTask {
+		t.Fatal("expected upsert_task tool in reasonReq.Tools")
+	}
+
+	// Verify StudioChat injects Owner workspace language: Vietnamese (vi) and owner tool hints.
+	if _, _, err := agent.StudioChat(t.Context(), acctID, "Tạo việc kiểm tra server"); err != nil {
+		t.Fatalf("StudioChat: %v", err)
+	}
+	prov.mu.Lock()
+	studioReq := prov.lastReasonReq
+	prov.mu.Unlock()
+	if !strings.Contains(studioReq.SystemInstruction, "Owner workspace language: Vietnamese (vi)") {
+		t.Fatalf("expected Vietnamese workspace language in StudioChat system prompt, got: %s", studioReq.SystemInstruction)
+	}
+	if !strings.Contains(studioReq.SystemInstruction, "NEVER translate Vietnamese requests or task titles into English") {
+		t.Fatalf("expected anti-translation rule in StudioChat system prompt, got: %s", studioReq.SystemInstruction)
+	}
+
+	// Verify bot command responses are localized in Vietnamese.
+	tasksReply, err := agent.HandleTasks(t.Context(), zalobot.CommandContext{BoundAccountID: acctID})
+	if err != nil {
+		t.Fatalf("HandleTasks: %v", err)
+	}
+	if !strings.Contains(tasksReply, "*Công việc đang mở") {
+		t.Fatalf("expected Vietnamese HandleTasks output, got: %q", tasksReply)
 	}
 }

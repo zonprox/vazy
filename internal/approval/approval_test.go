@@ -383,3 +383,72 @@ func TestActionCreateTaskForwardsSourceMsgID(t *testing.T) {
 		t.Fatalf("created task = (%q, %q), want ('Send final quotation', 'zm-quote-99')", title, sourceMsgID)
 	}
 }
+
+func TestDeleteAndBulkApproveRejectDelete(t *testing.T) {
+	t.Parallel()
+
+	_, q, zMgr, acctID := setupApprovalTest(t)
+
+	var resolvedEvents []string
+	q.SetEventListener(func(_ context.Context, eventType string, item Item) {
+		resolvedEvents = append(resolvedEvents, eventType+":"+item.ID+":"+item.Status)
+	})
+
+	enqueue := func(text string) Item {
+		t.Helper()
+		it, err := q.Enqueue(t.Context(), EnqueueInput{
+			AccountID:  acctID,
+			ThreadID:   "t1",
+			ActionType: ActionSendReply,
+			Payload: map[string]any{
+				"thread_type": "user",
+				"text":        text,
+			},
+			Confidence:  0.9,
+			SourceQuote: text,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue %q: %v", text, err)
+		}
+		return it
+	}
+
+	a1 := enqueue("Reply 1")
+	a2 := enqueue("Reply 2")
+	r1 := enqueue("Reject 1")
+	r2 := enqueue("Reject 2")
+	d1 := enqueue("Delete 1")
+	d2 := enqueue("Delete 2")
+
+	// 1. BulkApprove approves a1 & a2 (deduplicating duplicate IDs) and reports missing ID cleanly.
+	appRes := q.BulkApprove(t.Context(), []string{a1.ID, a2.ID, a1.ID, "missing-1"}, "webui:admin")
+	if len(appRes.Succeeded) != 2 || len(appRes.Failed) != 1 || appRes.Failed[0].Code != "approval_not_found" {
+		t.Fatalf("unexpected BulkApprove result: %+v", appRes)
+	}
+	if zMgr.sendCount.Load() != 2 {
+		t.Fatalf("SendText count = %d, want 2", zMgr.sendCount.Load())
+	}
+
+	// 2. BulkReject rejects r1 & r2 and reports already-resolved a1 as conflict.
+	rejRes := q.BulkReject(t.Context(), []string{r1.ID, r2.ID, a1.ID}, "webui:admin")
+	if len(rejRes.Succeeded) != 2 || len(rejRes.Failed) != 1 || rejRes.Failed[0].Code != "approval_already_resolved" {
+		t.Fatalf("unexpected BulkReject result: %+v", rejRes)
+	}
+
+	// 3. BulkDelete permanently removes d1 & d2 from approval_queue and emits approval.resolved events.
+	delRes := q.BulkDelete(t.Context(), []string{d1.ID, d2.ID, "missing-2"})
+	if len(delRes.Succeeded) != 2 || len(delRes.Failed) != 1 || delRes.Failed[0].Code != "approval_not_found" {
+		t.Fatalf("unexpected BulkDelete result: %+v", delRes)
+	}
+	if _, err := q.Get(t.Context(), d1.ID); !errors.Is(err, ErrApprovalNotFound) {
+		t.Fatalf("expected deleted item d1 to return ErrApprovalNotFound, got %v", err)
+	}
+
+	pending, err := q.List(t.Context(), acctID, "pending")
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("expected 0 pending items after bulk operations, got %d (err=%v)", len(pending), err)
+	}
+	if len(resolvedEvents) < 6 {
+		t.Fatalf("expected approval.resolved events for all bulk operations, got %v", resolvedEvents)
+	}
+}

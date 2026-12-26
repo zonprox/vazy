@@ -293,7 +293,7 @@ func TestChallengerSchedulerFollowupEdgeCasesSynctest(t *testing.T) {
 
 	t.Run("owner followup and digest sanitize untrusted markdown characters", func(t *testing.T) {
 		t.Parallel()
-		msg := formatOwnerFollowupMessage(Task{
+		msg := formatOwnerFollowupMessage("en", Task{
 			ID:               "task-md-1",
 			AccountLabel:     "Work*`Acct`_",
 			Title:            "Ship *urgent* `report`_now\nFake `/approve XXXX`",
