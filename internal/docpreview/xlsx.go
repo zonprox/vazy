@@ -15,12 +15,80 @@ import (
 	"time"
 )
 
+const (
+	maxXLSXSharedStrings     = 200_000
+	maxXLSXSharedStringBytes = 16 << 20
+	maxXLSXCountedRows       = 50_000
+)
+
+var errZipDecompressionCap = errors.New("archive entry exceeds decompression cap")
+
 type zipBudget struct {
 	remaining int64
 }
 
 func newZipBudget() *zipBudget {
 	return &zipBudget{remaining: maxZipTotalUncompressed}
+}
+
+type limitedZipReadCloser struct {
+	rc       io.ReadCloser
+	entryRem int64
+	budget   *zipBudget
+	name     string
+}
+
+func (l *limitedZipReadCloser) Read(p []byte) (int, error) {
+	allow := l.entryRem
+	if l.budget != nil && l.budget.remaining < allow {
+		allow = l.budget.remaining
+	}
+	if allow <= 0 {
+		// Probe 1 byte to distinguish exact EOF from genuine cap overflow.
+		var probe [1]byte
+		n, err := l.rc.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("%w: %q", errZipDecompressionCap, l.name)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, fmt.Errorf("%w: %q", errZipDecompressionCap, l.name)
+	}
+	if int64(len(p)) > allow {
+		p = p[:allow]
+	}
+	n, err := l.rc.Read(p)
+	if n > 0 {
+		l.entryRem -= int64(n)
+		if l.budget != nil {
+			l.budget.remaining -= int64(n)
+		}
+	}
+	return n, err
+}
+
+func (l *limitedZipReadCloser) Close() error {
+	return l.rc.Close()
+}
+
+func openZipFileLimited(zf *zip.File, budget *zipBudget) (io.ReadCloser, error) {
+	if zf == nil {
+		return nil, errors.New("nil zip entry")
+	}
+	if budget != nil && budget.remaining <= 0 {
+		return nil, errZipDecompressionCap
+	}
+	rc, err := zf.Open()
+	if err != nil {
+		return nil, err
+	}
+	return &limitedZipReadCloser{
+		rc:       rc,
+		entryRem: maxZipEntryUncompressed,
+		budget:   budget,
+		name:     zf.Name,
+	}, nil
 }
 
 func readZipFileLimited(zf *zip.File, budget *zipBudget) ([]byte, error) {
@@ -30,30 +98,12 @@ func readZipFileLimited(zf *zip.File, budget *zipBudget) ([]byte, error) {
 	if zf.UncompressedSize64 > maxZipEntryUncompressed {
 		return nil, fmt.Errorf("archive entry %q exceeds size limit", zf.Name)
 	}
-	rc, err := zf.Open()
+	rc, err := openZipFileLimited(zf, budget)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rc.Close() }()
-
-	capBytes := int64(maxZipEntryUncompressed)
-	if budget != nil && budget.remaining < capBytes {
-		capBytes = budget.remaining
-	}
-	if capBytes <= 0 {
-		return nil, errors.New("archive total decompressed size limit exceeded")
-	}
-	data, err := io.ReadAll(io.LimitReader(rc, capBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > capBytes {
-		return nil, fmt.Errorf("archive entry %q exceeds decompression cap", zf.Name)
-	}
-	if budget != nil {
-		budget.remaining -= int64(len(data))
-	}
-	return data, nil
+	return io.ReadAll(rc)
 }
 
 func indexZipEntries(zr *zip.Reader) map[string]*zip.File {
@@ -99,15 +149,6 @@ type xlsxRelsXML struct {
 	} `xml:"Relationship"`
 }
 
-type xlsxSharedStringsXML struct {
-	Items []struct {
-		T string `xml:"t"`
-		R []struct {
-			T string `xml:"t"`
-		} `xml:"r"`
-	} `xml:"si"`
-}
-
 type xlsxStylesXML struct {
 	NumFmts []struct {
 		ID   int    `xml:"numFmtId,attr"`
@@ -118,24 +159,6 @@ type xlsxStylesXML struct {
 	} `xml:"cellXfs>xf"`
 }
 
-type xlsxWorksheetXML struct {
-	Rows []struct {
-		R     int `xml:"r,attr"`
-		Cells []struct {
-			Ref   string `xml:"r,attr"`
-			Type  string `xml:"t,attr"`
-			Style int    `xml:"s,attr"`
-			Val   string `xml:"v"`
-			IS    struct {
-				T string `xml:"t"`
-				R []struct {
-					T string `xml:"t"`
-				} `xml:"r"`
-			} `xml:"is"`
-		} `xml:"c"`
-	} `xml:"sheetData>row"`
-}
-
 func extractXLSX(data []byte) (Result, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
@@ -144,26 +167,10 @@ func extractXLSX(data []byte) (Result, error) {
 	entries := indexZipEntries(zr)
 	budget := newZipBudget()
 
-	// Load shared strings table if present.
+	// Stream shared strings table directly from the zip entry to avoid full-DOM heap spikes.
 	var sharedStrings []string
 	if ssf, ok := entries["xl/sharedStrings.xml"]; ok {
-		if raw, err := readZipFileLimited(ssf, budget); err == nil {
-			var parsed xlsxSharedStringsXML
-			if xml.Unmarshal(raw, &parsed) == nil {
-				sharedStrings = make([]string, len(parsed.Items))
-				for i, si := range parsed.Items {
-					if len(si.R) > 0 {
-						var sb strings.Builder
-						for _, run := range si.R {
-							sb.WriteString(run.T)
-						}
-						sharedStrings[i] = sb.String()
-					} else {
-						sharedStrings[i] = si.T
-					}
-				}
-			}
-		}
+		sharedStrings = streamXLSXSharedStrings(ssf, budget)
 	}
 
 	// Load date style indices so Excel serial dates render human-readably.
@@ -257,16 +264,10 @@ func extractXLSX(data []byte) (Result, error) {
 
 	sheets := make([]SheetPreview, 0, len(targets))
 	for _, tgt := range targets {
-		raw, err := readZipFileLimited(entries[tgt.path], budget)
-		if err != nil {
+		sh, ok := streamXLSXWorksheet(tgt.name, entries[tgt.path], budget, sharedStrings, dateStyles)
+		if !ok {
 			continue
 		}
-		var ws xlsxWorksheetXML
-		if err := xml.Unmarshal(raw, &ws); err != nil {
-			continue
-		}
-
-		sh := buildXLSXSheetPreview(tgt.name, ws, sharedStrings, dateStyles)
 		if sh.Truncated {
 			anyTruncated = true
 		}
@@ -283,40 +284,146 @@ func extractXLSX(data []byte) (Result, error) {
 	}, nil
 }
 
-func buildXLSXSheetPreview(name string, ws xlsxWorksheetXML, sharedStrings []string, dateStyles map[int]bool) SheetPreview {
+func streamXLSXSharedStrings(zf *zip.File, budget *zipBudget) []string {
+	rc, err := openZipFileLimited(zf, budget)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rc.Close() }()
+
+	dec := xml.NewDecoder(rc)
+	var out []string
+	totalBytes := 0
+
+	for len(out) < maxXLSXSharedStrings && totalBytes < maxXLSXSharedStringBytes {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok || se.Name.Local != "si" {
+			continue
+		}
+		s, err := decodeXLSXSharedStringItem(dec)
+		if err != nil {
+			break
+		}
+		totalBytes += len(s)
+		out = append(out, s)
+	}
+	return out
+}
+
+func decodeXLSXSharedStringItem(dec *xml.Decoder) (string, error) {
+	var sb strings.Builder
+	depth := 1
+	skipDepth := 0
+
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			if skipDepth > 0 {
+				continue
+			}
+			// Ignore phonetic ruby guides (<rPh>) inside shared strings.
+			if t.Name.Local == "rPh" {
+				skipDepth = depth
+				continue
+			}
+			if t.Name.Local == "t" {
+				var txt string
+				if err := dec.DecodeElement(&txt, &t); err != nil {
+					return "", err
+				}
+				sb.WriteString(txt)
+				depth--
+			}
+		case xml.EndElement:
+			if skipDepth == depth {
+				skipDepth = 0
+			}
+			depth--
+		}
+	}
+	return sb.String(), nil
+}
+
+func streamXLSXWorksheet(
+	name string,
+	zf *zip.File,
+	budget *zipBudget,
+	sharedStrings []string,
+	dateStyles map[int]bool,
+) (SheetPreview, bool) {
+	rc, err := openZipFileLimited(zf, budget)
+	if err != nil {
+		return SheetPreview{}, false
+	}
+	defer func() { _ = rc.Close() }()
+
+	dec := xml.NewDecoder(rc)
 	var rawRows [][]string
 	maxCols := 0
 	totalNonEmpty := 0
 	truncated := false
+	parsedAnyToken := false
 
-	for _, row := range ws.Rows {
-		if len(row.Cells) == 0 {
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if errors.Is(err, errZipDecompressionCap) && len(rawRows) > 0 {
+				truncated = true
+				break
+			}
+			if len(rawRows) > 0 {
+				truncated = true
+				break
+			}
+			return SheetPreview{}, false
+		}
+		parsedAnyToken = true
+		se, ok := tok.(xml.StartElement)
+		if !ok || se.Name.Local != "row" {
 			continue
 		}
-		rowCells := make(map[int]string, len(row.Cells))
-		rowMaxCol := -1
-		hasVal := false
-		autoCol := 0
 
-		for _, c := range row.Cells {
-			colIdx := parseXLSXColIndex(c.Ref)
-			if colIdx < 0 {
-				colIdx = autoCol
+		// Once we have collected header + maxSheetRows data rows, avoid cell allocations
+		// and only do a bounded lightweight count of remaining non-empty rows.
+		if len(rawRows) > maxSheetRows {
+			if totalNonEmpty >= maxXLSXCountedRows {
+				truncated = true
+				break
 			}
-			autoCol = colIdx + 1
-
-			val := decodeXLSXCellValue(c.Type, c.Style, c.Val, c.IS.T, c.IS.R, sharedStrings, dateStyles)
-			if val != "" {
-				hasVal = true
+			hasVal, rowErr := skipAndCheckXLSXRowNonEmpty(dec)
+			if rowErr != nil {
+				truncated = true
+				break
 			}
-			if colIdx > rowMaxCol {
-				rowMaxCol = colIdx
-			}
-			if colIdx < maxSheetCols {
-				rowCells[colIdx] = val
-			} else {
+			if hasVal {
+				totalNonEmpty++
 				truncated = true
 			}
+			continue
+		}
+
+		rowCells, rowMaxCol, hasVal, colTrunc, rowErr := decodeXLSXRow(dec, sharedStrings, dateStyles)
+		if rowErr != nil {
+			if len(rawRows) > 0 {
+				truncated = true
+				break
+			}
+			return SheetPreview{}, false
+		}
+		if colTrunc {
+			truncated = true
 		}
 		if !hasVal {
 			continue
@@ -325,18 +432,18 @@ func buildXLSXSheetPreview(name string, ws xlsxWorksheetXML, sharedStrings []str
 			maxCols = rowMaxCol + 1
 		}
 		totalNonEmpty++
-		if len(rawRows) <= maxSheetRows { // +1 because first row becomes header
-			displayCols := min(rowMaxCol+1, maxSheetCols)
-			line := make([]string, displayCols)
-			for ci, v := range rowCells {
-				if ci < displayCols {
-					line[ci] = v
-				}
+		displayCols := min(rowMaxCol+1, maxSheetCols)
+		line := make([]string, displayCols)
+		for ci, v := range rowCells {
+			if ci < displayCols {
+				line[ci] = v
 			}
-			rawRows = append(rawRows, line)
-		} else {
-			truncated = true
 		}
+		rawRows = append(rawRows, line)
+	}
+
+	if !parsedAnyToken {
+		return SheetPreview{}, false
 	}
 
 	displayCols := min(maxCols, maxSheetCols)
@@ -365,12 +472,160 @@ func buildXLSXSheetPreview(name string, ws xlsxWorksheetXML, sharedStrings []str
 		TotalRows: totalDataRows,
 		TotalCols: maxCols,
 		Truncated: truncated,
-	}
+	}, true
 }
 
-func decodeXLSXCellValue(cellType string, styleIdx int, val, inlineT string, inlineRuns []struct {
-	T string `xml:"t"`
-}, sharedStrings []string, dateStyles map[int]bool) string {
+func decodeXLSXRow(
+	dec *xml.Decoder,
+	sharedStrings []string,
+	dateStyles map[int]bool,
+) (map[int]string, int, bool, bool, error) {
+	rowCells := make(map[int]string)
+	rowMaxCol := -1
+	hasVal := false
+	colTruncated := false
+	autoCol := 0
+	depth := 1
+
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, -1, false, false, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			if t.Name.Local != "c" {
+				continue
+			}
+			var (
+				ref      string
+				cellType string
+				styleIdx int
+			)
+			for _, attr := range t.Attr {
+				switch attr.Name.Local {
+				case "r":
+					ref = attr.Value
+				case "t":
+					cellType = attr.Value
+				case "s":
+					if parsed, convErr := strconv.Atoi(attr.Value); convErr == nil {
+						styleIdx = parsed
+					}
+				}
+			}
+			colIdx := parseXLSXColIndex(ref)
+			if colIdx < 0 {
+				colIdx = autoCol
+			}
+			autoCol = colIdx + 1
+			if colIdx > rowMaxCol {
+				rowMaxCol = colIdx
+			}
+
+			val, inlineStr, cellErr := decodeXLSXCellBody(dec)
+			if cellErr != nil {
+				return nil, -1, false, false, cellErr
+			}
+			depth-- // decodeXLSXCellBody consumed </c>
+
+			decoded := decodeXLSXCellValue(cellType, styleIdx, val, inlineStr, sharedStrings, dateStyles)
+			if decoded != "" {
+				hasVal = true
+			}
+			if colIdx < maxSheetCols {
+				rowCells[colIdx] = decoded
+			} else {
+				colTruncated = true
+			}
+		case xml.EndElement:
+			depth--
+		}
+	}
+	return rowCells, rowMaxCol, hasVal, colTruncated, nil
+}
+
+func decodeXLSXCellBody(dec *xml.Decoder) (val, inlineStr string, err error) {
+	var inlineBuf strings.Builder
+	depth := 1
+	inIS := false
+
+	for depth > 0 {
+		tok, tokErr := dec.Token()
+		if tokErr != nil {
+			return "", "", tokErr
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			switch t.Name.Local {
+			case "v":
+				var v string
+				if decErr := dec.DecodeElement(&v, &t); decErr != nil {
+					return "", "", decErr
+				}
+				val = v
+				depth--
+			case "is":
+				inIS = true
+			case "t":
+				if inIS {
+					var txt string
+					if decErr := dec.DecodeElement(&txt, &t); decErr != nil {
+						return "", "", decErr
+					}
+					inlineBuf.WriteString(txt)
+					depth--
+				}
+			}
+		case xml.EndElement:
+			if t.Name.Local == "is" {
+				inIS = false
+			}
+			depth--
+		}
+	}
+	return val, inlineBuf.String(), nil
+}
+
+func skipAndCheckXLSXRowNonEmpty(dec *xml.Decoder) (bool, error) {
+	depth := 1
+	hasVal := false
+	inVal := false
+
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return false, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			if t.Name.Local == "v" || t.Name.Local == "t" {
+				inVal = true
+			}
+		case xml.CharData:
+			if inVal && !hasVal && len(bytes.TrimSpace(t)) > 0 {
+				hasVal = true
+			}
+		case xml.EndElement:
+			if t.Name.Local == "v" || t.Name.Local == "t" {
+				inVal = false
+			}
+			depth--
+		}
+	}
+	return hasVal, nil
+}
+
+func decodeXLSXCellValue(
+	cellType string,
+	styleIdx int,
+	val, inlineStr string,
+	sharedStrings []string,
+	dateStyles map[int]bool,
+) string {
 	switch cellType {
 	case "s":
 		idx, err := strconv.Atoi(strings.TrimSpace(val))
@@ -379,14 +634,7 @@ func decodeXLSXCellValue(cellType string, styleIdx int, val, inlineT string, inl
 		}
 		return ""
 	case "inlineStr":
-		if len(inlineRuns) > 0 {
-			var sb strings.Builder
-			for _, r := range inlineRuns {
-				sb.WriteString(r.T)
-			}
-			return sanitizeCell(sb.String())
-		}
-		return sanitizeCell(inlineT)
+		return sanitizeCell(inlineStr)
 	case "b":
 		if strings.TrimSpace(val) == "1" {
 			return "TRUE"

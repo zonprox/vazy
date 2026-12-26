@@ -103,6 +103,8 @@ type Server struct {
 	uploadMu    sync.Mutex
 	uploadSlots map[string]chan struct{}
 
+	previewSem chan struct{}
+
 	hydrateMu       sync.Mutex
 	hydrateInFlight map[string]bool
 	hydrateLastAt   map[string]time.Time
@@ -190,6 +192,7 @@ func New(deps Dependencies) (*Server, error) {
 		cacheRegistry:   deps.CacheRegistry,
 		qrSessions:      make(map[string]qrSessionState),
 		uploadSlots:     make(map[string]chan struct{}),
+		previewSem:      make(chan struct{}, 2),
 		hydrateInFlight: make(map[string]bool),
 		hydrateLastAt:   make(map[string]time.Time),
 		syncInFlight:    make(map[string]string),

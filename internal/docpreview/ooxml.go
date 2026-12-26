@@ -23,12 +23,13 @@ func extractDOCX(data []byte) (Result, error) {
 		return Result{}, errors.New("docx missing word/document.xml")
 	}
 	budget := newZipBudget()
-	raw, err := readZipFileLimited(docFile, budget)
+	rc, err := openZipFileLimited(docFile, budget)
 	if err != nil {
 		return Result{}, err
 	}
+	defer func() { _ = rc.Close() }()
 
-	blocks, truncated, err := parseWordDocumentXML(raw)
+	blocks, truncated, err := parseWordDocumentXML(rc)
 	if err != nil {
 		return Result{}, err
 	}
@@ -43,8 +44,8 @@ func extractDOCX(data []byte) (Result, error) {
 	}, nil
 }
 
-func parseWordDocumentXML(raw []byte) ([]DocumentBlock, bool, error) {
-	dec := xml.NewDecoder(bytes.NewReader(raw))
+func parseWordDocumentXML(r io.Reader) ([]DocumentBlock, bool, error) {
+	dec := xml.NewDecoder(r)
 	var blocks []DocumentBlock
 	totalChars := 0
 	truncated := false
@@ -55,6 +56,9 @@ func parseWordDocumentXML(raw []byte) ([]DocumentBlock, bool, error) {
 			break
 		}
 		if err != nil {
+			if errors.Is(err, errZipDecompressionCap) && len(blocks) > 0 {
+				return blocks, true, nil
+			}
 			return nil, false, fmt.Errorf("parse docx xml: %w", err)
 		}
 		se, ok := tok.(xml.StartElement)
@@ -299,11 +303,12 @@ func extractPPTX(data []byte) (Result, error) {
 	pages := make([]PagePreview, 0, len(slides))
 	totalChars := 0
 	for _, sl := range slides {
-		raw, err := readZipFileLimited(sl.file, budget)
+		rc, err := openZipFileLimited(sl.file, budget)
 		if err != nil {
 			continue
 		}
-		blocks := parsePPTXSlideXML(raw)
+		blocks := parsePPTXSlideXML(rc)
+		_ = rc.Close()
 		for _, blk := range blocks {
 			totalChars += len(blk.Text)
 		}
@@ -325,8 +330,8 @@ func extractPPTX(data []byte) (Result, error) {
 	}, nil
 }
 
-func parsePPTXSlideXML(raw []byte) []DocumentBlock {
-	dec := xml.NewDecoder(bytes.NewReader(raw))
+func parsePPTXSlideXML(r io.Reader) []DocumentBlock {
+	dec := xml.NewDecoder(r)
 	var blocks []DocumentBlock
 	var curPara strings.Builder
 	inPara := false

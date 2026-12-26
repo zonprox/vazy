@@ -463,3 +463,140 @@ func TestExtractTextJSONAndPlainTextHelper(t *testing.T) {
 		t.Fatalf("expected ErrUnsupportedFormat, got %v", err)
 	}
 }
+
+func TestExtractPDFDoesNotHangOrOOMOnStrayDelimitersAndInlineImages(t *testing.T) {
+	t.Parallel()
+
+	// Regression test for infinite allocation loop in PDF content stream tokenization
+	// when encountering stray ')', single '>', '{', '}', or binary inline images (BI ... ID ... EI).
+	contentStream := []byte(
+		"q ) > { } >> << ) > { } " +
+			"BI /W 2 /H 2 /BPC 8 /CS /G ID \x29\x3e\x7b\x7d\x28BT\x00 EI " +
+			"BT /F1 12 Tf 72 720 Td (Bao cao quy 4) Tj ET " +
+			") > { } (unterminated trailing literal",
+	)
+	var compStream bytes.Buffer
+	zw := zlib.NewWriter(&compStream)
+	_, _ = zw.Write(contentStream)
+	_ = zw.Close()
+
+	pdfBuf := bytes.NewBufferString("%PDF-1.7\n")
+	pdfBuf.WriteString("1 0 obj << /Type /Pages /Kids [2 0 R] /Count 1 >> endobj\n")
+	pdfBuf.WriteString("2 0 obj << /Type /Page /Parent 1 0 R /Contents 3 0 R >> endobj\n")
+	fmt.Fprintf(pdfBuf, "3 0 obj << /Filter /FlateDecode /Length %d >> stream\n", compStream.Len())
+	pdfBuf.Write(compStream.Bytes())
+	pdfBuf.WriteString("\nendstream endobj\n%%EOF\n")
+
+	res, err := Extract("delimiters.pdf", "application/pdf", pdfBuf.Bytes())
+	if err != nil {
+		t.Fatalf("Extract PDF with stray delimiters: %v", err)
+	}
+	if res.Kind != KindDocument || len(res.Pages) != 1 {
+		t.Fatalf("unexpected PDF result: %+v", res)
+	}
+	if !strings.Contains(res.Pages[0].Text, "Bao cao quy 4") {
+		t.Fatalf("expected extracted text after stray delimiters and inline image, got %q", res.Pages[0].Text)
+	}
+}
+
+func TestExtractPDFMalformedObjStmAndCyclicPagesBounded(t *testing.T) {
+	t.Parallel()
+
+	var objStm bytes.Buffer
+	zw := zlib.NewWriter(&objStm)
+	_, _ = zw.Write([]byte("10 0 << /Type /Page /Contents 11 0 R >>"))
+	_ = zw.Close()
+
+	pdfBuf := bytes.NewBufferString("%PDF-1.7\n")
+	// Cyclic /Pages tree referencing itself + malformed huge /N in ObjStm.
+	pdfBuf.WriteString("1 0 obj << /Type /Pages /Kids [1 0 R 2 0 R] /Count 2 >> endobj\n")
+	pdfBuf.WriteString("2 0 obj << /Type /Page /Parent 1 0 R /Contents 3 0 R >> endobj\n")
+	pdfBuf.WriteString("3 0 obj << /Length 28 >> stream\nBT (Safe Cyclic PDF) Tj ET\nendstream endobj\n")
+	fmt.Fprintf(pdfBuf, "4 0 obj << /Type /ObjStm /Filter /FlateDecode /N 999999999 /First 5 /Length %d >> stream\n", objStm.Len())
+	pdfBuf.Write(objStm.Bytes())
+	pdfBuf.WriteString("\nendstream endobj\n%%EOF\n")
+
+	res, err := Extract("malformed.pdf", "application/pdf", pdfBuf.Bytes())
+	if err != nil {
+		t.Fatalf("Extract malformed PDF: %v", err)
+	}
+	if len(res.Pages) != 1 || !strings.Contains(res.Pages[0].Text, "Safe Cyclic PDF") {
+		t.Fatalf("unexpected malformed PDF result: %+v", res)
+	}
+}
+
+func TestExtractXLSXStreamingLargeWorkbookBoundedMemory(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	addFile := func(name, content string) {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+
+	addFile("xl/workbook.xml", `<?xml version="1.0"?><workbook><sheets><sheet name="Ledger" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>`)
+	addFile("xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>`)
+	// Include phonetic ruby guide (<rPh>) to verify it is stripped from shared strings.
+	addFile("xl/sharedStrings.xml", `<?xml version="1.0"?><sst><si><t>Ma SP</t><rPh sb="0" eb="1"><t>PHONETIC</t></rPh></si><si><t>So luong</t></si><si><r><t>Hang </t></r><r><t>hoa</t></r></si></sst>`)
+
+	var sheetXML strings.Builder
+	sheetXML.WriteString(`<?xml version="1.0"?><worksheet><sheetData>`)
+	sheetXML.WriteString(`<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>`)
+	const totalDataRows = 1500
+	for i := 1; i <= totalDataRows; i++ {
+		fmt.Fprintf(&sheetXML, `<row r="%d"><c r="A%d" t="s"><v>2</v></c><c r="B%d"><v>%d</v></c></row>`, i+1, i+1, i+1, i*10)
+	}
+	sheetXML.WriteString(`</sheetData></worksheet>`)
+	addFile("xl/worksheets/sheet1.xml", sheetXML.String())
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+
+	res, err := Extract("ledger.xlsx", "", buf.Bytes())
+	if err != nil {
+		t.Fatalf("Extract large XLSX: %v", err)
+	}
+	if !res.Truncated || len(res.Sheets) != 1 {
+		t.Fatalf("expected truncated 1-sheet XLSX result, got truncated=%v sheets=%d", res.Truncated, len(res.Sheets))
+	}
+	sh := res.Sheets[0]
+	if sh.Name != "Ledger" || !sh.Truncated {
+		t.Fatalf("unexpected sheet metadata: %+v", sh)
+	}
+	if len(sh.Headers) != 2 || sh.Headers[0] != "Ma SP" || sh.Headers[1] != "So luong" {
+		t.Fatalf("unexpected headers (rPh must be excluded): %#v", sh.Headers)
+	}
+	if len(sh.Rows) != maxSheetRows || sh.TotalRows != totalDataRows {
+		t.Fatalf("got len(Rows)=%d TotalRows=%d, want %d and %d", len(sh.Rows), sh.TotalRows, maxSheetRows, totalDataRows)
+	}
+	if sh.Rows[0][0] != "Hang hoa" || sh.Rows[0][1] != "10" {
+		t.Fatalf("unexpected first data row: %#v", sh.Rows[0])
+	}
+}
+
+func TestExtractCFBMalformedHeaderBounded(t *testing.T) {
+	t.Parallel()
+
+	// Craft a minimal OLE2 header with huge numDIFATSects to ensure openCFB bounds allocations safely.
+	hdr := make([]byte, 512)
+	copy(hdr[0:8], ole2Magic)
+	binary.LittleEndian.PutUint16(hdr[30:32], 9)          // 512-byte sectors
+	binary.LittleEndian.PutUint16(hdr[32:34], 6)          // 64-byte mini sectors
+	binary.LittleEndian.PutUint32(hdr[48:52], 0)          // firstDirSect
+	binary.LittleEndian.PutUint32(hdr[68:72], 0)          // firstDIFATSect
+	binary.LittleEndian.PutUint32(hdr[72:76], 0xFFFFFFFF) // huge numDIFATSects
+	for i := range 109 {
+		binary.LittleEndian.PutUint32(hdr[76+i*4:], cfbFreeSect)
+	}
+
+	if _, err := Extract("corrupt.doc", "application/msword", hdr); err == nil {
+		t.Fatal("expected error for truncated malformed .doc header, got nil")
+	}
+}

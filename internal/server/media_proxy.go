@@ -1207,6 +1207,15 @@ func (s *Server) handleMediaPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.previewSem != nil {
+		select {
+		case s.previewSem <- struct{}{}:
+			defer func() { <-s.previewSem }()
+		case <-r.Context().Done():
+			return
+		}
+	}
+
 	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
 	fileName := sanitizePreviewQueryFilename(r.URL.Query().Get("filename"))
@@ -1323,6 +1332,13 @@ func (s *Server) handleMediaPreview(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnsupportedMediaType, "unsupported_document_format", "Document format is not supported for inline preview")
 			return
 		}
+		s.logger.Warn("media preview extraction failed",
+			"account_id", accountID,
+			"file_name", fileName,
+			"mime", effectiveMIME,
+			"byte_size", len(data),
+			"error", err,
+		)
 		writeError(w, http.StatusUnprocessableEntity, "document_preview_failed", fmt.Sprintf("Failed to parse document for preview: %v", err))
 		return
 	}

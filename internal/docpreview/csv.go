@@ -8,8 +8,10 @@ import (
 
 func extractCSV(data []byte, isTSV bool) (Result, error) {
 	raw := decodeTextBytes(data)
-	raw = strings.ReplaceAll(raw, "\r\n", "\n")
-	raw = strings.ReplaceAll(raw, "\r", "\n")
+	if strings.ContainsRune(raw, '\r') {
+		raw = strings.ReplaceAll(raw, "\r\n", "\n")
+		raw = strings.ReplaceAll(raw, "\r", "\n")
+	}
 
 	var delim rune
 	if isTSV {
@@ -57,11 +59,20 @@ func extractCSV(data []byte, isTSV bool) (Result, error) {
 		if len(rec) > maxCols {
 			maxCols = len(rec)
 		}
-		colLimit := min(len(rec), maxSheetCols)
 		if len(rec) > maxSheetCols {
 			truncated = true
 		}
 
+		if headers != nil && len(rows) >= maxSheetRows {
+			totalRows++
+			truncated = true
+			if totalRows >= maxXLSXCountedRows {
+				break
+			}
+			continue
+		}
+
+		colLimit := min(len(rec), maxSheetCols)
 		cleanRow := make([]string, colLimit)
 		for i := range colLimit {
 			cleanRow[i] = sanitizeCell(rec[i])
@@ -73,11 +84,7 @@ func extractCSV(data []byte, isTSV bool) (Result, error) {
 		}
 
 		totalRows++
-		if len(rows) < maxSheetRows {
-			rows = append(rows, cleanRow)
-		} else {
-			truncated = true
-		}
+		rows = append(rows, cleanRow)
 	}
 
 	displayCols := min(maxCols, maxSheetCols)

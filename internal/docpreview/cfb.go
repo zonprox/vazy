@@ -73,9 +73,12 @@ func openCFB(data []byte) (*cfbArchive, error) {
 		fatSects = append(fatSects, s)
 	}
 
+	entriesPerFATSect := sectorSize / 4
+	maxFATSects := max((len(data)/sectorSize)/entriesPerFATSect+16, 256)
+
 	seenDIFAT := make(map[uint32]bool)
 	curDIFAT := firstDIFATSect
-	for i := uint32(0); i < numDIFATSects && curDIFAT != cfbEndOfChain && curDIFAT != cfbFreeSect; i++ {
+	for i := uint32(0); i < numDIFATSects && curDIFAT != cfbEndOfChain && curDIFAT != cfbFreeSect && len(fatSects) < maxFATSects; i++ {
 		if seenDIFAT[curDIFAT] {
 			break
 		}
@@ -86,6 +89,9 @@ func openCFB(data []byte) (*cfbArchive, error) {
 		}
 		entriesPerSect := sectorSize/4 - 1
 		for j := range entriesPerSect {
+			if len(fatSects) >= maxFATSects {
+				break
+			}
 			s := binary.LittleEndian.Uint32(data[off+j*4 : off+j*4+4])
 			if s != cfbFreeSect && s != cfbEndOfChain {
 				fatSects = append(fatSects, s)
@@ -95,8 +101,7 @@ func openCFB(data []byte) (*cfbArchive, error) {
 	}
 
 	// Build FAT table.
-	entriesPerFATSect := sectorSize / 4
-	fat := make([]uint32, 0, len(fatSects)*entriesPerFATSect)
+	fat := make([]uint32, 0, min(len(fatSects), maxFATSects)*entriesPerFATSect)
 	for _, fs := range fatSects {
 		off := cfbSectorOffset(fs, sectorSize)
 		if off < 0 || off+sectorSize > len(data) {
@@ -178,8 +183,9 @@ func cfbSectorOffset(sect uint32, sectorSize int) int {
 
 func (a *cfbArchive) readRegularStream(startSect uint32, expectedSize uint64) ([]byte, error) {
 	var buf bytes.Buffer
-	if expectedSize > 0 && expectedSize < uint64(maxZipEntryUncompressed) {
-		buf.Grow(int(expectedSize))
+	growCap := min(expectedSize, uint64(len(a.data)), uint64(maxZipEntryUncompressed))
+	if growCap > 0 {
+		buf.Grow(int(growCap))
 	}
 	seen := make(map[uint32]bool)
 	cur := startSect
@@ -532,16 +538,16 @@ func parseBIFFSST(chunks [][]byte) []string {
 		}
 
 		// Skip trailing rich-text formatting runs (4 bytes each) and phonetic extension bytes.
-		skip := int(richRuns)*4 + int(extBytes)
+		skip := int64(richRuns)*4 + int64(extBytes)
 		for skip > 0 && chunkIdx < len(chunks) {
-			avail := len(chunks[chunkIdx]) - pos
+			avail := int64(len(chunks[chunkIdx]) - pos)
 			if avail <= 0 {
 				chunkIdx++
 				pos = 0
 				continue
 			}
 			step := min(skip, avail)
-			pos += step
+			pos += int(step)
 			skip -= step
 		}
 
@@ -886,18 +892,25 @@ func extractDOCFallbackText(wordDoc []byte) string {
 	// Best-effort extraction of readable UTF-16LE runs inside WordDocument stream.
 	var runs []string
 	var cur []uint16
+	totalChars := 0
 	for i := 0; i+1 < len(wordDoc); i += 2 {
 		u := binary.LittleEndian.Uint16(wordDoc[i : i+2])
 		if (u >= 0x20 && u <= 0x7E) || (u >= 0x00A0 && u <= 0x024F) || (u >= 0x1E00 && u <= 0x1EFF) || u == '\r' || u == '\n' || u == '\t' {
 			cur = append(cur, u)
 		} else {
 			if len(cur) >= 6 {
-				runs = append(runs, string(utf16.Decode(cur)))
+				s := string(utf16.Decode(cur))
+				runs = append(runs, s)
+				totalChars += len(s)
+				if totalChars > maxTextBytes*2 {
+					cur = cur[:0]
+					break
+				}
 			}
 			cur = cur[:0]
 		}
 	}
-	if len(cur) >= 6 {
+	if len(cur) >= 6 && totalChars <= maxTextBytes*2 {
 		runs = append(runs, string(utf16.Decode(cur)))
 	}
 	return strings.Join(runs, "\n")

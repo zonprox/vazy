@@ -17,8 +17,13 @@ import (
 )
 
 const (
-	maxPDFStreamDecompressed = 8 << 20 // 8 MiB per stream (zlib bomb guard)
-	maxPDFTotalDecompressed  = 24 << 20
+	maxPDFStreamDecompressed = 4 << 20  // 4 MiB per stream (zlib bomb guard)
+	maxPDFTotalDecompressed  = 16 << 20 // 16 MiB total decompressed across a single PDF
+	maxPDFDictBytes          = 256 << 10
+	maxPDFObjStmEntries      = 100_000
+	maxPDFCMapEntries        = 65_536
+	maxPDFOperandStack       = 4096
+	maxPDFStringBytes        = 256 << 10
 )
 
 var (
@@ -31,7 +36,6 @@ type pdfObject struct {
 	id     int
 	dict   string
 	stream []byte
-	raw    string
 }
 
 type pdfToUnicodeMap struct {
@@ -73,6 +77,10 @@ func extractPDF(data []byte) (Result, error) {
 	totalBudget := int64(maxPDFTotalDecompressed)
 
 	for pageIdx, pid := range pageIDs {
+		if totalBudget <= 0 {
+			truncated = true
+			break
+		}
 		pageObj := objs[pid]
 		pageFonts := resolvePDFPageFonts(pageObj, objs, fontCMaps)
 		contentIDs := resolvePDFPageContents(pageObj)
@@ -87,12 +95,17 @@ func extractPDF(data []byte) (Result, error) {
 			if err != nil {
 				continue
 			}
-			extracted := extractTextFromPDFContentStream(decoded, pageFonts)
+			remaining := max(maxTextBytes-totalChars-pageText.Len(), 0)
+			extracted, streamTrunc := extractTextFromPDFContentStream(decoded, pageFonts, remaining+4096)
 			if extracted != "" {
 				if pageText.Len() > 0 {
 					pageText.WriteByte('\n')
 				}
 				pageText.WriteString(extracted)
+			}
+			if streamTrunc {
+				truncated = true
+				break
 			}
 		}
 
@@ -126,19 +139,28 @@ func extractPDF(data []byte) (Result, error) {
 		slices.Sort(ids)
 		var fallbackText strings.Builder
 		for _, id := range ids {
+			if totalBudget <= 0 {
+				truncated = true
+				break
+			}
 			o := objs[id]
-			if len(o.stream) == 0 || strings.Contains(o.dict, "/Subtype /Image") || strings.Contains(o.dict, "/Type /ObjStm") || strings.Contains(o.dict, "/Type /XRef") {
+			if isSkippablePDFFallbackStream(o) {
 				continue
 			}
 			decoded, err := decodePDFStream(o.dict, o.stream, &totalBudget)
 			if err != nil || !bytes.Contains(decoded, []byte("BT")) {
 				continue
 			}
-			if txt := extractTextFromPDFContentStream(decoded, nil); txt != "" {
+			remaining := max(maxTextBytes-fallbackText.Len(), 0)
+			if txt, streamTrunc := extractTextFromPDFContentStream(decoded, nil, remaining+4096); txt != "" {
 				if fallbackText.Len() > 0 {
 					fallbackText.WriteByte('\n')
 				}
 				fallbackText.WriteString(txt)
+				if streamTrunc {
+					truncated = true
+					break
+				}
 			}
 			if fallbackText.Len() > maxTextBytes {
 				truncated = true
@@ -146,6 +168,10 @@ func extractPDF(data []byte) (Result, error) {
 			}
 		}
 		clean := strings.TrimSpace(sanitizePreviewText(fallbackText.String()))
+		if len(clean) > maxTextBytes {
+			clean = truncateBytesValidUTF8(clean, maxTextBytes)
+			truncated = true
+		}
 		if clean != "" {
 			blocks, _ := splitPlainTextToDocumentBlocks(clean)
 			pages = append(pages, PagePreview{
@@ -170,6 +196,42 @@ func extractPDF(data []byte) (Result, error) {
 	}, nil
 }
 
+func isSkippablePDFFallbackStream(o *pdfObject) bool {
+	if o == nil || len(o.stream) == 0 {
+		return true
+	}
+	d := o.dict
+	return strings.Contains(d, "/Subtype /Image") ||
+		strings.Contains(d, "/Subtype/Image") ||
+		strings.Contains(d, "/Type /ObjStm") ||
+		strings.Contains(d, "/Type/ObjStm") ||
+		strings.Contains(d, "/Type /XRef") ||
+		strings.Contains(d, "/Type/XRef") ||
+		strings.Contains(d, "/Subtype /Type1C") ||
+		strings.Contains(d, "/Subtype /CIDFontType0C") ||
+		strings.Contains(d, "/Subtype /OpenType") ||
+		strings.Contains(d, "/Length1")
+}
+
+func findPDFStreamKeyword(chunk []byte) int {
+	offset := 0
+	for offset < len(chunk) {
+		rel := bytes.Index(chunk[offset:], []byte("stream"))
+		if rel < 0 {
+			return -1
+		}
+		idx := offset + rel
+		after := idx + len("stream")
+		prevOK := idx == 0 || chunk[idx-1] == ' ' || chunk[idx-1] == '\t' || chunk[idx-1] == '\r' || chunk[idx-1] == '\n' || chunk[idx-1] == '>'
+		nextOK := after < len(chunk) && (chunk[after] == '\r' || chunk[after] == '\n')
+		if prevOK && nextOK {
+			return idx
+		}
+		offset = after
+	}
+	return bytes.Index(chunk, []byte("stream"))
+}
+
 func parsePDFObjects(data []byte) map[int]*pdfObject {
 	objs := make(map[int]*pdfObject)
 	matches := pdfObjHeaderRe.FindAllSubmatchIndex(data, -1)
@@ -189,8 +251,12 @@ func parsePDFObjects(data []byte) map[int]*pdfObject {
 		}
 
 		obj := &pdfObject{id: id}
-		if stIdx := bytes.Index(chunk, []byte("stream")); stIdx >= 0 {
-			obj.dict = string(bytes.TrimSpace(chunk[:stIdx]))
+		if stIdx := findPDFStreamKeyword(chunk); stIdx >= 0 {
+			dictRaw := bytes.TrimSpace(chunk[:stIdx])
+			if len(dictRaw) > maxPDFDictBytes {
+				dictRaw = dictRaw[:maxPDFDictBytes]
+			}
+			obj.dict = string(dictRaw)
 			streamBody := chunk[stIdx+len("stream"):]
 			if bytes.HasPrefix(streamBody, []byte("\r\n")) {
 				streamBody = streamBody[2:]
@@ -203,8 +269,11 @@ func parsePDFObjects(data []byte) map[int]*pdfObject {
 			streamBody = bytes.TrimRight(streamBody, "\r\n")
 			obj.stream = streamBody
 		} else {
-			obj.dict = string(bytes.TrimSpace(chunk))
-			obj.raw = obj.dict
+			dictRaw := bytes.TrimSpace(chunk)
+			if len(dictRaw) > maxPDFDictBytes {
+				dictRaw = dictRaw[:maxPDFDictBytes]
+			}
+			obj.dict = string(dictRaw)
 		}
 		objs[id] = obj
 	}
@@ -212,14 +281,22 @@ func parsePDFObjects(data []byte) map[int]*pdfObject {
 }
 
 func expandPDFObjectStreams(objs map[int]*pdfObject) {
-	budget := int64(maxPDFTotalDecompressed)
+	// Snapshot ObjStm objects before inserting expanded entries to avoid mutating objs during iteration.
+	var objStms []*pdfObject
 	for _, o := range objs {
-		if !strings.Contains(o.dict, "/ObjStm") || len(o.stream) == 0 {
-			continue
+		if strings.Contains(o.dict, "/ObjStm") && len(o.stream) > 0 {
+			objStms = append(objStms, o)
+		}
+	}
+
+	budget := int64(maxPDFTotalDecompressed)
+	for _, o := range objStms {
+		if budget <= 0 {
+			break
 		}
 		n := extractPDFIntField(o.dict, "/N")
 		first := extractPDFIntField(o.dict, "/First")
-		if n <= 0 || first <= 0 {
+		if n <= 0 || n > maxPDFObjStmEntries || first <= 0 {
 			continue
 		}
 		decoded, err := decodePDFStream(o.dict, o.stream, &budget)
@@ -251,8 +328,11 @@ func expandPDFObjectStreams(objs map[int]*pdfObject) {
 				end = entries[i+1].off
 			}
 			if _, exists := objs[e.id]; !exists {
-				raw := strings.TrimSpace(string(decoded[e.off:end]))
-				objs[e.id] = &pdfObject{id: e.id, dict: raw, raw: raw}
+				rawBytes := bytes.TrimSpace(decoded[e.off:end])
+				if len(rawBytes) > maxPDFDictBytes {
+					rawBytes = rawBytes[:maxPDFDictBytes]
+				}
+				objs[e.id] = &pdfObject{id: e.id, dict: string(rawBytes)}
 			}
 		}
 	}
@@ -305,12 +385,16 @@ func decodePDFStream(dict string, raw []byte, budget *int64) ([]byte, error) {
 		return out, nil
 	}
 	if strings.Contains(dict, "/ASCIIHexDecode") {
+		limited := raw
+		if len(limited) > maxPDFStreamDecompressed*2 {
+			limited = limited[:maxPDFStreamDecompressed*2]
+		}
 		clean := strings.Map(func(r rune) rune {
 			if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
 				return r
 			}
 			return -1
-		}, string(raw))
+		}, string(limited))
 		if len(clean)%2 == 1 {
 			clean += "0"
 		}
@@ -319,6 +403,9 @@ func decodePDFStream(dict string, raw []byte, budget *int64) ([]byte, error) {
 	// Unsupported filter (e.g. DCTDecode / JPXDecode / JBIG2Decode image streams) -> skip.
 	if strings.Contains(dict, "/Filter") {
 		return nil, errors.New("unsupported pdf stream filter")
+	}
+	if len(raw) > maxPDFStreamDecompressed {
+		return raw[:maxPDFStreamDecompressed], nil
 	}
 	return raw, nil
 }
@@ -447,6 +534,9 @@ func buildPDFFontCMaps(objs map[int]*pdfObject) map[int]*pdfToUnicodeMap {
 	out := make(map[int]*pdfToUnicodeMap)
 	budget := int64(maxPDFTotalDecompressed)
 	for fontID, o := range objs {
+		if budget <= 0 {
+			break
+		}
 		idx := strings.Index(o.dict, "/ToUnicode")
 		if idx < 0 {
 			continue
@@ -522,7 +612,7 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 
 	// Parse beginbfchar ... endbfchar
 	pos := 0
-	for {
+	for len(cm.single) < maxPDFCMapEntries {
 		start := strings.Index(raw[pos:], "beginbfchar")
 		if start < 0 {
 			break
@@ -534,7 +624,7 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 		}
 		section := raw[start : start+end]
 		hexTokens := extractHexTokens(section)
-		for i := 0; i+1 < len(hexTokens); i += 2 {
+		for i := 0; i+1 < len(hexTokens) && len(cm.single) < maxPDFCMapEntries; i += 2 {
 			srcHex := hexTokens[i]
 			dstHex := hexTokens[i+1]
 			if len(srcHex)/2 > cm.codeBytes && len(srcHex) <= 4 {
@@ -551,7 +641,7 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 
 	// Parse beginbfrange ... endbfrange
 	pos = 0
-	for {
+	for len(cm.single) < maxPDFCMapEntries {
 		start := strings.Index(raw[pos:], "beginbfrange")
 		if start < 0 {
 			break
@@ -563,6 +653,9 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 		}
 		section := raw[start : start+end]
 		for line := range strings.SplitSeq(section, "\n") {
+			if len(cm.single) >= maxPDFCMapEntries {
+				break
+			}
 			toks := extractHexTokens(line)
 			if len(toks) < 3 {
 				continue
@@ -577,6 +670,9 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 			}
 			if strings.Contains(line, "[") {
 				for idx, dstHex := range toks[2:] {
+					if len(cm.single) >= maxPDFCMapEntries {
+						break
+					}
 					code := lo + uint64(idx)
 					if code > hi || code > math.MaxUint32 {
 						break
@@ -590,7 +686,7 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 				if err != nil {
 					continue
 				}
-				for code := lo; code <= hi && code <= math.MaxUint32; code++ {
+				for code := lo; code <= hi && code <= math.MaxUint32 && len(cm.single) < maxPDFCMapEntries; code++ {
 					cp := baseVal + (code - lo)
 					if cp > unicode.MaxRune {
 						break
@@ -710,12 +806,154 @@ type pdfToken struct {
 	num   float64
 }
 
-func extractTextFromPDFContentStream(stream []byte, fonts map[string]*pdfToUnicodeMap) string {
-	tokens := tokenizePDFContentStream(stream)
+type pdfStreamScanner struct {
+	data []byte
+	i    int
+}
+
+func (sc *pdfStreamScanner) nextToken() (pdfToken, bool) {
+	data := sc.data
+	n := len(data)
+	for sc.i < n {
+		c := data[sc.i]
+		// Skip whitespace.
+		if isPDFWhitespace(c) {
+			sc.i++
+			continue
+		}
+		// Skip % comments.
+		if c == '%' {
+			for sc.i < n && data[sc.i] != '\n' && data[sc.i] != '\r' {
+				sc.i++
+			}
+			continue
+		}
+		// Literal string (...)
+		if c == '(' {
+			strBytes, next := readPDFLiteralString(data, sc.i, maxPDFStringBytes)
+			if next <= sc.i {
+				sc.i++
+				continue
+			}
+			sc.i = next
+			return pdfToken{kind: pdfTokString, bytes: strBytes}, true
+		}
+		// Hex string <...> (skip dict << ... >>)
+		if c == '<' {
+			if sc.i+1 < n && data[sc.i+1] == '<' {
+				sc.i += 2
+				continue
+			}
+			end := bytes.IndexByte(data[sc.i+1:], '>')
+			if end < 0 {
+				sc.i = n
+				return pdfToken{}, false
+			}
+			rawSlice := data[sc.i+1 : sc.i+1+end]
+			sc.i = sc.i + 1 + end + 1
+			if len(rawSlice) > maxPDFStringBytes*2 {
+				rawSlice = rawSlice[:maxPDFStringBytes*2]
+			}
+			hexRaw := strings.Map(func(r rune) rune {
+				if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
+					return r
+				}
+				return -1
+			}, string(rawSlice))
+			if len(hexRaw)%2 == 1 {
+				hexRaw += "0"
+			}
+			if decoded, err := hex.DecodeString(hexRaw); err == nil {
+				return pdfToken{kind: pdfTokHex, bytes: decoded}, true
+			}
+			continue
+		}
+		// Skip closing dictionary delimiter >> or any stray closing/brace delimiters.
+		if c == '>' {
+			if sc.i+1 < n && data[sc.i+1] == '>' {
+				sc.i += 2
+			} else {
+				sc.i++
+			}
+			continue
+		}
+		if c == ')' || c == '{' || c == '}' {
+			sc.i++
+			continue
+		}
+		if c == '[' {
+			sc.i++
+			return pdfToken{kind: pdfTokArrayStart}, true
+		}
+		if c == ']' {
+			sc.i++
+			return pdfToken{kind: pdfTokArrayEnd}, true
+		}
+		// Name /Foo
+		if c == '/' {
+			start := sc.i + 1
+			sc.i++
+			for sc.i < n && !isPDFDelimiter(data[sc.i]) {
+				sc.i++
+			}
+			return pdfToken{kind: pdfTokName, text: string(data[start:sc.i])}, true
+		}
+		// Number or operator
+		start := sc.i
+		for sc.i < n && !isPDFDelimiter(data[sc.i]) {
+			sc.i++
+		}
+		if sc.i == start {
+			// Monotonic progress guard: never spin on any unexpected delimiter byte.
+			sc.i++
+			continue
+		}
+		word := string(data[start:sc.i])
+		if num, err := strconv.ParseFloat(word, 64); err == nil {
+			return pdfToken{kind: pdfTokNumber, num: num, text: word}, true
+		}
+		return pdfToken{kind: pdfTokOp, text: word}, true
+	}
+	return pdfToken{}, false
+}
+
+// skipInlineImageData advances past binary PDF inline image bytes following an ID operator
+// up to the terminating EI operator so arbitrary binary bytes do not confuse tokenization.
+func (sc *pdfStreamScanner) skipInlineImageData() {
+	data := sc.data
+	n := len(data)
+	pos := sc.i
+	if pos < n && isPDFWhitespace(data[pos]) {
+		pos++
+	}
+	for pos+2 <= n {
+		rel := bytes.Index(data[pos:], []byte("EI"))
+		if rel < 0 {
+			return
+		}
+		idx := pos + rel
+		prevOK := idx == 0 || isPDFWhitespace(data[idx-1])
+		after := idx + 2
+		nextOK := after >= n || isPDFDelimiter(data[after])
+		if prevOK && nextOK {
+			sc.i = after
+			return
+		}
+		pos = after
+	}
+}
+
+func extractTextFromPDFContentStream(stream []byte, fonts map[string]*pdfToUnicodeMap, maxOutBytes int) (string, bool) {
+	if maxOutBytes <= 0 {
+		maxOutBytes = maxTextBytes
+	}
+	sc := &pdfStreamScanner{data: stream}
 	var out strings.Builder
-	var stack []pdfToken
+	stack := make([]pdfToken, 0, 16)
 	var curFont *pdfToUnicodeMap
 	inText := false
+	inInlineImage := false
+	truncated := false
 
 	appendText := func(s string) {
 		if s == "" {
@@ -729,12 +967,29 @@ func extractTextFromPDFContentStream(stream []byte, fonts map[string]*pdfToUnico
 		}
 	}
 
-	for _, tok := range tokens {
+	for {
+		tok, ok := sc.nextToken()
+		if !ok {
+			break
+		}
 		if tok.kind != pdfTokOp {
-			stack = append(stack, tok)
+			if len(stack) < maxPDFOperandStack {
+				stack = append(stack, tok)
+			}
 			continue
 		}
 		switch tok.text {
+		case "BI":
+			if !inText {
+				inInlineImage = true
+			}
+		case "ID":
+			if !inText && inInlineImage {
+				sc.skipInlineImageData()
+				inInlineImage = false
+			}
+		case "EI":
+			inInlineImage = false
 		case "BT":
 			inText = true
 			if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
@@ -809,102 +1064,16 @@ func extractTextFromPDFContentStream(stream []byte, fonts map[string]*pdfToUnico
 			}
 		}
 		stack = stack[:0]
-	}
-
-	return strings.TrimSpace(out.String())
-}
-
-func tokenizePDFContentStream(data []byte) []pdfToken {
-	var out []pdfToken
-	i := 0
-	n := len(data)
-
-	for i < n {
-		c := data[i]
-		// Skip whitespace.
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == 0 {
-			i++
-			continue
-		}
-		// Skip % comments.
-		if c == '%' {
-			for i < n && data[i] != '\n' && data[i] != '\r' {
-				i++
-			}
-			continue
-		}
-		// Literal string (...)
-		if c == '(' {
-			strBytes, next := readPDFLiteralString(data, i)
-			out = append(out, pdfToken{kind: pdfTokString, bytes: strBytes})
-			i = next
-			continue
-		}
-		// Hex string <...> (skip dict << ... >>)
-		if c == '<' {
-			if i+1 < n && data[i+1] == '<' {
-				i += 2
-				continue
-			}
-			end := bytes.IndexByte(data[i+1:], '>')
-			if end < 0 {
-				break
-			}
-			hexRaw := strings.Map(func(r rune) rune {
-				if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
-					return r
-				}
-				return -1
-			}, string(data[i+1:i+1+end]))
-			if len(hexRaw)%2 == 1 {
-				hexRaw += "0"
-			}
-			if decoded, err := hex.DecodeString(hexRaw); err == nil {
-				out = append(out, pdfToken{kind: pdfTokHex, bytes: decoded})
-			}
-			i = i + 1 + end + 1
-			continue
-		}
-		if c == '>' && i+1 < n && data[i+1] == '>' {
-			i += 2
-			continue
-		}
-		if c == '[' {
-			out = append(out, pdfToken{kind: pdfTokArrayStart})
-			i++
-			continue
-		}
-		if c == ']' {
-			out = append(out, pdfToken{kind: pdfTokArrayEnd})
-			i++
-			continue
-		}
-		// Name /Foo
-		if c == '/' {
-			start := i + 1
-			i++
-			for i < n && !isPDFDelimiter(data[i]) {
-				i++
-			}
-			out = append(out, pdfToken{kind: pdfTokName, text: string(data[start:i])})
-			continue
-		}
-		// Number or operator
-		start := i
-		for i < n && !isPDFDelimiter(data[i]) {
-			i++
-		}
-		word := string(data[start:i])
-		if num, err := strconv.ParseFloat(word, 64); err == nil {
-			out = append(out, pdfToken{kind: pdfTokNumber, num: num, text: word})
-		} else {
-			out = append(out, pdfToken{kind: pdfTokOp, text: word})
+		if out.Len() >= maxOutBytes {
+			truncated = true
+			break
 		}
 	}
-	return out
+
+	return strings.TrimSpace(out.String()), truncated
 }
 
-func readPDFLiteralString(data []byte, start int) ([]byte, int) {
+func readPDFLiteralString(data []byte, start, maxBytes int) ([]byte, int) {
 	var out []byte
 	depth := 1
 	i := start + 1
@@ -914,25 +1083,29 @@ func readPDFLiteralString(data []byte, start int) ([]byte, int) {
 		if c == '\\' && i+1 < n {
 			i++
 			esc := data[i]
+			var emitted byte
+			hasByte := true
 			switch esc {
 			case 'n':
-				out = append(out, '\n')
+				emitted = '\n'
 			case 'r':
-				out = append(out, '\r')
+				emitted = '\r'
 			case 't':
-				out = append(out, '\t')
+				emitted = '\t'
 			case 'b':
-				out = append(out, '\b')
+				emitted = '\b'
 			case 'f':
-				out = append(out, '\f')
+				emitted = '\f'
 			case '(', ')', '\\':
-				out = append(out, esc)
+				emitted = esc
 			case '\r':
 				if i+1 < n && data[i+1] == '\n' {
 					i++
 				}
+				hasByte = false
 			case '\n':
 				// line continuation
+				hasByte = false
 			default:
 				if esc >= '0' && esc <= '7' {
 					val := int(esc - '0')
@@ -940,10 +1113,13 @@ func readPDFLiteralString(data []byte, start int) ([]byte, int) {
 						i++
 						val = val*8 + int(data[i]-'0')
 					}
-					out = append(out, byte(val&0xFF))
+					emitted = byte(val & 0xFF)
 				} else {
-					out = append(out, esc)
+					emitted = esc
 				}
+			}
+			if hasByte && len(out) < maxBytes {
+				out = append(out, emitted)
 			}
 			i++
 			continue
@@ -951,18 +1127,26 @@ func readPDFLiteralString(data []byte, start int) ([]byte, int) {
 		switch c {
 		case '(':
 			depth++
-			out = append(out, c)
+			if len(out) < maxBytes {
+				out = append(out, c)
+			}
 		case ')':
 			depth--
-			if depth > 0 {
+			if depth > 0 && len(out) < maxBytes {
 				out = append(out, c)
 			}
 		default:
-			out = append(out, c)
+			if len(out) < maxBytes {
+				out = append(out, c)
+			}
 		}
 		i++
 	}
 	return out, i
+}
+
+func isPDFWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == 0
 }
 
 func isPDFDelimiter(c byte) bool {
