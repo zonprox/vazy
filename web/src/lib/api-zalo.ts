@@ -446,6 +446,43 @@ export interface ZaloBusinessStateDTO {
   products: ZaloProductDTO[];
 }
 
+export interface DocumentPreviewSheetDTO {
+  name: string;
+  headers?: string[];
+  rows: string[][];
+  total_rows: number;
+  total_cols: number;
+  truncated?: boolean;
+}
+
+export interface DocumentPreviewBlockDTO {
+  type: "heading" | "paragraph" | "list_item" | "table";
+  level?: number;
+  text?: string;
+  rows?: string[][];
+}
+
+export interface DocumentPreviewPageDTO {
+  index: number;
+  label?: string;
+  blocks?: DocumentPreviewBlockDTO[];
+  text?: string;
+}
+
+export interface DocumentPreviewDTO {
+  file_name: string;
+  format: string;
+  kind: "table" | "document" | "text";
+  byte_size: number;
+  truncated?: boolean;
+  notice?: string;
+  sheets?: DocumentPreviewSheetDTO[];
+  pages?: DocumentPreviewPageDTO[];
+  text?: string;
+  language?: string;
+  line_count?: number;
+}
+
 // ============================================================================
 // Client Surface
 // ============================================================================
@@ -706,6 +743,18 @@ export const zaloApi = {
         method: "POST",
         body: JSON.stringify(body),
       }),
+
+    previewDocument: (
+      accountId: string,
+      params: { url: string; filename?: string; mime?: string },
+    ) => {
+      const qs = new URLSearchParams({ url: params.url });
+      if (params.filename) qs.set("filename", params.filename);
+      if (params.mime) qs.set("mime", params.mime);
+      return requestJSON<DocumentPreviewDTO>(
+        `${acctBase(accountId)}/media/preview?${qs.toString()}`,
+      );
+    },
   },
 
   stickers: {

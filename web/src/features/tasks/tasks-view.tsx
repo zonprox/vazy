@@ -1,8 +1,10 @@
 import * as React from "react";
+import { cn } from "cn";
 import {
   BellRingIcon,
   ChevronDownIcon,
   CircleCheckIcon,
+  Columns3Icon,
   EyeIcon,
   ListChecksIcon,
   ListTodoIcon,
@@ -13,9 +15,11 @@ import {
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
+  TableIcon,
   TrashIcon,
 } from "lucide-react";
 import { AccountBadge, AccountColorDot } from "@/components/account-badge";
+import { BulkSelectionBar } from "@/components/bulk-selection-bar";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
 import {
@@ -37,10 +41,19 @@ import {
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
+import { TaskPriorityBadge, TaskStatusBadge } from "@/components/status-badges";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -75,6 +88,7 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { Progress } from "@/components/ui/progress";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Select,
   SelectContent,
@@ -97,8 +111,10 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
+import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
   formatDateTime,
@@ -108,7 +124,6 @@ import {
 } from "@/i18n/formatters";
 import { api, type TaskDTO, type TaskPriority, type TaskStatus } from "@/lib/api";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
-import { cn } from "@/lib/utils";
 import { useWorkspace } from "@/lib/workspace-context";
 
 type TaskViewMode = "board" | "table";
@@ -116,36 +131,11 @@ type TaskViewMode = "board" | "table";
 const BOARD_STATUSES: TaskStatus[] = ["new", "in_progress", "waiting", "done", "overdue"];
 const TABLE_PAGE_SIZE = 20;
 
-function priorityBadgeVariant(
-  priority: TaskPriority,
-): "destructive" | "warning" | "secondary" | "outline" {
-  if (priority === "urgent") return "destructive";
-  if (priority === "high") return "warning";
-  if (priority === "medium") return "secondary";
-  return "outline";
-}
-
-function statusBadgeVariant(
-  status: TaskStatus,
-): "destructive" | "success" | "brand" | "warning" | "secondary" | "outline" {
-  if (status === "overdue") return "destructive";
-  if (status === "done") return "success";
-  if (status === "in_progress") return "brand";
-  if (status === "waiting") return "warning";
-  if (status === "archived") return "outline";
-  return "secondary";
-}
-
 export default function TasksView() {
   const { accounts, activeAccountId, openInboxThread, subscribeEvents } = useWorkspace();
   const { locale, t } = useI18n();
-  const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
   const titleInputRef = React.useRef<HTMLInputElement | null>(null);
-  const blockImeEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter" && isImeComposing(e)) {
-      e.preventDefault();
-    }
-  };
 
   const tasksCacheKey = `tasks:${activeAccountId ?? "all"}`;
   const [tasks, setTasks] = React.useState<TaskDTO[]>(
@@ -176,8 +166,8 @@ export default function TasksView() {
   const busyTaskIdsRef = React.useRef(new Set<string>());
   const lastSelectedIdRef = React.useRef<string | null>(null);
 
-  const accountColorMap = React.useMemo(
-    () => new Map(accounts.map((a) => [a.id, a.color_tag])),
+  const accountMap = React.useMemo(
+    () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
   );
 
@@ -310,18 +300,17 @@ export default function TasksView() {
 
   const deferredQuery = React.useDeferredValue(query);
   const filteredTasks = React.useMemo(() => {
-    const q = deferredQuery.trim().toLowerCase();
     return tasks.filter((item) => {
       if (statusFilter && item.status !== statusFilter) return false;
       if (priorityFilter && item.priority !== priorityFilter) return false;
-      if (!q) return true;
-      return (
-        item.title.toLowerCase().includes(q) ||
-        item.description.toLowerCase().includes(q) ||
-        item.account_label.toLowerCase().includes(q) ||
-        (item.source_thread_name ?? "").toLowerCase().includes(q) ||
-        (item.source_thread_alias ?? "").toLowerCase().includes(q) ||
-        (item.source_thread_original_name ?? "").toLowerCase().includes(q)
+      return matchesSearchQuery(
+        deferredQuery,
+        item.title,
+        item.description,
+        item.account_label,
+        item.source_thread_name,
+        item.source_thread_alias,
+        item.source_thread_original_name,
       );
     });
   }, [tasks, deferredQuery, priorityFilter, statusFilter]);
@@ -820,9 +809,11 @@ export default function TasksView() {
                 <span>{t.tasks.openThreadAction}</span>
               </DropdownMenuItem>
             ) : null}
-            {task.status !== "done" ? (
-              <>
-                <DropdownMenuSeparator />
+          </DropdownMenuGroup>
+          {task.status !== "done" ? (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuGroup>
                 {([25, 50, 75] as const).map((pct) => (
                   <DropdownMenuItem
                     key={pct}
@@ -839,9 +830,9 @@ export default function TasksView() {
                   <CircleCheckIcon aria-hidden="true" />
                   <span>{t.tasks.markDoneAction}</span>
                 </DropdownMenuItem>
-              </>
-            ) : null}
-          </DropdownMenuGroup>
+              </DropdownMenuGroup>
+            </>
+          ) : null}
           <DropdownMenuSeparator />
           <DropdownMenuGroup>
             <DropdownMenuItem variant="destructive" onClick={() => setDeleteId(task.id)}>
@@ -851,6 +842,58 @@ export default function TasksView() {
           </DropdownMenuGroup>
         </DropdownMenuContent>
       </DropdownMenu>
+    );
+  };
+
+  const renderTaskContextMenuContent = (task: TaskDTO) => {
+    const isTaskBusy = busyTaskIds.has(task.id);
+    return (
+      <ContextMenuContent>
+        <ContextMenuGroup>
+          <ContextMenuItem onClick={() => openEdit(task)}>
+            <PencilIcon aria-hidden="true" />
+            <span>{t.tasks.editTaskAction}</span>
+          </ContextMenuItem>
+          {task.source_thread_id ? (
+            <ContextMenuItem
+              onClick={() => openInboxThread(task.account_id, task.source_thread_id)}
+            >
+              <MessageSquareIcon aria-hidden="true" />
+              <span>{t.tasks.openThreadAction}</span>
+            </ContextMenuItem>
+          ) : null}
+        </ContextMenuGroup>
+        {task.status !== "done" ? (
+          <>
+            <ContextMenuSeparator />
+            <ContextMenuGroup>
+              {([25, 50, 75] as const).map((pct) => (
+                <ContextMenuItem
+                  key={pct}
+                  disabled={isTaskBusy}
+                  onClick={() => void handleQuickProgress(task, pct)}
+                >
+                  <RefreshCwIcon aria-hidden="true" />
+                  <span>
+                    {t.tasks.quickProgressLabel}: {formatPercent(pct / 100, locale)}
+                  </span>
+                </ContextMenuItem>
+              ))}
+              <ContextMenuItem disabled={isTaskBusy} onClick={() => void handleMarkDone(task)}>
+                <CircleCheckIcon aria-hidden="true" />
+                <span>{t.tasks.markDoneAction}</span>
+              </ContextMenuItem>
+            </ContextMenuGroup>
+          </>
+        ) : null}
+        <ContextMenuSeparator />
+        <ContextMenuGroup>
+          <ContextMenuItem variant="destructive" onClick={() => setDeleteId(task.id)}>
+            <TrashIcon aria-hidden="true" />
+            <span>{t.common.delete}</span>
+          </ContextMenuItem>
+        </ContextMenuGroup>
+      </ContextMenuContent>
     );
   };
 
@@ -911,19 +954,18 @@ export default function TasksView() {
               </div>
             ) : null}
             {tasks.length > 0 ? (
-              <Button
-                type="button"
-                variant={selectMode ? "secondary" : "outline"}
+              <Toggle
+                variant="outline"
                 size="sm"
                 disabled={bulkBusy}
-                aria-pressed={selectMode}
-                onClick={toggleSelectMode}
+                pressed={selectMode}
+                onPressedChange={toggleSelectMode}
               >
                 <ListChecksIcon data-icon="inline-start" aria-hidden="true" />
                 <span>
                   {selectMode ? t.tasks.exitSelectModeAction : t.tasks.selectModeAction}
                 </span>
-              </Button>
+              </Toggle>
             ) : null}
             <Button
               type="button"
@@ -988,8 +1030,14 @@ export default function TasksView() {
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <TabsList>
-              <TabsTrigger value="board">{t.tasks.boardView}</TabsTrigger>
-              <TabsTrigger value="table">{t.tasks.tableView}</TabsTrigger>
+              <TabsTrigger value="board">
+                <Columns3Icon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.tasks.boardView}</span>
+              </TabsTrigger>
+              <TabsTrigger value="table">
+                <TableIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.tasks.tableView}</span>
+              </TabsTrigger>
             </TabsList>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -1050,58 +1098,31 @@ export default function TasksView() {
           </div>
 
           {selectMode && filteredTasks.length > 0 ? (
-            <Card
-              size="sm"
+            <BulkSelectionBar
               className="mt-4"
-              role="region"
-              aria-label={t.tasks.selectionToolbarAria}
-            >
-              <CardContent className="flex flex-wrap items-center gap-3">
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <Checkbox
-                    checked={allVisibleSelected}
-                    indeterminate={someVisibleSelected}
-                    disabled={bulkBusy}
-                    aria-label={t.tasks.selectAllVisibleAria}
-                    onCheckedChange={handleToggleVisibleSelection}
-                  />
-                  <Badge
-                    variant={selectedCount > 0 ? "secondary" : "outline"}
-                    className="tabular-nums"
-                  >
-                    {interpolate(t.tasks.selectedCountLabel, {
-                      count: formatNumber(selectedCount, locale),
-                    })}
-                  </Badge>
-                  {allVisibleSelected &&
-                  filteredTasks.length > currentVisibleTasks.length &&
-                  !allFilteredSelected ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      disabled={bulkBusy}
-                      onClick={handleSelectAllFiltered}
-                    >
-                      {interpolate(t.tasks.selectAllFilteredAction, {
-                        count: formatNumber(filteredTasks.length, locale),
-                      })}
-                    </Button>
-                  ) : null}
-                  {selectedCount > 0 ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      disabled={bulkBusy}
-                      onClick={handleClearSelection}
-                    >
-                      {t.tasks.clearSelectionAction}
-                    </Button>
-                  ) : null}
-                </div>
-
-                <div className="ms-auto flex flex-wrap items-center gap-2">
+              ariaLabel={t.tasks.selectionToolbarAria}
+              selectAllAriaLabel={t.tasks.selectAllVisibleAria}
+              allVisibleSelected={allVisibleSelected}
+              someVisibleSelected={someVisibleSelected}
+              selectedCount={selectedCount}
+              selectedCountLabel={interpolate(t.tasks.selectedCountLabel, {
+                count: formatNumber(selectedCount, locale),
+              })}
+              showSelectAllFiltered={
+                allVisibleSelected &&
+                filteredTasks.length > currentVisibleTasks.length &&
+                !allFilteredSelected
+              }
+              selectAllFilteredLabel={interpolate(t.tasks.selectAllFilteredAction, {
+                count: formatNumber(filteredTasks.length, locale),
+              })}
+              onSelectAllFiltered={handleSelectAllFiltered}
+              clearSelectionLabel={t.tasks.clearSelectionAction}
+              onToggleVisibleSelection={handleToggleVisibleSelection}
+              onClearSelection={handleClearSelection}
+              disabled={bulkBusy}
+              actions={
+                <>
                   <Button
                     type="button"
                     variant="outline"
@@ -1187,9 +1208,9 @@ export default function TasksView() {
                     <TrashIcon data-icon="inline-start" aria-hidden="true" />
                     <span>{t.tasks.bulkDeleteAction}</span>
                   </Button>
-                </div>
-              </CardContent>
-            </Card>
+                </>
+              }
+            />
           ) : null}
 
           <TabsContent value="board" className="flex flex-col gap-4 pt-4">
@@ -1219,7 +1240,8 @@ export default function TasksView() {
                   </Item>
                 ) : null}
 
-                <div className="grid w-full min-w-0 grid-flow-col auto-cols-[minmax(16.5rem,1fr)] gap-4 overflow-x-auto overscroll-x-contain pb-2 scroll-fade-x">
+                <ScrollArea orientation="horizontal" className="w-full">
+                  <div className="grid w-full min-w-0 grid-flow-col auto-cols-[minmax(16.5rem,1fr)] gap-4 pb-3">
                   {BOARD_STATUSES.map((colStatus) => {
                     const colTasks = filteredTasks.filter((item) => item.status === colStatus);
                     const colSelectedCount = colTasks.reduce(
@@ -1284,144 +1306,151 @@ export default function TasksView() {
                               const hasFollowup = followupCount > 0 || followupTaskIds.has(task.id);
                               const isSelected = selectMode && selectedIds.has(task.id);
                               return (
-                                <Card
-                                  key={task.id}
-                                  size="sm"
-                                  className={cn(
-                                    selectMode && "cursor-pointer",
-                                    isSelected && "border-primary ring-2 ring-primary/40",
-                                  )}
-                                  onClick={(e) => {
-                                    if (!selectMode || bulkBusy) return;
-                                    const target = e.target as HTMLElement | null;
-                                    if (
-                                      target?.closest(
-                                        "button, a, input, textarea, [role='checkbox'], [role='menuitem']",
-                                      )
-                                    ) {
-                                      return;
+                                <ContextMenu key={task.id}>
+                                  <ContextMenuTrigger
+                                    className="select-text"
+                                    render={
+                                      <Card
+                                        size="sm"
+                                        className={cn(
+                                          selectMode && "cursor-pointer",
+                                          isSelected && "border-primary ring-2 ring-primary/40",
+                                        )}
+                                        onClick={(e) => {
+                                          if (!selectMode || bulkBusy) return;
+                                          const target = e.target as HTMLElement | null;
+                                          if (
+                                            target?.closest(
+                                              "button, a, input, textarea, [role='checkbox'], [role='menuitem']",
+                                            )
+                                          ) {
+                                            return;
+                                          }
+                                          toggleTaskSelection(task.id, colTasks, e.shiftKey);
+                                        }}
+                                      />
                                     }
-                                    toggleTaskSelection(task.id, colTasks, e.shiftKey);
-                                  }}
-                                >
-                                  <CardHeader>
-                                    <CardTitle
-                                      render={<h3 />}
-                                      className="flex min-w-0 items-center gap-2 text-sm leading-snug"
-                                    >
-                                      {selectMode ? (
-                                        <Checkbox
-                                          checked={isSelected}
-                                          disabled={bulkBusy}
-                                          aria-label={interpolate(t.tasks.selectTaskAria, {
-                                            title: task.title,
-                                          })}
+                                  >
+                                    <CardHeader>
+                                      <CardTitle
+                                        render={<h3 />}
+                                        className="flex min-w-0 items-center gap-2 text-sm leading-snug"
+                                      >
+                                        {selectMode ? (
+                                          <Checkbox
+                                            checked={isSelected}
+                                            disabled={bulkBusy}
+                                            aria-label={interpolate(t.tasks.selectTaskAria, {
+                                              title: task.title,
+                                            })}
+                                            onClick={(e) => {
+                                              if (e.shiftKey) {
+                                                e.preventDefault();
+                                                toggleTaskSelection(task.id, colTasks, true);
+                                              }
+                                            }}
+                                            onCheckedChange={() =>
+                                              toggleTaskSelection(task.id, colTasks)
+                                            }
+                                          />
+                                        ) : null}
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          size="sm"
                                           onClick={(e) => {
-                                            if (e.shiftKey) {
-                                              e.preventDefault();
-                                              toggleTaskSelection(task.id, colTasks, true);
+                                            if (selectMode) {
+                                              toggleTaskSelection(task.id, colTasks, e.shiftKey);
+                                            } else {
+                                              openEdit(task);
                                             }
                                           }}
-                                          onCheckedChange={() =>
-                                            toggleTaskSelection(task.id, colTasks)
-                                          }
+                                          className="h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0"
+                                        >
+                                          {task.title}
+                                        </Button>
+                                      </CardTitle>
+                                      <CardAction>{renderTaskActionsMenu(task)}</CardAction>
+                                    </CardHeader>
+                                    <CardContent className="flex flex-col gap-2.5">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <AccountBadge
+                                          label={task.account_label}
+                                          colorTag={accountMap.get(task.account_id)?.color_tag}
+                                          account={accountMap.get(task.account_id)}
                                         />
-                                      ) : null}
-                                      <Button
-                                        type="button"
-                                        variant="ghost"
+                                        <TaskPriorityBadge priority={task.priority} />
+                                        {hasFollowup && task.status !== "done" ? (
+                                          <Badge variant="warning" className="tabular-nums">
+                                            <BellRingIcon data-icon="inline-start" aria-hidden="true" />
+                                            <span>
+                                              {followupCount > 0
+                                                ? interpolate(t.tasks.followupCountBadge, {
+                                                    count: formatNumber(followupCount, locale),
+                                                  })
+                                                : t.tasks.followupBadge}
+                                            </span>
+                                          </Badge>
+                                        ) : null}
+                                        {hasSourceThreadLabel ? (
+                                          <Badge variant="outline" className="max-w-52">
+                                            <ContactName
+                                              displayName={task.source_thread_name}
+                                              alias={task.source_thread_alias}
+                                              originalName={task.source_thread_original_name}
+                                              fallback={task.source_thread_id}
+                                            />
+                                          </Badge>
+                                        ) : null}
+                                        {task.zalo_reminder_id ? (
+                                          <Badge variant="secondary">
+                                            <BellRingIcon data-icon="inline-start" aria-hidden="true" />
+                                            <span>{t.tasks.linkedReminderBadge}</span>
+                                          </Badge>
+                                        ) : null}
+                                      </div>
+                                      <Progress
+                                        value={task.progress_pct}
                                         size="sm"
-                                        onClick={(e) => {
-                                          if (selectMode) {
-                                            toggleTaskSelection(task.id, colTasks, e.shiftKey);
-                                          } else {
-                                            openEdit(task);
-                                          }
-                                        }}
-                                        className="h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0"
-                                      >
-                                        {task.title}
-                                      </Button>
-                                    </CardTitle>
-                                    <CardAction>{renderTaskActionsMenu(task)}</CardAction>
-                                  </CardHeader>
-                                  <CardContent className="flex flex-col gap-2.5">
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <AccountBadge
-                                        label={task.account_label}
-                                        colorTag={accountColorMap.get(task.account_id)}
+                                        aria-label={t.tasks.progressField}
+                                        className="gap-1.5"
                                       />
-                                      <Badge variant={priorityBadgeVariant(task.priority)}>
-                                        {t.tasks.priorities[task.priority]}
-                                      </Badge>
+                                      <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                                        <Badge variant="outline">
+                                          {task.visibility === "private" ? (
+                                            <LockIcon data-icon="inline-start" aria-hidden="true" />
+                                          ) : (
+                                            <EyeIcon data-icon="inline-start" aria-hidden="true" />
+                                          )}
+                                          <span>{t.tasks.visibilityLabels[task.visibility]}</span>
+                                        </Badge>
+                                        <span className="tabular-nums">
+                                          {formatPercent(task.progress_pct / 100, locale)}
+                                        </span>
+                                      </div>
                                       {hasFollowup && task.status !== "done" ? (
-                                        <Badge variant="warning" className="tabular-nums">
-                                          <BellRingIcon data-icon="inline-start" aria-hidden="true" />
-                                          <span>
-                                            {followupCount > 0
-                                              ? interpolate(t.tasks.followupCountBadge, {
-                                                  count: formatNumber(followupCount, locale),
-                                                })
-                                              : t.tasks.followupBadge}
-                                          </span>
-                                        </Badge>
+                                        <Button
+                                          type="button"
+                                          variant="outline"
+                                          size="xs"
+                                          onClick={() => openEdit(task)}
+                                        >
+                                          <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                                          <span>{t.tasks.followupQuickUpdateAction}</span>
+                                        </Button>
                                       ) : null}
-                                      {hasSourceThreadLabel ? (
-                                        <Badge variant="outline" className="max-w-52">
-                                          <ContactName
-                                            displayName={task.source_thread_name}
-                                            alias={task.source_thread_alias}
-                                            originalName={task.source_thread_original_name}
-                                            fallback={task.source_thread_id}
-                                          />
-                                        </Badge>
+                                      {task.due_at > 0 ? (
+                                        <time
+                                          dateTime={toIsoDateTime(task.due_at)}
+                                          className="text-xs text-muted-foreground tabular-nums"
+                                        >
+                                          {formatDateTime(task.due_at, locale)}
+                                        </time>
                                       ) : null}
-                                      {task.zalo_reminder_id ? (
-                                        <Badge variant="secondary">
-                                          <BellRingIcon data-icon="inline-start" aria-hidden="true" />
-                                          <span>{t.tasks.linkedReminderBadge}</span>
-                                        </Badge>
-                                      ) : null}
-                                    </div>
-                                    <Progress
-                                      value={task.progress_pct}
-                                      aria-label={t.tasks.progressField}
-                                      className="gap-1.5"
-                                    />
-                                    <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                                      <Badge variant="outline">
-                                        {task.visibility === "private" ? (
-                                          <LockIcon data-icon="inline-start" aria-hidden="true" />
-                                        ) : (
-                                          <EyeIcon data-icon="inline-start" aria-hidden="true" />
-                                        )}
-                                        <span>{t.tasks.visibilityLabels[task.visibility]}</span>
-                                      </Badge>
-                                      <span className="tabular-nums">
-                                        {formatPercent(task.progress_pct / 100, locale)}
-                                      </span>
-                                    </div>
-                                    {hasFollowup && task.status !== "done" ? (
-                                      <Button
-                                        type="button"
-                                        variant="outline"
-                                        size="xs"
-                                        onClick={() => openEdit(task)}
-                                      >
-                                        <PencilIcon data-icon="inline-start" aria-hidden="true" />
-                                        <span>{t.tasks.followupQuickUpdateAction}</span>
-                                      </Button>
-                                    ) : null}
-                                    {task.due_at > 0 ? (
-                                      <time
-                                        dateTime={toIsoDateTime(task.due_at)}
-                                        className="text-xs text-muted-foreground tabular-nums"
-                                      >
-                                        {formatDateTime(task.due_at, locale)}
-                                      </time>
-                                    ) : null}
-                                  </CardContent>
-                                </Card>
+                                    </CardContent>
+                                  </ContextMenuTrigger>
+                                  {renderTaskContextMenuContent(task)}
+                                </ContextMenu>
                               );
                             })
                           )}
@@ -1429,7 +1458,8 @@ export default function TasksView() {
                       </Card>
                     );
                   })}
-                </div>
+                  </div>
+                </ScrollArea>
               </>
             )}
           </TabsContent>
@@ -1476,141 +1506,146 @@ export default function TasksView() {
                         const hasFollowup = followupCount > 0 || followupTaskIds.has(task.id);
                         const isSelected = selectMode && selectedIds.has(task.id);
                         return (
-                          <TableRow
-                            key={task.id}
-                            data-state={isSelected ? "selected" : undefined}
-                            className={cn(selectMode && "cursor-pointer")}
-                            onClick={(e) => {
-                              if (!selectMode || bulkBusy) return;
-                              const target = e.target as HTMLElement | null;
-                              if (
-                                target?.closest(
-                                  "button, a, input, textarea, [role='checkbox'], [role='menuitem']",
-                                )
-                              ) {
-                                return;
-                              }
-                              toggleTaskSelection(task.id, pagedTableTasks, e.shiftKey);
-                            }}
-                          >
-                            {selectMode ? (
-                              <TableCell>
-                                <Checkbox
-                                  checked={isSelected}
-                                  disabled={bulkBusy}
-                                  aria-label={interpolate(t.tasks.selectTaskAria, {
-                                    title: task.title,
-                                  })}
+                          <ContextMenu key={task.id}>
+                            <ContextMenuTrigger
+                              className="select-text"
+                              render={
+                                <TableRow
+                                  data-state={isSelected ? "selected" : undefined}
+                                  className={cn(selectMode && "cursor-pointer")}
                                   onClick={(e) => {
-                                    if (e.shiftKey) {
-                                      e.preventDefault();
-                                      toggleTaskSelection(task.id, pagedTableTasks, true);
+                                    if (!selectMode || bulkBusy) return;
+                                    const target = e.target as HTMLElement | null;
+                                    if (
+                                      target?.closest(
+                                        "button, a, input, textarea, [role='checkbox'], [role='menuitem']",
+                                      )
+                                    ) {
+                                      return;
                                     }
+                                    toggleTaskSelection(task.id, pagedTableTasks, e.shiftKey);
                                   }}
-                                  onCheckedChange={() =>
-                                    toggleTaskSelection(task.id, pagedTableTasks)
-                                  }
+                                />
+                              }
+                            >
+                              {selectMode ? (
+                                <TableCell>
+                                  <Checkbox
+                                    checked={isSelected}
+                                    disabled={bulkBusy}
+                                    aria-label={interpolate(t.tasks.selectTaskAria, {
+                                      title: task.title,
+                                    })}
+                                    onClick={(e) => {
+                                      if (e.shiftKey) {
+                                        e.preventDefault();
+                                        toggleTaskSelection(task.id, pagedTableTasks, true);
+                                      }
+                                    }}
+                                    onCheckedChange={() =>
+                                      toggleTaskSelection(task.id, pagedTableTasks)
+                                    }
+                                  />
+                                </TableCell>
+                              ) : null}
+                              <TableCell>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={(e) => {
+                                      if (selectMode) {
+                                        toggleTaskSelection(task.id, pagedTableTasks, e.shiftKey);
+                                      } else {
+                                        openEdit(task);
+                                      }
+                                    }}
+                                    className="h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0"
+                                  >
+                                    {task.title}
+                                  </Button>
+                                  {hasFollowup && task.status !== "done" ? (
+                                    <Badge variant="warning" className="tabular-nums">
+                                      <BellRingIcon data-icon="inline-start" aria-hidden="true" />
+                                      <span>
+                                        {followupCount > 0
+                                          ? interpolate(t.tasks.followupCountBadge, {
+                                              count: formatNumber(followupCount, locale),
+                                            })
+                                          : t.tasks.followupBadge}
+                                      </span>
+                                    </Badge>
+                                  ) : null}
+                                  {hasSourceThreadLabel ? (
+                                    <Badge variant="outline" className="max-w-52">
+                                      <ContactName
+                                        displayName={task.source_thread_name}
+                                        alias={task.source_thread_alias}
+                                        originalName={task.source_thread_original_name}
+                                        fallback={task.source_thread_id}
+                                      />
+                                    </Badge>
+                                  ) : null}
+                                  {task.zalo_reminder_id ? (
+                                    <Badge variant="secondary">
+                                      <BellRingIcon data-icon="inline-start" aria-hidden="true" />
+                                      <span>{t.tasks.linkedReminderBadge}</span>
+                                    </Badge>
+                                  ) : null}
+                                </div>
+                              </TableCell>
+                              <TableCell>
+                                <AccountBadge
+                                  label={task.account_label}
+                                  colorTag={accountMap.get(task.account_id)?.color_tag}
+                                  account={accountMap.get(task.account_id)}
                                 />
                               </TableCell>
-                            ) : null}
-                            <TableCell>
-                              <div className="flex flex-wrap items-center gap-2">
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="sm"
-                                  onClick={(e) => {
-                                    if (selectMode) {
-                                      toggleTaskSelection(task.id, pagedTableTasks, e.shiftKey);
-                                    } else {
-                                      openEdit(task);
-                                    }
-                                  }}
-                                  className="h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0"
-                                >
-                                  {task.title}
-                                </Button>
-                                {hasFollowup && task.status !== "done" ? (
-                                  <Badge variant="warning" className="tabular-nums">
-                                    <BellRingIcon data-icon="inline-start" aria-hidden="true" />
-                                    <span>
-                                      {followupCount > 0
-                                        ? interpolate(t.tasks.followupCountBadge, {
-                                            count: formatNumber(followupCount, locale),
-                                          })
-                                        : t.tasks.followupBadge}
-                                    </span>
-                                  </Badge>
-                                ) : null}
-                                {hasSourceThreadLabel ? (
-                                  <Badge variant="outline" className="max-w-52">
-                                    <ContactName
-                                      displayName={task.source_thread_name}
-                                      alias={task.source_thread_alias}
-                                      originalName={task.source_thread_original_name}
-                                      fallback={task.source_thread_id}
-                                    />
-                                  </Badge>
-                                ) : null}
-                                {task.zalo_reminder_id ? (
-                                  <Badge variant="secondary">
-                                    <BellRingIcon data-icon="inline-start" aria-hidden="true" />
-                                    <span>{t.tasks.linkedReminderBadge}</span>
-                                  </Badge>
-                                ) : null}
-                              </div>
-                            </TableCell>
-                            <TableCell>
-                              <AccountBadge
-                                label={task.account_label}
-                                colorTag={accountColorMap.get(task.account_id)}
-                              />
-                            </TableCell>
-                            <TableCell>
-                              <Badge variant={statusBadgeVariant(task.status)}>
-                                {t.tasks.statuses[task.status]}
-                              </Badge>
-                            </TableCell>
-                            <TableCell>
-                              <Badge variant={priorityBadgeVariant(task.priority)}>
-                                {t.tasks.priorities[task.priority]}
-                              </Badge>
-                            </TableCell>
-                            <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
-                              {task.due_at > 0 ? (
-                                <time dateTime={toIsoDateTime(task.due_at)}>
-                                  {formatDateTime(task.due_at, locale)}
-                                </time>
-                              ) : (
-                                "—"
-                              )}
-                            </TableCell>
-                            <TableCell>
-                              <div className="flex min-w-28 items-center gap-2">
-                                <Progress
-                                  value={task.progress_pct}
-                                  aria-label={t.tasks.progressField}
-                                  className="flex-1"
-                                />
-                                <span className="text-xs text-muted-foreground tabular-nums">
-                                  {formatPercent(task.progress_pct / 100, locale)}
-                                </span>
-                              </div>
-                            </TableCell>
-                            <TableCell>
-                              <Badge variant="outline">
-                                {task.visibility === "private" ? (
-                                  <LockIcon data-icon="inline-start" aria-hidden="true" />
+                              <TableCell>
+                                <TaskStatusBadge status={task.status} />
+                              </TableCell>
+                              <TableCell>
+                                <TaskPriorityBadge priority={task.priority} />
+                              </TableCell>
+                              <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
+                                {task.due_at > 0 ? (
+                                  <time dateTime={toIsoDateTime(task.due_at)}>
+                                    {formatDateTime(task.due_at, locale)}
+                                  </time>
                                 ) : (
-                                  <EyeIcon data-icon="inline-start" aria-hidden="true" />
+                                  "—"
                                 )}
-                                <span>{t.tasks.visibilityLabels[task.visibility]}</span>
-                              </Badge>
-                            </TableCell>
-                            <TableCell className="text-end">
-                              {renderTaskActionsMenu(task)}
-                            </TableCell>
-                          </TableRow>
+                              </TableCell>
+                              <TableCell>
+                                <div className="flex min-w-28 items-center gap-2">
+                                  <Progress
+                                    value={task.progress_pct}
+                                    size="sm"
+                                    aria-label={t.tasks.progressField}
+                                    className="flex-1"
+                                  />
+                                  <span className="text-xs text-muted-foreground tabular-nums">
+                                    {formatPercent(task.progress_pct / 100, locale)}
+                                  </span>
+                                </div>
+                              </TableCell>
+                              <TableCell>
+                                <Badge variant="outline">
+                                  {task.visibility === "private" ? (
+                                    <LockIcon data-icon="inline-start" aria-hidden="true" />
+                                  ) : (
+                                    <EyeIcon data-icon="inline-start" aria-hidden="true" />
+                                  )}
+                                  <span>{t.tasks.visibilityLabels[task.visibility]}</span>
+                                </Badge>
+                              </TableCell>
+                              <TableCell className="text-end">
+                                {renderTaskActionsMenu(task)}
+                              </TableCell>
+                            </ContextMenuTrigger>
+                            {renderTaskContextMenuContent(task)}
+                          </ContextMenu>
                         );
                       })}
                     </TableBody>

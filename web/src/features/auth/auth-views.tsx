@@ -4,7 +4,7 @@ import { AuthShell } from "@/components/auth-shell";
 import { BRAND_CREDIT_URL, BrandCredit } from "@/components/brand-credit";
 import { PasswordInput } from "@/components/password-input";
 import { TurnstileWidget } from "@/components/turnstile-widget";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import {
@@ -49,12 +49,7 @@ export function AuthViews() {
   const { authStatus, refreshAuth, navigate } = useWorkspace();
   const { locale, setLocale, t } = useI18n();
   const { isDark, toggle: toggleTheme } = useColorScheme();
-  const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
-  const blockImeEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter" && isImeComposing(e)) {
-      e.preventDefault();
-    }
-  };
+  const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
 
   const isSetupMode = authStatus !== null && !authStatus.initialized;
   const requiresSetupCode = Boolean(authStatus?.requires_setup_code);
@@ -251,7 +246,7 @@ export function AuthViews() {
         />
       }
     >
-      <Card>
+      <Card className="[--card-spacing:--spacing(5)] sm:[--card-spacing:--spacing(6)]">
         <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-(--card-spacing)">
           <CardContent className="flex flex-col gap-5">
             {formErrorText ? (
@@ -471,7 +466,11 @@ export function AuthViews() {
                   data-disabled={submitting || undefined}
                 >
                   <FieldTitle id="auth-turnstile-label">{t.auth.turnstileLabel}</FieldTitle>
-                  <div className="flex flex-col gap-2">
+                  <div
+                    className="flex flex-col gap-2"
+                    aria-invalid={Boolean(turnstileError || turnstileRequired) || undefined}
+                    aria-describedby={turnstileRequired ? "auth-turnstile-error" : undefined}
+                  >
                     <TurnstileWidget
                       siteKey={turnstileSiteKey}
                       action={isSetupMode ? "admin_setup" : "admin_login"}
@@ -496,8 +495,8 @@ export function AuthViews() {
                       <Alert variant="destructive">
                         <ShieldAlertIcon aria-hidden="true" />
                         <AlertTitle>{t.auth.turnstileLabel}</AlertTitle>
-                        <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-                          <span>{t.auth.turnstileError}</span>
+                        <AlertDescription>{t.auth.turnstileError}</AlertDescription>
+                        <AlertAction>
                           <Button
                             type="button"
                             variant="outline"
@@ -512,10 +511,13 @@ export function AuthViews() {
                             <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
                             <span>{t.auth.turnstileRetryAction}</span>
                           </Button>
-                        </AlertDescription>
+                        </AlertAction>
                       </Alert>
                     ) : null}
                   </div>
+                  {turnstileRequired && !turnstileError ? (
+                    <FieldError id="auth-turnstile-error">{t.auth.turnstileRequired}</FieldError>
+                  ) : null}
                 </Field>
               ) : null}
             </FieldGroup>

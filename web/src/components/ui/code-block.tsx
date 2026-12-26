@@ -144,20 +144,13 @@ function CodeBlockCopyButton({
 function CodeBlockContent({
   className,
   children,
-  style,
   wrap = false,
   lineNumbers = false,
-  startLine = 1,
   ...props
-}: React.ComponentProps<"pre"> & {
+}: Omit<React.ComponentProps<"pre">, "style"> & {
   wrap?: boolean
   lineNumbers?: boolean
-  startLine?: number
 }) {
-  const preStyle =
-    lineNumbers && startLine !== 1
-      ? { counterReset: `line ${startLine - 1}`, ...style }
-      : style
   return (
     <pre
       data-slot="code-block-content"
@@ -165,7 +158,6 @@ function CodeBlockContent({
       data-numbered={lineNumbers || undefined}
       dir="ltr"
       tabIndex={0}
-      style={preStyle}
       className={cn(
         "min-h-0 min-w-0 scroll-fade-x scrollbar-thin overflow-auto px-5 py-5 text-start font-mono leading-relaxed outline-none group-has-data-[slot=code-block-footer]/code-block:pb-2 group-has-data-[slot=code-block-header]/code-block:pt-2 group-data-[size=sm]/code-block:px-3 group-data-[size=sm]/code-block:py-3 group-data-[size=sm]/code-block:group-has-data-[slot=code-block-header]/code-block:pt-1.5 data-numbered:[counter-reset:line_0] data-wrap:scroll-fade-y data-wrap:wrap-break-word data-wrap:whitespace-pre-wrap",
         className

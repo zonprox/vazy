@@ -12,6 +12,7 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
   Card,
+  CardAction,
   CardDescription,
   CardFooter,
   CardHeader,
@@ -256,7 +257,7 @@ export function ZaloProfileTab({
     <div className="flex flex-col gap-6">
       <Card variant="surface" size="sm">
         <CardHeader>
-          <div className="flex flex-wrap items-center gap-4">
+          <div className="flex min-w-0 items-center gap-4">
             <Avatar className="size-16 shrink-0">
               {profileAvatarSrc ? (
                 <AvatarImage
@@ -276,32 +277,32 @@ export function ZaloProfileTab({
                   .join(" · ") || "—"}
               </CardDescription>
             </div>
-            <div>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/jpeg,image/png,image/webp"
-                tabIndex={-1}
-                aria-hidden="true"
-                className="sr-only"
-                onChange={(e) => void handleAvatarSelected(e)}
-              />
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={uploadingAvatar}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                {uploadingAvatar ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <UploadIcon data-icon="inline-start" aria-hidden="true" />
-                )}
-                <span>{t.connections.zaloSettings.uploadAvatarAction}</span>
-              </Button>
-            </div>
           </div>
+          <CardAction>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              tabIndex={-1}
+              aria-hidden="true"
+              className="sr-only"
+              onChange={(e) => void handleAvatarSelected(e)}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={uploadingAvatar}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              {uploadingAvatar ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <UploadIcon data-icon="inline-start" aria-hidden="true" />
+              )}
+              <span>{t.connections.zaloSettings.uploadAvatarAction}</span>
+            </Button>
+          </CardAction>
         </CardHeader>
       </Card>
 

@@ -67,6 +67,15 @@ export interface MediaLightboxItem {
   title: string;
 }
 
+export interface DocumentPreviewItem {
+  accountId: string;
+  msgId: string;
+  url: string;
+  fileName: string;
+  mimeType?: string;
+  fileSize?: number;
+}
+
 export type ConfirmActionState =
   | { kind: "delete_chat"; thread: InboxThreadDTO }
   | { kind: "undo_message"; message: MessageDTO }
@@ -174,6 +183,7 @@ export function buildScopeDefaults(thread: InboxThreadDTO): ScopeDTO {
     pronouns_profile: "neutral",
     allow_auto_task: false,
     task_creation_mode: "auto",
+    task_confirm_by: "assignee",
     allow_status_query: false,
     confidence_threshold: 0.85,
     takeover_until: thread.takeover_until,

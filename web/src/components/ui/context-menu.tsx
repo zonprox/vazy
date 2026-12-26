@@ -181,9 +181,9 @@ function ContextMenuCheckboxItem({
   )
 }
 
-function ContextMenuRadioGroup({
+function ContextMenuRadioGroup<Value = string>({
   ...props
-}: ContextMenuPrimitive.RadioGroup.Props) {
+}: ContextMenuPrimitive.RadioGroup.Props<Value>) {
   return (
     <ContextMenuPrimitive.RadioGroup
       data-slot="context-menu-radio-group"

@@ -5,13 +5,17 @@ function Progress({
   className,
   children,
   value,
+  size = "default",
   ...props
-}: ProgressPrimitive.Root.Props) {
+}: ProgressPrimitive.Root.Props & {
+  size?: "default" | "sm"
+}) {
   return (
     <ProgressPrimitive.Root
       value={value}
       data-slot="progress"
-      className={cn("flex flex-wrap gap-3", className)}
+      data-size={size}
+      className={cn("group/progress flex flex-wrap gap-3", className)}
       {...props}
     >
       {children}
@@ -26,7 +30,7 @@ function ProgressTrack({ className, ...props }: ProgressPrimitive.Track.Props) {
   return (
     <ProgressPrimitive.Track
       className={cn(
-        "relative flex h-3 w-full items-center overflow-x-hidden rounded-full bg-muted",
+        "relative flex h-3 w-full items-center overflow-x-hidden rounded-full bg-muted group-data-[size=sm]/progress:h-1.5",
         className
       )}
       data-slot="progress-track"

@@ -2,7 +2,9 @@ package ai
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -20,12 +22,14 @@ type AnthropicConfig struct {
 	HTTPClient    *http.Client
 }
 
-// AnthropicProvider implements Provider using github.com/anthropics/anthropic-sdk-go.
+// AnthropicProvider implements Provider and VisionProvider using github.com/anthropics/anthropic-sdk-go.
 type AnthropicProvider struct {
 	client        anthropic.Client
 	triageModel   string
 	reasonerModel string
 }
+
+var _ VisionProvider = (*AnthropicProvider)(nil)
 
 // NewAnthropicProvider constructs an AnthropicProvider.
 func NewAnthropicProvider(cfg AnthropicConfig) *AnthropicProvider {
@@ -173,6 +177,34 @@ func (a *AnthropicProvider) Reason(ctx context.Context, req ReasonRequest) (Reas
 
 func (a *AnthropicProvider) Transcribe(context.Context, []byte, string) (string, error) {
 	return "", fmt.Errorf("%w: anthropic does not support audio transcription", ErrUnsupportedOperation)
+}
+
+// DescribeImage analyzes an image or Zalo sticker via the Anthropic Messages API.
+func (a *AnthropicProvider) DescribeImage(ctx context.Context, imageBytes []byte, mimeType string, prompt string) (string, error) {
+	if len(imageBytes) == 0 {
+		return "", errors.New("image payload is empty")
+	}
+	mt := normalizeVisionImageMIME(mimeType)
+	b64 := base64.StdEncoding.EncodeToString(imageBytes)
+	cleanPrompt := strings.TrimSpace(prompt)
+	if cleanPrompt == "" {
+		cleanPrompt = imageVisionPrompt
+	}
+
+	msg, err := a.client.Messages.New(ctx, anthropic.MessageNewParams{
+		Model:     a.reasonerModel,
+		MaxTokens: 512,
+		Messages: []anthropic.MessageParam{
+			anthropic.NewUserMessage(
+				anthropic.NewImageBlockBase64(mt, b64),
+				anthropic.NewTextBlock(cleanPrompt),
+			),
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("anthropic describe image: %w", err)
+	}
+	return extractAnthropicText(msg), nil
 }
 
 func (a *AnthropicProvider) Embed(context.Context, []string) ([][]float32, error) {

@@ -67,7 +67,7 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
       { name: "Radix Accordion type prop", pattern: /<Accordion\b[^>]*\btype=/ },
       { name: "Dead Radix data-[state=delayed-open] selector", pattern: /data-\[state=delayed-open\]/ },
       { name: "Unscoped transition-all utility", pattern: /\btransition-all\b/ },
-      { name: "Inline style object (violates strict style-src 'self' CSP)", pattern: /\bstyle=\{\{/ },
+      { name: "Inline style prop (violates strict style-src 'self' CSP)", pattern: /\bstyle=\s*\{/ },
       { name: "Raw <hr> element (use shadcn <Separator />)", pattern: /<hr\b/ },
       {
         name: "Equal width/height utility (prefer size-*)",
@@ -76,6 +76,26 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
       {
         name: "Conflicting flex-col on <Item> without flex-nowrap",
         pattern: /<Item\b[^>]*\bflex-col\b(?![^>]*\bflex-nowrap\b)[^>]*>/,
+      },
+      {
+        name: "Template literal interpolation in className (use cn())",
+        pattern: /\bclassName=\{`[^`]*\$\{/,
+      },
+      {
+        name: "Manual truncate trio (prefer truncate shorthand)",
+        pattern: /\boverflow-hidden\s+text-ellipsis\s+whitespace-nowrap\b/,
+      },
+      {
+        name: "Radix SelectContent position=popper (Base UI uses alignItemWithTrigger)",
+        pattern: /<SelectContent\b[^>]*\bposition=["']popper["']/,
+      },
+      {
+        name: "Legacy Tailwind v3 arbitrary ring-[3px] (use Tailwind v4 ring-3)",
+        pattern: /\bring-\[3px\]/,
+      },
+      {
+        name: "Non-standard focus ring opacity ring-ring/50 (use Muoi ring-ring/30)",
+        pattern: /\bring-ring\/50\b/,
       },
     ];
 
@@ -112,6 +132,116 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
       }
     }
     assert.deepEqual(violations, [], `Sub-12px font size violations:\n${violations.join("\n")}`);
+  });
+
+  it("enforces Two-Layer Material Model, canonical clipboard, typed toasts, CodeBlock, and Item variant invariants", () => {
+    const violations: string[] = [];
+
+    for (const file of sourceFiles) {
+      if (!file.endsWith(".tsx") && !file.endsWith(".ts")) continue;
+      const content = readFileSync(file, "utf8");
+      const rel = relative(REPO_ROOT, file);
+      const isUiPrimitive = rel.startsWith("web/src/components/ui/");
+
+      // 1. No backdrop-blur outside floating functional overlays (ui primitives & [data-floating-chrome])
+      if (!isUiPrimitive) {
+        const lines = content.split("\n");
+        for (let i = 0; i < lines.length; i += 1) {
+          const line = lines[i] ?? "";
+          if (/\bbackdrop-blur\b/.test(line)) {
+            const window = lines.slice(Math.max(0, i - 3), i + 2).join(" ");
+            if (!window.includes("data-floating-chrome")) {
+              violations.push(
+                `${rel}:${i + 1} [Content-layer backdrop-blur violates Two-Layer Material Model] ${line.trim()}`,
+              );
+            }
+          }
+        }
+      }
+
+      // 2. No raw navigator.clipboard outside canonical CopyButton / CodeBlockCopyButton
+      if (
+        rel !== "web/src/components/copy-button.tsx" &&
+        rel !== "web/src/components/ui/code-block.tsx" &&
+        content.includes("navigator.clipboard")
+      ) {
+        violations.push(
+          `${rel} [Raw navigator.clipboard — use CopyButton or useCopyToClipboard from @/components/copy-button]`,
+        );
+      }
+
+      // 3. No raw <code> nested directly inside <CodeBlockContent>
+      if (/<CodeBlockContent\b[^>]*>\s*<code\b/.test(content)) {
+        violations.push(
+          `${rel} [Nested <code> inside <CodeBlockContent> — pass string children directly]`,
+        );
+      }
+
+      // 4. No <Item> color/surface overrides (use variant="card" | "surface" | "selected")
+      if (!isUiPrimitive) {
+        for (const m of content.matchAll(/<Item\b([\s\S]{0,300}?)>/g)) {
+          const attrs = m[1] ?? "";
+          if (/\b(?:bg-card|bg-surface)\b/.test(attrs)) {
+            const line = content.slice(0, m.index).split("\n").length;
+            violations.push(
+              `${rel}:${line} [<Item> surface override in className — use variant="card" or variant="surface"]`,
+            );
+          }
+        }
+      }
+
+      // 5. All toast.add({...}) calls must declare an explicit semantic type
+      if (!isUiPrimitive) {
+        for (const m of content.matchAll(/toast\.add\(\{/g)) {
+          const start = m.index + m[0].length;
+          let depth = 1;
+          let pos = start;
+          while (pos < content.length && depth > 0) {
+            if (content[pos] === "{") depth += 1;
+            else if (content[pos] === "}") depth -= 1;
+            pos += 1;
+          }
+          const block = content.slice(m.index, pos);
+          if (!/\btype\s*:/.test(block)) {
+            const line = content.slice(0, m.index).split("\n").length;
+            violations.push(
+              `${rel}:${line} [toast.add() missing explicit semantic type ("success"|"info"|"warning"|"error")]`,
+            );
+          }
+        }
+
+        // 6. No descendant [&_[data-slot=...]] slot overrides in feature/app code (use proper variants)
+        for (const m of content.matchAll(/\[&_\[data-slot=[^\]]+\]\]/g)) {
+          const line = content.slice(0, m.index).split("\n").length;
+          violations.push(
+            `${rel}:${line} [Descendant data-slot override ${m[0]} — promote a proper variant on the UI primitive instead]`,
+          );
+        }
+
+        // 7. No DropdownMenuSeparator / ContextMenuSeparator nested directly inside *MenuGroup
+        for (const [groupTag, sepTag] of [
+          ["DropdownMenuGroup", "DropdownMenuSeparator"],
+          ["ContextMenuGroup", "ContextMenuSeparator"],
+        ] as const) {
+          const groupRe = new RegExp(`<${groupTag}\\b[^>]*>([\\s\\S]*?)<\\/${groupTag}>`, "g");
+          for (const m of content.matchAll(groupRe)) {
+            if (m[1]?.includes(`<${sepTag}`)) {
+              const line = content.slice(0, m.index).split("\n").length;
+              violations.push(
+                `${rel}:${line} [<${sepTag} /> must sit between <${groupTag}> blocks, not inside one]`,
+              );
+            }
+          }
+        }
+
+        // 8. Canonical cn import from "cn" (never "@/lib/utils")
+        if (/\bfrom\s+["']@\/lib\/utils["']/.test(content)) {
+          violations.push(`${rel} [Import cn directly from "cn", not "@/lib/utils"]`);
+        }
+      }
+    }
+
+    assert.deepEqual(violations, [], `Shadcn & Muoi invariant violations:\n${violations.join("\n")}`);
   });
 
   it("does not expose dist-registry under web/public", () => {

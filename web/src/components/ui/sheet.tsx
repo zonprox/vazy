@@ -41,11 +41,13 @@ function SheetContent({
   side = "right",
   showCloseButton = true,
   closeLabel,
+  closeDisabled = false,
   ...props
 }: SheetPrimitive.Popup.Props & {
   side?: "top" | "right" | "bottom" | "left"
   showCloseButton?: boolean
   closeLabel?: string
+  closeDisabled?: boolean
 }) {
   const { t } = useOptionalI18n()
   const resolvedCloseLabel = closeLabel ?? t.common.close
@@ -66,9 +68,12 @@ function SheetContent({
         {showCloseButton && (
           <SheetPrimitive.Close
             data-slot="sheet-close"
+            disabled={closeDisabled}
             render={
               <Button
+                type="button"
                 variant="ghost"
+                disabled={closeDisabled}
                 className="absolute top-4 end-4 size-11 bg-secondary sm:size-8"
                 size="icon-sm"
               />

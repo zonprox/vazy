@@ -20,7 +20,7 @@ export default defineConfig({
   containers: [vazyContainer],
   worker: {
     name: WORKER_NAME,
-    compatibilityDate: "2026-12-01",
+    compatibilityDate: "2026-12-26",
     compatibilityFlags: ["nodejs_compat"],
     entrypoint,
     workersDev: false,

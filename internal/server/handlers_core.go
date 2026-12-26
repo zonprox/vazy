@@ -293,6 +293,7 @@ func (s *Server) handleUpdateScope(w http.ResponseWriter, r *http.Request) {
 				keyTakeoverUntil:     updated.TakeoverUntil,
 				"allow_auto_task":    updated.AllowAutoTask,
 				"task_creation_mode": updated.TaskCreationMode,
+				"task_confirm_by":    updated.TaskConfirmBy,
 				keyScope:             updated,
 			},
 		})

@@ -99,16 +99,23 @@ export function AuthShell({
           </Button>
         ) : null}
         <div className="ms-auto flex items-center gap-1.5">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={localeAction.onClick}
-            aria-label={`${localeAction.label} ${localeAction.displayCode}`}
-          >
-            <GlobeIcon data-icon="inline-start" aria-hidden="true" />
-            <span>{localeAction.displayCode}</span>
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={localeAction.onClick}
+                  aria-label={`${localeAction.label} ${localeAction.displayCode}`}
+                />
+              }
+            >
+              <GlobeIcon data-icon="inline-start" aria-hidden="true" />
+              <span>{localeAction.displayCode}</span>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{localeAction.label}</TooltipContent>
+          </Tooltip>
           <Tooltip>
             <TooltipTrigger
               render={
@@ -131,7 +138,7 @@ export function AuthShell({
       <main
         id="main-content"
         tabIndex={-1}
-        className="mx-auto flex w-full max-w-[420px] flex-1 flex-col justify-center gap-6 px-4 py-8 outline-none [&_[data-slot=card]]:[--card-spacing:--spacing(5)] sm:[&_[data-slot=card]]:[--card-spacing:--spacing(6)]"
+        className="mx-auto flex w-full max-w-[420px] flex-1 flex-col justify-center gap-6 px-4 py-8 outline-none"
       >
         <div className="flex flex-col items-center gap-1.5 text-center">
           <AuthBrandLockup brandIcon={brandIcon} title={title} brandLink={brandLink} />

@@ -58,6 +58,7 @@ import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
   type ZaloContactDTO,
@@ -435,13 +436,10 @@ export function InviteToGroupsDialog({
     };
   }, [contact, loadGroups]);
 
-  const filteredGroups = React.useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return groups;
-    return groups.filter(
-      (g) => g.name.toLowerCase().includes(q) || g.group_id.toLowerCase().includes(q),
-    );
-  }, [groups, query]);
+  const filteredGroups = React.useMemo(
+    () => groups.filter((g) => matchesSearchQuery(query, g.name, g.group_id)),
+    [groups, query],
+  );
 
   const toggleGroup = (groupId: string, checked: boolean) => {
     setSelectedIds((prev) => {

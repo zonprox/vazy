@@ -381,8 +381,8 @@ func TestSchemaV1DefaultsConstraintsIndexesAndCascades(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 3 {
-		t.Fatalf("schema version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("schema version = %d, want 4", version)
 	}
 
 	now := time.Now().Unix()
@@ -708,8 +708,8 @@ func TestMigrationV2TaskCreationModeAndFollowupColumns(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version < 2 || version != 3 {
-		t.Fatalf("version = %d, want 3 (>= 2)", version)
+	if version < 2 || version != 4 {
+		t.Fatalf("version = %d, want 4 (>= 2)", version)
 	}
 
 	var mode, taskMode string
@@ -851,8 +851,8 @@ func TestMigrationV3LastMsgTypeAndDisplayNameBackfill(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 3 {
-		t.Fatalf("version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("version = %d, want 4", version)
 	}
 
 	type convState struct {

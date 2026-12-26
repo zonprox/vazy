@@ -22,7 +22,7 @@ import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { OnlineStatusIndicator } from "@/components/online-status";
 import { SearchInput } from "@/components/search-input";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Avatar, AvatarBadge, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -61,6 +61,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import { type ZaloContactDTO, zaloApi } from "@/lib/api-zalo";
@@ -152,18 +153,18 @@ export function FriendsTab({
 
   const deferredQuery = React.useDeferredValue(query);
   const filtered = React.useMemo(() => {
-    const q = deferredQuery.trim().toLowerCase();
     return friends.filter((c) => {
       if (filter === "online" && !isContactOnline(c)) return false;
       if (filter === "close" && !isContactClose(c)) return false;
-      if (!q) return true;
-      return (
-        c.display_name.toLowerCase().includes(q) ||
-        c.zalo_name.toLowerCase().includes(q) ||
-        c.alias.toLowerCase().includes(q) ||
-        c.phone_number.toLowerCase().includes(q) ||
-        c.username.toLowerCase().includes(q) ||
-        c.user_id.toLowerCase().includes(q)
+      return matchesSearchQuery(
+        deferredQuery,
+        c.display_name,
+        c.zalo_name,
+        c.alias,
+        c.original_name,
+        c.phone_number,
+        c.username,
+        c.user_id,
       );
     });
   }, [friends, filter, deferredQuery, isContactOnline, isContactClose]);
@@ -392,6 +393,7 @@ export function FriendsTab({
                     <Avatar className="size-10 shrink-0">
                       {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
                       <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
+                      {online ? <AvatarBadge aria-hidden="true" className="bg-status-live" /> : null}
                     </Avatar>
                     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                       <CardTitle render={<h3 />} className="min-w-0 truncate text-sm">

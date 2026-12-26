@@ -5,7 +5,6 @@ import {
   ArchiveRestoreIcon,
   BellIcon,
   BellOffIcon,
-  BotIcon,
   CheckIcon,
   CloudIcon,
   EyeIcon,
@@ -20,7 +19,6 @@ import {
   PinIcon,
   PinOffIcon,
   SearchIcon,
-  SparklesIcon,
   TagIcon,
   TimerIcon,
   Trash2Icon,
@@ -32,6 +30,7 @@ import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { SearchInput } from "@/components/search-input";
+import { ScopeModeBadge } from "@/components/status-badges";
 import { Avatar, AvatarBadge, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -70,6 +69,7 @@ import type { ZaloLabelDTO } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
 import { getLabelBadgeClass, getLabelDotClass } from "@/lib/label-colors";
 import { sanitizeImageSrc } from "@/lib/media-url";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import {
   AUTO_DELETE_TTL_OPTIONS,
   isThreadMuted,
@@ -485,16 +485,8 @@ const ThreadRow = React.memo(function ThreadRow({
 
           <div className="mt-0.5 flex flex-wrap items-center gap-1">
             <AccountBadge label={thread.account_label} colorTag={accountColorTag} />
-            {thread.mode === "autonomous" ? (
-              <Badge variant="secondary">
-                <BotIcon data-icon="inline-start" aria-hidden="true" />
-                <span>{t.scopes.modeAutonomous}</span>
-              </Badge>
-            ) : thread.mode === "copilot" ? (
-              <Badge variant="secondary">
-                <SparklesIcon data-icon="inline-start" aria-hidden="true" />
-                <span>{t.scopes.modeCopilot}</span>
-              </Badge>
+            {thread.mode === "autonomous" || thread.mode === "copilot" ? (
+              <ScopeModeBadge mode={thread.mode} />
             ) : null}
             {thread.pending_approvals > 0 ? (
               <Badge
@@ -647,7 +639,6 @@ export function ThreadRail({
   );
 
   const visibleThreads = React.useMemo(() => {
-    const q = deferredQuery.trim().toLowerCase();
     return threads.filter((th) => {
       if (filter === "hidden") {
         if (!th.is_hidden) return false;
@@ -665,15 +656,15 @@ export function ThreadRail({
           if (!threadLabels.some((lbl) => lbl.id === selectedLabelEntry.label.id)) return false;
         }
       }
-      if (!q) return true;
-      return (
-        (th.is_my_cloud && t.inbox.myCloudTitle.toLowerCase().includes(q)) ||
-        th.display_name.toLowerCase().includes(q) ||
-        (th.alias ?? "").toLowerCase().includes(q) ||
-        (th.original_name ?? "").toLowerCase().includes(q) ||
-        th.thread_id.toLowerCase().includes(q) ||
-        th.account_label.toLowerCase().includes(q) ||
-        th.last_message.toLowerCase().includes(q)
+      return matchesSearchQuery(
+        deferredQuery,
+        th.is_my_cloud ? t.inbox.myCloudTitle : undefined,
+        th.display_name,
+        th.alias,
+        th.original_name,
+        th.thread_id,
+        th.account_label,
+        th.last_message,
       );
     });
   }, [
@@ -693,13 +684,12 @@ export function ThreadRail({
       const isUnread = Boolean(myCloudThread.unread_marked || (myCloudThread.unread_count ?? 0) > 0);
       if (!isUnread) return false;
     }
-    const q = deferredQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      t.inbox.myCloudTitle.toLowerCase().includes(q) ||
-      myCloudThread.display_name.toLowerCase().includes(q) ||
-      myCloudThread.account_label.toLowerCase().includes(q) ||
-      myCloudThread.last_message.toLowerCase().includes(q)
+    return matchesSearchQuery(
+      deferredQuery,
+      t.inbox.myCloudTitle,
+      myCloudThread.display_name,
+      myCloudThread.account_label,
+      myCloudThread.last_message,
     );
   }, [myCloudThread, bucket, filter, deferredQuery, t.inbox.myCloudTitle]);
 
@@ -967,27 +957,33 @@ export function ThreadRail({
                 <span className="flex-1">{t.inbox.allLabels}</span>
                 {selectedLabelKey === null ? <CheckIcon aria-hidden="true" /> : null}
               </DropdownMenuItem>
-              {allUniqueLabels.length > 0 ? <DropdownMenuSeparator /> : null}
-              {allUniqueLabels.map((entry) => (
-                <DropdownMenuItem
-                  key={entry.key}
-                  onClick={() => {
-                    onSelectLabelFilter(entry.key);
-                    onFilterChange("labels");
-                  }}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "size-2 shrink-0 rounded-full",
-                      getLabelDotClass(entry.label.color),
-                    )}
-                  />
-                  <span className="flex-1 truncate">{entry.label.text}</span>
-                  {selectedLabelKey === entry.key ? <CheckIcon aria-hidden="true" /> : null}
-                </DropdownMenuItem>
-              ))}
             </DropdownMenuGroup>
+            {allUniqueLabels.length > 0 ? (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuGroup>
+                  {allUniqueLabels.map((entry) => (
+                    <DropdownMenuItem
+                      key={entry.key}
+                      onClick={() => {
+                        onSelectLabelFilter(entry.key);
+                        onFilterChange("labels");
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "size-2 shrink-0 rounded-full",
+                          getLabelDotClass(entry.label.color),
+                        )}
+                      />
+                      <span className="flex-1 truncate">{entry.label.text}</span>
+                      {selectedLabelKey === entry.key ? <CheckIcon aria-hidden="true" /> : null}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuGroup>
+              </>
+            ) : null}
           </DropdownMenuContent>
         </DropdownMenu>
       </div>

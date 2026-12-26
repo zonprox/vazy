@@ -39,11 +39,12 @@ function makePersonalThread(overrides: Partial<InboxThreadDTO> = {}): InboxThrea
 }
 
 describe("R3 Personal-Chat Scope Challenger Probes", () => {
-  it("buildScopeDefaults keeps labels empty (no Zalo CRM label contamination) and defaults task_creation_mode=auto", () => {
+  it("buildScopeDefaults keeps labels empty (no Zalo CRM label contamination) and defaults task_creation_mode=auto + task_confirm_by=assignee", () => {
     const thread = makePersonalThread({ labels: ["101", "102"] });
     const defaults = buildScopeDefaults(thread);
     assert.deepEqual(defaults.labels, []);
     assert.equal(defaults.task_creation_mode, "auto");
+    assert.equal(defaults.task_confirm_by, "assignee");
     assert.equal(defaults.thread_type, "user");
     assert.equal(defaults.account_id, thread.account_id);
     assert.equal(defaults.thread_id, thread.thread_id);
@@ -77,6 +78,7 @@ describe("R3 Personal-Chat Scope Challenger Probes", () => {
         thread_type: "user",
         mode: "copilot",
         task_creation_mode: "confirm",
+        task_confirm_by: "requester",
       });
 
       const expectedPrefix = `/api/v1/scopes/${encodeURIComponent(specialAccount)}/${encodeURIComponent(specialThread)}`;

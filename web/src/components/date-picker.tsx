@@ -17,6 +17,7 @@ import {
   epochToLocalDateTimeInput,
   formatLocalDateValue,
   localDateTimeInputToEpochSec,
+  pad2,
   parseLocalDateTimeValue,
   parseLocalDateValue,
 } from "@/lib/date-value";
@@ -28,10 +29,6 @@ export {
   parseLocalDateTimeValue,
   parseLocalDateValue,
 };
-
-function pad2(n: number): string {
-  return String(n).padStart(2, "0");
-}
 
 export interface DatePickerProps {
   id?: string | undefined;
@@ -81,10 +78,8 @@ export function DatePicker({
           aria-invalid={invalid || undefined}
           aria-describedby={describedBy}
           className={cn(
-            "w-full justify-start font-normal tabular-nums",
+            "min-w-0 flex-1 justify-start font-normal tabular-nums",
             !selected && "text-muted-foreground",
-            showClear && "flex-1",
-            !showClear && className,
           )}
         />
       }
@@ -94,78 +89,72 @@ export function DatePicker({
     </PopoverTrigger>
   );
 
-  const popover = (
-    <Popover open={open} onOpenChange={setOpen}>
-      {triggerButton}
-      <PopoverContent align="start" className="w-auto p-0">
-        <Calendar
-          mode="single"
-          locale={calendarLocale}
-          defaultMonth={selected ?? new Date()}
-          captionLayout={captionLayout}
-          {...(selected ? { selected } : {})}
-          {...(startMonth ? { startMonth } : {})}
-          {...(endMonth ? { endMonth } : {})}
-          onSelect={(day) => {
-            if (!day) return;
-            onValueChange(formatLocalDateValue(day));
-            setOpen(false);
-          }}
-        />
-        <Separator />
-        <div className="flex items-center justify-between gap-2 p-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={() => {
-              onValueChange(formatLocalDateValue(new Date()));
+  return (
+    <ButtonGroup className={cn("w-full", className)}>
+      <Popover open={open} onOpenChange={setOpen}>
+        {triggerButton}
+        <PopoverContent align="start" className="w-auto p-0">
+          <Calendar
+            mode="single"
+            locale={calendarLocale}
+            defaultMonth={selected ?? new Date()}
+            captionLayout={captionLayout}
+            {...(selected ? { selected } : {})}
+            {...(startMonth ? { startMonth } : {})}
+            {...(endMonth ? { endMonth } : {})}
+            onSelect={(day) => {
+              if (!day) return;
+              onValueChange(formatLocalDateValue(day));
               setOpen(false);
             }}
-          >
-            {t.common.today}
-          </Button>
-          {clearable && selected ? (
+          />
+          <Separator />
+          <div className="flex items-center justify-between gap-2 p-2">
             <Button
               type="button"
               variant="ghost"
               size="xs"
               onClick={() => {
-                onValueChange("");
+                onValueChange(formatLocalDateValue(new Date()));
                 setOpen(false);
               }}
             >
-              {t.common.clear}
+              {t.common.today}
             </Button>
-          ) : null}
-        </div>
-      </PopoverContent>
-    </Popover>
-  );
-
-  if (!showClear) {
-    return popover;
-  }
-
-  return (
-    <ButtonGroup className={cn("w-full", className)}>
-      {popover}
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              type="button"
-              variant="outline"
-              size="icon"
-              aria-label={t.common.clearDate}
-              onClick={() => onValueChange("")}
-            />
-          }
-        >
-          <XIcon aria-hidden="true" />
-        </TooltipTrigger>
-        <TooltipContent>{t.common.clearDate}</TooltipContent>
-      </Tooltip>
+            {clearable && selected ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  onValueChange("");
+                  setOpen(false);
+                }}
+              >
+                {t.common.clear}
+              </Button>
+            ) : null}
+          </div>
+        </PopoverContent>
+      </Popover>
+      {showClear ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                aria-label={t.common.clearDate}
+                onClick={() => onValueChange("")}
+              />
+            }
+          >
+            <XIcon aria-hidden="true" />
+          </TooltipTrigger>
+          <TooltipContent>{t.common.clearDate}</TooltipContent>
+        </Tooltip>
+      ) : null}
     </ButtonGroup>
   );
 }
@@ -223,10 +212,8 @@ export function DateTimePicker({
           aria-invalid={invalid || undefined}
           aria-describedby={describedBy}
           className={cn(
-            "w-full justify-start font-normal tabular-nums",
+            "min-w-0 flex-1 justify-start font-normal tabular-nums",
             !parsed && "text-muted-foreground",
-            showClear && "flex-1",
-            !showClear && className,
           )}
         />
       }
@@ -236,106 +223,100 @@ export function DateTimePicker({
     </PopoverTrigger>
   );
 
-  const popover = (
-    <Popover open={open} onOpenChange={setOpen}>
-      {triggerButton}
-      <PopoverContent align="start" className="w-auto p-0">
-        <Calendar
-          mode="single"
-          locale={calendarLocale}
-          defaultMonth={parsed?.date ?? new Date()}
-          {...(parsed?.date ? { selected: parsed.date } : {})}
-          onSelect={(day) => {
-            if (!day) return;
-            commitDateAndTime(day, currentTime);
-          }}
-        />
-        <Separator />
-        <div className="flex flex-col gap-2.5 p-3">
-          <Field orientation="horizontal">
-            <FieldLabel
-              htmlFor={timeInputId}
-              className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"
-            >
-              <ClockIcon aria-hidden="true" className="size-3.5" />
-              <span>{t.common.timeLabel}</span>
-            </FieldLabel>
-            <Input
-              id={timeInputId}
-              type="time"
-              value={currentTime}
-              disabled={disabled}
-              className="w-32 tabular-nums"
-              onChange={(e) => {
-                const nextTime = e.target.value;
-                if (!nextTime) return;
-                commitDateAndTime(parsed?.date ?? new Date(), nextTime);
-              }}
-            />
-          </Field>
-          <div className="flex items-center justify-between gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={() => {
-                const now = new Date();
-                const inOneHour = new Date(now.getTime() + 3_600_000);
-                commitDateAndTime(
-                  inOneHour,
-                  `${pad2(inOneHour.getHours())}:${pad2(inOneHour.getMinutes())}`,
-                );
-              }}
-            >
-              {t.common.today}
-            </Button>
-            <div className="flex items-center gap-1.5">
-              {clearable && parsed ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => {
-                    onValueChange("");
-                    setOpen(false);
-                  }}
-                >
-                  {t.common.clear}
-                </Button>
-              ) : null}
-              <Button type="button" variant="secondary" size="xs" onClick={() => setOpen(false)}>
-                {t.common.close}
-              </Button>
-            </div>
-          </div>
-        </div>
-      </PopoverContent>
-    </Popover>
-  );
-
-  if (!showClear) {
-    return popover;
-  }
-
   return (
     <ButtonGroup className={cn("w-full", className)}>
-      {popover}
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              type="button"
-              variant="outline"
-              size="icon"
-              aria-label={t.common.clearDate}
-              onClick={() => onValueChange("")}
-            />
-          }
-        >
-          <XIcon aria-hidden="true" />
-        </TooltipTrigger>
-        <TooltipContent>{t.common.clearDate}</TooltipContent>
-      </Tooltip>
+      <Popover open={open} onOpenChange={setOpen}>
+        {triggerButton}
+        <PopoverContent align="start" className="w-auto p-0">
+          <Calendar
+            mode="single"
+            locale={calendarLocale}
+            defaultMonth={parsed?.date ?? new Date()}
+            {...(parsed?.date ? { selected: parsed.date } : {})}
+            onSelect={(day) => {
+              if (!day) return;
+              commitDateAndTime(day, currentTime);
+            }}
+          />
+          <Separator />
+          <div className="flex flex-col gap-2.5 p-3">
+            <Field orientation="horizontal">
+              <FieldLabel
+                htmlFor={timeInputId}
+                className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"
+              >
+                <ClockIcon aria-hidden="true" className="size-3.5" />
+                <span>{t.common.timeLabel}</span>
+              </FieldLabel>
+              <Input
+                id={timeInputId}
+                type="time"
+                value={currentTime}
+                disabled={disabled}
+                className="w-32 tabular-nums"
+                onChange={(e) => {
+                  const nextTime = e.target.value;
+                  if (!nextTime) return;
+                  commitDateAndTime(parsed?.date ?? new Date(), nextTime);
+                }}
+              />
+            </Field>
+            <div className="flex items-center justify-between gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  const now = new Date();
+                  const inOneHour = new Date(now.getTime() + 3_600_000);
+                  commitDateAndTime(
+                    inOneHour,
+                    `${pad2(inOneHour.getHours())}:${pad2(inOneHour.getMinutes())}`,
+                  );
+                }}
+              >
+                {t.common.today}
+              </Button>
+              <div className="flex items-center gap-1.5">
+                {clearable && parsed ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => {
+                      onValueChange("");
+                      setOpen(false);
+                    }}
+                  >
+                    {t.common.clear}
+                  </Button>
+                ) : null}
+                <Button type="button" variant="secondary" size="xs" onClick={() => setOpen(false)}>
+                  {t.common.close}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </PopoverContent>
+      </Popover>
+      {showClear ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                aria-label={t.common.clearDate}
+                onClick={() => onValueChange("")}
+              />
+            }
+          >
+            <XIcon aria-hidden="true" />
+          </TooltipTrigger>
+          <TooltipContent>{t.common.clearDate}</TooltipContent>
+        </Tooltip>
+      ) : null}
     </ButtonGroup>
   );
 }

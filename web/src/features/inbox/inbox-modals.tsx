@@ -78,7 +78,7 @@ import {
   InputOTPSlot,
   REGEXP_ONLY_DIGITS,
 } from "@/components/ui/input-otp";
-import { Item, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
+import { Item, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -110,6 +110,7 @@ import {
 } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import { invalidateCache } from "@/lib/swr-cache";
 import {
   contactDisplayName,
@@ -308,14 +309,17 @@ export function NewChatDialog({
 
   const friends = friendsByAccount[accountId] ?? [];
   const filteredFriends = React.useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return friends.slice(0, 40);
-    return friends.filter(
-      (f) =>
-        contactDisplayName(f).toLowerCase().includes(q) ||
-        f.phone_number.toLowerCase().includes(q) ||
-        f.username.toLowerCase().includes(q) ||
-        f.user_id.toLowerCase().includes(q),
+    if (!query.trim()) return friends.slice(0, 40);
+    return friends.filter((f) =>
+      matchesSearchQuery(
+        query,
+        contactDisplayName(f),
+        f.zalo_name,
+        f.alias,
+        f.phone_number,
+        f.username,
+        f.user_id,
+      ),
     );
   }, [friends, query]);
 
@@ -348,7 +352,7 @@ export function NewChatDialog({
   const listToRender = remoteResults.length > 0 ? remoteResults : filteredFriends;
 
   return (
-    <ResponsiveDialog open={open} onOpenChange={(v) => !v && onClose()}>
+    <ResponsiveDialog open={open} busy={searching} onOpenChange={(v) => !v && onClose()}>
       <ResponsiveDialogContent className="sm:max-w-md">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.inbox.newChatTitle}</ResponsiveDialogTitle>
@@ -417,13 +421,14 @@ export function NewChatDialog({
                 </EmptyHeader>
               </Empty>
             ) : (
-              <div className="flex flex-col gap-1.5 pe-1">
+              <ItemGroup className="gap-1.5 pe-1">
                 {listToRender.map((contact) => {
                   const safeAvatar = sanitizeImageSrc(contact.avatar_url);
                   const displayName = contactDisplayName(contact);
                   return (
                     <Item
                       key={contact.user_id}
+                      role="listitem"
                       size="xs"
                       variant="outline"
                       render={
@@ -454,7 +459,7 @@ export function NewChatDialog({
                     </Item>
                   );
                 })}
-              </div>
+              </ItemGroup>
             )}
           </ScrollArea>
         </ResponsiveDialogBody>
@@ -500,11 +505,20 @@ export function NewGroupDialog({
   }, [open, defaultAccountId, accounts]);
 
   const friends = friendsByAccount[accountId] ?? [];
-  const filteredFriends = React.useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return friends;
-    return friends.filter((f) => contactDisplayName(f).toLowerCase().includes(q));
-  }, [friends, search]);
+  const filteredFriends = React.useMemo(
+    () =>
+      friends.filter((f) =>
+        matchesSearchQuery(
+          search,
+          contactDisplayName(f),
+          f.zalo_name,
+          f.alias,
+          f.phone_number,
+          f.user_id,
+        ),
+      ),
+    [friends, search],
+  );
 
   const accountItems = React.useMemo(
     () => accounts.map((a) => ({ value: a.id, label: a.label || a.display_name || a.id })),
@@ -688,6 +702,7 @@ export function ComposerToolsDialog({
 
   // Forward state
   const [forwardTargets, setForwardTargets] = React.useState<Set<string>>(new Set());
+  const [forwardSearch, setForwardSearch] = React.useState("");
   const [forwardNote, setForwardNote] = React.useState("");
 
   // Link state
@@ -743,6 +758,7 @@ export function ComposerToolsDialog({
     let cancelled = false;
     setSubmitting(false);
     setForwardTargets(new Set());
+    setForwardSearch("");
     setForwardNote("");
     setLinkUrl("");
     setLinkPreview(null);
@@ -1044,6 +1060,21 @@ export function ComposerToolsDialog({
     }
   })();
 
+  const filteredForwardThreads = React.useMemo(
+    () =>
+      accountThreads.filter((th) =>
+        matchesSearchQuery(
+          forwardSearch,
+          th.is_my_cloud ? t.inbox.myCloudTitle : undefined,
+          th.display_name,
+          th.alias,
+          th.original_name,
+          th.thread_id,
+        ),
+      ),
+    [accountThreads, forwardSearch, t.inbox.myCloudTitle],
+  );
+
   return (
     <ResponsiveDialog open busy={submitting} onOpenChange={(v) => !v && onClose()}>
       <ResponsiveDialogContent className="sm:max-w-md">
@@ -1063,39 +1094,58 @@ export function ComposerToolsDialog({
               <>
                 <FieldSet className="gap-2.5">
                   <FieldLegend variant="label">{t.inbox.selectTargetThreads}</FieldLegend>
-                  <ScrollArea className="max-h-56">
-                    <FieldGroup className="gap-1.5 pe-1">
-                      {accountThreads.map((th) => {
-                        const checked = forwardTargets.has(th.thread_id);
-                        const cid = `fwd-thread-${th.thread_id}`;
-                        return (
-                          <Field
-                            key={th.thread_id}
-                            orientation="horizontal"
-                            className="items-center rounded-2xl border border-border/75 bg-surface px-3 py-2"
-                          >
-                            <FieldLabel htmlFor={cid} className="min-w-0 flex-1 font-normal">
-                              <Checkbox
-                                id={cid}
-                                checked={checked}
-                                onCheckedChange={() =>
-                                  setForwardTargets((prev) => {
-                                    const next = new Set(prev);
-                                    if (next.has(th.thread_id)) next.delete(th.thread_id);
-                                    else next.add(th.thread_id);
-                                    return next;
-                                  })
-                                }
-                              />
-                              <span className="truncate text-sm">
-                                {th.is_my_cloud ? t.inbox.myCloudTitle : th.display_name || th.thread_id}
-                              </span>
-                            </FieldLabel>
-                          </Field>
-                        );
-                      })}
-                    </FieldGroup>
-                  </ScrollArea>
+                  {accountThreads.length > 5 ? (
+                    <SearchInput
+                      value={forwardSearch}
+                      onValueChange={setForwardSearch}
+                      placeholder={t.inbox.searchPlaceholder}
+                    />
+                  ) : null}
+                  {filteredForwardThreads.length === 0 ? (
+                    <Empty size="sm">
+                      <EmptyHeader>
+                        <EmptyMedia variant="icon">
+                          <SearchIcon aria-hidden="true" />
+                        </EmptyMedia>
+                        <EmptyTitle>{t.inbox.noMatchesTitle}</EmptyTitle>
+                        <EmptyDescription>{t.inbox.noMatchesDescription}</EmptyDescription>
+                      </EmptyHeader>
+                    </Empty>
+                  ) : (
+                    <ScrollArea className="max-h-56">
+                      <FieldGroup className="gap-1.5 pe-1">
+                        {filteredForwardThreads.map((th) => {
+                          const checked = forwardTargets.has(th.thread_id);
+                          const cid = `fwd-thread-${th.thread_id}`;
+                          return (
+                            <Field
+                              key={th.thread_id}
+                              orientation="horizontal"
+                              className="items-center rounded-2xl border border-border/75 bg-surface px-3 py-2"
+                            >
+                              <FieldLabel htmlFor={cid} className="min-w-0 flex-1 font-normal">
+                                <Checkbox
+                                  id={cid}
+                                  checked={checked}
+                                  onCheckedChange={() =>
+                                    setForwardTargets((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(th.thread_id)) next.delete(th.thread_id);
+                                      else next.add(th.thread_id);
+                                      return next;
+                                    })
+                                  }
+                                />
+                                <span className="truncate text-sm">
+                                  {th.is_my_cloud ? t.inbox.myCloudTitle : th.display_name || th.thread_id}
+                                </span>
+                              </FieldLabel>
+                            </Field>
+                          );
+                        })}
+                      </FieldGroup>
+                    </ScrollArea>
+                  )}
                 </FieldSet>
                 <Field>
                   <FieldLabel htmlFor="forward-note-input" className="sr-only">
@@ -1645,6 +1695,7 @@ function LightboxSlideImage({
     <img
       src={safeEffectiveUrl}
       alt={slide.title || t.inbox.imageAlt}
+      decoding="async"
       className="max-h-[68dvh] w-auto rounded-2xl object-contain"
       onError={async () => {
         if (triedResignRef.current === slide.url) {

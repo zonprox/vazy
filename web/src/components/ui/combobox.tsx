@@ -243,10 +243,13 @@ function ComboboxChip({
   className,
   children,
   showRemove = true,
+  removeLabel,
   ...props
 }: ComboboxPrimitive.Chip.Props & {
   showRemove?: boolean
+  removeLabel?: string
 }) {
+  const { t } = useOptionalI18n()
   return (
     <ComboboxPrimitive.Chip
       data-slot="combobox-chip"
@@ -259,6 +262,7 @@ function ComboboxChip({
       {children}
       {showRemove && (
         <ComboboxPrimitive.ChipRemove
+          aria-label={removeLabel ?? t.common.clear}
           render={<Button type="button" variant="ghost" size="icon-xs" />}
           className="-ms-1 opacity-50 hover:opacity-100"
           data-slot="combobox-chip-remove"

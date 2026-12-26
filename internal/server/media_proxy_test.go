@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -967,5 +968,43 @@ func TestArchiveFirstMediaProxyStorageAPIAndRecalledViews(t *testing.T) {
 	_ = globalStkResp.Body.Close()
 	if globalStkResp.StatusCode != http.StatusOK || !bytes.Equal(globalStkBytes, animStk) {
 		t.Fatalf("GET global sticker blob failed: status=%d body=%q", globalStkResp.StatusCode, globalStkBytes)
+	}
+
+	// Document preview route: archive-backed CSV succeeds for owner account, blocks cross-account & unsigned arbitrary URLs.
+	csvBytes := []byte("Name,Amount\nCoffee,35000\nTea,40000\n")
+	sealedCSV, err := mv.SealStream(t.Context(), acctA, bytes.NewReader(csvBytes))
+	if err != nil {
+		t.Fatalf("mv.SealStream csv: %v", err)
+	}
+	blobCSVID := "blob-csv-1"
+	nowCSV := time.Now().UTC().Unix()
+	if _, err := srv.db.SQL().ExecContext(t.Context(), `
+		INSERT INTO media_blobs(id, account_id, sha256, origin_url_hash, origin_url, kind, mime_type, byte_size, storage_backend, storage_key, status, created_at, last_accessed_at, expires_at)
+		VALUES(?, ?, ?, ?, ?, 'file', 'text/csv', ?, 'local', ?, 'stored', ?, ?, 0)
+	`, blobCSVID, acctA, sealedCSV.SHA256, "hash-csv-1", "https://cdn.zdn.vn/baogia.csv", sealedCSV.PlaintextSize, sealedCSV.StorageKey, nowCSV, nowCSV); err != nil {
+		t.Fatalf("insert csv blob: %v", err)
+	}
+	csvBlobPath := "/api/v1/zalo/accounts/" + acctA + "/media/blob/" + blobCSVID
+
+	// 1. Unsigned arbitrary URL is rejected with 403 (Zero-Trust SSRF prevention).
+	ssrfResp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/zalo/accounts/"+acctA+"/media/preview?url="+url.QueryEscape("https://169.254.169.254/latest/meta-data"), cookie, "")
+	_ = ssrfResp.Body.Close()
+	if ssrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unsigned arbitrary preview URL status=%d, want 403", ssrfResp.StatusCode)
+	}
+
+	// 2. Cross-account blob URL is rejected with 403/404.
+	crossPreview := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/zalo/accounts/"+acctB+"/media/preview?url="+url.QueryEscape(csvBlobPath)+"&filename=baogia.csv", cookie, "")
+	_ = crossPreview.Body.Close()
+	if crossPreview.StatusCode != http.StatusForbidden && crossPreview.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-account preview status=%d, want 403 or 404", crossPreview.StatusCode)
+	}
+
+	// 3. Valid archived CSV blob returns structured table preview JSON.
+	okPreview := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/zalo/accounts/"+acctA+"/media/preview?url="+url.QueryEscape(csvBlobPath)+"&filename=baogia.csv", cookie, "")
+	previewBody, _ := io.ReadAll(okPreview.Body)
+	_ = okPreview.Body.Close()
+	if okPreview.StatusCode != http.StatusOK || !strings.Contains(string(previewBody), `"kind":"table"`) || !strings.Contains(string(previewBody), `"Coffee"`) {
+		t.Fatalf("valid CSV preview failed: status=%d body=%s", okPreview.StatusCode, previewBody)
 	}
 }

@@ -7,8 +7,10 @@ import {
   XIcon,
 } from "lucide-react";
 import { AccountBadge } from "@/components/account-badge";
+import { CopyButton } from "@/components/copy-button";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
+import { BotStatusBadge } from "@/components/status-badges";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -147,20 +149,14 @@ export function ZaloBotsSection({
               t.connections.botStatuses[
                 bot.status as keyof typeof t.connections.botStatuses
               ] ?? bot.status;
-            const statusVariant =
-              bot.status === "running"
-                ? "success"
-                : bot.status === "quota_paused"
-                  ? "warning"
-                  : bot.status === "error"
-                    ? "destructive"
-                    : "outline";
+            const handleValue = bot.username ? `@${bot.username}` : bot.bot_zalo_id;
             return (
               <Card key={bot.id}>
                 <CardHeader>
                   <CardTitle render={<h2 />} className="truncate">{bot.label}</CardTitle>
-                  <CardDescription className="truncate font-mono text-xs">
-                    @{bot.username || bot.bot_zalo_id}
+                  <CardDescription className="flex items-center gap-1.5 font-mono text-xs">
+                    <span className="min-w-0 truncate">{handleValue}</span>
+                    {handleValue ? <CopyButton value={handleValue} /> : null}
                   </CardDescription>
                   <CardAction className="flex items-center gap-1.5">
                     <Badge variant="outline">
@@ -168,16 +164,18 @@ export function ZaloBotsSection({
                         ? t.connections.botModeWebhook
                         : t.connections.botModePolling}
                     </Badge>
-                    <Badge variant={statusVariant}>
-                      {statusText}
-                    </Badge>
+                    <BotStatusBadge status={bot.status} />
                   </CardAction>
                 </CardHeader>
 
                 <CardContent className="flex flex-1 flex-col gap-3">
                   <div>
                     {boundAcc ? (
-                      <AccountBadge label={boundAcc.label} colorTag={boundAcc.color_tag} />
+                      <AccountBadge
+                        label={boundAcc.label}
+                        colorTag={boundAcc.color_tag}
+                        account={boundAcc}
+                      />
                     ) : (
                       <Badge variant="secondary">{t.connections.botUnifiedAccount}</Badge>
                     )}

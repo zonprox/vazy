@@ -3,6 +3,7 @@ package ai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -24,13 +25,15 @@ type OpenAIConfig struct {
 	HTTPClient     *http.Client
 }
 
-// OpenAIProvider implements Provider using github.com/openai/openai-go/v3/responses.
+// OpenAIProvider implements Provider and VisionProvider using github.com/openai/openai-go/v3/responses.
 type OpenAIProvider struct {
 	client         openai.Client
 	triageModel    string
 	reasonerModel  string
 	embeddingModel string
 }
+
+var _ VisionProvider = (*OpenAIProvider)(nil)
 
 // NewOpenAIProvider constructs an OpenAIProvider.
 func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
@@ -179,6 +182,44 @@ func (o *OpenAIProvider) Transcribe(ctx context.Context, audio []byte, mimeType 
 		return "", fmt.Errorf("openai transcribe: %w", err)
 	}
 	return strings.TrimSpace(res.Text), nil
+}
+
+// DescribeImage analyzes an image or Zalo sticker using the OpenAI Responses API multimodal input.
+func (o *OpenAIProvider) DescribeImage(ctx context.Context, imageBytes []byte, mimeType string, prompt string) (string, error) {
+	if len(imageBytes) == 0 {
+		return "", errors.New("image payload is empty")
+	}
+	mt := normalizeVisionImageMIME(mimeType)
+	b64 := base64.StdEncoding.EncodeToString(imageBytes)
+	cleanPrompt := strings.TrimSpace(prompt)
+	if cleanPrompt == "" {
+		cleanPrompt = imageVisionPrompt
+	}
+
+	content := responses.ResponseInputMessageContentListParam{
+		responses.ResponseInputContentParamOfInputText(cleanPrompt),
+		{
+			OfInputImage: &responses.ResponseInputImageParam{
+				Detail:   responses.ResponseInputImageDetailAuto,
+				ImageURL: openai.String("data:" + mt + ";base64," + b64),
+			},
+		},
+	}
+
+	resp, err := o.client.Responses.New(ctx, responses.ResponseNewParams{
+		Model:           o.reasonerModel,
+		Store:           openai.Bool(false),
+		MaxOutputTokens: openai.Int(512),
+		Input: responses.ResponseNewParamsInputUnion{
+			OfInputItemList: responses.ResponseInputParam{
+				responses.ResponseInputItemParamOfMessage(content, responses.EasyInputMessageRoleUser),
+			},
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("openai describe image: %w", err)
+	}
+	return strings.TrimSpace(resp.OutputText()), nil
 }
 
 func (o *OpenAIProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {

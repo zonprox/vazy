@@ -331,9 +331,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/sync", s.authedMutationAPI(s.handleSyncZaloAccount))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/sync/history", s.authedMutationAPI(s.handleSyncZaloHistory))
 
-	// Personal Zalo Media Proxy, Blob Archive & Resign
+	// Personal Zalo Media Proxy, Blob Archive, Document Preview & Resign
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/media/proxy", s.authedAPI(s.handleMediaProxy))
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/media/blob/{blob_id}", s.authedAPI(s.handleMediaBlob))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/media/preview", s.authedAPI(s.handleMediaPreview))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/media/resign", s.authedMutationAPI(s.handleMediaResign))
 
 	// Personal Zalo Chat, Rich Messaging, Upload Gateway & Media Pickers
@@ -950,8 +951,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	_, _ = w.Write(raw)
+	_, _ = w.Write(raw) // #nosec G705 -- JSON-encoded API payload served with application/json Content-Type and nosniff
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {

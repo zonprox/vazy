@@ -1,11 +1,15 @@
 import * as React from "react";
 import {
+  HardDriveIcon,
+  MessageSquareIcon,
   MonitorIcon,
   MoonIcon,
+  PaletteIcon,
   RefreshCwIcon,
   ScrollTextIcon,
   SearchIcon,
   ShieldCheckIcon,
+  SparklesIcon,
   SunIcon,
 } from "lucide-react";
 import { ListPagination } from "@/components/list-pagination";
@@ -67,6 +71,7 @@ import {
   type ChatSettingsDTO,
   type Locale,
 } from "@/lib/api";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import { type ThemePreference, useColorScheme } from "@/lib/theme";
 
 const AUDIT_PAGE_SIZE = 20;
@@ -79,12 +84,7 @@ interface PasswordFieldErrors {
 export default function SettingsView() {
   const { locale, setLocale, t } = useI18n();
   const { preference, systemDark, setPreference } = useColorScheme();
-  const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
-  const blockImeEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter" && isImeComposing(e)) {
-      e.preventDefault();
-    }
-  };
+  const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
 
   const [providers, setProviders] = React.useState<AIProviderDTO[]>([]);
   const [loadingProviders, setLoadingProviders] = React.useState(true);
@@ -208,16 +208,13 @@ export default function SettingsView() {
     }
   };
 
-  const filteredLogs = React.useMemo(() => {
-    const q = auditQuery.trim().toLowerCase();
-    if (!q) return logs;
-    return logs.filter(
-      (entry) =>
-        entry.event_type.toLowerCase().includes(q) ||
-        entry.actor.toLowerCase().includes(q) ||
-        entry.summary.toLowerCase().includes(q),
-    );
-  }, [logs, auditQuery]);
+  const filteredLogs = React.useMemo(
+    () =>
+      logs.filter((entry) =>
+        matchesSearchQuery(auditQuery, entry.event_type, entry.actor, entry.summary),
+      ),
+    [logs, auditQuery],
+  );
 
   React.useEffect(() => {
     setAuditPage(1);
@@ -249,13 +246,31 @@ export default function SettingsView() {
           }
         }}
       >
-        <TabsList className="scroll-fade-x">
-          <TabsTrigger value="providers">{t.settings.aiProvidersTab}</TabsTrigger>
-          <TabsTrigger value="chat">{t.settings.chatTab}</TabsTrigger>
-          <TabsTrigger value="storage">{t.settings.tabs.storage}</TabsTrigger>
-          <TabsTrigger value="appearance">{t.settings.appearanceTab}</TabsTrigger>
-          <TabsTrigger value="security">{t.settings.securityTab}</TabsTrigger>
-          <TabsTrigger value="audit">{t.settings.auditTab}</TabsTrigger>
+        <TabsList>
+          <TabsTrigger value="providers">
+            <SparklesIcon data-icon="inline-start" aria-hidden="true" />
+            <span>{t.settings.aiProvidersTab}</span>
+          </TabsTrigger>
+          <TabsTrigger value="chat">
+            <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
+            <span>{t.settings.chatTab}</span>
+          </TabsTrigger>
+          <TabsTrigger value="storage">
+            <HardDriveIcon data-icon="inline-start" aria-hidden="true" />
+            <span>{t.settings.tabs.storage}</span>
+          </TabsTrigger>
+          <TabsTrigger value="appearance">
+            <PaletteIcon data-icon="inline-start" aria-hidden="true" />
+            <span>{t.settings.appearanceTab}</span>
+          </TabsTrigger>
+          <TabsTrigger value="security">
+            <ShieldCheckIcon data-icon="inline-start" aria-hidden="true" />
+            <span>{t.settings.securityTab}</span>
+          </TabsTrigger>
+          <TabsTrigger value="audit">
+            <ScrollTextIcon data-icon="inline-start" aria-hidden="true" />
+            <span>{t.settings.auditTab}</span>
+          </TabsTrigger>
         </TabsList>
 
         <TabsContent value="providers" className="pt-4">

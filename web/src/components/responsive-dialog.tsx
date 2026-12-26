@@ -174,7 +174,7 @@ export function ResponsiveDialogBody({
   return (
     <div
       className={cn(
-        "-mx-6 min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-6 py-0.5",
+        "-mx-6 min-h-0 min-w-0 flex-1 scroll-fade-y scrollbar-thin overflow-y-auto overscroll-contain px-6 py-0.5",
         className,
       )}
     >

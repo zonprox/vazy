@@ -1,4 +1,5 @@
 import * as React from "react";
+import { cn } from "cn";
 import {
   AlertTriangleIcon,
   EraserIcon,
@@ -49,11 +50,7 @@ import {
   ItemGroup,
   ItemTitle,
 } from "@/components/ui/item";
-import {
-  Progress,
-  ProgressLabel,
-  ProgressValue,
-} from "@/components/ui/progress";
+import { Progress } from "@/components/ui/progress";
 import {
   Select,
   SelectContent,
@@ -118,6 +115,16 @@ const OVERVIEW_CATEGORY_KEYS = [
   "thumbs",
   "recalled_pinned",
 ] as const;
+
+const OVERVIEW_CATEGORY_DOT_CLASS: Record<(typeof OVERVIEW_CATEGORY_KEYS)[number], string> = {
+  images: "bg-chart-1",
+  videos: "bg-chart-4",
+  voices: "bg-chart-2",
+  files: "bg-chart-3",
+  stickers: "bg-chart-5",
+  thumbs: "bg-muted-foreground/60",
+  recalled_pinned: "bg-brand",
+};
 
 const RAM_LIMIT_PRESETS = [16, 32, 48, 64, 128, 256];
 const RAM_TTL_PRESETS = [5, 10, 15, 30, 60];
@@ -666,15 +673,24 @@ export function StorageSettingsSection() {
         <CardContent className="flex flex-col gap-6">
           <div className="grid gap-4 md:grid-cols-2">
             <Card variant="surface" size="sm">
+              <CardHeader>
+                <CardTitle
+                  id="storage-media-quota-heading"
+                  render={<h3 />}
+                  className="text-sm font-medium"
+                >
+                  {stCopy.mediaQuotaLabel}
+                </CardTitle>
+                <CardAction className="text-xs text-muted-foreground tabular-nums">
+                  {`${formatFileSize(stats.total_media_bytes, locale)} / ${formatFileSize(stats.quota_bytes, locale)}`}
+                </CardAction>
+              </CardHeader>
               <CardContent className="flex flex-col gap-2">
-                <Progress value={mediaPct}>
-                  <ProgressLabel>{stCopy.mediaQuotaLabel}</ProgressLabel>
-                  <ProgressValue>
-                    {() =>
-                      `${formatFileSize(stats.total_media_bytes, locale)} / ${formatFileSize(stats.quota_bytes, locale)}`
-                    }
-                  </ProgressValue>
-                </Progress>
+                <Progress
+                  value={mediaPct}
+                  aria-labelledby="storage-media-quota-heading"
+                  aria-valuetext={`${formatFileSize(stats.total_media_bytes, locale)} / ${formatFileSize(stats.quota_bytes, locale)}`}
+                />
                 <p className="text-xs text-muted-foreground tabular-nums">
                   {formatPercent(mediaRatio, locale)}
                 </p>
@@ -682,15 +698,24 @@ export function StorageSettingsSection() {
             </Card>
 
             <Card variant="surface" size="sm">
+              <CardHeader>
+                <CardTitle
+                  id="storage-memory-cache-heading"
+                  render={<h3 />}
+                  className="text-sm font-medium"
+                >
+                  {stCopy.memoryCacheLabel}
+                </CardTitle>
+                <CardAction className="text-xs text-muted-foreground tabular-nums">
+                  {`${formatFileSize(stats.ram_cache.used_bytes, locale)} / ${formatFileSize(stats.ram_cache.max_bytes, locale)}`}
+                </CardAction>
+              </CardHeader>
               <CardContent className="flex flex-col gap-2">
-                <Progress value={ramPct}>
-                  <ProgressLabel>{stCopy.memoryCacheLabel}</ProgressLabel>
-                  <ProgressValue>
-                    {() =>
-                      `${formatFileSize(stats.ram_cache.used_bytes, locale)} / ${formatFileSize(stats.ram_cache.max_bytes, locale)}`
-                    }
-                  </ProgressValue>
-                </Progress>
+                <Progress
+                  value={ramPct}
+                  aria-labelledby="storage-memory-cache-heading"
+                  aria-valuetext={`${formatFileSize(stats.ram_cache.used_bytes, locale)} / ${formatFileSize(stats.ram_cache.max_bytes, locale)}`}
+                />
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
                   <span>
                     {interpolate(stCopy.cacheEntriesLabel, {
@@ -754,9 +779,32 @@ export function StorageSettingsSection() {
               <TableBody>
                 {OVERVIEW_CATEGORY_KEYS.map((cat) => {
                   const usage = mediaCategories[cat] ?? { count: 0, bytes: 0 };
+                  const sharePct =
+                    stats.total_media_bytes > 0
+                      ? Math.min(100, Math.round((usage.bytes / stats.total_media_bytes) * 100))
+                      : 0;
                   return (
                     <TableRow key={cat}>
-                      <TableCell className="font-medium">{categoryLabel(cat)}</TableCell>
+                      <TableCell className="font-medium">
+                        <div className="flex items-center gap-2.5">
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "size-2 shrink-0 rounded-full",
+                              OVERVIEW_CATEGORY_DOT_CLASS[cat],
+                            )}
+                          />
+                          <span className="min-w-0 truncate">{categoryLabel(cat)}</span>
+                          {stats.total_media_bytes > 0 ? (
+                            <Progress
+                              value={sharePct}
+                              size="sm"
+                              aria-hidden="true"
+                              className="ms-auto hidden w-20 sm:flex"
+                            />
+                          ) : null}
+                        </div>
+                      </TableCell>
                       <TableCell className="text-end tabular-nums">
                         {formatNumber(usage.count, locale)}
                       </TableCell>
@@ -879,54 +927,59 @@ export function StorageSettingsSection() {
               </Select>
             </Field>
 
-            <Field orientation="horizontal" className="items-start justify-between gap-4">
-              <FieldContent>
-                <FieldLabel htmlFor="cleanup-protect-recalled">
-                  {stCopy.protectRecalledToggle}
-                </FieldLabel>
-                <FieldDescription>{stCopy.protectRecalledHint}</FieldDescription>
-              </FieldContent>
-              <Switch
-                id="cleanup-protect-recalled"
-                checked={protectRecalled}
-                onCheckedChange={(checked) => {
-                  setProtectRecalled(checked);
-                  setPreviewResult(null);
-                }}
-              />
-            </Field>
+            <FieldSet className="gap-4">
+              <FieldLegend variant="label">{stCopy.cleanupOptionsLegend}</FieldLegend>
+              <FieldGroup className="gap-4">
+                <Field orientation="horizontal" className="items-start justify-between gap-4">
+                  <FieldContent>
+                    <FieldLabel htmlFor="cleanup-protect-recalled">
+                      {stCopy.protectRecalledToggle}
+                    </FieldLabel>
+                    <FieldDescription>{stCopy.protectRecalledHint}</FieldDescription>
+                  </FieldContent>
+                  <Switch
+                    id="cleanup-protect-recalled"
+                    checked={protectRecalled}
+                    onCheckedChange={(checked) => {
+                      setProtectRecalled(checked);
+                      setPreviewResult(null);
+                    }}
+                  />
+                </Field>
 
-            <Field orientation="horizontal" className="items-start justify-between gap-4">
-              <FieldContent>
-                <FieldLabel htmlFor="cleanup-protect-pinned">
-                  {stCopy.protectPinnedToggle}
-                </FieldLabel>
-                <FieldDescription>{stCopy.protectPinnedHint}</FieldDescription>
-              </FieldContent>
-              <Switch
-                id="cleanup-protect-pinned"
-                checked={protectPinned}
-                onCheckedChange={(checked) => {
-                  setProtectPinned(checked);
-                  setPreviewResult(null);
-                }}
-              />
-            </Field>
+                <Field orientation="horizontal" className="items-start justify-between gap-4">
+                  <FieldContent>
+                    <FieldLabel htmlFor="cleanup-protect-pinned">
+                      {stCopy.protectPinnedToggle}
+                    </FieldLabel>
+                    <FieldDescription>{stCopy.protectPinnedHint}</FieldDescription>
+                  </FieldContent>
+                  <Switch
+                    id="cleanup-protect-pinned"
+                    checked={protectPinned}
+                    onCheckedChange={(checked) => {
+                      setProtectPinned(checked);
+                      setPreviewResult(null);
+                    }}
+                  />
+                </Field>
 
-            <Field orientation="horizontal" className="items-start justify-between gap-4">
-              <FieldContent>
-                <FieldLabel htmlFor="cleanup-compact-db">{stCopy.compactDbToggle}</FieldLabel>
-                <FieldDescription>{stCopy.compactDbHint}</FieldDescription>
-              </FieldContent>
-              <Switch
-                id="cleanup-compact-db"
-                checked={compactDb}
-                onCheckedChange={(checked) => {
-                  setCompactDb(checked);
-                  setPreviewResult(null);
-                }}
-              />
-            </Field>
+                <Field orientation="horizontal" className="items-start justify-between gap-4">
+                  <FieldContent>
+                    <FieldLabel htmlFor="cleanup-compact-db">{stCopy.compactDbToggle}</FieldLabel>
+                    <FieldDescription>{stCopy.compactDbHint}</FieldDescription>
+                  </FieldContent>
+                  <Switch
+                    id="cleanup-compact-db"
+                    checked={compactDb}
+                    onCheckedChange={(checked) => {
+                      setCompactDb(checked);
+                      setPreviewResult(null);
+                    }}
+                  />
+                </Field>
+              </FieldGroup>
+            </FieldSet>
           </FieldGroup>
 
           {previewResult ? (
@@ -1547,93 +1600,96 @@ export function StorageSettingsSection() {
 
           <Separator />
 
-          <FieldGroup className="gap-4">
-            <Field
-              orientation="horizontal"
-              className="items-start justify-between gap-4"
-              data-disabled={saving || undefined}
-            >
-              <FieldContent>
-                <FieldLabel htmlFor="storage-protect-recalled">
-                  {stCopy.protectRecalledMediaLabel}
-                </FieldLabel>
-                <FieldDescription>{stCopy.protectRecalledMediaHint}</FieldDescription>
-              </FieldContent>
-              <Switch
-                id="storage-protect-recalled"
-                disabled={saving}
-                checked={settings.protect_recalled_media}
-                onCheckedChange={(checked) => updateSettingsDraft("protect_recalled_media", checked)}
-              />
-            </Field>
-
-            <Field
-              orientation="horizontal"
-              className="items-start justify-between gap-4"
-              data-disabled={saving || undefined}
-            >
-              <FieldContent>
-                <FieldLabel htmlFor="storage-protect-pinned">
-                  {stCopy.protectPinnedMediaLabel}
-                </FieldLabel>
-                <FieldDescription>{stCopy.protectPinnedMediaHint}</FieldDescription>
-              </FieldContent>
-              <Switch
-                id="storage-protect-pinned"
-                disabled={saving}
-                checked={settings.protect_pinned_media}
-                onCheckedChange={(checked) => updateSettingsDraft("protect_pinned_media", checked)}
-              />
-            </Field>
-
-            <Field
-              orientation="horizontal"
-              className="items-start justify-between gap-4"
-              data-disabled={saving || undefined}
-            >
-              <FieldContent>
-                <FieldLabel htmlFor="storage-auto-cleanup">
-                  {stCopy.autoCleanupEnabledLabel}
-                </FieldLabel>
-                <FieldDescription>{stCopy.autoCleanupEnabledHint}</FieldDescription>
-              </FieldContent>
-              <Switch
-                id="storage-auto-cleanup"
-                disabled={saving}
-                checked={settings.auto_cleanup_enabled}
-                onCheckedChange={(checked) => updateSettingsDraft("auto_cleanup_enabled", checked)}
-              />
-            </Field>
-
-            <Field className="max-w-xs" data-disabled={autoCleanupDisabled || undefined}>
-              <FieldLabel htmlFor="storage-auto-interval">
-                {stCopy.autoCleanupIntervalLabel}
-              </FieldLabel>
-              <Select
-                items={cleanupIntervalItems}
-                disabled={autoCleanupDisabled}
-                value={String(settings.auto_cleanup_interval_hours)}
-                onValueChange={(val) => {
-                  if (val !== null) {
-                    updateSettingsDraft("auto_cleanup_interval_hours", Number(val));
-                  }
-                }}
+          <FieldSet className="gap-4">
+            <FieldLegend variant="label">{stCopy.retentionProtectionLegend}</FieldLegend>
+            <FieldGroup className="gap-4">
+              <Field
+                orientation="horizontal"
+                className="items-start justify-between gap-4"
+                data-disabled={saving || undefined}
               >
-                <SelectTrigger id="storage-auto-interval" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    {cleanupIntervalItems.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {item.label}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </Field>
-          </FieldGroup>
+                <FieldContent>
+                  <FieldLabel htmlFor="storage-protect-recalled">
+                    {stCopy.protectRecalledMediaLabel}
+                  </FieldLabel>
+                  <FieldDescription>{stCopy.protectRecalledMediaHint}</FieldDescription>
+                </FieldContent>
+                <Switch
+                  id="storage-protect-recalled"
+                  disabled={saving}
+                  checked={settings.protect_recalled_media}
+                  onCheckedChange={(checked) => updateSettingsDraft("protect_recalled_media", checked)}
+                />
+              </Field>
+
+              <Field
+                orientation="horizontal"
+                className="items-start justify-between gap-4"
+                data-disabled={saving || undefined}
+              >
+                <FieldContent>
+                  <FieldLabel htmlFor="storage-protect-pinned">
+                    {stCopy.protectPinnedMediaLabel}
+                  </FieldLabel>
+                  <FieldDescription>{stCopy.protectPinnedMediaHint}</FieldDescription>
+                </FieldContent>
+                <Switch
+                  id="storage-protect-pinned"
+                  disabled={saving}
+                  checked={settings.protect_pinned_media}
+                  onCheckedChange={(checked) => updateSettingsDraft("protect_pinned_media", checked)}
+                />
+              </Field>
+
+              <Field
+                orientation="horizontal"
+                className="items-start justify-between gap-4"
+                data-disabled={saving || undefined}
+              >
+                <FieldContent>
+                  <FieldLabel htmlFor="storage-auto-cleanup">
+                    {stCopy.autoCleanupEnabledLabel}
+                  </FieldLabel>
+                  <FieldDescription>{stCopy.autoCleanupEnabledHint}</FieldDescription>
+                </FieldContent>
+                <Switch
+                  id="storage-auto-cleanup"
+                  disabled={saving}
+                  checked={settings.auto_cleanup_enabled}
+                  onCheckedChange={(checked) => updateSettingsDraft("auto_cleanup_enabled", checked)}
+                />
+              </Field>
+
+              <Field className="max-w-xs" data-disabled={autoCleanupDisabled || undefined}>
+                <FieldLabel htmlFor="storage-auto-interval">
+                  {stCopy.autoCleanupIntervalLabel}
+                </FieldLabel>
+                <Select
+                  items={cleanupIntervalItems}
+                  disabled={autoCleanupDisabled}
+                  value={String(settings.auto_cleanup_interval_hours)}
+                  onValueChange={(val) => {
+                    if (val !== null) {
+                      updateSettingsDraft("auto_cleanup_interval_hours", Number(val));
+                    }
+                  }}
+                >
+                  <SelectTrigger id="storage-auto-interval" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      {cleanupIntervalItems.map((item) => (
+                        <SelectItem key={item.value} value={item.value}>
+                          {item.label}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </Field>
+            </FieldGroup>
+          </FieldSet>
         </CardContent>
         <Separator />
         {renderSettingsSaveFooter()}

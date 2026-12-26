@@ -142,10 +142,12 @@ function AlertDialogDescription({
 
 function AlertDialogAction({
   className,
+  type = "button",
   ...props
 }: React.ComponentProps<typeof Button>) {
   return (
     <Button
+      type={type}
       data-slot="alert-dialog-action"
       className={cn(className)}
       {...props}
@@ -164,7 +166,7 @@ function AlertDialogCancel({
     <AlertDialogPrimitive.Close
       data-slot="alert-dialog-cancel"
       className={cn(className)}
-      render={<Button variant={variant} size={size} />}
+      render={<Button type="button" variant={variant} size={size} />}
       {...props}
     />
   )

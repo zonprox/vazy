@@ -198,6 +198,47 @@ type Provider interface {
 	Embed(ctx context.Context, texts []string) ([][]float32, error)
 }
 
+const (
+	mimeImagePNG      = "image/png"
+	mimeImageJPEG     = "image/jpeg"
+	mimeImageWEBP     = "image/webp"
+	mimeImageGIF      = "image/gif"
+	mimeImageWildcard = "image/*"
+
+	keyConfirmationID = "confirmation_id"
+	keyDecision       = "decision"
+	keyDueAt          = "due_at"
+	keyModel          = "model"
+	decisionConfirm   = "confirm"
+	decisionCancel    = "cancel"
+)
+
+// VisionProvider is an optional capability implemented by AI providers that support
+// multimodal image and Zalo sticker understanding (photos, screenshots, receipts, stickers).
+type VisionProvider interface {
+	DescribeImage(ctx context.Context, imageBytes []byte, mimeType string, prompt string) (string, error)
+}
+
+// normalizeVisionImageMIME canonicalizes supported image MIME types for multimodal Vision APIs.
+func normalizeVisionImageMIME(raw string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.IndexByte(low, ';'); idx >= 0 {
+		low = strings.TrimSpace(low[:idx])
+	}
+	switch low {
+	case mimeImagePNG:
+		return mimeImagePNG
+	case mimeImageJPEG, "image/jpg":
+		return mimeImageJPEG
+	case mimeImageWEBP:
+		return mimeImageWEBP
+	case mimeImageGIF:
+		return mimeImageGIF
+	default:
+		return mimeImagePNG
+	}
+}
+
 // ProviderConfig holds persisted non-secret configuration for an AI provider.
 type ProviderConfig struct {
 	ID             string `json:"id"`

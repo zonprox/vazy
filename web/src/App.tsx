@@ -1,7 +1,7 @@
 import * as React from "react";
 import { CSPProvider } from "@base-ui/react/csp-provider";
 import { LoadErrorAlert } from "@/components/load-error-alert";
-import { SectionLoadingSkeleton } from "@/components/loading-state";
+import { SectionLoadingSkeleton, type SectionLoadingVariant } from "@/components/loading-state";
 import { Spinner } from "@/components/ui/spinner";
 import { Toaster } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -9,7 +9,18 @@ import { I18nProvider, useI18n } from "@/i18n/context";
 import type { Messages } from "@/i18n/schema";
 import type { Locale } from "@/lib/api";
 import { ROUTE_LOADERS } from "@/lib/route-loaders";
-import { WorkspaceProvider, useWorkspace } from "@/lib/workspace-context";
+import { WorkspaceProvider, useWorkspace, type AppRoute } from "@/lib/workspace-context";
+
+const ROUTE_SKELETON_VARIANTS: Record<AppRoute, SectionLoadingVariant> = {
+  inbox: "messages",
+  contacts: "grid",
+  approvals: "cards",
+  tasks: "board",
+  scopes: "table",
+  connections: "cards",
+  assistant: "table",
+  settings: "form",
+};
 
 const AuthViews = React.lazy(() =>
   import("@/features/auth/auth-views").then((m) => ({ default: m.AuthViews })),
@@ -111,7 +122,7 @@ function RouteContent() {
 
   return (
     <RouteErrorBoundary resetKey={route} fallbackMessage={t.common.errorGeneric}>
-      <React.Suspense fallback={<SectionLoadingSkeleton variant="table" rows={5} />}>
+      <React.Suspense fallback={<SectionLoadingSkeleton variant={ROUTE_SKELETON_VARIANTS[route]} rows={5} />}>
         {view}
       </React.Suspense>
     </RouteErrorBoundary>

@@ -25,12 +25,25 @@ import {
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
+import { ScopeModeBadge } from "@/components/status-badges";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuRadioGroup,
+  ContextMenuRadioItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   Empty,
   EmptyContent,
@@ -39,6 +52,8 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
+import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import {
   Table,
@@ -51,8 +66,16 @@ import {
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import { interpolate, useI18n } from "@/i18n/context";
-import { api, type ScopeDTO, type TaskCreationMode, type ThreadMode } from "@/lib/api";
+import {
+  api,
+  type ScopeDTO,
+  type TaskConfirmBy,
+  type TaskCreationMode,
+  type ThreadMode,
+} from "@/lib/api";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 import {
@@ -60,6 +83,7 @@ import {
   buildScopeUpdatePayload,
   normalizeScopeForEdit,
 } from "./scope-reply-form";
+import { ScopeWizardDialog } from "./scope-wizard-dialog";
 
 type ScopeFilter = "all" | "checked" | "user" | "group";
 
@@ -67,6 +91,7 @@ const SCOPES_PAGE_SIZE = 25;
 
 export default function ScopesView() {
   const { accounts, activeAccountId, subscribeEvents, startAccountSync } = useWorkspace();
+  const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
   const syncProgressByAccount = useSyncProgress();
   const { t } = useI18n();
 
@@ -82,6 +107,10 @@ export default function ScopesView() {
   const [filter, setFilter] = React.useState<ScopeFilter>("all");
   const [page, setPage] = React.useState(1);
   const [editing, setEditing] = React.useState<ScopeDTO | null>(null);
+  const [wizardTarget, setWizardTarget] = React.useState<{
+    scope: ScopeDTO;
+    label: string;
+  } | null>(null);
   const [saving, setSaving] = React.useState(false);
   const lastActiveModeRef = React.useRef<Map<string, Exclude<ThreadMode, "ignore">>>(new Map());
   const wsReloadTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -164,6 +193,11 @@ export default function ScopesView() {
           event.payload.task_creation_mode === "confirm"
             ? event.payload.task_creation_mode
             : null;
+        const evTaskConfirmBy: TaskConfirmBy | null =
+          event.payload.task_confirm_by === "assignee" ||
+          event.payload.task_confirm_by === "requester"
+            ? event.payload.task_confirm_by
+            : null;
 
         if (payloadScope && payloadScope.account_id && payloadScope.thread_id) {
           if (activeAccountId && payloadScope.account_id !== activeAccountId) return;
@@ -195,7 +229,8 @@ export default function ScopesView() {
           (hasValidMode ||
             evTakeoverUntil !== null ||
             evAllowAutoTask !== null ||
-            evTaskCreationMode !== null)
+            evTaskCreationMode !== null ||
+            evTaskConfirmBy !== null)
         ) {
           if (activeAccountId && evAid !== activeAccountId) return;
           const key = `scopes:${activeAccountId ?? "all"}`;
@@ -210,6 +245,9 @@ export default function ScopesView() {
                       ...(evAllowAutoTask !== null ? { allow_auto_task: evAllowAutoTask } : {}),
                       ...(evTaskCreationMode !== null
                         ? { task_creation_mode: evTaskCreationMode }
+                        : {}),
+                      ...(evTaskConfirmBy !== null
+                        ? { task_confirm_by: evTaskConfirmBy }
                         : {}),
                     }
                   : s,
@@ -290,18 +328,17 @@ export default function ScopesView() {
 
   const deferredQuery = React.useDeferredValue(query);
   const filtered = React.useMemo(() => {
-    const q = deferredQuery.trim().toLowerCase();
     return scopes.filter((s) => {
       if (filter === "checked" && s.mode === "ignore") return false;
       if (filter === "user" && s.thread_type !== "user") return false;
       if (filter === "group" && s.thread_type !== "group") return false;
-      if (!q) return true;
-      return (
-        s.display_name.toLowerCase().includes(q) ||
-        (s.alias ?? "").toLowerCase().includes(q) ||
-        (s.original_name ?? "").toLowerCase().includes(q) ||
-        s.thread_id.toLowerCase().includes(q) ||
-        (accountMap.get(s.account_id)?.label ?? "").toLowerCase().includes(q)
+      return matchesSearchQuery(
+        deferredQuery,
+        s.display_name,
+        s.alias,
+        s.original_name,
+        s.thread_id,
+        accountMap.get(s.account_id)?.label,
       );
     });
   }, [scopes, deferredQuery, filter, accountMap]);
@@ -364,13 +401,11 @@ export default function ScopesView() {
     void handleModeChange(scope, nextMode);
   };
 
-  const handleSavePersona = async (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (!editing) return;
-    const payload = buildScopeUpdatePayload(editing);
+  const persistScopeUpdate = async (nextScope: ScopeDTO): Promise<boolean> => {
+    const payload = buildScopeUpdatePayload(nextScope);
     setSaving(true);
     try {
-      const res = await api.scopes.update(editing.account_id, editing.thread_id, payload);
+      const res = await api.scopes.update(nextScope.account_id, nextScope.thread_id, payload);
       invalidateCache("scopes:");
       setScopes((prev) => {
         const next = prev.map((item) =>
@@ -381,15 +416,32 @@ export default function ScopesView() {
         setCached(scopesCacheKey, next, 60_000);
         return next;
       });
-      setEditing(null);
       toast.add({ title: t.common.savedToast, type: "success" });
+      return true;
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
+      return false;
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSavePersona = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!editing) return;
+    const ok = await persistScopeUpdate(editing);
+    if (ok) {
+      setEditing(null);
+    }
+  };
+
+  const handleSaveWizard = async (nextScope: ScopeDTO) => {
+    const ok = await persistScopeUpdate(nextScope);
+    if (ok) {
+      setWizardTarget(null);
     }
   };
 
@@ -549,8 +601,18 @@ export default function ScopesView() {
                 const pronounLabel =
                   t.scopes.pronouns[scope.pronouns_profile as keyof typeof t.scopes.pronouns] ??
                   scope.pronouns_profile;
+                const hasCustomPrompt = Boolean(scope.custom_prompt && scope.custom_prompt.trim() !== "");
+                const toneLabel =
+                  scope.reply_tone && scope.reply_tone in t.scopes.replyTones
+                    ? t.scopes.replyTones[scope.reply_tone as keyof typeof t.scopes.replyTones]
+                    : null;
+                const lengthLabel =
+                  scope.reply_length && scope.reply_length in t.scopes.replyLengths
+                    ? t.scopes.replyLengths[scope.reply_length as keyof typeof t.scopes.replyLengths]
+                    : null;
                 return (
-                  <TableRow key={`${scope.account_id}:${scope.thread_id}`}>
+                  <ContextMenu key={`${scope.account_id}:${scope.thread_id}`}>
+                    <ContextMenuTrigger className="select-text" render={<TableRow />}>
                     <TableCell>
                       <Checkbox
                         checked={isChecked}
@@ -604,15 +666,15 @@ export default function ScopesView() {
                       <AccountBadge
                         label={accountMap.get(scope.account_id)?.label ?? scope.account_id}
                         colorTag={accountMap.get(scope.account_id)?.color_tag}
+                        account={accountMap.get(scope.account_id)}
                       />
                     </TableCell>
                     <TableCell>
                       {isChecked ? (
                         <ToggleGroup
-                          size="sm"
+                          size="xs"
                           variant="outline"
                           spacing={0}
-                          className="[&_[data-slot=toggle-group-item]]:px-2 [&_[data-slot=toggle-group-item]]:text-xs"
                           aria-label={interpolate(t.scopes.modeAria, { name: threadLabel })}
                           value={[scope.mode]}
                           onValueChange={(vals) => {
@@ -640,18 +702,49 @@ export default function ScopesView() {
                           </Tooltip>
                         </ToggleGroup>
                       ) : (
-                        <Badge variant="outline">{t.scopes.modeIgnore}</Badge>
+                        <ScopeModeBadge mode="ignore" />
                       )}
                     </TableCell>
                     <TableCell>
                       <div className="flex flex-wrap gap-1">
                         <Badge variant="secondary">{roleLabel}</Badge>
                         <Badge variant="outline">{pronounLabel}</Badge>
-                        {scope.custom_prompt && scope.custom_prompt.trim() !== "" ? (
-                          <Badge variant="outline">
-                            <SparklesIcon data-icon="inline-start" aria-hidden="true" />
-                            <span>{t.scopes.customPromptBadge}</span>
-                          </Badge>
+                        {hasCustomPrompt ? (
+                          <HoverCard>
+                            <HoverCardTrigger
+                              render={
+                                <Badge
+                                  variant="outline"
+                                  tabIndex={0}
+                                  className="cursor-default outline-none"
+                                />
+                              }
+                            >
+                              <SparklesIcon data-icon="inline-start" aria-hidden="true" />
+                              <span>{t.scopes.customPromptBadge}</span>
+                            </HoverCardTrigger>
+                            <HoverCardContent align="start" className="flex flex-col gap-2">
+                              <p className="text-xs font-medium text-foreground">
+                                {t.scopes.customPromptBadge}
+                              </p>
+                              <p className="line-clamp-4 text-xs whitespace-pre-wrap text-muted-foreground">
+                                {scope.custom_prompt}
+                              </p>
+                              {toneLabel || lengthLabel ? (
+                                <>
+                                  <Separator />
+                                  <div className="flex flex-wrap gap-1">
+                                    {toneLabel ? (
+                                      <Badge variant="secondary">{toneLabel}</Badge>
+                                    ) : null}
+                                    {lengthLabel ? (
+                                      <Badge variant="outline">{lengthLabel}</Badge>
+                                    ) : null}
+                                  </div>
+                                </>
+                              ) : null}
+                            </HoverCardContent>
+                          </HoverCard>
                         ) : null}
                       </div>
                     </TableCell>
@@ -666,18 +759,86 @@ export default function ScopesView() {
                       )}
                     </TableCell>
                     <TableCell className="text-end">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="xs"
-                        aria-label={interpolate(t.scopes.editPersonaAria, { name: threadLabel })}
-                        onClick={() => openEditPersona(scope)}
-                      >
-                        <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
-                        <span>{t.scopes.editPersona}</span>
-                      </Button>
+                      <ButtonGroup className="ms-auto">
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="icon-xs"
+                                aria-label={interpolate(t.scopes.guidedSetupAria, {
+                                  name: threadLabel,
+                                })}
+                                onClick={() =>
+                                  setWizardTarget({
+                                    scope: normalizeScopeForEdit(scope),
+                                    label: threadLabel,
+                                  })
+                                }
+                              />
+                            }
+                          >
+                            <SparklesIcon aria-hidden="true" />
+                          </TooltipTrigger>
+                          <TooltipContent>{t.scopes.guidedSetupAction}</TooltipContent>
+                        </Tooltip>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          aria-label={interpolate(t.scopes.editPersonaAria, { name: threadLabel })}
+                          onClick={() => openEditPersona(scope)}
+                        >
+                          <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
+                          <span>{t.scopes.editPersona}</span>
+                        </Button>
+                      </ButtonGroup>
                     </TableCell>
-                  </TableRow>
+                    </ContextMenuTrigger>
+                    <ContextMenuContent>
+                      <ContextMenuGroup>
+                        <ContextMenuItem
+                          onClick={() =>
+                            setWizardTarget({
+                              scope: normalizeScopeForEdit(scope),
+                              label: threadLabel,
+                            })
+                          }
+                        >
+                          <SparklesIcon aria-hidden="true" />
+                          <span>{t.scopes.guidedSetupAction}</span>
+                        </ContextMenuItem>
+                        <ContextMenuItem onClick={() => openEditPersona(scope)}>
+                          <SlidersHorizontalIcon aria-hidden="true" />
+                          <span>{t.scopes.editPersona}</span>
+                        </ContextMenuItem>
+                      </ContextMenuGroup>
+                      <ContextMenuSeparator />
+                      <ContextMenuGroup>
+                        <ContextMenuLabel>{t.scopes.colMode}</ContextMenuLabel>
+                        <ContextMenuRadioGroup<ThreadMode>
+                          value={scope.mode}
+                          onValueChange={(nextMode) => {
+                            void handleModeChange(scope, nextMode);
+                          }}
+                        >
+                          <ContextMenuRadioItem value="ignore">
+                            {t.scopes.modeIgnore}
+                          </ContextMenuRadioItem>
+                          <ContextMenuRadioItem value="observe">
+                            {t.scopes.modeObserve}
+                          </ContextMenuRadioItem>
+                          <ContextMenuRadioItem value="copilot">
+                            {t.scopes.modeCopilot}
+                          </ContextMenuRadioItem>
+                          <ContextMenuRadioItem value="autonomous">
+                            {t.scopes.modeAutonomous}
+                          </ContextMenuRadioItem>
+                        </ContextMenuRadioGroup>
+                      </ContextMenuGroup>
+                    </ContextMenuContent>
+                  </ContextMenu>
                 );
               })}
             </TableBody>
@@ -706,7 +867,13 @@ export default function ScopesView() {
           </ResponsiveDialogHeader>
           <ResponsiveDialogBody>
             {editing ? (
-              <form id="edit-persona-form" noValidate onSubmit={handleSavePersona}>
+              <form
+                id="edit-persona-form"
+                noValidate
+                onCompositionEnd={onCompositionEnd}
+                onKeyDown={blockImeEnter}
+                onSubmit={handleSavePersona}
+              >
                 <ScopeReplyForm
                   value={editing}
                   onChange={setEditing}
@@ -726,6 +893,18 @@ export default function ScopesView() {
           </ResponsiveDialogFooter>
         </ResponsiveDialogContent>
       </ResponsiveDialog>
+
+      <ScopeWizardDialog
+        scope={wizardTarget?.scope ?? null}
+        threadLabel={wizardTarget?.label ?? ""}
+        saving={saving}
+        onClose={() => setWizardTarget(null)}
+        onSave={handleSaveWizard}
+        onOpenFullForm={(nextScope) => {
+          setWizardTarget(null);
+          openEditPersona(nextScope);
+        }}
+      />
     </div>
   );
 }

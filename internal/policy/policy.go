@@ -55,8 +55,10 @@ const (
 	GroupReplyMentionsOrQuestions = "mentions_or_questions"
 	GroupReplyMentionsOnly        = "mentions_only"
 
-	TaskCreationAuto    = "auto"
-	TaskCreationConfirm = "confirm"
+	TaskCreationAuto       = "auto"
+	TaskCreationConfirm    = "confirm"
+	TaskConfirmByAssignee  = "assignee"
+	TaskConfirmByRequester = "requester"
 )
 
 var (
@@ -73,6 +75,7 @@ var validReplyLanguages = []string{ReplyLanguageAuto, ReplyLanguageVI, ReplyLang
 var validReplyLengths = []string{ReplyLengthShort, ReplyLengthMedium, ReplyLengthDetailed}
 var validGroupReplyPolicies = []string{GroupReplyAll, GroupReplyMentionsOrQuestions, GroupReplyMentionsOnly}
 var validTaskCreationModes = []string{TaskCreationAuto, TaskCreationConfirm}
+var validTaskConfirmBy = []string{TaskConfirmByAssignee, TaskConfirmByRequester}
 
 // QuietHours configures optional local-time suppression of autonomous/copilot drafts.
 type QuietHours struct {
@@ -108,6 +111,7 @@ type Scope struct {
 	GroupReplyPolicy        string      `json:"group_reply_policy"`
 	TakeoverCooldownMinutes int         `json:"takeover_cooldown_minutes"`
 	TaskCreationMode        string      `json:"task_creation_mode"`
+	TaskConfirmBy           string      `json:"task_confirm_by"`
 }
 
 // ScopeUpdate specifies mutable fields for PUT /api/v1/scopes/{account_id}/{thread_id}.
@@ -131,6 +135,7 @@ type ScopeUpdate struct {
 	GroupReplyPolicy        *string     `json:"group_reply_policy,omitempty"`
 	TakeoverCooldownMinutes *int        `json:"takeover_cooldown_minutes,omitempty"`
 	TaskCreationMode        *string     `json:"task_creation_mode,omitempty"`
+	TaskConfirmBy           *string     `json:"task_confirm_by,omitempty"`
 }
 
 // EvaluationAction indicates what the AI pipeline should do with an incoming event.
@@ -224,6 +229,7 @@ func DefaultScope(accountID, threadID, threadType string) Scope {
 		GroupReplyPolicy:        GroupReplyAll,
 		TakeoverCooldownMinutes: DefaultTakeoverCooldownMinutes,
 		TaskCreationMode:        TaskCreationAuto,
+		TaskConfirmBy:           TaskConfirmByAssignee,
 	}
 }
 
@@ -274,7 +280,7 @@ const scopeSelectFrom = `
 	       tp.mode, tp.relation_role, tp.pronouns_profile, tp.allow_auto_task, tp.allow_status_query,
 	       tp.confidence_threshold, tp.takeover_until, tp.quiet_hours_json,
 	       tp.custom_prompt, tp.reply_tone, tp.reply_language, tp.reply_length,
-	       tp.quote_reply, tp.group_reply_policy, tp.takeover_cooldown_minutes, tp.task_creation_mode
+	       tp.quote_reply, tp.group_reply_policy, tp.takeover_cooldown_minutes, tp.task_creation_mode, tp.task_confirm_by
 	FROM thread_policies tp
 	LEFT JOIN zalo_groups zg ON zg.account_id = tp.account_id AND zg.group_id = tp.thread_id
 	LEFT JOIN zalo_conversations zconv ON zconv.account_id = tp.account_id AND zconv.thread_id = tp.thread_id
@@ -317,7 +323,7 @@ func (e *Engine) getScopeWith(ctx context.Context, q sqlRunner, accountID, threa
 		&modeStr, &s.RelationRole, &s.PronounsProfile, &autoTask, &statusQuery,
 		&s.ConfidenceThreshold, &s.TakeoverUntil, &quietHoursJSON,
 		&s.CustomPrompt, &s.ReplyTone, &s.ReplyLanguage, &s.ReplyLength,
-		&quoteReply, &s.GroupReplyPolicy, &s.TakeoverCooldownMinutes, &s.TaskCreationMode,
+		&quoteReply, &s.GroupReplyPolicy, &s.TakeoverCooldownMinutes, &s.TaskCreationMode, &s.TaskConfirmBy,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DefaultScope(accountID, threadID, fallbackType), false, nil
@@ -372,7 +378,7 @@ func (e *Engine) ListScopes(ctx context.Context, accountID string) ([]Scope, err
 			&modeStr, &s.RelationRole, &s.PronounsProfile, &autoTask, &statusQuery,
 			&s.ConfidenceThreshold, &s.TakeoverUntil, &quietHoursJSON,
 			&s.CustomPrompt, &s.ReplyTone, &s.ReplyLanguage, &s.ReplyLength,
-			&quoteReply, &s.GroupReplyPolicy, &s.TakeoverCooldownMinutes, &s.TaskCreationMode,
+			&quoteReply, &s.GroupReplyPolicy, &s.TakeoverCooldownMinutes, &s.TaskCreationMode, &s.TaskConfirmBy,
 		); err != nil {
 			return nil, fmt.Errorf("scan thread_policy: %w", err)
 		}
@@ -533,6 +539,13 @@ func (e *Engine) UpsertScope(ctx context.Context, accountID, threadID string, up
 			return Scope{}, fmt.Errorf("%w: invalid task_creation_mode %q", ErrInvalidScope, tcm)
 		}
 		cur.TaskCreationMode = tcm
+	}
+	if upd.TaskConfirmBy != nil {
+		tcb := strings.TrimSpace(*upd.TaskConfirmBy)
+		if !slices.Contains(validTaskConfirmBy, tcb) {
+			return Scope{}, fmt.Errorf("%w: invalid task_confirm_by %q", ErrInvalidScope, tcb)
+		}
+		cur.TaskConfirmBy = tcb
 	}
 
 	if err := e.saveScopeWith(ctx, tx, cur); err != nil {
@@ -892,14 +905,17 @@ func (e *Engine) saveScopeWith(ctx context.Context, exec sqlRunner, s Scope) err
 	if strings.TrimSpace(s.TaskCreationMode) == "" {
 		s.TaskCreationMode = TaskCreationAuto
 	}
+	if strings.TrimSpace(s.TaskConfirmBy) == "" {
+		s.TaskConfirmBy = TaskConfirmByAssignee
+	}
 	_, err = exec.ExecContext(ctx, `
 		INSERT INTO thread_policies (
 			account_id, thread_id, thread_type, display_name, avatar_url, labels_json,
 			mode, relation_role, pronouns_profile, allow_auto_task, allow_status_query,
 			confidence_threshold, takeover_until, quiet_hours_json,
 			custom_prompt, reply_tone, reply_language, reply_length,
-			quote_reply, group_reply_policy, takeover_cooldown_minutes, task_creation_mode, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			quote_reply, group_reply_policy, takeover_cooldown_minutes, task_creation_mode, task_confirm_by, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, thread_id) DO UPDATE SET
 			thread_type = excluded.thread_type,
 			display_name = CASE
@@ -925,13 +941,14 @@ func (e *Engine) saveScopeWith(ctx context.Context, exec sqlRunner, s Scope) err
 			group_reply_policy = excluded.group_reply_policy,
 			takeover_cooldown_minutes = excluded.takeover_cooldown_minutes,
 			task_creation_mode = excluded.task_creation_mode,
+			task_confirm_by = excluded.task_confirm_by,
 			updated_at = excluded.updated_at
 	`,
 		s.AccountID, s.ThreadID, s.ThreadType, cleanName, s.AvatarURL, string(labelsJSON),
 		string(s.Mode), s.RelationRole, s.PronounsProfile, boolToInt(s.AllowAutoTask), boolToInt(s.AllowStatusQuery),
 		s.ConfidenceThreshold, s.TakeoverUntil, string(quietJSON),
 		s.CustomPrompt, s.ReplyTone, s.ReplyLanguage, s.ReplyLength,
-		boolToInt(s.QuoteReply), s.GroupReplyPolicy, s.TakeoverCooldownMinutes, s.TaskCreationMode, now,
+		boolToInt(s.QuoteReply), s.GroupReplyPolicy, s.TakeoverCooldownMinutes, s.TaskCreationMode, s.TaskConfirmBy, now,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert thread_policy: %w", err)

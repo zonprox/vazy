@@ -52,6 +52,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { isBuiltinProvider, resolveProviderType } from "@/features/settings/ai-provider-helpers";
 import { interpolate, useI18n } from "@/i18n/context";
 import { api, type AIProviderDTO } from "@/lib/api";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 
 const AIProviderDialog = React.lazy(() =>
   import("@/features/settings/ai-provider-dialog").then((m) => ({
@@ -148,22 +149,21 @@ export function AIProvidersSection({
   }, [providers]);
 
   const filtered = React.useMemo(() => {
-    const q = query.trim().toLowerCase();
     return providers.filter((p) => {
       const pType = resolveProviderType(p);
       if (filter === "enabled" && !p.enabled) return false;
       if (filter === "custom" && isBuiltinProvider(p) && pType !== "openai_compatible") {
         return false;
       }
-      if (!q) return true;
-      return (
-        p.display_name.toLowerCase().includes(q) ||
-        p.id.toLowerCase().includes(q) ||
-        p.base_url.toLowerCase().includes(q) ||
-        p.triage_model.toLowerCase().includes(q) ||
-        p.reasoner_model.toLowerCase().includes(q) ||
-        p.embedding_model.toLowerCase().includes(q) ||
-        t.settings.providerTypes[pType].toLowerCase().includes(q)
+      return matchesSearchQuery(
+        query,
+        p.display_name,
+        p.id,
+        p.base_url,
+        p.triage_model,
+        p.reasoner_model,
+        p.embedding_model,
+        t.settings.providerTypes[pType],
       );
     });
   }, [providers, filter, query, t.settings.providerTypes]);

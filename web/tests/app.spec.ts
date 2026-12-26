@@ -1274,13 +1274,17 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
       await expect(mobileRailClose).toBeHidden();
     }
 
-    // Pause AI (30m) and resume AI directly from the Inbox header toggle
+    // Pause AI (30m) and resume AI directly from the Inbox header toggle (only 1 Resume AI button, never duplicated)
+    const chatSettingsBtn = page.getByRole("button", { name: "Chat settings" });
+    await expect(chatSettingsBtn).toBeVisible();
     const pauseAiBtn = page.getByRole("button", { name: "Pause AI (30m)" });
     await expect(pauseAiBtn).toBeVisible();
     await pauseAiBtn.click();
     await expect(page.getByText("AI paused", { exact: true })).toBeVisible();
     await expect(page.getByText(/AI replies paused until/)).toBeVisible();
-    const resumeAiBtn = page.getByRole("button", { name: "Resume AI" }).first();
+    const resumeAiButtons = page.getByRole("button", { name: "Resume AI" });
+    await expect(resumeAiButtons).toHaveCount(1);
+    const resumeAiBtn = resumeAiButtons.first();
     await expect(resumeAiBtn).toBeVisible();
 
     // WCAG 2.2 AA Axe scan on Inbox (paused state)
@@ -1341,6 +1345,26 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     await expect(groupCheckbox).not.toBeChecked();
     await groupCheckbox.click();
     await expect(groupCheckbox).toBeChecked();
+
+    // Exercise Guided Setup Questionnaire wizard + WCAG 2.2 AA check
+    await page.getByRole("button", { name: "Quick setup for Lan Client" }).click();
+    await expect(page.getByRole("heading", { name: "Quick reply setup" })).toBeVisible();
+    await expect(page.getByText("Step 1 of 4")).toBeVisible();
+    const wizardAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(wizardAxe.violations).toEqual([]);
+    await page.getByRole("button", { name: "Next" }).click();
+    await expect(page.getByText("Step 2 of 4")).toBeVisible();
+    await page.getByRole("button", { name: "Next" }).click();
+    await expect(page.getByText("Step 3 of 4")).toBeVisible();
+    await page.getByRole("radio", { name: /Concise & professional/i }).check();
+    await page.getByRole("button", { name: "Next" }).click();
+    await expect(page.getByText("Step 4 of 4")).toBeVisible();
+    await page.getByRole("textbox", { name: "Custom instructions" }).fill("Keep updates crisp.");
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.getByRole("heading", { name: "Quick reply setup" })).toBeHidden();
+
     const scopesAxe = await new AxeBuilder({ page })
       .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
       .analyze();
@@ -1861,10 +1885,15 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     const confirmTaskBtn = page.getByRole("button", { name: "Ask my confirmation first" });
     await expect(autoTaskBtn).toHaveAttribute("aria-pressed", "true");
 
-    // 2. Edit personal-chat assistant settings + toggle task_creation_mode -> confirm
+    // 2. Edit personal-chat assistant settings + toggle task_creation_mode -> confirm + task_confirm_by -> requester
     await promptInput.fill("Prefer direct answers without emojis.");
     await confirmTaskBtn.click();
     await expect(confirmTaskBtn).toHaveAttribute("aria-pressed", "true");
+    const requesterConfirmBtn = page.getByRole("button", { name: "Task requester" });
+    const assigneeConfirmBtn = page.getByRole("button", { name: "Task assignee (Me)" });
+    await expect(assigneeConfirmBtn).toHaveAttribute("aria-pressed", "true");
+    await requesterConfirmBtn.click();
+    await expect(requesterConfirmBtn).toHaveAttribute("aria-pressed", "true");
     await expect(saveBtn).toBeEnabled();
 
     // Toggling the details panel closed and open on desktop preserves unsaved edits & enabled Save button
@@ -1906,6 +1935,7 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     expect(capturedScopePutPayloads[0]).toMatchObject({
       custom_prompt: "Prefer direct answers without emojis.",
       task_creation_mode: "confirm",
+      task_confirm_by: "requester",
       labels: [],
       allow_auto_task: true,
     });
@@ -1919,6 +1949,10 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
       "Prefer direct answers without emojis.",
     );
     await expect(page.getByRole("button", { name: "Ask my confirmation first" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(page.getByRole("button", { name: "Task requester" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );

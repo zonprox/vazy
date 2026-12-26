@@ -3,6 +3,7 @@ import {
   BookOpenIcon,
   BotIcon,
   FileTextIcon,
+  MessageSquareIcon,
   PlusIcon,
   RotateCcwIcon,
   SearchIcon,
@@ -15,6 +16,7 @@ import {
 import { AccountBadge, AccountColorDot } from "@/components/account-badge";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { CopyButton } from "@/components/copy-button";
+import { FormattedMessageContent } from "@/components/formatted-message-content";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -59,6 +61,7 @@ import {
 } from "@/components/ui/input-group";
 import { Item, ItemContent, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { Kbd } from "@/components/ui/kbd";
+import { Marker, MarkerContent } from "@/components/ui/marker";
 import {
   Message,
   MessageAvatar,
@@ -107,8 +110,15 @@ import {
 } from "@/components/ui/trace";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatDateTime } from "@/i18n/formatters";
+import {
+  formatDate,
+  formatDateTime,
+  formatNumber,
+  formatShortTime,
+  getLocalDayKey,
+} from "@/i18n/formatters";
 import { api, type KBDocumentDTO } from "@/lib/api";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import { useWorkspace } from "@/lib/workspace-context";
 
 const KB_PAGE_SIZE = 20;
@@ -118,18 +128,14 @@ interface ChatTurn {
   id: string;
   role: "user" | "assistant";
   text: string;
+  createdAt: number;
   traces?: string[];
 }
 
 export default function AssistantView() {
   const { accounts, activeAccountId } = useWorkspace();
   const { locale, t } = useI18n();
-  const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
-  const blockImeEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter" && isImeComposing(e)) {
-      e.preventDefault();
-    }
-  };
+  const { onCompositionEnd, isImeComposing, blockImeEnter } = useImeEnterGuard();
 
   const [activeTab, setActiveTab] = React.useState<"chat" | "kb">("chat");
   const [turns, setTurns] = React.useState<ChatTurn[]>([]);
@@ -213,8 +219,9 @@ export default function AssistantView() {
     const reqAccountId = activeAccountId;
     chatReqRef.current = { seq: reqId, accountId: reqAccountId };
 
+    const nowSec = Math.floor(Date.now() / 1000);
     const userTurnId = `u-${reqId}-${Date.now()}`;
-    const userTurn: ChatTurn = { id: userTurnId, role: "user", text: q };
+    const userTurn: ChatTurn = { id: userTurnId, role: "user", text: q, createdAt: nowSec };
     setTurns((prev) => [...prev, userTurn]);
     setPrompt("");
     setAsking(true);
@@ -232,6 +239,7 @@ export default function AssistantView() {
           id: `a-${reqId}-${Date.now()}`,
           role: "assistant",
           text: res.reply,
+          createdAt: Math.floor(Date.now() / 1000),
           traces: res.tool_traces,
         },
       ]);
@@ -347,16 +355,15 @@ export default function AssistantView() {
     : activeAccountId ?? t.common.allAccounts;
 
   const filteredDocs = React.useMemo(() => {
-    const q = kbQuery.trim().toLowerCase();
-    if (!q) return docs;
     return docs.filter((doc) => {
       const scopeLabel = doc.account_id
         ? (accountMap.get(doc.account_id)?.label ?? doc.account_id)
         : t.assistant.kbGlobalScope;
-      return (
-        doc.title.toLowerCase().includes(q) ||
-        scopeLabel.toLowerCase().includes(q) ||
-        t.assistant.kbSourceTypes[doc.source_type].toLowerCase().includes(q)
+      return matchesSearchQuery(
+        kbQuery,
+        doc.title,
+        scopeLabel,
+        t.assistant.kbSourceTypes[doc.source_type],
       );
     });
   }, [docs, kbQuery, accountMap, t.assistant.kbGlobalScope, t.assistant.kbSourceTypes]);
@@ -398,12 +405,16 @@ export default function AssistantView() {
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <TabsList>
-            <TabsTrigger value="chat">{t.assistant.chatTab}</TabsTrigger>
+            <TabsTrigger value="chat">
+              <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
+              <span>{t.assistant.chatTab}</span>
+            </TabsTrigger>
             <TabsTrigger value="kb">
+              <BookOpenIcon data-icon="inline-start" aria-hidden="true" />
               <span>{t.assistant.kbTab}</span>
               {docs.length > 0 ? (
                 <Badge variant="secondary" className="tabular-nums">
-                  {docs.length}
+                  {formatNumber(docs.length, locale)}
                 </Badge>
               ) : null}
             </TabsTrigger>
@@ -455,6 +466,7 @@ export default function AssistantView() {
                 <AccountBadge
                   label={activeAccountLabel}
                   colorTag={activeAccount?.color_tag}
+                  account={activeAccount ?? undefined}
                 />
               </div>
               {turns.length > 0 ? (
@@ -507,71 +519,93 @@ export default function AssistantView() {
                   <MessageScroller className="min-h-0 flex-1">
                     <MessageScrollerViewport>
                       <MessageScrollerContent className="gap-4 px-1">
-                        {turns.map((turn) => (
-                          <MessageScrollerItem
-                            key={turn.id}
-                            messageId={turn.id}
-                            scrollAnchor={turn.role === "user"}
-                          >
-                            <Message align={turn.role === "user" ? "end" : "start"}>
-                              {turn.role === "assistant" ? (
-                                <MessageAvatar>
-                                  <Avatar>
-                                    <AvatarFallback>{t.assistant.aiAvatarFallback}</AvatarFallback>
-                                  </Avatar>
-                                </MessageAvatar>
+                        {turns.map((turn, turnIdx) => {
+                          const turnDayKey = getLocalDayKey(turn.createdAt);
+                          const prevTurn = turnIdx > 0 ? turns[turnIdx - 1] : undefined;
+                          const showDateMarker =
+                            !prevTurn || getLocalDayKey(prevTurn.createdAt) !== turnDayKey;
+
+                          return (
+                            <React.Fragment key={turn.id}>
+                              {showDateMarker ? (
+                                <MessageScrollerItem messageId={`date-${turn.id}`}>
+                                  <Marker variant="separator">
+                                    <MarkerContent>{formatDate(turn.createdAt, locale)}</MarkerContent>
+                                  </Marker>
+                                </MessageScrollerItem>
                               ) : null}
-                              <MessageContent>
-                                <MessageHeader>
-                                  {turn.role === "user" ? t.inbox.youLabel : t.common.appName}
-                                </MessageHeader>
-                                {turn.traces && turn.traces.length > 0 ? (
-                                  <Trace>
-                                    <TraceCollapsible>
-                                      <TraceCollapsibleTrigger>
-                                        <TraceLine>
-                                          <TraceIcon>
-                                            <WrenchIcon aria-hidden="true" />
-                                          </TraceIcon>
-                                          <TraceTitle>
-                                            {interpolate(t.assistant.toolTraceLabel, {
-                                              count: turn.traces.length,
-                                            })}
-                                          </TraceTitle>
-                                        </TraceLine>
-                                      </TraceCollapsibleTrigger>
-                                      <TraceCollapsibleContent>
-                                        <Trace>
-                                          {turn.traces.map((traceItem, idx) => (
-                                            <TraceLine key={`${turn.id}-trace-${idx}-${traceItem}`}>
+                              <MessageScrollerItem
+                                messageId={turn.id}
+                                scrollAnchor={turn.role === "user"}
+                              >
+                                <Message align={turn.role === "user" ? "end" : "start"}>
+                                  {turn.role === "assistant" ? (
+                                    <MessageAvatar>
+                                      <Avatar>
+                                        <AvatarFallback>{t.assistant.aiAvatarFallback}</AvatarFallback>
+                                      </Avatar>
+                                    </MessageAvatar>
+                                  ) : null}
+                                  <MessageContent>
+                                    <MessageHeader>
+                                      {turn.role === "user" ? t.inbox.youLabel : t.common.appName}
+                                    </MessageHeader>
+                                    {turn.traces && turn.traces.length > 0 ? (
+                                      <Trace>
+                                        <TraceCollapsible>
+                                          <TraceCollapsibleTrigger>
+                                            <TraceLine>
                                               <TraceIcon>
                                                 <WrenchIcon aria-hidden="true" />
                                               </TraceIcon>
-                                              <TraceTitle>{traceItem}</TraceTitle>
+                                              <TraceTitle>
+                                                {interpolate(t.assistant.toolTraceLabel, {
+                                                  count: turn.traces.length,
+                                                })}
+                                              </TraceTitle>
                                             </TraceLine>
-                                          ))}
-                                        </Trace>
-                                      </TraceCollapsibleContent>
-                                    </TraceCollapsible>
-                                  </Trace>
-                                ) : null}
-                                <Bubble
-                                  variant={turn.role === "user" ? "default" : "secondary"}
-                                  align={turn.role === "user" ? "end" : "start"}
-                                >
-                                  <BubbleContent className="whitespace-pre-wrap">
-                                    {turn.text}
-                                  </BubbleContent>
-                                </Bubble>
-                                {turn.role === "assistant" && turn.text.trim() ? (
-                                  <MessageFooter className="gap-1">
-                                    <CopyButton value={turn.text} />
-                                  </MessageFooter>
-                                ) : null}
-                              </MessageContent>
-                            </Message>
-                          </MessageScrollerItem>
-                        ))}
+                                          </TraceCollapsibleTrigger>
+                                          <TraceCollapsibleContent>
+                                            <Trace>
+                                              {turn.traces.map((traceItem, idx) => (
+                                                <TraceLine key={`${turn.id}-trace-${idx}-${traceItem}`}>
+                                                  <TraceIcon>
+                                                    <WrenchIcon aria-hidden="true" />
+                                                  </TraceIcon>
+                                                  <TraceTitle>{traceItem}</TraceTitle>
+                                                </TraceLine>
+                                              ))}
+                                            </Trace>
+                                          </TraceCollapsibleContent>
+                                        </TraceCollapsible>
+                                      </Trace>
+                                    ) : null}
+                                    <Bubble
+                                      variant={turn.role === "user" ? "default" : "secondary"}
+                                      align={turn.role === "user" ? "end" : "start"}
+                                    >
+                                      <BubbleContent>
+                                        {turn.role === "assistant" ? (
+                                          <FormattedMessageContent text={turn.text} />
+                                        ) : (
+                                          <span className="whitespace-pre-wrap">{turn.text}</span>
+                                        )}
+                                      </BubbleContent>
+                                    </Bubble>
+                                    <MessageFooter className="gap-1.5">
+                                      <time className="text-xs text-muted-foreground tabular-nums">
+                                        {formatShortTime(turn.createdAt, locale)}
+                                      </time>
+                                      {turn.role === "assistant" && turn.text.trim() ? (
+                                        <CopyButton value={turn.text} />
+                                      ) : null}
+                                    </MessageFooter>
+                                  </MessageContent>
+                                </Message>
+                              </MessageScrollerItem>
+                            </React.Fragment>
+                          );
+                        })}
                         {asking ? (
                           <MessageScrollerItem messageId="assistant-pending">
                             <Message align="start">
@@ -727,6 +761,7 @@ export default function AssistantView() {
                             <AccountBadge
                               label={accountMap.get(doc.account_id)?.label ?? doc.account_id}
                               colorTag={accountMap.get(doc.account_id)?.color_tag}
+                              account={accountMap.get(doc.account_id)}
                             />
                           ) : (
                             <Badge variant="secondary">{t.assistant.kbGlobalScope}</Badge>

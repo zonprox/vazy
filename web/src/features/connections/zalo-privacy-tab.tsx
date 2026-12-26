@@ -13,6 +13,8 @@ import {
   Field,
   FieldGroup,
   FieldLabel,
+  FieldLegend,
+  FieldSet,
   FieldTitle,
 } from "@/components/ui/field";
 import {
@@ -28,6 +30,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useI18n } from "@/i18n/context";
 import { zaloApi, type ZaloPrivacySettingsDTO } from "@/lib/api-zalo";
 
@@ -55,6 +58,7 @@ const STRANGER_PRIVACY_KEYS: readonly BooleanPrivacyKey[] = [
 
 export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
   const { t } = useI18n();
+  const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
 
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
@@ -190,33 +194,36 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
     enable_quick_message: t.connections.zaloSettings.privacy.enableQuickMessage,
   };
 
-  const renderSwitchList = (keys: readonly BooleanPrivacyKey[]) => (
-    <FieldGroup className="gap-4">
-      {keys.map((key) => {
-        const controlId = `zalo-privacy-${key}`;
-        return (
-          <Field
-            key={key}
-            orientation="horizontal"
-            data-disabled={saving || undefined}
-            className="items-center justify-between gap-4"
-          >
-            <FieldLabel htmlFor={controlId}>{labelByKey[key]}</FieldLabel>
-            <Switch
-              id={controlId}
-              disabled={saving}
-              checked={settings[key]}
-              onCheckedChange={(checked) => {
-                setSettings((prev) => (prev ? { ...prev, [key]: checked } : prev));
-                if (key === "show_online_status") {
-                  setActiveStatus(checked);
-                }
-              }}
-            />
-          </Field>
-        );
-      })}
-    </FieldGroup>
+  const renderSwitchList = (keys: readonly BooleanPrivacyKey[], legend: string) => (
+    <FieldSet>
+      <FieldLegend className="sr-only">{legend}</FieldLegend>
+      <FieldGroup className="gap-4">
+        {keys.map((key) => {
+          const controlId = `zalo-privacy-${key}`;
+          return (
+            <Field
+              key={key}
+              orientation="horizontal"
+              data-disabled={saving || undefined}
+              className="items-center justify-between gap-4"
+            >
+              <FieldLabel htmlFor={controlId}>{labelByKey[key]}</FieldLabel>
+              <Switch
+                id={controlId}
+                disabled={saving}
+                checked={settings[key]}
+                onCheckedChange={(checked) => {
+                  setSettings((prev) => (prev ? { ...prev, [key]: checked } : prev));
+                  if (key === "show_online_status") {
+                    setActiveStatus(checked);
+                  }
+                }}
+              />
+            </Field>
+          );
+        })}
+      </FieldGroup>
+    </FieldSet>
   );
 
   return (
@@ -281,7 +288,13 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
         </CardContent>
       </Card>
 
-      <form onSubmit={(e) => void handleSubmit(e)} noValidate className="flex flex-col gap-5">
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        onCompositionEnd={onCompositionEnd}
+        onKeyDown={blockImeEnter}
+        noValidate
+        className="flex flex-col gap-5"
+      >
         <FieldGroup>
           <Field data-disabled={saving || undefined}>
             <FieldLabel htmlFor="zalo-privacy-birthday">
@@ -320,21 +333,36 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
             <AccordionTrigger>
               {t.connections.zaloSettings.privacy.groupPresence}
             </AccordionTrigger>
-            <AccordionContent>{renderSwitchList(PRESENCE_PRIVACY_KEYS)}</AccordionContent>
+            <AccordionContent>
+              {renderSwitchList(
+                PRESENCE_PRIVACY_KEYS,
+                t.connections.zaloSettings.privacy.groupPresence,
+              )}
+            </AccordionContent>
           </AccordionItem>
 
           <AccordionItem value="discovery">
             <AccordionTrigger>
               {t.connections.zaloSettings.privacy.groupDiscovery}
             </AccordionTrigger>
-            <AccordionContent>{renderSwitchList(DISCOVERY_PRIVACY_KEYS)}</AccordionContent>
+            <AccordionContent>
+              {renderSwitchList(
+                DISCOVERY_PRIVACY_KEYS,
+                t.connections.zaloSettings.privacy.groupDiscovery,
+              )}
+            </AccordionContent>
           </AccordionItem>
 
           <AccordionItem value="strangers">
             <AccordionTrigger>
               {t.connections.zaloSettings.privacy.groupStrangers}
             </AccordionTrigger>
-            <AccordionContent>{renderSwitchList(STRANGER_PRIVACY_KEYS)}</AccordionContent>
+            <AccordionContent>
+              {renderSwitchList(
+                STRANGER_PRIVACY_KEYS,
+                t.connections.zaloSettings.privacy.groupStrangers,
+              )}
+            </AccordionContent>
           </AccordionItem>
         </Accordion>
 

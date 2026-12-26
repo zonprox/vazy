@@ -222,6 +222,9 @@ export function SectionLoadingSkeleton({
 
   return (
     <Card role="status" aria-label={t.common.loading} className={className}>
+      <CardHeader>
+        <Skeleton className="h-4 w-44" />
+      </CardHeader>
       <CardContent className="flex flex-col gap-3">
         {Array.from({ length: rows }, (_, idx) => (
           <Skeleton key={idx} className="h-9 w-full rounded-xl" />

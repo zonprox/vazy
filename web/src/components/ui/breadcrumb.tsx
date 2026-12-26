@@ -96,7 +96,7 @@ function BreadcrumbSeparator({
       {...props}
     >
       {children ?? (
-        <ChevronRightIcon />
+        <ChevronRightIcon aria-hidden="true" />
       )}
     </li>
   )

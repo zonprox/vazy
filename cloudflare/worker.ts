@@ -119,7 +119,7 @@ function withSecurityHeaders(
       ? "camera=(), geolocation=(), microphone=(self)"
       : "camera=(), geolocation=(), microphone=()",
   );
-  headers.set("Vary", "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Accept-Encoding");
+  headers.set("Vary", "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Origin, Accept-Encoding");
   headers.set(
     "Cache-Control",
     response.ok && url.pathname.startsWith("/assets/")

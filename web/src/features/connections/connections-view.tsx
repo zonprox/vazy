@@ -1,9 +1,17 @@
 import * as React from "react";
-import { KeyRoundIcon, PlusIcon, QrCodeIcon } from "lucide-react";
+import {
+  BotIcon,
+  KeyRoundIcon,
+  PlusIcon,
+  QrCodeIcon,
+  RefreshCwIcon,
+  SmartphoneIcon,
+} from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { PersonalAccountsSection } from "@/features/connections/personal-accounts-section";
@@ -13,6 +21,7 @@ import {
 } from "@/features/connections/zalo-bots-section";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
+import { formatNumber } from "@/i18n/formatters";
 import {
   ApiError,
   api,
@@ -53,15 +62,11 @@ export default function ConnectionsView() {
     subscribeEvents,
     startAccountSync,
   } = useWorkspace();
-  const { t } = useI18n();
-  const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
-  const blockImeEnter = (e: React.KeyboardEvent<HTMLElement>) => {
-    if (e.key === "Enter" && isImeComposing(e)) {
-      e.preventDefault();
-    }
-  };
+  const { locale, t } = useI18n();
+  const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
 
   const [activeTab, setActiveTab] = React.useState<"personal" | "bots">("personal");
+  const [refreshing, setRefreshing] = React.useState(false);
   const [bots, setBots] = React.useState<ZaloBotDTO[]>([]);
   const [botsLoading, setBotsLoading] = React.useState(true);
   const [botsError, setBotsError] = React.useState<string | null>(null);
@@ -585,12 +590,37 @@ export default function ConnectionsView() {
     }
   };
 
+  const handleRefreshAll = React.useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([refreshAccounts(), loadBots()]);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refreshAccounts, loadBots]);
+
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
         eyebrow={t.connections.eyebrow}
         title={t.connections.title}
         subtitle={t.connections.subtitle}
+        actions={
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={refreshing}
+            onClick={() => void handleRefreshAll()}
+          >
+            {refreshing ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+            )}
+            <span>{t.common.refresh}</span>
+          </Button>
+        }
       />
 
       <Tabs
@@ -602,18 +632,20 @@ export default function ConnectionsView() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <TabsList>
             <TabsTrigger value="personal">
+              <SmartphoneIcon data-icon="inline-start" aria-hidden="true" />
               <span>{t.connections.personalTab}</span>
               {accounts.length > 0 ? (
                 <Badge variant="secondary" className="tabular-nums">
-                  {accounts.length}
+                  {formatNumber(accounts.length, locale)}
                 </Badge>
               ) : null}
             </TabsTrigger>
             <TabsTrigger value="bots">
+              <BotIcon data-icon="inline-start" aria-hidden="true" />
               <span>{t.connections.botsTab}</span>
               {bots.length > 0 ? (
                 <Badge variant="secondary" className="tabular-nums">
-                  {bots.length}
+                  {formatNumber(bots.length, locale)}
                 </Badge>
               ) : null}
             </TabsTrigger>

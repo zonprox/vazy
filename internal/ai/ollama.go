@@ -3,7 +3,9 @@ package ai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,7 +27,7 @@ type OllamaConfig struct {
 	HTTPClient     *http.Client
 }
 
-// OllamaProvider implements Provider against a local OpenAI-compatible Ollama endpoint.
+// OllamaProvider implements Provider and VisionProvider against a local OpenAI-compatible Ollama endpoint.
 type OllamaProvider struct {
 	baseURL        string
 	triageModel    string
@@ -33,6 +35,8 @@ type OllamaProvider struct {
 	embeddingModel string
 	client         *http.Client
 }
+
+var _ VisionProvider = (*OllamaProvider)(nil)
 
 // NewOllamaProvider constructs an OllamaProvider.
 func NewOllamaProvider(cfg OllamaConfig) *OllamaProvider {
@@ -87,13 +91,78 @@ func (o *OllamaProvider) Transcribe(context.Context, []byte, string) (string, er
 	return "", fmt.Errorf("%w: ollama does not support audio transcription", ErrUnsupportedOperation)
 }
 
+// DescribeImage analyzes an image or Zalo sticker using Ollama's multimodal OpenAI-compatible chat completions endpoint.
+func (o *OllamaProvider) DescribeImage(ctx context.Context, imageBytes []byte, mimeType string, prompt string) (string, error) {
+	if len(imageBytes) == 0 {
+		return "", errors.New("image payload is empty")
+	}
+	mt := normalizeVisionImageMIME(mimeType)
+	b64 := base64.StdEncoding.EncodeToString(imageBytes)
+	cleanPrompt := strings.TrimSpace(prompt)
+	if cleanPrompt == "" {
+		cleanPrompt = imageVisionPrompt
+	}
+
+	payload := map[string]any{
+		keyModel: o.reasonerModel,
+		"stream": false,
+		"messages": []map[string]any{
+			{
+				wireKeyRole: roleUser,
+				wireKeyContent: []map[string]any{
+					{wireKeyType: keyText, keyText: cleanPrompt},
+					{wireKeyType: "image_url", "image_url": map[string]any{"url": "data:" + mt + ";base64," + b64}},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/v1/chat/completions", bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := o.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("ollama vision request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOllamaBodyBytes))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("ollama vision HTTP %d: %s", resp.StatusCode, string(body))
+	}
+
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", fmt.Errorf("decode ollama vision response: %w", err)
+	}
+	if len(parsed.Choices) == 0 {
+		return "", nil
+	}
+	return strings.TrimSpace(parsed.Choices[0].Message.Content), nil
+}
+
 func (o *OllamaProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, nil
 	}
 	payload := map[string]any{
-		"model": o.embeddingModel,
-		"input": texts,
+		keyModel: o.embeddingModel,
+		"input":  texts,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -175,7 +244,7 @@ func (o *OllamaProvider) chatCompletion(ctx context.Context, model, system strin
 						"id":        tc.ID,
 						wireKeyType: wireKeyFunction,
 						wireKeyFunction: map[string]any{
-							"name":      tc.Name,
+							keyName:     tc.Name,
 							"arguments": string(argBytes),
 						},
 					}
@@ -195,7 +264,7 @@ func (o *OllamaProvider) chatCompletion(ctx context.Context, model, system strin
 	}
 
 	payload := map[string]any{
-		"model":    model,
+		keyModel:   model,
 		"messages": wireMsgs,
 		"stream":   false,
 	}
@@ -205,7 +274,7 @@ func (o *OllamaProvider) chatCompletion(ctx context.Context, model, system strin
 			wireTools[i] = map[string]any{
 				wireKeyType: wireKeyFunction,
 				wireKeyFunction: map[string]any{
-					"name":             td.Name,
+					keyName:            td.Name,
 					wireKeyDescription: td.Description,
 					"parameters":       td.Parameters,
 				},

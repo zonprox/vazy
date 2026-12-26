@@ -395,13 +395,11 @@ func TestContractUploadAttachmentSemaphoreAdmission(t *testing.T) {
 	var wg sync.WaitGroup
 	statuses := make([]int, 2)
 	for i := range 2 {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+		wg.Go(func() {
 			r := doUpload("img.png")
-			statuses[idx] = r.StatusCode
+			statuses[i] = r.StatusCode
 			_ = r.Body.Close()
-		}(i)
+		})
 	}
 
 	// Wait until both concurrent upload slots are actively occupied.

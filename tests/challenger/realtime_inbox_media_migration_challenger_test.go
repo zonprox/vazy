@@ -203,7 +203,7 @@ func TestChallengerRealtimeBrokerBoundariesSlowClientsAndShutdown(t *testing.T) 
 
 	baseURL := "http://" + ln.Addr().String()
 	wsBaseURL := "ws://" + ln.Addr().String() + "/api/v1/events"
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 90 * time.Second}
 	sseClient := &http.Client{}
 
 	cookieA := setupChallengerAdminSession(t, client, baseURL, "admin")

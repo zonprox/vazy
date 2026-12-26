@@ -12,6 +12,7 @@ import {
   CornerUpLeftIcon,
   DownloadIcon,
   ExternalLinkIcon,
+  EyeIcon,
   FileIcon,
   ForwardIcon,
   ImageIcon,
@@ -97,7 +98,15 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "@/components/ui/input-group";
-import { Item, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemMedia,
+  ItemTitle,
+} from "@/components/ui/item";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import {
   resolveStickerDisplayUrl,
@@ -127,8 +136,14 @@ import {
 } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
 import { isSafeExternalUrl, sanitizeImageSrc } from "@/lib/media-url";
+import { isPreviewableDocument } from "@/lib/doc-preview";
 import { resolveTextStyleClass } from "@/lib/text-style-colors";
-import { getReactionLabel, getReactionSpec, type MediaLightboxItem } from "./types";
+import {
+  getReactionLabel,
+  getReactionSpec,
+  type DocumentPreviewItem,
+  type MediaLightboxItem,
+} from "./types";
 
 interface RichMessageRowProps {
   message: MessageDTO;
@@ -140,9 +155,11 @@ interface RichMessageRowProps {
   preserveRecalled?: boolean;
   showLinkPreviews?: boolean;
   memberNameById?: Record<string, string>;
+  mentionAliasByUid?: Readonly<Record<string, string>>;
   resignedUrls: Record<string, string>;
   onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
   onOpenLightbox: (item: MediaLightboxItem) => void;
+  onPreviewDocument: (item: DocumentPreviewItem) => void;
   onJumpToMessage: (zaloMsgId: string) => void;
   onReply: (msg: MessageDTO) => void;
   onReact: (msg: MessageDTO, reactionCode: string) => void;
@@ -170,6 +187,7 @@ function renderStyledSegments(
   styles: MessageStyleDTO[] | undefined,
   mentions: MessageMentionDTO[] | undefined,
   isSelf: boolean,
+  mentionAliasByUid?: Readonly<Record<string, string>>,
 ): React.ReactNode {
   if (!text) return null;
   const styleList = styles ?? [];
@@ -193,20 +211,33 @@ function renderStyledSegments(
   }
 
   const sorted = [...boundaries].sort((a, b) => a - b);
+  const renderedAliasedMentions = new Set<MessageMentionDTO>();
   const nodes: React.ReactNode[] = [];
   for (let i = 0; i < sorted.length - 1; i += 1) {
     const start = sorted[i]!;
     const end = sorted[i + 1]!;
     if (start >= end) continue;
-    const slice = text.slice(start, end);
 
     const activeStyles = styleList
       .filter((s) => start >= s.start && end <= s.start + s.len)
       .map((s) => resolveTextStyleClass(s.st, isSelf))
       .filter(Boolean);
 
-    const isMention = mentionList.some((m) => start >= m.pos && end <= m.pos + m.len);
-    const mentionClass = isMention
+    const matchedMention = mentionList.find((m) => start >= m.pos && end <= m.pos + m.len);
+    const mentionAlias =
+      matchedMention && matchedMention.uid !== "-1"
+        ? mentionAliasByUid?.[matchedMention.uid]?.trim()
+        : undefined;
+
+    if (matchedMention && mentionAlias) {
+      if (renderedAliasedMentions.has(matchedMention)) {
+        continue;
+      }
+      renderedAliasedMentions.add(matchedMention);
+    }
+
+    const slice = matchedMention && mentionAlias ? `@${mentionAlias}` : text.slice(start, end);
+    const mentionClass = matchedMention
       ? isSelf
         ? "rounded-md bg-primary-foreground/15 px-1 font-medium underline decoration-primary-foreground/40 underline-offset-2"
         : "rounded-md bg-brand/12 px-1 font-medium text-brand"
@@ -465,20 +496,18 @@ function ResignableVideoPlayer({
   }
 
   return (
-    <Card variant="surface" size="sm" className="w-full max-w-xs">
-      <CardContent>
-        <video
-          controls
-          preload="none"
-          playsInline
-          width={att.width && att.width > 0 ? att.width : 320}
-          height={att.height && att.height > 0 ? att.height : 180}
-          poster={sanitizeImageSrc(posterUrl)}
-          src={effectiveUrl}
-          onError={() => void handleMediaError()}
-          className="max-h-72 w-full rounded-2xl bg-muted object-contain"
-        />
-      </CardContent>
+    <Card variant="surface" className="w-full max-w-xs py-0">
+      <video
+        controls
+        preload="none"
+        playsInline
+        width={att.width && att.width > 0 ? att.width : 320}
+        height={att.height && att.height > 0 ? att.height : 180}
+        poster={sanitizeImageSrc(posterUrl)}
+        src={effectiveUrl}
+        onError={() => void handleMediaError()}
+        className="max-h-72 w-full bg-muted object-contain"
+      />
     </Card>
   );
 }
@@ -838,6 +867,7 @@ function InteractivePollCard({
       </CardHeader>
 
       <CardContent className="flex flex-col gap-2">
+        <ItemGroup className="gap-2">
         {pollState.options.map((opt) => {
           const pct = totalVotes > 0 ? Math.round((opt.vote_count / totalVotes) * 100) : 0;
           const voteCountLabel = interpolate(t.inbox.votesCount, {
@@ -846,12 +876,10 @@ function InteractivePollCard({
           return (
             <Item
               key={opt.option_id}
+              role="listitem"
               size="xs"
-              variant={opt.voted ? "muted" : "outline"}
-              className={cn(
-                "w-full flex-col flex-nowrap items-stretch gap-1.5 text-start",
-                opt.voted && "border-brand/50",
-              )}
+              variant={opt.voted ? "selected" : "outline"}
+              className="w-full flex-col flex-nowrap items-stretch gap-1.5 text-start"
               render={
                 <button
                   type="button"
@@ -875,12 +903,13 @@ function InteractivePollCard({
               </div>
               <Progress
                 value={pct}
+                size="sm"
                 aria-hidden="true"
-                className="[&_[data-slot=progress-track]]:h-1.5"
               />
             </Item>
           );
         })}
+        </ItemGroup>
 
         {pollState.allow_add_option && !pollState.is_locked && pollState.poll_id > 0 ? (
           <InputGroup className="mt-1">
@@ -955,9 +984,11 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   preserveRecalled = true,
   showLinkPreviews = true,
   memberNameById,
+  mentionAliasByUid,
   resignedUrls,
   onResignMediaUrl,
   onOpenLightbox,
+  onPreviewDocument,
   onJumpToMessage,
   onReply,
   onReact,
@@ -1233,10 +1264,14 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             </CardHeader>
             <CardContent className="flex flex-col gap-1 text-xs">
               {bankNum ? (
-                <div className="flex items-center justify-between gap-2 rounded-xl bg-muted/60 px-2.5 py-1.5">
-                  <span className="font-mono font-medium tabular-nums">{bankNum}</span>
-                  <CopyButton value={bankNum} label={t.inbox.copyAccountNumber} />
-                </div>
+                <Item variant="muted" size="xs" className="py-1.5">
+                  <ItemContent>
+                    <ItemTitle className="font-mono text-xs tabular-nums">{bankNum}</ItemTitle>
+                  </ItemContent>
+                  <ItemActions>
+                    <CopyButton value={bankNum} label={t.inbox.copyAccountNumber} />
+                  </ItemActions>
+                </Item>
               ) : null}
               {holder ? <p className="font-medium">{holder}</p> : null}
               {amount > 0 ? (
@@ -1288,17 +1323,45 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         );
       case "file":
       default: {
-        const downloadUrl = att.url ? (resignedUrls[att.url] ?? att.url) : "";
+        const rawUrl = att.url ?? "";
+        const downloadUrl = rawUrl ? (resignedUrls[rawUrl] ?? rawUrl) : "";
+        const displayName = att.file_name || att.title || t.inbox.fileLabel;
         const sizeOrMime = att.file_size
           ? formatFileSize(att.file_size, locale)
           : att.mime_type || t.inbox.fileLabel;
+        const canPreview = Boolean(
+          rawUrl && !recalledUnavailable && isPreviewableDocument(displayName, att.mime_type),
+        );
+        const openPreview = () => {
+          if (!canPreview) return;
+          onPreviewDocument({
+            accountId: message.account_id,
+            msgId: message.id,
+            url: rawUrl,
+            fileName: displayName,
+            ...(att.mime_type ? { mimeType: att.mime_type } : {}),
+            ...(att.file_size ? { fileSize: att.file_size } : {}),
+          });
+        };
         return (
           <Attachment key={key} state={recalledUnavailable ? "error" : "done"} size="sm">
             <AttachmentMedia variant="icon">
               <FileIcon aria-hidden="true" />
             </AttachmentMedia>
             <AttachmentContent>
-              <AttachmentTitle>{att.file_name || att.title || t.inbox.fileLabel}</AttachmentTitle>
+              {canPreview ? (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="xs"
+                  onClick={openPreview}
+                  className="h-auto max-w-full justify-start p-0 text-start font-medium text-foreground"
+                >
+                  <AttachmentTitle>{displayName}</AttachmentTitle>
+                </Button>
+              ) : (
+                <AttachmentTitle>{displayName}</AttachmentTitle>
+              )}
               <AttachmentDescription>
                 {recalledUnavailable
                   ? att.file_size
@@ -1309,19 +1372,41 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             </AttachmentContent>
             {downloadUrl ? (
               <AttachmentActions>
-                <AttachmentAction
-                  render={
-                    <a
-                      href={downloadUrl}
-                      download={att.file_name || true}
-                      rel="noopener noreferrer"
-                    />
-                  }
-                  nativeButton={false}
-                  aria-label={t.inbox.downloadAction}
-                >
-                  <DownloadIcon aria-hidden="true" />
-                </AttachmentAction>
+                {canPreview ? (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <AttachmentAction
+                          aria-label={t.inbox.previewAction}
+                          onClick={openPreview}
+                        />
+                      }
+                    >
+                      <EyeIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent>{t.inbox.previewAction}</TooltipContent>
+                  </Tooltip>
+                ) : null}
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <AttachmentAction
+                        render={
+                          <a
+                            href={downloadUrl}
+                            download={att.file_name || true}
+                            rel="noopener noreferrer"
+                          />
+                        }
+                        nativeButton={false}
+                        aria-label={t.inbox.downloadAction}
+                      />
+                    }
+                  >
+                    <DownloadIcon aria-hidden="true" />
+                  </TooltipTrigger>
+                  <TooltipContent>{t.inbox.downloadAction}</TooltipContent>
+                </Tooltip>
               </AttachmentActions>
             ) : null}
           </Attachment>
@@ -1342,18 +1427,27 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           {allowReactions ? (
             <>
               <div className="flex items-center justify-between gap-1 px-2 py-1.5">
-                {ZALO_QUICK_REACTIONS.map((rx) => (
-                  <Button
-                    key={rx.code}
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={getReactionLabel(rx, t)}
-                    onClick={() => onReact(message, rx.code)}
-                  >
-                    <span className="text-base">{rx.glyph}</span>
-                  </Button>
-                ))}
+                {ZALO_QUICK_REACTIONS.map((rx) => {
+                  const reactionLabel = getReactionLabel(rx, t);
+                  return (
+                    <Tooltip key={rx.code}>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={reactionLabel}
+                            onClick={() => onReact(message, rx.code)}
+                          />
+                        }
+                      >
+                        <span className="text-base">{rx.glyph}</span>
+                      </TooltipTrigger>
+                      <TooltipContent>{reactionLabel}</TooltipContent>
+                    </Tooltip>
+                  );
+                })}
               </div>
               <ContextMenuSeparator />
             </>
@@ -1506,6 +1600,35 @@ export const RichMessageRow = React.memo(function RichMessageRow({
     );
   };
 
+  const renderReactionPillsRow = () => (
+    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+      {reactions.map((rx) => {
+        const spec = getReactionSpec(rx.r_icon);
+        const reactionLabel = spec ? getReactionLabel(spec, t) : rx.r_icon;
+        return (
+          <Tooltip key={rx.r_icon}>
+            <TooltipTrigger
+              render={
+                <Toggle
+                  variant="outline"
+                  size="xs"
+                  pressed={rx.by_self}
+                  aria-label={`${reactionLabel} (${formatNumber(rx.count, locale)})`}
+                  onPressedChange={() => onReact(message, rx.by_self ? "NONE" : rx.r_icon)}
+                  className="gap-1 rounded-full"
+                />
+              }
+            >
+              <span aria-hidden="true">{spec?.glyph ?? rx.r_icon}</span>
+              <span className="tabular-nums">{formatNumber(rx.count, locale)}</span>
+            </TooltipTrigger>
+            <TooltipContent>{reactionLabel}</TooltipContent>
+          </Tooltip>
+        );
+      })}
+    </div>
+  );
+
   const renderCallCard = (centered: boolean) => {
     const isVideoCall = callType === "video" || callType === "group_video";
     const isGroupCall = callType === "group_voice" || callType === "group_video";
@@ -1544,35 +1667,6 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             ? PhoneIncomingIcon
             : PhoneCallIcon;
 
-    const renderFallbackReactions = () => (
-      <div className="flex flex-wrap items-center gap-1 pt-0.5">
-        {reactions.map((rx) => {
-          const spec = getReactionSpec(rx.r_icon);
-          const reactionLabel = spec ? getReactionLabel(spec, t) : rx.r_icon;
-          return (
-            <Tooltip key={rx.r_icon}>
-              <TooltipTrigger
-                render={
-                  <Button
-                    type="button"
-                    variant={rx.by_self ? "secondary" : "outline"}
-                    size="xs"
-                    aria-pressed={rx.by_self}
-                    aria-label={`${reactionLabel} (${formatNumber(rx.count, locale)})`}
-                    onClick={() => onReact(message, rx.by_self ? "NONE" : rx.r_icon)}
-                  />
-                }
-              >
-                <span aria-hidden="true">{spec?.glyph ?? rx.r_icon}</span>
-                <span className="tabular-nums">{formatNumber(rx.count, locale)}</span>
-              </TooltipTrigger>
-              <TooltipContent>{reactionLabel}</TooltipContent>
-            </Tooltip>
-          );
-        })}
-      </div>
-    );
-
     if (centered) {
       return (
         <div
@@ -1583,10 +1677,10 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           )}
         >
           <Item
-            variant="outline"
+            variant="surface"
             size="sm"
             className={cn(
-              "w-fit max-w-sm bg-surface",
+              "w-fit max-w-sm",
               effectivePinned && "ring-1 ring-brand/40",
             )}
           >
@@ -1631,13 +1725,13 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               </ItemDescription>
             </ItemContent>
           </Item>
-          {hasReactions ? renderFallbackReactions() : null}
+          {hasReactions ? renderReactionPillsRow() : null}
         </div>
       );
     }
 
     return (
-      <Card
+      <Item
         variant="surface"
         size="sm"
         className={cn(
@@ -1645,26 +1739,25 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           effectivePinned && "ring-1 ring-brand/40",
         )}
       >
-        <CardHeader className="flex min-w-0 flex-row items-center gap-2.5">
-          <span
-            className={cn(
-              "flex size-9 shrink-0 items-center justify-center rounded-full",
-              isMissedOrRejected
-                ? "bg-destructive/15 text-destructive-text"
-                : "bg-muted text-foreground",
-            )}
-          >
-            <CallGlyph className="size-4" aria-hidden="true" />
-          </span>
-          <div className="min-w-0 flex-1">
-            <CardTitle className="truncate text-sm">{callTitle}</CardTitle>
-            <p className="truncate text-xs text-muted-foreground tabular-nums">
-              {statusText}
-              {durationLabel ? ` · ${durationLabel}` : ""}
-            </p>
-          </div>
-        </CardHeader>
-      </Card>
+        <ItemMedia
+          variant="icon"
+          className={cn(
+            "rounded-full",
+            isMissedOrRejected
+              ? "bg-destructive/15 text-destructive-text"
+              : "bg-muted text-foreground",
+          )}
+        >
+          <CallGlyph aria-hidden="true" />
+        </ItemMedia>
+        <ItemContent className="min-w-0">
+          <ItemTitle className="truncate">{callTitle}</ItemTitle>
+          <ItemDescription className="truncate text-xs tabular-nums">
+            {statusText}
+            {durationLabel ? ` · ${durationLabel}` : ""}
+          </ItemDescription>
+        </ItemContent>
+      </Item>
     );
   };
 
@@ -1682,7 +1775,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
       <ContextMenuTrigger
         id={`msg-${message.zalo_msg_id || message.id}`}
         className={cn(
-          "block w-full min-w-0 rounded-2xl transition-colors duration-300",
+          "block w-full min-w-0 rounded-2xl transition-colors duration-300 motion-reduce:transition-none",
           highlighted && "bg-brand/10 p-1",
         )}
       >
@@ -1869,6 +1962,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                           message.styles,
                           message.mentions,
                           effectiveIsSelf,
+                          mentionAliasByUid,
                         )}
                       </BubbleContent>
                       {hasReactions ? (
@@ -1982,38 +2076,13 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   ) : null}
 
                   {/* Reactions row when message has no text bubble (media-only or call message) */}
-                  {(isCallMessage || !message.content_text) && hasReactions ? (
-                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                      {reactions.map((rx) => {
-                        const spec = getReactionSpec(rx.r_icon);
-                        const reactionLabel = spec ? getReactionLabel(spec, t) : rx.r_icon;
-                        return (
-                          <Tooltip key={rx.r_icon}>
-                            <TooltipTrigger
-                              render={
-                                <Button
-                                  type="button"
-                                  variant={rx.by_self ? "secondary" : "outline"}
-                                  size="xs"
-                                  aria-pressed={rx.by_self}
-                                  aria-label={`${reactionLabel} (${formatNumber(rx.count, locale)})`}
-                                  onClick={() => onReact(message, rx.by_self ? "NONE" : rx.r_icon)}
-                                />
-                              }
-                            >
-                              <span aria-hidden="true">{spec?.glyph ?? rx.r_icon}</span>
-                              <span className="tabular-nums">{formatNumber(rx.count, locale)}</span>
-                            </TooltipTrigger>
-                            <TooltipContent>{reactionLabel}</TooltipContent>
-                          </Tooltip>
-                        );
-                      })}
-                    </div>
-                  ) : null}
+                  {(isCallMessage || !message.content_text) && hasReactions
+                    ? renderReactionPillsRow()
+                    : null}
                 </div>
 
                 {/* Inline Hover/Focus Toolbar: Quick Reply, 56-Reaction Popover, More Menu */}
-                <div className="flex shrink-0 items-center gap-0.5 opacity-90 transition-opacity sm:opacity-0 sm:group-hover/message:opacity-100 sm:group-focus-within/message:opacity-100">
+                <div className="flex shrink-0 items-center gap-0.5 opacity-90 transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message:opacity-100 sm:group-focus-within/message:opacity-100">
                   {!message.is_recalled && !isEncrypted ? (
                     <Popover open={reactionPickerOpen} onOpenChange={setReactionPickerOpen}>
                       <PopoverTrigger
@@ -2030,21 +2099,30 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                       </PopoverTrigger>
                       <PopoverContent align={align} className="w-80 gap-2.5 p-3">
                         <div className="flex items-center justify-between gap-1">
-                          {ZALO_QUICK_REACTIONS.map((rx) => (
-                            <Button
-                              key={rx.code}
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              aria-label={getReactionLabel(rx, t)}
-                              onClick={() => {
-                                onReact(message, rx.code);
-                                setReactionPickerOpen(false);
-                              }}
-                            >
-                              <span className="text-base">{rx.glyph}</span>
-                            </Button>
-                          ))}
+                          {ZALO_QUICK_REACTIONS.map((rx) => {
+                            const rxLabel = getReactionLabel(rx, t);
+                            return (
+                              <Tooltip key={rx.code}>
+                                <TooltipTrigger
+                                  render={
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon-sm"
+                                      aria-label={rxLabel}
+                                      onClick={() => {
+                                        onReact(message, rx.code);
+                                        setReactionPickerOpen(false);
+                                      }}
+                                    />
+                                  }
+                                >
+                                  <span className="text-base">{rx.glyph}</span>
+                                </TooltipTrigger>
+                                <TooltipContent>{rxLabel}</TooltipContent>
+                              </Tooltip>
+                            );
+                          })}
                           <Button
                             type="button"
                             variant="ghost"
@@ -2093,21 +2171,30 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
                         <ScrollArea className="max-h-48">
                           <div className="grid grid-cols-7 gap-1 pe-1">
-                            {filteredReactionSpecs.map((rx) => (
-                              <Button
-                                key={rx.code}
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                aria-label={getReactionLabel(rx, t)}
-                                onClick={() => {
-                                  onReact(message, rx.code);
-                                  setReactionPickerOpen(false);
-                                }}
-                              >
-                                <span className="text-base">{rx.glyph}</span>
-                              </Button>
-                            ))}
+                            {filteredReactionSpecs.map((rx) => {
+                              const reactionLabel = getReactionLabel(rx, t);
+                              return (
+                                <Tooltip key={rx.code}>
+                                  <TooltipTrigger
+                                    render={
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon-sm"
+                                        aria-label={reactionLabel}
+                                        onClick={() => {
+                                          onReact(message, rx.code);
+                                          setReactionPickerOpen(false);
+                                        }}
+                                      />
+                                    }
+                                  >
+                                    <span className="text-base">{rx.glyph}</span>
+                                  </TooltipTrigger>
+                                  <TooltipContent>{reactionLabel}</TooltipContent>
+                                </Tooltip>
+                              );
+                            })}
                           </div>
                         </ScrollArea>
                       </PopoverContent>

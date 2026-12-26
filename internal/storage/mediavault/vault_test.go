@@ -12,7 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -306,10 +306,15 @@ func TestR2BackendRangeHotCacheBackfillEvictionAnd404(t *testing.T) {
 					keys = append(keys, k)
 				}
 			}
-			sort.Strings(keys)
+			slices.Sort(keys)
 			start := 0
 			if cursor != "" {
-				start = sort.Search(len(keys), func(i int) bool { return keys[i] > cursor })
+				idx, found := slices.BinarySearch(keys, cursor)
+				if found {
+					start = idx + 1
+				} else {
+					start = idx
+				}
 			}
 			end := min(len(keys), start+limit)
 			pageKeys := make([]BlobObjectInfo, 0, max(0, end-start))

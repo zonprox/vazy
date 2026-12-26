@@ -7,6 +7,7 @@ import {
   CheckIcon,
   DownloadIcon,
   ExternalLinkIcon,
+  EyeIcon,
   EyeOffIcon,
   FileIcon,
   FlagIcon,
@@ -58,7 +59,15 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
+import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+  FieldLegend,
+  FieldSet,
+} from "@/components/ui/field";
 import {
   InputGroup,
   InputGroupAddon,
@@ -92,6 +101,8 @@ import { toast } from "@/components/ui/toast";
 import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { matchesSearchQuery } from "@/lib/search-normalize";
+import { isPreviewableDocument } from "@/lib/doc-preview";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatDateTime, formatFileSize, formatNumber } from "@/i18n/formatters";
 import {
@@ -124,6 +135,7 @@ import {
   resolveThreadBucket,
   type ComposerModalKind,
   type ConfirmActionState,
+  type DocumentPreviewItem,
   type MediaLightboxItem,
   type MutePreset,
 } from "./types";
@@ -152,6 +164,7 @@ interface InfoDrawerProps {
   onRefreshDetails: () => void;
   onSelectThread: (accountId: string, threadId: string) => void;
   onOpenLightbox: (item: MediaLightboxItem) => void;
+  onPreviewDocument: (item: DocumentPreviewItem) => void;
   onPinToggle: (thread: InboxThreadDTO) => void;
   onMutePreset: (thread: InboxThreadDTO, preset: MutePreset | "unmute") => void;
   onArchiveToggle: (thread: InboxThreadDTO) => void;
@@ -303,14 +316,15 @@ function SharedMediaTile({
     ? `${att.file_name || t.inbox.imageAlt} (${t.inbox.recalledBadge})`
     : att.file_name || t.inbox.imageAlt;
 
-  return (
+  const unavailableRecalled = failed && recalledUnavailable;
+
+  const tileButton = (
     <Button
       type="button"
       variant="outline"
       aria-label={label}
-      title={failed && recalledUnavailable ? t.inbox.recalledMediaUnavailable : undefined}
       onClick={() => {
-        if (openUrl && !(failed && recalledUnavailable)) {
+        if (openUrl && !unavailableRecalled) {
           onOpenLightbox({
             accountId,
             url: openUrl,
@@ -348,6 +362,17 @@ function SharedMediaTile({
       </AspectRatio>
     </Button>
   );
+
+  if (unavailableRecalled) {
+    return (
+      <Tooltip>
+        <TooltipTrigger render={tileButton} />
+        <TooltipContent>{t.inbox.recalledMediaUnavailable}</TooltipContent>
+      </Tooltip>
+    );
+  }
+
+  return tileButton;
 }
 
 function SharedFileAttachment({
@@ -357,6 +382,7 @@ function SharedFileAttachment({
   isRecalled,
   resignedUrls,
   onResignMediaUrl,
+  onPreviewDocument,
 }: {
   accountId: string;
   msgId: string;
@@ -364,21 +390,38 @@ function SharedFileAttachment({
   isRecalled: boolean;
   resignedUrls: Record<string, string>;
   onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
+  onPreviewDocument: (item: DocumentPreviewItem) => void;
 }) {
   const { locale, t } = useI18n();
   const [downloading, setDownloading] = React.useState(false);
 
   const rawUrl = att.url ?? "";
   const effectiveUrl = rawUrl ? (resignedUrls[rawUrl] ?? rawUrl) : "";
+  const displayName = att.file_name || att.title || t.inbox.fileLabel;
   const recalledUnavailable = Boolean(
     isRecalled &&
       (att.archive_status === "too_large" ||
         att.archive_status === "failed" ||
         att.archive_status === "evicted"),
   );
+  const canPreview = Boolean(
+    rawUrl && !recalledUnavailable && isPreviewableDocument(displayName, att.mime_type),
+  );
   const sizeOrMime = att.file_size
     ? formatFileSize(att.file_size, locale)
     : att.mime_type || t.inbox.fileLabel;
+
+  const openPreview = () => {
+    if (!canPreview) return;
+    onPreviewDocument({
+      accountId,
+      msgId,
+      url: rawUrl,
+      fileName: displayName,
+      ...(att.mime_type ? { mimeType: att.mime_type } : {}),
+      ...(att.file_size ? { fileSize: att.file_size } : {}),
+    });
+  };
 
   const handleDownload = async () => {
     if (!rawUrl || downloading || recalledUnavailable) return;
@@ -425,6 +468,21 @@ function SharedFileAttachment({
       </AttachmentContent>
       {rawUrl && !recalledUnavailable ? (
         <AttachmentActions>
+          {canPreview ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <AttachmentAction
+                    aria-label={t.inbox.previewAction}
+                    onClick={openPreview}
+                  />
+                }
+              >
+                <EyeIcon aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent>{t.inbox.previewAction}</TooltipContent>
+            </Tooltip>
+          ) : null}
           <Tooltip>
             <TooltipTrigger
               render={
@@ -469,6 +527,7 @@ export function InfoDrawer({
   onRefreshDetails,
   onSelectThread,
   onOpenLightbox,
+  onPreviewDocument,
   onPinToggle,
   onMutePreset,
   onArchiveToggle,
@@ -891,17 +950,13 @@ export function InfoDrawer({
   };
 
   const members = groupDetail?.members ?? [];
-  const filteredMembers = React.useMemo(() => {
-    const q = memberSearch.trim().toLowerCase();
-    if (!q) return members;
-    return members.filter(
-      (m) =>
-        m.display_name.toLowerCase().includes(q) ||
-        (m.alias ?? "").toLowerCase().includes(q) ||
-        (m.original_name ?? "").toLowerCase().includes(q) ||
-        m.user_id.toLowerCase().includes(q),
-    );
-  }, [members, memberSearch]);
+  const filteredMembers = React.useMemo(
+    () =>
+      members.filter((m) =>
+        matchesSearchQuery(memberSearch, m.display_name, m.alias, m.original_name, m.user_id),
+      ),
+    [members, memberSearch],
+  );
 
   const addableFriends = React.useMemo(() => {
     const memberIds = new Set(members.map((m) => m.user_id));
@@ -1124,7 +1179,7 @@ export function InfoDrawer({
             setSectionTab(val as "overview" | "members" | "board" | "settings" | "ai")
           }
         >
-          <TabsList className="w-full scroll-fade-x">
+          <TabsList className="w-full">
             <TabsTrigger value="overview">{t.inbox.drawerOverviewTab}</TabsTrigger>
             {thread.thread_type === "group" ? (
               <TabsTrigger value="members">{t.inbox.groupMembersTab}</TabsTrigger>
@@ -1303,12 +1358,13 @@ export function InfoDrawer({
                     </EmptyHeader>
                   </Empty>
                 ) : (
-                  <div className="flex flex-col gap-1">
+                  <ItemGroup className="gap-1.5">
                     {mutualGroups.map((g) => {
                       const safeGroupAvatar = sanitizeImageSrc(g.avatar_url);
                       return (
                         <Item
                           key={g.group_id}
+                          role="listitem"
                           size="xs"
                           variant="outline"
                           render={
@@ -1336,7 +1392,7 @@ export function InfoDrawer({
                         </Item>
                       );
                     })}
-                  </div>
+                  </ItemGroup>
                 )}
               </div>
             ) : null}
@@ -1406,6 +1462,7 @@ export function InfoDrawer({
                       isRecalled={isRecalled}
                       resignedUrls={resignedUrls}
                       onResignMediaUrl={onResignMediaUrl}
+                      onPreviewDocument={onPreviewDocument}
                     />
                   ))
                 )}
@@ -1423,50 +1480,52 @@ export function InfoDrawer({
                     </EmptyHeader>
                   </Empty>
                 ) : (
-                  sharedItems.links.map(({ id, att, isRecalled }) => {
-                    const href = att.href || att.url || "";
-                    return (
-                      <Item key={id} size="xs" variant="outline">
-                        <ItemMedia variant="icon">
-                          <Link2Icon aria-hidden="true" />
-                        </ItemMedia>
-                        <ItemContent className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <ItemTitle className="min-w-0 flex-1 truncate">
-                              {att.title || href}
-                            </ItemTitle>
-                            {isRecalled ? (
-                              <Badge variant="muted" className="shrink-0">
-                                <Undo2Icon data-icon="inline-start" aria-hidden="true" />
-                                <span>{t.inbox.recalledBadge}</span>
-                              </Badge>
-                            ) : null}
-                          </div>
-                          <ItemDescription className="truncate text-xs">{href}</ItemDescription>
-                        </ItemContent>
-                        {isSafeExternalUrl(href) ? (
-                          <ItemActions>
-                            <Tooltip>
-                              <TooltipTrigger
-                                render={
-                                  <Button
-                                    render={<a href={href} target="_blank" rel="noopener noreferrer" />}
-                                    nativeButton={false}
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    aria-label={t.inbox.linkPreviewLabel}
-                                  />
-                                }
-                              >
-                                <ExternalLinkIcon aria-hidden="true" />
-                              </TooltipTrigger>
-                              <TooltipContent>{t.inbox.linkPreviewLabel}</TooltipContent>
-                            </Tooltip>
-                          </ItemActions>
-                        ) : null}
-                      </Item>
-                    );
-                  })
+                  <ItemGroup className="gap-1.5">
+                    {sharedItems.links.map(({ id, att, isRecalled }) => {
+                      const href = att.href || att.url || "";
+                      return (
+                        <Item key={id} role="listitem" size="xs" variant="outline">
+                          <ItemMedia variant="icon">
+                            <Link2Icon aria-hidden="true" />
+                          </ItemMedia>
+                          <ItemContent className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <ItemTitle className="min-w-0 flex-1 truncate">
+                                {att.title || href}
+                              </ItemTitle>
+                              {isRecalled ? (
+                                <Badge variant="muted" className="shrink-0">
+                                  <Undo2Icon data-icon="inline-start" aria-hidden="true" />
+                                  <span>{t.inbox.recalledBadge}</span>
+                                </Badge>
+                              ) : null}
+                            </div>
+                            <ItemDescription className="truncate text-xs">{href}</ItemDescription>
+                          </ItemContent>
+                          {isSafeExternalUrl(href) ? (
+                            <ItemActions>
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={
+                                    <Button
+                                      render={<a href={href} target="_blank" rel="noopener noreferrer" />}
+                                      nativeButton={false}
+                                      variant="ghost"
+                                      size="icon-xs"
+                                      aria-label={t.inbox.linkPreviewLabel}
+                                    />
+                                  }
+                                >
+                                  <ExternalLinkIcon aria-hidden="true" />
+                                </TooltipTrigger>
+                                <TooltipContent>{t.inbox.linkPreviewLabel}</TooltipContent>
+                              </Tooltip>
+                            </ItemActions>
+                          ) : null}
+                        </Item>
+                      );
+                    })}
+                  </ItemGroup>
                 )}
               </TabsContent>
             </Tabs>
@@ -2069,7 +2128,7 @@ export function InfoDrawer({
                 setBoardTab(val as "notes" | "polls" | "reminders" | "pinned")
               }
             >
-              <TabsList className="w-full scroll-fade-x">
+              <TabsList className="w-full">
                 <TabsTrigger value="notes" className="flex-1">
                   {t.inbox.boardTabNotes}
                 </TabsTrigger>
@@ -2096,19 +2155,21 @@ export function InfoDrawer({
                     </EmptyHeader>
                   </Empty>
                 ) : (
-                  boardNotes.map((item) => (
-                    <Item key={item.board_id} size="xs" variant="outline">
-                      <ItemMedia variant="icon">
-                        <StickyNoteIcon aria-hidden="true" />
-                      </ItemMedia>
-                      <ItemContent>
-                        <ItemTitle>{item.title}</ItemTitle>
-                        <ItemDescription className="text-xs">
-                          {formatDateTime(item.updated_at, locale)}
-                        </ItemDescription>
-                      </ItemContent>
-                    </Item>
-                  ))
+                  <ItemGroup className="gap-1.5">
+                    {boardNotes.map((item) => (
+                      <Item key={item.board_id} role="listitem" size="xs" variant="outline">
+                        <ItemMedia variant="icon">
+                          <StickyNoteIcon aria-hidden="true" />
+                        </ItemMedia>
+                        <ItemContent>
+                          <ItemTitle>{item.title}</ItemTitle>
+                          <ItemDescription className="text-xs">
+                            {formatDateTime(item.updated_at, locale)}
+                          </ItemDescription>
+                        </ItemContent>
+                      </Item>
+                    ))}
+                  </ItemGroup>
                 )}
               </TabsContent>
 
@@ -2124,19 +2185,21 @@ export function InfoDrawer({
                     </EmptyHeader>
                   </Empty>
                 ) : (
-                  boardPolls.map((item) => (
-                    <Item key={item.board_id} size="xs" variant="outline">
-                      <ItemMedia variant="icon">
-                        <VoteIcon aria-hidden="true" />
-                      </ItemMedia>
-                      <ItemContent>
-                        <ItemTitle>{item.title}</ItemTitle>
-                        <ItemDescription className="text-xs">
-                          {item.is_closed ? t.inbox.pollLockedBadge : formatDateTime(item.updated_at, locale)}
-                        </ItemDescription>
-                      </ItemContent>
-                    </Item>
-                  ))
+                  <ItemGroup className="gap-1.5">
+                    {boardPolls.map((item) => (
+                      <Item key={item.board_id} role="listitem" size="xs" variant="outline">
+                        <ItemMedia variant="icon">
+                          <VoteIcon aria-hidden="true" />
+                        </ItemMedia>
+                        <ItemContent>
+                          <ItemTitle>{item.title}</ItemTitle>
+                          <ItemDescription className="text-xs">
+                            {item.is_closed ? t.inbox.pollLockedBadge : formatDateTime(item.updated_at, locale)}
+                          </ItemDescription>
+                        </ItemContent>
+                      </Item>
+                    ))}
+                  </ItemGroup>
                 )}
               </TabsContent>
 
@@ -2246,19 +2309,21 @@ export function InfoDrawer({
                     </EmptyHeader>
                   </Empty>
                 ) : (
-                  boardPinned.map((item) => (
-                    <Item key={item.board_id} size="xs" variant="outline">
-                      <ItemMedia variant="icon">
-                        <PinIcon aria-hidden="true" />
-                      </ItemMedia>
-                      <ItemContent>
-                        <ItemTitle>{item.title}</ItemTitle>
-                        <ItemDescription className="text-xs">
-                          {formatDateTime(item.updated_at, locale)}
-                        </ItemDescription>
-                      </ItemContent>
-                    </Item>
-                  ))
+                  <ItemGroup className="gap-1.5">
+                    {boardPinned.map((item) => (
+                      <Item key={item.board_id} role="listitem" size="xs" variant="outline">
+                        <ItemMedia variant="icon">
+                          <PinIcon aria-hidden="true" />
+                        </ItemMedia>
+                        <ItemContent>
+                          <ItemTitle>{item.title}</ItemTitle>
+                          <ItemDescription className="text-xs">
+                            {formatDateTime(item.updated_at, locale)}
+                          </ItemDescription>
+                        </ItemContent>
+                      </Item>
+                    ))}
+                  </ItemGroup>
                 )}
               </TabsContent>
             </Tabs>
@@ -2274,36 +2339,39 @@ export function InfoDrawer({
                     className="flex flex-col gap-4"
                     onSubmit={(e) => void handleSaveGroupSettings(e)}
                   >
-                    <FieldGroup className="gap-3">
-                      {GROUP_SETTING_KEYS.map(({ field, labelKey }) => {
-                        const switchId = `group-setting-${field}`;
-                        const controlDisabled = !isGroupAdmin || savingGroupSettings;
-                        return (
-                          <Field
-                            key={field}
-                            orientation="horizontal"
-                            data-disabled={controlDisabled ? true : undefined}
-                          >
-                            <FieldContent>
-                              <FieldLabel htmlFor={switchId}>
-                                {t.inbox.groupSettings[labelKey]}
-                              </FieldLabel>
-                            </FieldContent>
-                            <Switch
-                              id={switchId}
-                              disabled={controlDisabled}
-                              checked={Boolean(effectiveGroupSettings[field])}
-                              onCheckedChange={(checked) => {
-                                setGroupSettingsDraft((prev) => ({
-                                  ...(prev ?? effectiveGroupSettings),
-                                  [field]: checked,
-                                }));
-                              }}
-                            />
-                          </Field>
-                        );
-                      })}
-                    </FieldGroup>
+                    <FieldSet>
+                      <FieldLegend className="sr-only">{t.inbox.groupSettingsTab}</FieldLegend>
+                      <FieldGroup className="gap-3">
+                        {GROUP_SETTING_KEYS.map(({ field, labelKey }) => {
+                          const switchId = `group-setting-${field}`;
+                          const controlDisabled = !isGroupAdmin || savingGroupSettings;
+                          return (
+                            <Field
+                              key={field}
+                              orientation="horizontal"
+                              data-disabled={controlDisabled ? true : undefined}
+                            >
+                              <FieldContent>
+                                <FieldLabel htmlFor={switchId}>
+                                  {t.inbox.groupSettings[labelKey]}
+                                </FieldLabel>
+                              </FieldContent>
+                              <Switch
+                                id={switchId}
+                                disabled={controlDisabled}
+                                checked={Boolean(effectiveGroupSettings[field])}
+                                onCheckedChange={(checked) => {
+                                  setGroupSettingsDraft((prev) => ({
+                                    ...(prev ?? effectiveGroupSettings),
+                                    [field]: checked,
+                                  }));
+                                }}
+                              />
+                            </Field>
+                          );
+                        })}
+                      </FieldGroup>
+                    </FieldSet>
 
                     {isGroupAdmin ? (
                       <div className="flex flex-col gap-2 pt-1">

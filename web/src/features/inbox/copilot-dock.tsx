@@ -46,7 +46,7 @@ import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber, formatPercent } from "@/i18n/formatters";
 import type { ApprovalDTO, MessageDTO, ReplySuggestionDTO } from "@/lib/api";
 import {
-  extractApprovalDraftText as extractSharedDraftText,
+  extractApprovalPreviewText,
   isApprovalTextEditableAction,
 } from "@/lib/approval-utils";
 
@@ -69,10 +69,6 @@ interface CopilotDockProps {
   onDismissSuggestions: () => void;
   onUseSuggestion: (suggestion: ReplySuggestionDTO) => void;
   onSendSuggestion: (suggestion: ReplySuggestionDTO) => void;
-}
-
-export function extractApprovalDraftText(item: ApprovalDTO): string {
-  return extractSharedDraftText(item) || item.source_quote || item.action_type;
 }
 
 export function CopilotDock({
@@ -195,7 +191,7 @@ export function CopilotDock({
             {hasApprovals ? (
               <ItemGroup className="gap-2">
                 {approvals.map((item) => {
-                  const draftText = extractApprovalDraftText(item);
+                  const draftText = extractApprovalPreviewText(item);
                   const canEditText = isApprovalTextEditableAction(item.action_type);
                   const canLoadInComposer =
                     item.action_type === "send_reply" || item.action_type === "quote_reply";
@@ -206,9 +202,9 @@ export function CopilotDock({
                     <Item
                       key={item.id}
                       role="listitem"
-                      variant="outline"
+                      variant="card"
                       size="xs"
-                      className="gap-1.5 bg-card sm:gap-2"
+                      className="gap-1.5 sm:gap-2"
                     >
                       <ItemHeader>
                         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -436,9 +432,9 @@ export function CopilotDock({
                         <Item
                           key={suggestion.id}
                           role="listitem"
-                          variant="outline"
+                          variant="card"
                           size="xs"
-                          className="gap-2 bg-card"
+                          className="gap-2"
                         >
                           <ItemContent className="basis-full gap-1.5">
                             {suggestion.label ? (

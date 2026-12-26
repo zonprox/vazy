@@ -8,6 +8,7 @@ import {
   CheckIcon,
   ClockIcon,
   FileAudioIcon,
+  FilmIcon,
   FlameIcon,
   ItalicIcon,
   LandmarkIcon,
@@ -58,7 +59,15 @@ import {
   InputGroupAddon,
   InputGroupTextarea,
 } from "@/components/ui/input-group";
-import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemMedia,
+  ItemTitle,
+} from "@/components/ui/item";
 import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -100,6 +109,7 @@ import {
   recordRecentSticker,
   replaceRecentStickers,
 } from "@/lib/recent-stickers";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import { fetchCached, getCached } from "@/lib/swr-cache";
 import { TEXT_STYLE_COLOR_OPTIONS } from "@/lib/text-style-colors";
 
@@ -142,6 +152,7 @@ interface ChatComposerProps {
   onSendVoiceBlob: (blob: Blob, fileName: string, durationMs: number) => Promise<void>;
   onOpenModal: (modal: ComposerModalKind) => void;
   groupMembers: ZaloGroupMemberDTO[];
+  mentionAliasByUid?: Readonly<Record<string, string>>;
   mentionSelections: Array<{ uid: string; label: string }>;
   onAddMentionSelection: (item: { uid: string; label: string }) => void;
   onNotifyTyping: () => void;
@@ -178,6 +189,7 @@ export function ChatComposer({
   onSendVoiceBlob,
   onOpenModal,
   groupMembers,
+  mentionAliasByUid,
   onAddMentionSelection,
   onNotifyTyping,
   enterToSend = true,
@@ -576,37 +588,45 @@ export function ChatComposer({
     [thread.account_id, onSendSticker],
   );
 
-  // Detect @mention query at end of draft
+  // Detect @mention query at end of draft — always prefer alias (tên gợi nhớ) over original name.
   const mentionQueryMatch = /(?:^|\s)@([^\s@]*)$/.exec(draft);
   const mentionQuery = mentionQueryMatch ? (mentionQueryMatch[1] ?? "").toLowerCase() : null;
   const mentionCandidates = React.useMemo(() => {
     if (mentionQuery === null) return [];
-    const list: Array<{ uid: string; label: string }> = [];
+    const list: Array<{ uid: string; label: string; originalName?: string }> = [];
     if (thread.thread_type === "group") {
       list.push({ uid: "-1", label: "All" });
       for (const m of groupMembers) {
         if (m.status === "active") {
-          list.push({ uid: m.user_id, label: m.display_name || m.user_id });
+          const alias = m.alias?.trim() || mentionAliasByUid?.[m.user_id]?.trim() || "";
+          const original = m.original_name?.trim() || m.display_name?.trim() || "";
+          const label = alias || original || m.user_id;
+          list.push({
+            uid: m.user_id,
+            label,
+            ...(original && original !== label ? { originalName: original } : {}),
+          });
         }
       }
     } else if (!thread.is_my_cloud) {
-      list.push({ uid: thread.thread_id, label: thread.display_name || thread.thread_id });
+      const alias = mentionAliasByUid?.[thread.thread_id]?.trim() || thread.alias?.trim() || "";
+      const original = thread.original_name?.trim() || thread.display_name?.trim() || "";
+      const label = alias || original || thread.thread_id;
+      list.push({
+        uid: thread.thread_id,
+        label,
+        ...(original && original !== label ? { originalName: original } : {}),
+      });
     }
     return list
-      .filter((c) => !mentionQuery || c.label.toLowerCase().includes(mentionQuery))
+      .filter((c) => matchesSearchQuery(mentionQuery ?? "", c.label, c.originalName, c.uid))
       .slice(0, 8);
-  }, [mentionQuery, thread, groupMembers]);
+  }, [mentionQuery, thread, groupMembers, mentionAliasByUid]);
 
   const filteredQuickMessages = React.useMemo(() => {
     if (slashMatch === null) return [];
-    const q = slashMatch.toLowerCase();
     return quickMessages
-      .filter(
-        (qm) =>
-          !q ||
-          qm.keyword.toLowerCase().includes(q) ||
-          qm.title.toLowerCase().includes(q),
-      )
+      .filter((qm) => matchesSearchQuery(slashMatch, qm.keyword, qm.title))
       .slice(0, 8);
   }, [slashMatch, quickMessages]);
 
@@ -720,7 +740,7 @@ export function ChatComposer({
   return (
     <div
       className={cn(
-        "relative flex w-full flex-col gap-2 rounded-3xl transition-colors",
+        "relative flex w-full flex-col gap-2 rounded-3xl transition-colors motion-reduce:transition-none",
         dragging && "ring-2 ring-brand bg-brand/5",
       )}
       onDragOver={(e) => {
@@ -741,37 +761,61 @@ export function ChatComposer({
     >
       {/* @Mention Popup */}
       {mentionCandidates.length > 0 ? (
-        <div
+        <Item
+          variant="card"
+          size="xs"
           role="region"
           aria-label={t.inbox.mentionHint}
-          className="flex flex-wrap items-center gap-1 rounded-2xl border border-border bg-popover p-2 shadow-md"
+          className="gap-1.5"
         >
-          <span className="flex items-center gap-1 px-1.5 text-xs text-muted-foreground">
+          <span className="flex items-center gap-1 px-1 text-xs text-muted-foreground">
             <AtSignIcon aria-hidden="true" className="size-3.5" />
             <span>{t.inbox.mentionHint}</span>
           </span>
-          {mentionCandidates.map((cand) => (
-            <Button
-              key={cand.uid}
-              type="button"
-              variant="secondary"
-              size="xs"
-              onClick={() => insertMention(cand)}
-            >
-              {cand.uid === "-1" ? t.inbox.mentionAll : `@${cand.label}`}
-            </Button>
-          ))}
-        </div>
+          {mentionCandidates.map((cand) =>
+            cand.originalName ? (
+              <Tooltip key={cand.uid}>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => insertMention({ uid: cand.uid, label: cand.label })}
+                    />
+                  }
+                >
+                  @{cand.label}
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  {interpolate(t.contacts.originalNameTooltip, { name: cand.originalName })}
+                </TooltipContent>
+              </Tooltip>
+            ) : (
+              <Button
+                key={cand.uid}
+                type="button"
+                variant="secondary"
+                size="xs"
+                onClick={() => insertMention({ uid: cand.uid, label: cand.label })}
+              >
+                {cand.uid === "-1" ? t.inbox.mentionAll : `@${cand.label}`}
+              </Button>
+            ),
+          )}
+        </Item>
       ) : null}
 
       {/* '/' Quick Messages Popup */}
       {slashMatch !== null ? (
-        <div
+        <Item
+          variant="card"
+          size="xs"
           role="region"
           aria-label={t.inbox.quickMsgHint}
-          className="flex flex-col gap-1 rounded-2xl border border-border bg-popover p-2 shadow-md"
+          className="flex-col flex-nowrap items-stretch gap-1.5"
         >
-          <div className="flex items-center gap-1.5 px-1.5 text-xs font-medium text-muted-foreground">
+          <div className="flex items-center gap-1.5 px-1 text-xs font-medium text-muted-foreground">
             <ZapIcon aria-hidden="true" className="size-3.5 text-brand" />
             <span>{t.inbox.quickMsgHint}</span>
           </div>
@@ -786,10 +830,11 @@ export function ChatComposer({
             </Empty>
           ) : (
             <ScrollArea className="max-h-40">
-              <div className="flex flex-col gap-1 pe-1">
+              <ItemGroup className="gap-1 pe-1">
                 {filteredQuickMessages.map((qm) => (
                   <Item
                     key={qm.id}
+                    role="listitem"
                     size="xs"
                     render={
                       <button
@@ -809,10 +854,10 @@ export function ChatComposer({
                     </ItemContent>
                   </Item>
                 ))}
-              </div>
+              </ItemGroup>
             </ScrollArea>
           )}
-        </div>
+        </Item>
       ) : null}
 
       {/* Linked Pending AI Approval Banner */}
@@ -926,10 +971,12 @@ export function ChatComposer({
 
       {/* Active Formatting / Urgency / TTL Toolbar */}
       {formattingOpen ? (
-        <div
+        <Item
+          variant="surface"
+          size="xs"
           role="toolbar"
           aria-label={t.inbox.formattingAction}
-          className="flex flex-wrap items-center gap-2 rounded-2xl border border-border bg-surface px-2.5 py-2"
+          className="gap-2 py-2"
         >
           <ToggleGroup
             multiple
@@ -1037,7 +1084,7 @@ export function ChatComposer({
               {t.common.clear}
             </Button>
           ) : null}
-        </div>
+        </Item>
       ) : null}
 
       {/* Hidden File & Audio Inputs */}
@@ -1184,10 +1231,12 @@ export function ChatComposer({
                 >
                   <TabsList className="w-full">
                     <TabsTrigger value="stickers" className="flex-1">
-                      {t.inbox.stickersTab}
+                      <SmileIcon data-icon="inline-start" aria-hidden="true" />
+                      <span>{t.inbox.stickersTab}</span>
                     </TabsTrigger>
                     <TabsTrigger value="gifs" className="flex-1">
-                      {t.inbox.gifsTab}
+                      <FilmIcon data-icon="inline-start" aria-hidden="true" />
+                      <span>{t.inbox.gifsTab}</span>
                     </TabsTrigger>
                   </TabsList>
 

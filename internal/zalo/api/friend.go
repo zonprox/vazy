@@ -397,11 +397,6 @@ func (c *Client) GetFriendOnlines(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
-// GetOnlineFriends preserves compatibility for existing callers of GetFriendOnlines.
-func (c *Client) GetOnlineFriends(ctx context.Context) ([]string, error) {
-	return c.GetFriendOnlines(ctx)
-}
-
 // LastOnline queries the last online timestamp of uid.
 func (c *Client) LastOnline(ctx context.Context, uid string) (LastOnlineInfo, error) {
 	if strings.TrimSpace(uid) == "" {

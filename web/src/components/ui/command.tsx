@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { InputGroup, InputGroupAddon } from "@/components/ui/input-group"
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard"
 import { useOptionalI18n } from "@/i18n/context"
 
 function Command({
@@ -70,9 +71,12 @@ function CommandInput({
   className,
   "aria-label": ariaLabel,
   placeholder,
+  onCompositionEnd,
+  onKeyDown,
   ...props
 }: React.ComponentProps<typeof CommandPrimitive.Input>) {
   const { t } = useOptionalI18n()
+  const { onCompositionEnd: trackCompositionEnd, isImeComposing } = useImeEnterGuard()
   return (
     <div data-slot="command-input-wrapper" className="p-1.5 pb-1">
       <InputGroup className="h-9 bg-input/50">
@@ -83,6 +87,18 @@ function CommandInput({
           data-slot="input-group-control"
           aria-label={ariaLabel ?? placeholder ?? t.nav.commandPalettePlaceholder}
           placeholder={placeholder}
+          onCompositionEnd={(event) => {
+            trackCompositionEnd(event)
+            onCompositionEnd?.(event)
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && isImeComposing(event)) {
+              event.preventDefault()
+              event.stopPropagation()
+              return
+            }
+            onKeyDown?.(event)
+          }}
           className={cn(
             "flex-1 bg-transparent pe-3 text-sm outline-hidden placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50",
             className
@@ -105,7 +121,7 @@ function CommandList({
       data-slot="command-list"
       aria-label={ariaLabel ?? t.nav.commandPaletteTitle}
       className={cn(
-        "max-h-72 scroll-py-1 overflow-x-hidden overflow-y-auto overscroll-contain outline-none",
+        "max-h-72 scroll-py-1 scroll-fade-y scrollbar-thin overflow-x-hidden overflow-y-auto overscroll-contain outline-none",
         className
       )}
       {...props}

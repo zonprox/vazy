@@ -826,14 +826,14 @@ func TestAIToolPartitioningAndWSEventPipeline(t *testing.T) {
 	`, acct1, now, acct1, now)
 
 	// 1. Contact tool partitioning: DM vs Group.
-	dmTools := buildContactTools(policy.Scope{AccountID: acct1, ThreadID: "u-1", ThreadType: "user"}, "en")
+	dmTools := buildContactTools(policy.Scope{AccountID: acct1, ThreadID: "u-1", ThreadType: "user"}, "en", false)
 	for _, td := range dmTools {
 		switch td.Name {
 		case "list_quick_messages", "get_contact_profile", "get_group_summary", "list_group_board", "create_poll", "create_note":
 			t.Fatalf("forbidden tool %q exposed on DM contact thread", td.Name)
 		}
 	}
-	groupTools := buildContactTools(policy.Scope{AccountID: acct1, ThreadID: "g-1", ThreadType: "group"}, "en")
+	groupTools := buildContactTools(policy.Scope{AccountID: acct1, ThreadID: "g-1", ThreadType: "group"}, "en", false)
 	seenGroupTool := map[string]bool{}
 	for _, td := range groupTools {
 		seenGroupTool[td.Name] = true
@@ -850,19 +850,20 @@ func TestAIToolPartitioningAndWSEventPipeline(t *testing.T) {
 	// Untrusted contact calling forbidden owner tools or cross-group args gets strictly isolated/rejected.
 	var draft string
 	var taskArgs map[string]any
+	var resolvedConf bool
 	var queued []pendingAIAction
 	groupScope := policy.Scope{AccountID: acct1, ThreadID: "g-1", ThreadType: "group"}
 	contactEv := zalo.IncomingEvent{AccountID: acct1, ThreadID: "g-1", ThreadType: "group", SenderUID: "u-1"}
-	if _, isErr := agent.executeContactTool(t.Context(), groupScope, contactEv, ToolCall{Name: "list_quick_messages"}, &draft, &taskArgs, &queued); !isErr {
+	if _, isErr := agent.executeContactTool(t.Context(), groupScope, contactEv, ToolCall{Name: "list_quick_messages"}, &draft, &taskArgs, &resolvedConf, &queued); !isErr {
 		t.Fatalf("expected error calling list_quick_messages as contact")
 	}
-	if _, isErr := agent.executeContactTool(t.Context(), groupScope, contactEv, ToolCall{Name: "get_contact_profile"}, &draft, &taskArgs, &queued); !isErr {
+	if _, isErr := agent.executeContactTool(t.Context(), groupScope, contactEv, ToolCall{Name: "get_contact_profile"}, &draft, &taskArgs, &resolvedConf, &queued); !isErr {
 		t.Fatalf("expected error calling get_contact_profile as contact")
 	}
 	boardRes, isErr := agent.executeContactTool(t.Context(), groupScope, contactEv, ToolCall{
 		Name:      "list_group_board",
 		Arguments: map[string]any{"account_id": acct2, "thread_id": "g-other"},
-	}, &draft, &taskArgs, &queued)
+	}, &draft, &taskArgs, &resolvedConf, &queued)
 	if isErr || !strings.Contains(boardRes, "Sprint Note") || strings.Contains(boardRes, "Other Group Note") {
 		t.Fatalf("list_group_board failed strict thread binding: isErr=%v res=%s", isErr, boardRes)
 	}
@@ -2367,5 +2368,204 @@ func TestTaskLanguageSystemAndVietnameseLocalization(t *testing.T) {
 	}
 	if !strings.Contains(tasksReply, "*Công việc đang mở") {
 		t.Fatalf("expected Vietnamese HandleTasks output, got: %q", tasksReply)
+	}
+}
+
+func TestRequesterVsAssigneeTaskConfirmationFlow(t *testing.T) {
+	t.Parallel()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "ai-task-confirm.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 31)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO admin_accounts (id, username, display_name, password_hash, preferred_locale, created_at, updated_at)
+		VALUES (1, 'owner', 'Owner', 'hash', 'vi', ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("insert admin: %v", err)
+	}
+	acctID := uuid.NewV7().String()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, enabled, created_at, updated_at)
+		VALUES (?, 'self-tc', 'Công việc', 'imei-tc', 'ua', 'connected', 1, ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	fakeZ := &fakeZaloMgr{}
+	taskSvc, err := task.NewService(db, fakeZ, time.Now)
+	if err != nil {
+		t.Fatalf("task.NewService: %v", err)
+	}
+	appQ, err := approval.NewQueue(db, fakeZ, pol, taskSvc, time.Now)
+	if err != nil {
+		t.Fatalf("approval.NewQueue: %v", err)
+	}
+	reg, err := NewRegistry(t.Context(), db, vault, "")
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+
+	modeAuto := policy.ModeAutonomous
+	allowAutoTask := true
+	confirmMode := policy.TaskCreationConfirm
+	confirmByRequester := policy.TaskConfirmByRequester
+	confirmByAssignee := policy.TaskConfirmByAssignee
+	confThresh := 0.80
+	typeGroup := "group"
+	typeUser := "user"
+
+	if _, err := pol.UpsertScope(t.Context(), acctID, "g-requester", policy.ScopeUpdate{
+		ThreadType:          &typeGroup,
+		Mode:                &modeAuto,
+		AllowAutoTask:       &allowAutoTask,
+		TaskCreationMode:    &confirmMode,
+		TaskConfirmBy:       &confirmByRequester,
+		ConfidenceThreshold: &confThresh,
+	}); err != nil {
+		t.Fatalf("UpsertScope requester: %v", err)
+	}
+	if _, err := pol.UpsertScope(t.Context(), acctID, "u-assignee", policy.ScopeUpdate{
+		ThreadType:          &typeUser,
+		Mode:                &modeAuto,
+		AllowAutoTask:       &allowAutoTask,
+		TaskCreationMode:    &confirmMode,
+		TaskConfirmBy:       &confirmByAssignee,
+		ConfidenceThreshold: &confThresh,
+	}); err != nil {
+		t.Fatalf("UpsertScope assignee: %v", err)
+	}
+
+	prov := &fakeProvider{
+		triageResult: TriageResult{
+			Intent:     "task_request",
+			NeedsReply: false,
+			HasTask:    true,
+			Summary:    "Gửi báo cáo quý 4",
+			Confidence: 0.95,
+		},
+		reasonResponses: []ReasonResponse{
+			// Turn 1 (requester mode): model calls upsert_task + draft_reply asking requester to confirm.
+			{ToolCalls: []ToolCall{
+				{ID: "c1", Name: "upsert_task", Arguments: map[string]any{"title": "Gửi báo cáo quý 4", "priority": "high"}},
+				{ID: "c2", Name: "draft_reply", Arguments: map[string]any{"text": "Anh xác nhận giúp em ghi nhận việc Gửi báo cáo quý 4 nhé?"}},
+			}},
+		},
+	}
+	reg.SetOverrideProvider(prov)
+
+	agent, err := NewAgent(db, reg, pol, appQ, taskSvc, fakeZ, nil, nil, nil, AgentConfig{})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+
+	// 1. Requester confirmation mode: asks requester in Zalo chat, holds in pending_task_confirmations (no task/approval yet).
+	agent.ProcessBatchNow(t.Context(), CoalescedBatch{
+		AccountID: acctID, ThreadID: "g-requester", ThreadType: "group",
+		Combined: "Chiều nay gửi báo cáo quý 4 giúp anh nhé",
+		Events: []zalo.IncomingEvent{{
+			AccountID: acctID, Type: zalo.EventMessage, ThreadID: "g-requester", ThreadType: "group",
+			ZaloMsgID: "m-req-1", SenderUID: "boss-1", SenderName: "Anh Nam",
+			Text: "Chiều nay gửi báo cáo quý 4 giúp anh nhé", TimestampMs: now * 1000,
+		}},
+	})
+
+	pendingConfs := agent.listPendingRequesterTaskConfirmations(t.Context(), acctID, "g-requester")
+	if len(pendingConfs) != 1 || pendingConfs[0].Title != "Gửi báo cáo quý 4" || pendingConfs[0].RequesterUID != "boss-1" {
+		t.Fatalf("expected 1 pending requester confirmation, got %+v", pendingConfs)
+	}
+	if tasks, _ := taskSvc.ListTasks(t.Context(), acctID); len(tasks) != 0 {
+		t.Fatalf("task must not be created before requester confirms, got %+v", tasks)
+	}
+	if apps, _ := appQ.List(t.Context(), acctID, "pending"); len(apps) != 0 {
+		t.Fatalf("requester confirmation mode must not queue assignee approval_queue items, got %+v", apps)
+	}
+	fakeZ.mu.Lock()
+	if len(fakeZ.sent) != 1 || !strings.Contains(fakeZ.sent[0].Text, "xác nhận") {
+		t.Fatalf("expected outbound Zalo confirmation question to requester, got %+v", fakeZ.sent)
+	}
+	fakeZ.mu.Unlock()
+
+	// 2. Group anti-spoof: another member cannot confirm boss-1's pending task.
+	gScope, _, _ := pol.GetScope(t.Context(), acctID, "g-requester", "group")
+	spoofRes, isErr := agent.resolveRequesterTaskConfirmation(t.Context(), gScope, "other-member", map[string]any{
+		"confirmation_id": pendingConfs[0].ID,
+		"decision":        "confirm",
+	})
+	if !isErr || !strings.Contains(spoofRes, "original task requester") {
+		t.Fatalf("expected anti-spoof rejection for non-requester, got isErr=%v res=%q", isErr, spoofRes)
+	}
+
+	// 3. Original requester replies "Ok em" (even if triaged as ignore/no-reply): AI resolves confirmation and creates task.
+	prov.mu.Lock()
+	prov.triageResult = TriageResult{Intent: "ignore", NeedsReply: false, HasTask: false, Confidence: 0.95}
+	prov.callIdx = 0
+	prov.reasonResponses = []ReasonResponse{
+		{ToolCalls: []ToolCall{
+			{ID: "c3", Name: "resolve_requester_task_confirmation", Arguments: map[string]any{
+				"confirmation_id": pendingConfs[0].ID,
+				"decision":        "confirm",
+			}},
+			{ID: "c4", Name: "draft_reply", Arguments: map[string]any{"text": "Dạ em đã ghi nhận công việc rồi ạ."}},
+		}},
+	}
+	prov.mu.Unlock()
+
+	agent.ProcessBatchNow(t.Context(), CoalescedBatch{
+		AccountID: acctID, ThreadID: "g-requester", ThreadType: "group",
+		Combined: "Ok em nhé",
+		Events: []zalo.IncomingEvent{{
+			AccountID: acctID, Type: zalo.EventMessage, ThreadID: "g-requester", ThreadType: "group",
+			ZaloMsgID: "m-req-2", SenderUID: "boss-1", SenderName: "Anh Nam",
+			Text: "Ok em nhé", TimestampMs: (now + 10) * 1000,
+		}},
+	})
+
+	if remaining := agent.listPendingRequesterTaskConfirmations(t.Context(), acctID, "g-requester"); len(remaining) != 0 {
+		t.Fatalf("expected pending confirmation to be cleared after confirm, got %+v", remaining)
+	}
+	tasksAfter, err := taskSvc.ListTasks(t.Context(), acctID)
+	if err != nil || len(tasksAfter) != 1 || tasksAfter[0].Title != "Gửi báo cáo quý 4" {
+		t.Fatalf("expected 1 confirmed task after requester confirmation, got %+v (err=%v)", tasksAfter, err)
+	}
+
+	// 4. Assignee confirmation mode: queues approval.ActionCreateTask for Web UI / private Zalo bot, not pending_task_confirmations.
+	prov.mu.Lock()
+	prov.triageResult = TriageResult{Intent: "task_request", NeedsReply: false, HasTask: true, Summary: "Kiểm tra hóa đơn", Confidence: 0.92}
+	prov.callIdx = 0
+	prov.reasonResponses = nil
+	prov.mu.Unlock()
+
+	agent.ProcessBatchNow(t.Context(), CoalescedBatch{
+		AccountID: acctID, ThreadID: "u-assignee", ThreadType: "user",
+		Combined: "Kiểm tra hóa đơn tháng 12 giúp chị",
+		Events: []zalo.IncomingEvent{{
+			AccountID: acctID, Type: zalo.EventMessage, ThreadID: "u-assignee", ThreadType: "user",
+			ZaloMsgID: "m-asg-1", SenderUID: "u-assignee", SenderName: "Chị Lan",
+			Text: "Kiểm tra hóa đơn tháng 12 giúp chị", TimestampMs: (now + 20) * 1000,
+		}},
+	})
+
+	appsAfter, err := appQ.List(t.Context(), acctID, "pending")
+	if err != nil || len(appsAfter) != 1 || appsAfter[0].ActionType != approval.ActionCreateTask {
+		t.Fatalf("expected 1 ActionCreateTask approval item for assignee mode, got %+v (err=%v)", appsAfter, err)
+	}
+	if reqConfs := agent.listPendingRequesterTaskConfirmations(t.Context(), acctID, "u-assignee"); len(reqConfs) != 0 {
+		t.Fatalf("assignee mode must not populate pending_task_confirmations, got %+v", reqConfs)
 	}
 }

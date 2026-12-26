@@ -25,7 +25,7 @@ type GeminiConfig struct {
 	HTTPClient     *http.Client
 }
 
-// GeminiProvider implements Provider using google.golang.org/genai v1.85.0
+// GeminiProvider implements Provider and VisionProvider using google.golang.org/genai v1.85.0
 // (Interactions API, Decisions API v1beta, Transcribe v1beta, and Embeddings API).
 // Zero legacy GenerateContent or gemini-1.5/2.0/2.5 models are used.
 type GeminiProvider struct {
@@ -34,6 +34,8 @@ type GeminiProvider struct {
 	reasonerModel  string
 	embeddingModel string
 }
+
+var _ VisionProvider = (*GeminiProvider)(nil)
 
 // NewGeminiProvider constructs a GeminiProvider configured with v1beta for Interactions/Decisions/Transcribe.
 func NewGeminiProvider(ctx context.Context, cfg GeminiConfig) (*GeminiProvider, error) {
@@ -308,6 +310,41 @@ func (g *GeminiProvider) Transcribe(ctx context.Context, audio []byte, mimeType 
 	return strings.TrimSpace(extractInteractionText(resp)), nil
 }
 
+// DescribeImage analyzes an image or Zalo sticker via v1beta Interactions multimodal input.
+func (g *GeminiProvider) DescribeImage(ctx context.Context, imageBytes []byte, mimeType string, prompt string) (string, error) {
+	if len(imageBytes) == 0 {
+		return "", errors.New("image payload is empty")
+	}
+	mt := normalizeGeminiImageMIME(mimeType)
+	b64 := base64.StdEncoding.EncodeToString(imageBytes)
+	cleanPrompt := strings.TrimSpace(prompt)
+	if cleanPrompt == "" {
+		cleanPrompt = imageVisionPrompt
+	}
+
+	resp, err := g.client.Interactions.Create(ctx, operations.CreateInteractionRequest{
+		APIVersion: new("v1beta"),
+		Body: operations.NewCreateInteractionRequestBody(imodels.CreateModelInteraction{
+			Model: imodels.Model(g.reasonerModel),
+			Store: new(false),
+			Input: newInteractionsContentInput([]imodels.Content{
+				imodels.NewContent(imodels.TextContent{Text: cleanPrompt}),
+				imodels.NewContent(imodels.ImageContent{
+					Data:     new(b64),
+					MimeType: mt.ToPointer(),
+				}),
+			}),
+			GenerationConfig: &imodels.GenerationConfig{
+				MaxOutputTokens: new(512),
+			},
+		}),
+	})
+	if err != nil {
+		return "", fmt.Errorf("gemini describe image: %w", err)
+	}
+	return strings.TrimSpace(extractInteractionText(resp)), nil
+}
+
 // Embed computes normalized 768-dimensional embeddings using gemini-embedding-2.
 func (g *GeminiProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
@@ -417,5 +454,18 @@ func normalizeGeminiAudioMIME(raw string) imodels.AudioContentMimeType {
 		return imodels.AudioContentMimeTypeAudioFlac
 	default:
 		return imodels.AudioContentMimeTypeAudioMpeg
+	}
+}
+
+func normalizeGeminiImageMIME(raw string) imodels.ImageContentMimeType {
+	switch normalizeVisionImageMIME(raw) {
+	case mimeImageJPEG:
+		return imodels.ImageContentMimeTypeImageJpeg
+	case mimeImageWEBP:
+		return imodels.ImageContentMimeTypeImageWebp
+	case mimeImageGIF:
+		return imodels.ImageContentMimeTypeImageGif
+	default:
+		return imodels.ImageContentMimeTypeImagePng
 	}
 }

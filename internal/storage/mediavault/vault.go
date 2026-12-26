@@ -3,6 +3,7 @@
 package mediavault
 
 import (
+	"cmp"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -22,7 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -847,10 +848,17 @@ func (b *LocalBackend) List(ctx context.Context, prefix, cursor string, limit in
 		return BlobListPage{}, fmt.Errorf("walk local media blobs: %w", err)
 	}
 
-	sort.Slice(all, func(i, j int) bool { return all[i].Key < all[j].Key })
+	slices.SortFunc(all, func(a, b BlobObjectInfo) int { return cmp.Compare(a.Key, b.Key) })
 	startIdx := 0
 	if cursor != "" {
-		startIdx = sort.Search(len(all), func(i int) bool { return all[i].Key > cursor })
+		idx, found := slices.BinarySearchFunc(all, cursor, func(a BlobObjectInfo, target string) int {
+			return cmp.Compare(a.Key, target)
+		})
+		if found {
+			startIdx = idx + 1
+		} else {
+			startIdx = idx
+		}
 	}
 	if startIdx >= len(all) {
 		return BlobListPage{}, nil
@@ -937,8 +945,8 @@ func (b *LocalBackend) enforceMaxBytes(ctx context.Context, maxBytes int64) {
 	}
 
 	target := maxBytes * 80 / 100
-	sort.Slice(items, func(i, j int) bool {
-		return items[i].modTime.Before(items[j].modTime)
+	slices.SortFunc(items, func(a, b diskItem) int {
+		return a.modTime.Compare(b.modTime)
 	})
 	for _, it := range items {
 		if total <= target {

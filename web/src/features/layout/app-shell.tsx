@@ -13,7 +13,6 @@ import {
   PlugIcon,
   SearchIcon,
   SettingsIcon,
-  ShieldIcon,
   SlidersHorizontalIcon,
   SunIcon,
   UsersIcon,
@@ -21,7 +20,12 @@ import {
   WifiOffIcon,
   XIcon,
 } from "lucide-react";
-import { AccountBadge, AccountColorDot, AccountStatusBadge } from "@/components/account-badge";
+import {
+  AccountAvatarBadge,
+  AccountBadge,
+  AccountColorDot,
+  AccountHoverCardContent,
+} from "@/components/account-badge";
 import { BRAND_CREDIT_URL, BrandCredit } from "@/components/brand-credit";
 import { CommandPalette } from "@/components/command-palette";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -47,7 +51,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
+import { HoverCard, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Kbd } from "@/components/ui/kbd";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
@@ -78,7 +82,7 @@ import {
 } from "@/components/ui/tooltip";
 import { VazyMark } from "@/components/vazy-brand";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatNumber, formatRelativeTime } from "@/i18n/formatters";
+import { formatNumber } from "@/i18n/formatters";
 import { api, type Locale, type ZaloAccountDTO } from "@/lib/api";
 import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
@@ -157,6 +161,7 @@ function SidebarAccountSwitcher({
                   />
                 ) : null}
                 <AvatarFallback>{initialsFromName(activeAccount.label)}</AvatarFallback>
+                <AccountAvatarBadge status={activeAccount.status} />
               </Avatar>
             ) : (
               <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-sidebar-accent text-sidebar-accent-foreground">
@@ -459,9 +464,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const displayName = admin?.display_name || admin?.username || t.common.appName;
   const username = admin?.username || "admin";
   const initials = initialsFromName(displayName);
-  const activeAccountAvatarSrc = activeAccount
-    ? sanitizeImageSrc(activeAccount.avatar_url)
-    : undefined;
   const nextLocaleLabel = locale === "en" ? t.common.languageVi : t.common.languageEn;
   const localeButtonLabel = `${t.common.languageLabel}: ${nextLocaleLabel}`;
   const pendingApprovalsLabel = `${t.nav.approvals}: ${interpolate(t.nav.pendingBadge, { count: formatNumber(pendingCount, locale) })}`;
@@ -612,41 +614,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       <AccountColorDot colorTag={activeAccount.color_tag} />
                       <span className="truncate">{activeAccount.label}</span>
                     </HoverCardTrigger>
-                    <HoverCardContent align="start" side="bottom">
-                      <div className="flex items-start gap-3">
-                        <Avatar size="lg">
-                          {activeAccountAvatarSrc ? (
-                            <AvatarImage
-                              src={activeAccountAvatarSrc}
-                              alt={activeAccount.display_name || activeAccount.label}
-                            />
-                          ) : null}
-                          <AvatarFallback>{initialsFromName(activeAccount.label)}</AvatarFallback>
-                        </Avatar>
-                        <div className="flex min-w-0 flex-1 flex-col gap-1">
-                          <p className="truncate font-medium text-foreground">
-                            {activeAccount.label}
-                          </p>
-                          <p className="truncate text-xs text-muted-foreground">
-                            {activeAccount.display_name || activeAccount.zalo_uid || "—"}
-                          </p>
-                          <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                            <AccountStatusBadge status={activeAccount.status} />
-                            {activeAccount.has_proxy ? (
-                              <Badge variant="outline">
-                                <ShieldIcon data-icon="inline-start" aria-hidden="true" />
-                                <span>{t.connections.proxyConfigured}</span>
-                              </Badge>
-                            ) : null}
-                          </div>
-                          {activeAccount.last_connected_at > 0 ? (
-                            <p className="pt-0.5 text-xs text-muted-foreground tabular-nums">
-                              {formatRelativeTime(activeAccount.last_connected_at, locale)}
-                            </p>
-                          ) : null}
-                        </div>
-                      </div>
-                    </HoverCardContent>
+                    <AccountHoverCardContent account={activeAccount} />
                   </HoverCard>
                   <ButtonGroupSeparator />
                   <Tooltip>

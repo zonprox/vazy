@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/command";
 import { useI18n } from "@/i18n/context";
 import type { Locale, ZaloAccountDTO } from "@/lib/api";
+import { scoreSearchMatch } from "@/lib/search-normalize";
 import type { ThemePreference } from "@/lib/theme";
 import type { AppRoute } from "@/lib/workspace-context";
 
@@ -108,7 +109,7 @@ export function CommandPalette({
       title={t.nav.commandPaletteTitle}
       description={t.nav.commandPaletteDescription}
     >
-      <Command>
+      <Command filter={scoreSearchMatch}>
         <CommandInput placeholder={t.nav.commandPalettePlaceholder} />
         <CommandList>
           <CommandEmpty>{t.nav.commandPaletteEmpty}</CommandEmpty>

@@ -62,9 +62,7 @@ func NewCoalescer(
 	if maxWindow <= 0 {
 		maxWindow = MaxCoalesceWindow
 	}
-	if maxWindow < window {
-		maxWindow = window
-	}
+	maxWindow = max(maxWindow, window)
 	if nowFn == nil {
 		nowFn = time.Now
 	}
@@ -281,8 +279,8 @@ func (c *Coalescer) rescheduleLocked(key string, b *coalesceBucket, now time.Tim
 	remainingToMax := b.maxDeadline.Sub(now)
 	if remainingToMax <= 0 {
 		delay = 0
-	} else if delay > remainingToMax {
-		delay = remainingToMax
+	} else {
+		delay = min(delay, remainingToMax)
 	}
 
 	b.timer = time.AfterFunc(delay, func() {

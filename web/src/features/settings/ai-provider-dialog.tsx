@@ -53,6 +53,7 @@ import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { isBuiltinProvider, resolveProviderType } from "@/features/settings/ai-provider-helpers";
 import { interpolate, useI18n } from "@/i18n/context";
+import { scoreSearchMatch } from "@/lib/search-normalize";
 import {
   api,
   type AIProviderDTO,
@@ -232,7 +233,7 @@ function ModelPickerInput({
             <ChevronsUpDownIcon aria-hidden="true" />
           </PopoverTrigger>
           <PopoverContent align="end" className="w-[min(20rem,calc(100dvw-2rem))] gap-0 p-0">
-            <Command>
+            <Command filter={scoreSearchMatch}>
               <CommandInput
                 autoCorrect="off"
                 autoCapitalize="none"

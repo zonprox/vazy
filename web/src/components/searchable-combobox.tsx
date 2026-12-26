@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/combobox";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useOptionalI18n } from "@/i18n/context";
+import { normalizeSearchText } from "@/lib/search-normalize";
 
 export interface SearchableComboboxOption {
   value: string;
@@ -33,15 +34,6 @@ export interface SearchableComboboxProps {
   showClear?: boolean;
   className?: string;
   align?: "start" | "center" | "end";
-}
-
-function normalizeSearchText(input: string): string {
-  return input
-    .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
-    .replace(/đ/gi, "d")
-    .toLowerCase()
-    .trim();
 }
 
 export function SearchableCombobox({

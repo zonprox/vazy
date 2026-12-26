@@ -127,16 +127,9 @@ func (c *Client) JoinGroupLink(ctx context.Context, inviteLink string) error {
 	return err
 }
 
-// JoinGroupByLink preserves compatibility for existing callers of JoinGroupLink.
-func (c *Client) JoinGroupByLink(ctx context.Context, inviteLink string) error {
-	return c.JoinGroupLink(ctx, inviteLink)
-}
-
 // GetGroupInviteBoxList lists pending group invitations in the account's invite box.
 func (c *Client) GetGroupInviteBoxList(ctx context.Context, page, count int) ([]GroupInviteBoxEntry, error) {
-	if page < 0 {
-		page = 0
-	}
+	page = max(page, 0)
 	if count <= 0 {
 		count = 12
 	}

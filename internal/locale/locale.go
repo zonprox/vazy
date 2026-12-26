@@ -215,6 +215,14 @@ func TaskConfirmationAlert(loc, shortCode, accountLabel, threadName, title strin
 		shortCode, accountLabel, threadName, title, shortCode, shortCode)
 }
 
+// RequesterTaskConfirmPrompt formats a fallback Zalo reply asking the task requester to confirm before recording a task.
+func RequesterTaskConfirmPrompt(loc, title string) string {
+	if IsVI(loc) {
+		return fmt.Sprintf("Xác nhận giúp mình ghi nhận công việc \"%s\" nhé?", title)
+	}
+	return fmt.Sprintf("Could you confirm you'd like me to track the task \"%s\"?", title)
+}
+
 // NewTaskTrackedAlert formats a bot notification when AI automatically tracks a new task.
 func NewTaskTrackedAlert(loc, accountLabel, title, threadName string) string {
 	if IsVI(loc) {

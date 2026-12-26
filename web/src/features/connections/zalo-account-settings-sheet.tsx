@@ -1,4 +1,12 @@
 import * as React from "react";
+import {
+  BriefcaseBusinessIcon,
+  LaptopIcon,
+  ShieldIcon,
+  TagIcon,
+  UserIcon,
+  ZapIcon,
+} from "lucide-react";
 import { AccountColorDot } from "@/components/account-badge";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -109,24 +117,30 @@ export function ZaloAccountSettingsSheet({
             className="flex min-h-0 flex-1 flex-col gap-0"
           >
             <div className="px-6 py-2.5">
-              <TabsList className="w-full scroll-fade-x justify-start">
+              <TabsList className="w-full justify-start">
                 <TabsTrigger value="profile" className="shrink-0">
-                  {t.connections.zaloSettings.profileTab}
+                  <UserIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.connections.zaloSettings.profileTab}</span>
                 </TabsTrigger>
                 <TabsTrigger value="privacy" className="shrink-0">
-                  {t.connections.zaloSettings.privacyTab}
+                  <ShieldIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.connections.zaloSettings.privacyTab}</span>
                 </TabsTrigger>
                 <TabsTrigger value="devices" className="shrink-0">
-                  {t.connections.zaloSettings.devicesTab}
+                  <LaptopIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.connections.zaloSettings.devicesTab}</span>
                 </TabsTrigger>
                 <TabsTrigger value="labels" className="shrink-0">
-                  {t.connections.zaloSettings.labelsTab}
+                  <TagIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.connections.zaloSettings.labelsTab}</span>
                 </TabsTrigger>
                 <TabsTrigger value="quick_messages" className="shrink-0">
-                  {t.connections.zaloSettings.quickMessagesTab}
+                  <ZapIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.connections.zaloSettings.quickMessagesTab}</span>
                 </TabsTrigger>
                 <TabsTrigger value="business" className="shrink-0">
-                  {t.connections.zaloSettings.businessTab}
+                  <BriefcaseBusinessIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.connections.zaloSettings.businessTab}</span>
                 </TabsTrigger>
               </TabsList>
             </div>

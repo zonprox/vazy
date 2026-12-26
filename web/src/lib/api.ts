@@ -11,6 +11,7 @@ export type AccountStatus =
 
 export type ThreadMode = "ignore" | "observe" | "copilot" | "autonomous";
 export type TaskCreationMode = "auto" | "confirm";
+export type TaskConfirmBy = "assignee" | "requester";
 export type TaskStatus = "new" | "in_progress" | "waiting" | "done" | "overdue" | "archived";
 export type TaskPriority = "low" | "medium" | "high" | "urgent";
 export type AIProviderType = "gemini" | "openai" | "anthropic" | "ollama" | "openai_compatible";
@@ -125,6 +126,7 @@ export interface ScopeDTO {
   pronouns_profile: string;
   allow_auto_task: boolean;
   task_creation_mode: TaskCreationMode;
+  task_confirm_by?: TaskConfirmBy;
   allow_status_query: boolean;
   confidence_threshold: number;
   takeover_until: number;

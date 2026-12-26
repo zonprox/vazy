@@ -51,6 +51,9 @@ export interface Messages {
     paginationLabel: string;
     previous: string;
     next: string;
+    skip: string;
+    stepProgress: string;
+    selectRequiredError: string;
     previousPage: string;
     nextPage: string;
     morePages: string;
@@ -477,6 +480,7 @@ export interface Messages {
     modeCopilot: string;
     modeAutonomous: string;
     modeHints: {
+      ignore: string;
       observe: string;
       copilot: string;
       autonomous: string;
@@ -549,6 +553,11 @@ export interface Messages {
     taskCreationConfirm: string;
     taskCreationModeHint: string;
     taskCreationDisabledHint: string;
+    taskConfirmByField: string;
+    taskConfirmByRequester: string;
+    taskConfirmByAssignee: string;
+    taskConfirmByRequesterHint: string;
+    taskConfirmByAssigneeHint: string;
     allowStatusQuery: string;
     allowStatusQueryHint: string;
     aclBadge: string;
@@ -576,6 +585,33 @@ export interface Messages {
     noScopesDescription: string;
     noFilterMatchesTitle: string;
     noFilterMatchesDescription: string;
+    guidedSetupAction: string;
+    guidedSetupAria: string;
+    guidedSetupTitle: string;
+    guidedSetupDescription: string;
+    wizardOpenFullForm: string;
+    wizardStepModeTitle: string;
+    wizardStepModeDescription: string;
+    wizardStepRelationTitle: string;
+    wizardStepRelationDescription: string;
+    wizardStepStyleTitle: string;
+    wizardStepStyleDescription: string;
+    wizardStepContextTitle: string;
+    wizardStepContextDescription: string;
+    wizardStepGroupTitle: string;
+    wizardStepGroupDescription: string;
+    wizardContextInputLabel: string;
+    wizardContextInputPlaceholder: string;
+    wizardStyles: {
+      conciseProfessional: string;
+      conciseProfessionalDesc: string;
+      friendlyNatural: string;
+      friendlyNaturalDesc: string;
+      warmCasual: string;
+      warmCasualDesc: string;
+      detailedFormal: string;
+      detailedFormalDesc: string;
+    };
   };
   inbox: {
     eyebrow: string;
@@ -723,7 +759,6 @@ export interface Messages {
     sendFailedNotice: string;
     retrySendAction: string;
     discardFailedAction: string;
-    resyncingNotice: string;
     loadMoreThreadsAction: string;
     seenByLabel: string;
     quotedByLabel: string;
@@ -738,6 +773,22 @@ export interface Messages {
     voiceLabel: string;
     fileLabel: string;
     downloadAction: string;
+    previewAction: string;
+    previewTitleFallback: string;
+    previewSearchPlaceholder: string;
+    previewRowsCount: string;
+    previewPagesCount: string;
+    previewLinesCount: string;
+    previewTruncatedNotice: string;
+    previewScannedPdfNotice: string;
+    previewLegacyDocNotice: string;
+    previewEmptyContent: string;
+    previewNoMatches: string;
+    previewUnsupported: string;
+    previewCopyText: string;
+    previewCopied: string;
+    previewPageLabel: string;
+    previewSheetColumnFallback: string;
     stickerLabel: string;
     gifLabel: string;
     linkPreviewLabel: string;
@@ -1240,6 +1291,7 @@ export interface Messages {
       clearingMemoryCache: string;
       memoryCacheClearedToast: string;
       cleanupCategoriesLegend: string;
+      cleanupOptionsLegend: string;
       cleanupAgeLabel: string;
       ageAll: string;
       ageDays: string;
@@ -1279,6 +1331,7 @@ export interface Messages {
       notifyViaBotHint: string;
       retentionTitle: string;
       retentionDescription: string;
+      retentionProtectionLegend: string;
       imageRetentionLabel: string;
       videoRetentionLabel: string;
       voiceRetentionLabel: string;

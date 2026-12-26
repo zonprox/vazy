@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -68,6 +69,8 @@ type OpenAICompatibleProvider struct {
 	reasonerModel  string
 	embeddingModel string
 }
+
+var _ VisionProvider = (*OpenAICompatibleProvider)(nil)
 
 // NewOpenAICompatibleProvider constructs an OpenAICompatibleProvider.
 // It always sets WithAPIKey explicitly (even if empty) so ambient OPENAI_API_KEY env vars
@@ -228,6 +231,45 @@ func (p *OpenAICompatibleProvider) Reason(ctx context.Context, req ReasonRequest
 
 func (p *OpenAICompatibleProvider) Transcribe(context.Context, []byte, string) (string, error) {
 	return "", fmt.Errorf("%w: openai-compatible provider does not support audio transcription", ErrUnsupportedOperation)
+}
+
+// DescribeImage analyzes an image or Zalo sticker via OpenAI-compatible multimodal chat completions.
+func (p *OpenAICompatibleProvider) DescribeImage(ctx context.Context, imageBytes []byte, mimeType string, prompt string) (string, error) {
+	if len(imageBytes) == 0 {
+		return "", errors.New("image payload is empty")
+	}
+	mt := normalizeVisionImageMIME(mimeType)
+	b64 := base64.StdEncoding.EncodeToString(imageBytes)
+	cleanPrompt := strings.TrimSpace(prompt)
+	if cleanPrompt == "" {
+		cleanPrompt = imageVisionPrompt
+	}
+
+	params := openai.ChatCompletionNewParams{
+		Model:               p.reasonerModel,
+		MaxCompletionTokens: openai.Int(512),
+		Messages: []openai.ChatCompletionMessageParamUnion{
+			openai.UserMessage([]openai.ChatCompletionContentPartUnionParam{
+				openai.TextContentPart(cleanPrompt),
+				openai.ImageContentPart(openai.ChatCompletionContentPartImageImageURLParam{
+					URL: "data:" + mt + ";base64," + b64,
+				}),
+			}),
+		},
+	}
+
+	resp, err := p.client.Chat.Completions.New(ctx, params)
+	if err != nil && isUnsupportedMaxCompletionTokensError(err) {
+		params.MaxCompletionTokens = openai.ChatCompletionNewParams{}.MaxCompletionTokens
+		resp, err = p.client.Chat.Completions.New(ctx, params, option.WithJSONSet("max_tokens", 512))
+	}
+	if err != nil {
+		return "", fmt.Errorf("openai-compatible describe image (%s): %w", SanitizeProviderError(err, p.apiKey), err)
+	}
+	if len(resp.Choices) == 0 {
+		return "", nil
+	}
+	return strings.TrimSpace(resp.Choices[0].Message.Content), nil
 }
 
 func (p *OpenAICompatibleProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {

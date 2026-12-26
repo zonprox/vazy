@@ -11,11 +11,11 @@ const IME_COMPOSITION_END_WINDOW_MS = 50;
 export function useImeEnterGuard() {
   const lastCompositionEndAtRef = React.useRef<number | null>(null);
 
-  const onCompositionEnd = (event: React.CompositionEvent<HTMLElement>) => {
+  const onCompositionEnd = React.useCallback((event: React.CompositionEvent<HTMLElement>) => {
     lastCompositionEndAtRef.current = event.timeStamp;
-  };
+  }, []);
 
-  const isImeComposing = (event: React.KeyboardEvent<HTMLElement>): boolean => {
+  const isImeComposing = React.useCallback((event: React.KeyboardEvent<HTMLElement>): boolean => {
     if (event.nativeEvent.isComposing) {
       return true;
     }
@@ -23,7 +23,16 @@ export function useImeEnterGuard() {
     return (
       lastEnded !== null && Math.abs(event.timeStamp - lastEnded) < IME_COMPOSITION_END_WINDOW_MS
     );
-  };
+  }, []);
 
-  return { onCompositionEnd, isImeComposing };
+  const blockImeEnter = React.useCallback(
+    (event: React.KeyboardEvent<HTMLElement>) => {
+      if (event.key === "Enter" && isImeComposing(event)) {
+        event.preventDefault();
+      }
+    },
+    [isImeComposing],
+  );
+
+  return { onCompositionEnd, isImeComposing, blockImeEnter };
 }

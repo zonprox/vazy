@@ -509,4 +509,20 @@ func TestDetailedReplySettingsCustomPromptAndTakeoverCooldown(t *testing.T) {
 	if _, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{TaskCreationMode: &badTaskMode}); !errors.Is(err, ErrInvalidScope) {
 		t.Fatalf("expected ErrInvalidScope for bad task_creation_mode, got %v", err)
 	}
+	badConfirmBy := "manager"
+	if _, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{TaskConfirmBy: &badConfirmBy}); !errors.Is(err, ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope for bad task_confirm_by, got %v", err)
+	}
+	confirmMode := TaskCreationConfirm
+	confirmRequester := TaskConfirmByRequester
+	savedConfirm, err := eng.UpsertScope(t.Context(), acctID, "g-ops", ScopeUpdate{
+		TaskCreationMode: &confirmMode,
+		TaskConfirmBy:    &confirmRequester,
+	})
+	if err != nil {
+		t.Fatalf("UpsertScope requester confirmation: %v", err)
+	}
+	if savedConfirm.TaskCreationMode != TaskCreationConfirm || savedConfirm.TaskConfirmBy != TaskConfirmByRequester {
+		t.Fatalf("unexpected saved task confirm mode: %+v", savedConfirm)
+	}
 }

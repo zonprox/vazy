@@ -74,6 +74,7 @@ import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import {
@@ -122,18 +123,20 @@ function CreateGroupDialog({
     setSelectedUids(new Set());
   }, [open]);
 
-  const filteredFriends = React.useMemo(() => {
-    const q = friendQuery.trim().toLowerCase();
-    if (!q) return friends;
-    return friends.filter((f) => {
-      const label = contactLabel(f).toLowerCase();
-      return (
-        label.includes(q) ||
-        f.zalo_name.toLowerCase().includes(q) ||
-        f.phone_number.toLowerCase().includes(q)
-      );
-    });
-  }, [friends, friendQuery]);
+  const filteredFriends = React.useMemo(
+    () =>
+      friends.filter((f) =>
+        matchesSearchQuery(
+          friendQuery,
+          contactLabel(f),
+          f.zalo_name,
+          f.alias,
+          f.phone_number,
+          f.user_id,
+        ),
+      ),
+    [friends, friendQuery],
+  );
 
   const toggleFriend = (uid: string, checked: boolean) => {
     setSelectedUids((prev) => {
@@ -548,16 +551,10 @@ export function GroupsTab({
 
   const deferredQuery = React.useDeferredValue(query);
   const filteredGroups = React.useMemo(() => {
-    const q = deferredQuery.trim().toLowerCase();
     return groups.filter((g) => {
       if (typeFilter === "community" && g.group_type !== 2) return false;
       if (typeFilter === "group" && g.group_type === 2) return false;
-      if (!q) return true;
-      return (
-        g.name.toLowerCase().includes(q) ||
-        g.description.toLowerCase().includes(q) ||
-        g.group_id.toLowerCase().includes(q)
-      );
+      return matchesSearchQuery(deferredQuery, g.name, g.description, g.group_id);
     });
   }, [groups, typeFilter, deferredQuery]);
 
@@ -668,7 +665,7 @@ export function GroupsTab({
             <CardTitle render={<h2 />} className="flex items-center gap-2 text-base">
               <span>{t.contacts.invitesHeading}</span>
               <Badge variant="secondary" className="tabular-nums">
-                {invites.length}
+                {formatNumber(invites.length, locale)}
               </Badge>
             </CardTitle>
           </CardHeader>

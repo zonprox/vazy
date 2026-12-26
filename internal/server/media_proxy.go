@@ -26,6 +26,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"vazy/internal/docpreview"
 	"vazy/internal/mediacodec"
 	"vazy/internal/netguard"
 	"vazy/internal/storage"
@@ -319,11 +320,7 @@ func (s *MediaProxySigner) SignURLWithOptions(accountID, rawURL, blobID, staticB
 		expUnix = (nowUnix/bucketSec)*bucketSec + ttlSec
 	}
 
-	if frameMs < 0 {
-		frameMs = 0
-	} else if frameMs > stickerAPNGMaxDelayMs {
-		frameMs = stickerAPNGMaxDelayMs
-	}
+	frameMs = min(max(frameMs, 0), stickerAPNGMaxDelayMs)
 
 	payload := MediaProxyPayload{
 		AID:          accountID,
@@ -1141,6 +1138,232 @@ func (s *Server) handleMediaBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	lw.finalizeEmpty()
 	s.touchBlobAccessAsync(r.Context(), blobID)
+}
+
+func (s *Server) readArchivedBlobBytes(ctx context.Context, accountID, blobID string, maxBytes int64) ([]byte, string, string, error) {
+	if s.mediaVault == nil || strings.TrimSpace(blobID) == "" {
+		return nil, "", "", mediavault.ErrBlobNotFound
+	}
+	var (
+		blobAcct   string
+		shaHex     string
+		originURL  string
+		mimeType   string
+		byteSize   int64
+		storageKey string
+	)
+	err := s.db.SQL().QueryRowContext(ctx, `
+		SELECT account_id, sha256, origin_url, mime_type, byte_size, storage_key
+		FROM media_blobs
+		WHERE id = ? AND (account_id = ? OR account_id = '') AND status = 'stored'
+		LIMIT 1
+	`, blobID, accountID).Scan(&blobAcct, &shaHex, &originURL, &mimeType, &byteSize, &storageKey)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && strings.TrimSpace(storageKey) == "") {
+		return nil, "", "", mediavault.ErrBlobNotFound
+	}
+	if err != nil {
+		return nil, "", "", err
+	}
+	if byteSize > maxBytes {
+		return nil, "", "", docpreview.ErrDocumentTooLarge
+	}
+	var buf bytes.Buffer
+	if readErr := s.mediaVault.ReadRange(ctx, storageKey, blobAcct, shaHex, byteSize, 0, -1, &buf); readErr != nil {
+		if errors.Is(readErr, mediavault.ErrBlobNotFound) {
+			s.markBlobEvicted(ctx, blobID)
+		}
+		return nil, "", "", readErr
+	}
+	s.touchBlobAccessAsync(ctx, blobID)
+	return buf.Bytes(), mimeType, originURL, nil
+}
+
+func extractAccountBlobIDFromURL(rawURL, accountID string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", false
+	}
+	prefixes := []string{
+		"/api/v1/zalo/accounts/" + url.PathEscape(strings.TrimSpace(accountID)) + "/media/blob/",
+		"/api/v1/zalo/accounts/" + strings.TrimSpace(accountID) + "/media/blob/",
+	}
+	for _, prefix := range prefixes {
+		if rest, ok := strings.CutPrefix(u.Path, prefix); ok {
+			if rest != "" && !strings.Contains(rest, "/") {
+				if unesc, err := url.PathUnescape(rest); err == nil && unesc != "" {
+					return unesc, true
+				}
+				return rest, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (s *Server) handleMediaPreview(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	fileName := sanitizePreviewQueryFilename(r.URL.Query().Get("filename"))
+	mimeHint := sanitizePreviewQueryMIME(r.URL.Query().Get("mime"))
+
+	var (
+		data         []byte
+		detectedMIME string
+		originURL    string
+	)
+
+	// Path A: Direct archived blob URL belonging to this exact account.
+	if blobID, ok := extractAccountBlobIDFromURL(rawURL, accountID); ok {
+		b, m, orig, err := s.readArchivedBlobBytes(r.Context(), accountID, blobID, docpreview.MaxInputBytes)
+		if err != nil {
+			if errors.Is(err, docpreview.ErrDocumentTooLarge) {
+				writeError(w, http.StatusRequestEntityTooLarge, "document_too_large", "Document exceeds preview size limit")
+				return
+			}
+			if errors.Is(err, mediavault.ErrBlobNotFound) {
+				writeError(w, http.StatusNotFound, "blob_not_found", "Archived document not found")
+				return
+			}
+			writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived document")
+			return
+		}
+		data = b
+		detectedMIME = m
+		originURL = orig
+	} else {
+		// Path B: HMAC-signed media proxy URL or token belonging to this exact account.
+		if s.mediaSigner == nil || s.fetcher == nil {
+			writeError(w, http.StatusServiceUnavailable, "media_proxy_unavailable", "Media preview unavailable")
+			return
+		}
+		if token == "" && rawURL != "" {
+			u, parseErr := url.Parse(rawURL)
+			if parseErr == nil {
+				expectedEsc := "/api/v1/zalo/accounts/" + url.PathEscape(accountID) + "/media/proxy"
+				expectedRaw := "/api/v1/zalo/accounts/" + accountID + "/media/proxy"
+				if u.Path == expectedEsc || u.Path == expectedRaw {
+					token = strings.TrimSpace(u.Query().Get("token"))
+				}
+			}
+		}
+		if token == "" {
+			writeError(w, http.StatusForbidden, "invalid_media_token", "Signed media proxy token is required for preview")
+			return
+		}
+		payload, err := s.mediaSigner.VerifyToken(token, accountID)
+		if err != nil {
+			code := "invalid_media_token"
+			msg := "Invalid or cross-account media proxy token"
+			if errors.Is(err, ErrMediaTokenExpired) {
+				code = "expired_media_token"
+				msg = "Media proxy token expired"
+			}
+			writeError(w, http.StatusForbidden, code, msg)
+			return
+		}
+		originURL = payload.URL
+
+		// Archive-first if the token references an archived blob.
+		if payload.BlobID != "" && s.mediaVault != nil {
+			if b, m, _, arcErr := s.readArchivedBlobBytes(r.Context(), accountID, payload.BlobID, docpreview.MaxInputBytes); arcErr == nil && len(b) > 0 {
+				data = b
+				detectedMIME = m
+			} else if errors.Is(arcErr, docpreview.ErrDocumentTooLarge) {
+				writeError(w, http.StatusRequestEntityTooLarge, "document_too_large", "Document exceeds preview size limit")
+				return
+			}
+		}
+
+		// Fallback to SSRF-hardened bounded fetch from Zalo CDN.
+		if len(data) == 0 {
+			fetched, m, fetchErr := s.fetchBoundedBytes(r.Context(), payload.URL, docpreview.MaxInputBytes)
+			if fetchErr != nil {
+				targetHost := ""
+				if parsed, parseErr := url.Parse(payload.URL); parseErr == nil {
+					targetHost = parsed.Hostname()
+				}
+				s.writeMediaProxyFetchError(w, accountID, targetHost, fetchErr)
+				return
+			}
+			data = fetched
+			detectedMIME = m
+		}
+	}
+
+	if fileName == "" && originURL != "" {
+		if parsed, err := url.Parse(originURL); err == nil {
+			base := path.Base(parsed.Path)
+			if base != "" && base != "." && base != "/" {
+				if unesc, uErr := url.PathUnescape(base); uErr == nil && unesc != "" {
+					fileName = unesc
+				} else {
+					fileName = base
+				}
+			}
+		}
+	}
+	effectiveMIME := mimeHint
+	if effectiveMIME == "" {
+		effectiveMIME = detectedMIME
+	}
+
+	preview, err := docpreview.Extract(fileName, effectiveMIME, data)
+	if err != nil {
+		if errors.Is(err, docpreview.ErrDocumentTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "document_too_large", "Document exceeds preview size limit")
+			return
+		}
+		if errors.Is(err, docpreview.ErrUnsupportedFormat) {
+			writeError(w, http.StatusUnsupportedMediaType, "unsupported_document_format", "Document format is not supported for inline preview")
+			return
+		}
+		writeError(w, http.StatusUnprocessableEntity, "document_preview_failed", fmt.Sprintf("Failed to parse document for preview: %v", err))
+		return
+	}
+
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	writeJSON(w, http.StatusOK, preview)
+}
+
+func sanitizePreviewQueryFilename(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return ""
+	}
+	clean = strings.ReplaceAll(clean, "\\", "/")
+	clean = path.Base(clean)
+	if clean == "." || clean == "/" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range clean {
+		if r >= 0x20 && r != 0x7f && r != '<' && r != '>' {
+			b.WriteRune(r)
+			if b.Len() >= 255 {
+				break
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func sanitizePreviewQueryMIME(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return ""
+	}
+	mediaType, _, err := mime.ParseMediaType(clean)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(mediaType))
 }
 
 func (s *Server) writeMediaProxyFetchError(w http.ResponseWriter, accountID, targetHost string, err error) {

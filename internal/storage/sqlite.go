@@ -187,8 +187,8 @@ func (d *DB) Compact(ctx context.Context, maxPages int, optimizeFTS bool) error 
 	}
 	if maxPages <= 0 {
 		maxPages = 200
-	} else if maxPages > 2000 {
-		maxPages = 2000
+	} else {
+		maxPages = min(maxPages, 2000)
 	}
 
 	if optimizeFTS {

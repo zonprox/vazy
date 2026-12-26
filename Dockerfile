@@ -2,7 +2,7 @@
 
 FROM --platform=$BUILDPLATFORM node:26.15.1-slim AS web-build
 WORKDIR /src/web
-RUN --mount=type=cache,id=npm-global,target=/root/.npm npm install -g pnpm@12.30.1
+RUN --mount=type=cache,id=npm-global,target=/root/.npm npm install -g pnpm@12.31.0
 RUN --mount=type=bind,source=web/package.json,target=package.json \
     --mount=type=bind,source=web/pnpm-lock.yaml,target=pnpm-lock.yaml \
     --mount=type=bind,source=web/pnpm-workspace.yaml,target=pnpm-workspace.yaml \

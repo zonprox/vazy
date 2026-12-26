@@ -1014,7 +1014,7 @@ func (a *Agent) handleBotPhotoMessage(ctx context.Context, c *zalobot.CallbackCo
 		fetcher := a.botMediaFetcher()
 		data, detectedMIME, err := fetcher.Fetch(ctx, ref.URL, netguard.FetchOptions{
 			MaxBytes:     botMaxPhotoBytes,
-			AllowedMIMEs: []string{"image/*"},
+			AllowedMIMEs: []string{mimeImageWildcard},
 			Timeout:      20 * time.Second,
 		})
 		if err != nil {

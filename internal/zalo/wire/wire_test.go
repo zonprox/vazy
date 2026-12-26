@@ -88,8 +88,8 @@ func TestUnwrapEnvelopeDoubleJSONAndDecrypt(t *testing.T) {
 	_, err = UnwrapEnvelope(encrypted, func(string) ([]byte, error) {
 		return []byte(`{"error_code":-69,"error_message":"no more messages","data":null}`), nil
 	})
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) || apiErr.Code != -69 {
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok || apiErr.Code != -69 {
 		t.Fatalf("expected APIError -69, got %v", err)
 	}
 }

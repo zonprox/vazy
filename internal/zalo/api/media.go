@@ -162,8 +162,8 @@ func (c *Client) UploadAttachment(ctx context.Context, threadID, threadType, fil
 	chunkSize := sess.SharefileSettings.ChunkSizeFile
 	if chunkSize <= 0 {
 		chunkSize = defaultUploadChunkSize
-	} else if chunkSize < minUploadChunkSize {
-		chunkSize = minUploadChunkSize
+	} else {
+		chunkSize = max(chunkSize, minUploadChunkSize)
 	}
 	if isImage {
 		// Photos upload in a single multipart frame per Zalo photo_original protocol.

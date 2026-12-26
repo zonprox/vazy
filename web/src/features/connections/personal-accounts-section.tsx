@@ -18,6 +18,7 @@ import {
   UnplugIcon,
 } from "lucide-react";
 import {
+  AccountAvatarBadge,
   AccountColorDot,
   AccountStatusBadge,
   accountHasSession,
@@ -25,6 +26,7 @@ import {
 } from "@/components/account-badge";
 import { ListPagination } from "@/components/list-pagination";
 import { SearchInput } from "@/components/search-input";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -249,7 +251,6 @@ export function PersonalAccountsSection({
 
   const deferredQuery = React.useDeferredValue(query);
   const filtered = React.useMemo(() => {
-    const q = deferredQuery.trim().toLowerCase();
     return accounts.filter((acc) => {
       if (filter === "connected" && acc.status !== "connected") return false;
       if (filter === "attention" && !isAttentionAccountStatus(acc.status)) return false;
@@ -259,12 +260,7 @@ export function PersonalAccountsSection({
       ) {
         return false;
       }
-      if (!q) return true;
-      return (
-        acc.label.toLowerCase().includes(q) ||
-        acc.display_name.toLowerCase().includes(q) ||
-        acc.zalo_uid.toLowerCase().includes(q)
-      );
+      return matchesSearchQuery(deferredQuery, acc.label, acc.display_name, acc.zalo_uid);
     });
   }, [accounts, filter, deferredQuery]);
 
@@ -442,6 +438,7 @@ export function PersonalAccountsSection({
                             <AvatarFallback>
                               {initialsFromName(acc.display_name || acc.label)}
                             </AvatarFallback>
+                            <AccountAvatarBadge status={acc.status} />
                           </Avatar>
                           <div className="flex min-w-0 flex-col gap-0.5">
                             <div className="flex items-center gap-2">
@@ -632,6 +629,7 @@ export function PersonalAccountsSection({
                         <AvatarFallback>
                           {initialsFromName(acc.display_name || acc.label)}
                         </AvatarFallback>
+                        <AccountAvatarBadge status={acc.status} />
                       </Avatar>
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">

@@ -1,6 +1,6 @@
 import * as React from "react";
 import { cn } from "cn";
-import { ShieldCheckIcon, ZapIcon } from "lucide-react";
+import { BellRingIcon, ShieldCheckIcon, UserCheckIcon, ZapIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -37,6 +37,7 @@ import type {
   ReplyLength,
   ReplyTone,
   ScopeDTO,
+  TaskConfirmBy,
   TaskCreationMode,
   ThreadMode,
 } from "@/lib/api";
@@ -78,6 +79,7 @@ export function normalizeScopeForEdit(scope: ScopeDTO): ScopeDTO {
         ? scope.takeover_cooldown_minutes
         : 30,
     task_creation_mode: scope.task_creation_mode === "confirm" ? "confirm" : "auto",
+    task_confirm_by: scope.task_confirm_by === "requester" ? "requester" : "assignee",
     quiet_hours: scope.quiet_hours ?? null,
   };
 }
@@ -118,6 +120,7 @@ export function buildScopeUpdatePayload(
     pronouns_profile: normalized.pronouns_profile,
     allow_auto_task: normalized.allow_auto_task,
     task_creation_mode: normalized.task_creation_mode,
+    task_confirm_by: normalized.task_confirm_by ?? "assignee",
     allow_status_query: normalized.allow_status_query,
     confidence_threshold: clampedConf,
     quiet_hours: quietHours,
@@ -711,6 +714,49 @@ export function ScopeReplyForm({
                 : t.scopes.taskCreationDisabledHint}
             </FieldDescription>
           </Field>
+
+          {scope.task_creation_mode === "confirm" ? (
+            <Field data-disabled={disabled || !scope.allow_auto_task || undefined}>
+              <FieldTitle id={`${idPrefix}-task-confirm-by-label`}>
+                {t.scopes.taskConfirmByField}
+              </FieldTitle>
+              <ToggleGroup
+                size="sm"
+                variant="outline"
+                spacing={1}
+                disabled={disabled || !scope.allow_auto_task}
+                aria-labelledby={`${idPrefix}-task-confirm-by-label`}
+                className="grid w-full grid-cols-2"
+                value={[scope.task_confirm_by ?? "assignee"]}
+                onValueChange={(vals) => {
+                  const next = vals[0];
+                  if (next === "requester" || next === "assignee") {
+                    update({ task_confirm_by: next as TaskConfirmBy });
+                  }
+                }}
+              >
+                <ToggleGroupItem
+                  value="requester"
+                  className="h-auto min-h-9 px-2.5 py-1.5 text-center text-xs whitespace-normal leading-snug"
+                >
+                  <UserCheckIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.scopes.taskConfirmByRequester}</span>
+                </ToggleGroupItem>
+                <ToggleGroupItem
+                  value="assignee"
+                  className="h-auto min-h-9 px-2.5 py-1.5 text-center text-xs whitespace-normal leading-snug"
+                >
+                  <BellRingIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>{t.scopes.taskConfirmByAssignee}</span>
+                </ToggleGroupItem>
+              </ToggleGroup>
+              <FieldDescription>
+                {scope.task_confirm_by === "requester"
+                  ? t.scopes.taskConfirmByRequesterHint
+                  : t.scopes.taskConfirmByAssigneeHint}
+              </FieldDescription>
+            </Field>
+          ) : null}
 
           <Field
             orientation="horizontal"

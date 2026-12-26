@@ -13,7 +13,7 @@ import {
 import { AccountColorDot, isAttentionAccountStatus } from "@/components/account-badge";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { PageHeader } from "@/components/page-header";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
@@ -37,6 +37,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { FriendsTab } from "@/features/contacts/friends-tab";
 import { useI18n } from "@/i18n/context";
+import { formatNumber } from "@/i18n/formatters";
 import {
   type ZaloContactDTO,
   type ZaloFriendRequestDTO,
@@ -80,7 +81,7 @@ export default function ContactsView() {
     startAccountSync,
   } = useWorkspace();
   const syncProgressByAccount = useSyncProgress();
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
 
   const selectedAccount = React.useMemo(() => {
     if (accounts.length === 0) return null;
@@ -610,8 +611,8 @@ export default function ContactsView() {
             >
               <TriangleAlertIcon aria-hidden="true" />
               <AlertTitle>{selectedAccount.label}</AlertTitle>
-              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-                <span>{t.connections.statusLabels[selectedAccount.status]}</span>
+              <AlertDescription>{t.connections.statusLabels[selectedAccount.status]}</AlertDescription>
+              <AlertAction>
                 <Button
                   type="button"
                   variant="outline"
@@ -620,7 +621,7 @@ export default function ContactsView() {
                 >
                   {t.nav.manageConnections}
                 </Button>
-              </AlertDescription>
+              </AlertAction>
             </Alert>
           ) : null}
 
@@ -637,13 +638,13 @@ export default function ContactsView() {
               }
             }}
           >
-            <TabsList className="scroll-fade-x">
+            <TabsList>
               <TabsTrigger value="friends">
                 <UsersIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{t.contacts.friendsTab}</span>
                 {friends.length > 0 ? (
                   <Badge variant="secondary" className="tabular-nums">
-                    {friends.length}
+                    {formatNumber(friends.length, locale)}
                   </Badge>
                 ) : null}
               </TabsTrigger>
@@ -652,7 +653,7 @@ export default function ContactsView() {
                 <span>{t.contacts.requestsTab}</span>
                 {receivedCount > 0 ? (
                   <Badge variant="secondary" className="tabular-nums">
-                    {receivedCount}
+                    {formatNumber(receivedCount, locale)}
                   </Badge>
                 ) : null}
               </TabsTrigger>
@@ -665,7 +666,7 @@ export default function ContactsView() {
                 <span>{t.contacts.groupsTab}</span>
                 {groups.length > 0 ? (
                   <Badge variant="secondary" className="tabular-nums">
-                    {groups.length}
+                    {formatNumber(groups.length, locale)}
                   </Badge>
                 ) : null}
               </TabsTrigger>

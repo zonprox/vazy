@@ -4,17 +4,17 @@ import {
   ArrowLeftIcon,
   BotIcon,
   BotOffIcon,
+  ChevronRightIcon,
   CirclePauseIcon,
   CirclePlayIcon,
   CloudIcon,
   EyeIcon,
-  EyeOffIcon,
   HistoryIcon,
   MessageSquareIcon,
   PanelRightIcon,
   PinIcon,
   RefreshCwIcon,
-  SlidersHorizontalIcon,
+  Settings2Icon,
   SparklesIcon,
 } from "lucide-react";
 import { AccountBadge } from "@/components/account-badge";
@@ -128,13 +128,14 @@ import {
   type ZaloGroupMemberDTO,
   type ZaloLabelDTO,
 } from "@/lib/api-zalo";
+import { extractApprovalPreviewText } from "@/lib/approval-utils";
 import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 import { yieldToMain } from "@/lib/yield-task";
 import { ChatComposer } from "./chat-composer";
-import { CopilotDock, extractApprovalDraftText } from "./copilot-dock";
+import { CopilotDock } from "./copilot-dock";
 import { RichMessageRow } from "./rich-message";
 import { ThreadRail } from "./thread-rail";
 
@@ -156,6 +157,9 @@ const ComposerToolsDialog = React.lazy(() =>
 const MediaLightboxDialog = React.lazy(() =>
   import("./inbox-modals").then((m) => ({ default: m.MediaLightboxDialog })),
 );
+const DocumentPreviewDialog = React.lazy(() =>
+  import("./document-preview-dialog").then((m) => ({ default: m.DocumentPreviewDialog })),
+);
 const ConfirmActionDialog = React.lazy(() =>
   import("./inbox-modals").then((m) => ({ default: m.ConfirmActionDialog })),
 );
@@ -170,6 +174,7 @@ import {
   resolveThreadBucket,
   type ComposerModalKind,
   type ConfirmActionState,
+  type DocumentPreviewItem,
   type DraftStyleState,
   type HiddenPinIntent,
   type MediaLightboxItem,
@@ -187,7 +192,7 @@ interface DaySection {
 }
 
 function sortThreads(list: InboxThreadDTO[]): InboxThreadDTO[] {
-  return [...list].sort((a, b) => {
+  return list.toSorted((a, b) => {
     const cloudDiff = Number(Boolean(b.is_my_cloud)) - Number(Boolean(a.is_my_cloud));
     if (cloudDiff !== 0) return cloudDiff;
     const pinDiff = Number(Boolean(b.is_pinned)) - Number(Boolean(a.is_pinned));
@@ -679,6 +684,7 @@ export default function InboxView() {
   const [composerModal, setComposerModal] = React.useState<ComposerModalKind | null>(null);
   const [confirmAction, setConfirmAction] = React.useState<ConfirmActionState | null>(null);
   const [lightboxItem, setLightboxItem] = React.useState<MediaLightboxItem | null>(null);
+  const [previewDocItem, setPreviewDocItem] = React.useState<DocumentPreviewItem | null>(null);
   const [togglingPauseKey, setTogglingPauseKey] = React.useState<string | null>(null);
   const [nowMs, setNowMs] = React.useState(() => Date.now());
 
@@ -1581,7 +1587,7 @@ export default function InboxView() {
   }, [loadThreadDetails]);
 
   const handleLoadApprovalToComposer = React.useCallback((item: ApprovalDTO) => {
-    const draftText = extractApprovalDraftText(item);
+    const draftText = extractApprovalPreviewText(item);
     setDraft(draftText);
     setReplyTo(null);
     setQueuedAttachments([]);
@@ -2149,6 +2155,11 @@ export default function InboxView() {
             event.payload.task_creation_mode === "confirm"
               ? event.payload.task_creation_mode
               : null;
+          const evTaskConfirmBy: "assignee" | "requester" | null =
+            event.payload.task_confirm_by === "assignee" ||
+            event.payload.task_confirm_by === "requester"
+              ? event.payload.task_confirm_by
+              : null;
 
           if (evAid && evTid && (payloadScope || hasValidMode || evTakeoverUntil !== null)) {
             const nextMode = payloadScope?.mode ?? (hasValidMode ? evMode : undefined);
@@ -2186,6 +2197,9 @@ export default function InboxView() {
                   ...(evAllowAutoTask !== null ? { allow_auto_task: evAllowAutoTask } : {}),
                   ...(evTaskCreationMode !== null
                     ? { task_creation_mode: evTaskCreationMode }
+                    : {}),
+                  ...(evTaskConfirmBy !== null
+                    ? { task_confirm_by: evTaskConfirmBy }
                     : {}),
                 };
               });
@@ -3815,12 +3829,33 @@ export default function InboxView() {
     return map;
   }, [selectedFriends, groupDetail?.members]);
 
+  const mentionAliasByUid = React.useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const f of selectedFriends) {
+      const alias = f.alias?.trim();
+      if (alias) map[f.user_id] = alias;
+    }
+    for (const m of groupDetail?.members ?? []) {
+      const alias = m.alias?.trim();
+      if (alias) map[m.user_id] = alias;
+    }
+    if (selectedThread && selectedThread.thread_type === "user" && !selectedThread.is_my_cloud) {
+      const directAlias = contactDetail?.alias?.trim() || selectedThread.alias?.trim();
+      if (directAlias) map[selectedThread.thread_id] = directAlias;
+    }
+    return map;
+  }, [selectedFriends, groupDetail?.members, selectedThread, contactDetail?.alias]);
+
   const threadTitle = selectedThread
     ? selectedThread.is_my_cloud
       ? t.inbox.myCloudTitle
       : contactDetail?.alias || groupDetail?.name || selectedThread.display_name || selectedThread.thread_id
     : "";
 
+  const accountById = React.useMemo(
+    () => Object.fromEntries(accounts.map((a) => [a.id, a])),
+    [accounts],
+  );
   const accountColorById = React.useMemo(
     () => Object.fromEntries(accounts.map((a) => [a.id, a.color_tag])),
     [accounts],
@@ -3937,6 +3972,7 @@ export default function InboxView() {
             if (!isDesktopThreePane) setInfoDrawerOpen(false);
           }}
           onOpenLightbox={setLightboxItem}
+          onPreviewDocument={setPreviewDocItem}
           onPinToggle={handlePinToggle}
           onMutePreset={handleMutePreset}
           onArchiveToggle={handleArchiveToggle}
@@ -4056,6 +4092,7 @@ export default function InboxView() {
                         <AccountBadge
                           label={selectedThread.account_label}
                           colorTag={accountColorById[selectedThread.account_id]}
+                          account={accountById[selectedThread.account_id]}
                         />
                         {selectedThread.thread_type === "group" && groupDetail ? (
                           <span>
@@ -4088,23 +4125,20 @@ export default function InboxView() {
                                 <Button
                                   type="button"
                                   variant={stealthActive ? "secondary" : "outline"}
-                                  size="sm"
+                                  size="icon-sm"
                                   aria-label={t.inbox.chatPrivacyButton}
                                 />
                               }
                             />
                           }
                         >
-                          {stealthActive ? (
-                            <EyeOffIcon data-icon="inline-start" aria-hidden="true" />
-                          ) : (
-                            <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
-                          )}
-                          <span className="hidden sm:inline">
-                            {stealthActive ? t.inbox.stealthActiveBadge : t.inbox.chatPrivacyButton}
-                          </span>
+                          <Settings2Icon aria-hidden="true" />
                         </TooltipTrigger>
-                        <TooltipContent side="bottom">{t.inbox.chatPrivacyButton}</TooltipContent>
+                        <TooltipContent side="bottom">
+                          {stealthActive
+                            ? `${t.inbox.chatPrivacyButton} · ${t.inbox.stealthActiveBadge}`
+                            : t.inbox.chatPrivacyButton}
+                        </TooltipContent>
                       </Tooltip>
                       <PopoverContent align="end" className="w-80 p-4">
                         <div className="flex flex-col gap-3">
@@ -4231,66 +4265,80 @@ export default function InboxView() {
                       </PopoverContent>
                     </Popover>
                     {/* Direct AI Auto-Chat / Copilot Mode Switcher */}
-                    <Select
-                      items={aiModeItems}
-                      value={currentThreadMode}
-                      disabled={savingScopeMode}
-                      onValueChange={(val) => {
-                        if (
-                          val === "ignore" ||
-                          val === "observe" ||
-                          val === "copilot" ||
-                          val === "autonomous"
-                        ) {
-                          void handleChangeThreadMode(val);
-                        }
-                      }}
-                    >
-                      <SelectTrigger
-                        size="sm"
-                        aria-label={t.inbox.aiModeLabel}
+                    <Tooltip>
+                      <Select
+                        items={aiModeItems}
+                        value={currentThreadMode}
+                        disabled={savingScopeMode}
+                        onValueChange={(val) => {
+                          if (
+                            val === "ignore" ||
+                            val === "observe" ||
+                            val === "copilot" ||
+                            val === "autonomous"
+                          ) {
+                            void handleChangeThreadMode(val);
+                          }
+                        }}
                       >
-                        {savingScopeMode ? (
-                          <Spinner />
-                        ) : currentThreadMode === "autonomous" ? (
-                          <BotIcon aria-hidden="true" className="text-brand" />
-                        ) : currentThreadMode === "copilot" ? (
-                          <SparklesIcon aria-hidden="true" className="text-brand" />
-                        ) : currentThreadMode === "observe" ? (
-                          <EyeIcon aria-hidden="true" className="text-muted-foreground" />
-                        ) : (
-                          <BotOffIcon aria-hidden="true" className="text-muted-foreground" />
-                        )}
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent align="end" alignItemWithTrigger={false}>
-                        <SelectGroup>
-                          {aiModeItems.map((item) => (
-                            <SelectItem key={item.value} value={item.value}>
-                              {item.label}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
+                        <TooltipTrigger
+                          render={
+                            <SelectTrigger
+                              size="sm"
+                              aria-label={t.inbox.aiModeLabel}
+                            />
+                          }
+                        >
+                          {savingScopeMode ? (
+                            <Spinner />
+                          ) : currentThreadMode === "autonomous" ? (
+                            <BotIcon aria-hidden="true" className="text-brand" />
+                          ) : currentThreadMode === "copilot" ? (
+                            <SparklesIcon aria-hidden="true" className="text-brand" />
+                          ) : currentThreadMode === "observe" ? (
+                            <EyeIcon aria-hidden="true" className="text-muted-foreground" />
+                          ) : (
+                            <BotOffIcon aria-hidden="true" className="text-muted-foreground" />
+                          )}
+                          <SelectValue />
+                        </TooltipTrigger>
+                        <SelectContent align="end" alignItemWithTrigger={false}>
+                          <SelectGroup>
+                            {aiModeItems.map((item) => (
+                              <SelectItem key={item.value} value={item.value}>
+                                {item.label}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                      <TooltipContent side="bottom">
+                        {`${t.inbox.aiModeLabel}: ${modeLabel(currentThreadMode)}`}
+                      </TooltipContent>
+                    </Tooltip>
 
-                    {showPauseAiControl ? (
-                      <Toggle
-                        variant="outline"
-                        size="sm"
-                        pressed={takeoverActive}
-                        disabled={isTogglingCurrentPause}
-                        onPressedChange={() => void handleToggleAiPause()}
-                      >
-                        {isTogglingCurrentPause ? (
-                          <Spinner data-icon="inline-start" />
-                        ) : takeoverActive ? (
-                          <CirclePlayIcon data-icon="inline-start" aria-hidden="true" />
-                        ) : (
-                          <CirclePauseIcon data-icon="inline-start" aria-hidden="true" />
-                        )}
-                        <span>{takeoverActive ? t.inbox.resumeAiAction : t.inbox.pauseAiAction}</span>
-                      </Toggle>
+                    {showPauseAiControl && !takeoverActive ? (
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="icon-sm"
+                              aria-label={t.inbox.pauseAiAction}
+                              disabled={isTogglingCurrentPause}
+                              onClick={() => void handleToggleAiPause()}
+                            />
+                          }
+                        >
+                          {isTogglingCurrentPause ? (
+                            <Spinner />
+                          ) : (
+                            <CirclePauseIcon aria-hidden="true" />
+                          )}
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">{t.inbox.pauseAiAction}</TooltipContent>
+                      </Tooltip>
                     ) : null}
                     <Tooltip>
                       <TooltipTrigger
@@ -4345,14 +4393,22 @@ export default function InboxView() {
                           </Button>
                         </ItemContent>
                         <ItemActions>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => setInfoDrawerOpen(true)}
-                          >
-                            {t.inbox.pinnedNoticeTitle}
-                          </Button>
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  aria-label={t.inbox.pinnedNoticeTitle}
+                                  onClick={() => setInfoDrawerOpen(true)}
+                                />
+                              }
+                            >
+                              <ChevronRightIcon aria-hidden="true" />
+                            </TooltipTrigger>
+                            <TooltipContent side="bottom">{t.inbox.pinnedNoticeTitle}</TooltipContent>
+                          </Tooltip>
                         </ItemActions>
                       </Item>
                     </div>
@@ -4519,9 +4575,11 @@ export default function InboxView() {
                                               preserveRecalled={chatSettings.preserve_recalled}
                                               showLinkPreviews={chatSettings.show_link_previews}
                                               memberNameById={memberNameById}
+                                              mentionAliasByUid={mentionAliasByUid}
                                               resignedUrls={resignedUrls}
                                               onResignMediaUrl={handleResignMediaUrl}
                                               onOpenLightbox={setLightboxItem}
+                                              onPreviewDocument={setPreviewDocItem}
                                               onJumpToMessage={handleJumpToMessage}
                                               onReply={handleReplyMessage}
                                               onReact={handleReactMessage}
@@ -4633,6 +4691,7 @@ export default function InboxView() {
                     onSendVoiceBlob={handleSendVoiceBlob}
                     onOpenModal={setComposerModal}
                     groupMembers={groupDetail?.members ?? []}
+                    mentionAliasByUid={mentionAliasByUid}
                     mentionSelections={mentionSelections}
                     onAddMentionSelection={(item) =>
                       setMentionSelections((prev) =>
@@ -4658,36 +4717,50 @@ export default function InboxView() {
         subtitle={t.inbox.subtitle}
         actions={
           <ButtonGroup>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={syncableAccountIds.length === 0 || syncingHistory}
-              onClick={() => void handleSyncOldMessages()}
-            >
-              {syncingHistory ? (
-                <Spinner data-icon="inline-start" />
-              ) : (
-                <HistoryIcon data-icon="inline-start" aria-hidden="true" />
-              )}
-              <span>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon-sm"
+                    aria-label={syncingHistory ? t.inbox.syncingHistory : t.inbox.syncOldMessagesAction}
+                    disabled={syncableAccountIds.length === 0 || syncingHistory}
+                    onClick={() => void handleSyncOldMessages()}
+                  />
+                }
+              >
+                {syncingHistory ? (
+                  <Spinner />
+                ) : (
+                  <HistoryIcon aria-hidden="true" />
+                )}
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
                 {syncingHistory ? t.inbox.syncingHistory : t.inbox.syncOldMessagesAction}
-              </span>
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={loadingThreads}
-              onClick={() => void loadThreads()}
-            >
-              {loadingThreads ? (
-                <Spinner data-icon="inline-start" />
-              ) : (
-                <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
-              )}
-              <span>{t.common.refresh}</span>
-            </Button>
+              </TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon-sm"
+                    aria-label={t.common.refresh}
+                    disabled={loadingThreads}
+                    onClick={() => void loadThreads()}
+                  />
+                }
+              >
+                {loadingThreads ? (
+                  <Spinner />
+                ) : (
+                  <RefreshCwIcon aria-hidden="true" />
+                )}
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{t.common.refresh}</TooltipContent>
+            </Tooltip>
           </ButtonGroup>
         }
       />
@@ -4870,6 +4943,15 @@ export default function InboxView() {
             resignedUrls={resignedUrls}
             onResignMediaUrl={handleResignMediaUrl}
             onClose={() => setLightboxItem(null)}
+          />
+        ) : null}
+
+        {previewDocItem !== null ? (
+          <DocumentPreviewDialog
+            item={previewDocItem}
+            resignedUrls={resignedUrls}
+            onResignMediaUrl={handleResignMediaUrl}
+            onClose={() => setPreviewDocItem(null)}
           />
         ) : null}
 

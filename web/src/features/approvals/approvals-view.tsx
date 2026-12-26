@@ -1,4 +1,5 @@
 import * as React from "react";
+import { cn } from "cn";
 import {
   CheckCheckIcon,
   CheckIcon,
@@ -11,6 +12,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { AccountBadge } from "@/components/account-badge";
+import { BulkSelectionBar } from "@/components/bulk-selection-bar";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
 import { CopyButton } from "@/components/copy-button";
@@ -28,6 +30,12 @@ import {
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
+import {
+  isTaskPriority,
+  isTaskStatus,
+  TaskPriorityBadge,
+  TaskStatusBadge,
+} from "@/components/status-badges";
 import { Badge } from "@/components/ui/badge";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
@@ -41,7 +49,12 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
-import { CodeBlock, CodeBlockContent } from "@/components/ui/code-block";
+import {
+  CodeBlock,
+  CodeBlockActions,
+  CodeBlockContent,
+  CodeBlockCopyButton,
+} from "@/components/ui/code-block";
 import {
   Empty,
   EmptyContent,
@@ -59,10 +72,12 @@ import {
   ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
+import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
@@ -81,8 +96,8 @@ import {
   getApprovalStringListField as getStringListField,
   isApprovalTextEditableAction as isTextEditableAction,
 } from "@/lib/approval-utils";
+import { matchesSearchQuery } from "@/lib/search-normalize";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
-import { cn } from "@/lib/utils";
 import { useWorkspace } from "@/lib/workspace-context";
 
 type ActionFilter = "all" | ApprovalDTO["action_type"];
@@ -94,8 +109,8 @@ export default function ApprovalsView() {
   const { accounts, activeAccountId, refreshPendingCount, subscribeEvents } = useWorkspace();
   const { locale, t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
-  const accountColorMap = React.useMemo(
-    () => new Map(accounts.map((a) => [a.id, a.color_tag])),
+  const accountMap = React.useMemo(
+    () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
   );
 
@@ -285,24 +300,23 @@ export default function ApprovalsView() {
 
   const deferredQuery = React.useDeferredValue(query);
   const filteredItems = React.useMemo(() => {
-    const q = deferredQuery.trim().toLowerCase();
     return items.filter((item) => {
       if (effectiveFilter !== "all" && item.action_type !== effectiveFilter) return false;
-      if (!q) return true;
       const draft = extractDraftText(item);
       const linkHref =
         item.action_type === "send_link" ? getStringField(item.payload, "url", "href") : "";
-      return (
-        item.short_code.toLowerCase().includes(q) ||
-        `#${item.short_code}`.toLowerCase().includes(q) ||
-        item.thread_name.toLowerCase().includes(q) ||
-        (item.thread_alias ?? "").toLowerCase().includes(q) ||
-        (item.thread_original_name ?? "").toLowerCase().includes(q) ||
-        item.thread_id.toLowerCase().includes(q) ||
-        item.account_label.toLowerCase().includes(q) ||
-        item.source_quote.toLowerCase().includes(q) ||
-        draft.toLowerCase().includes(q) ||
-        linkHref.toLowerCase().includes(q)
+      return matchesSearchQuery(
+        deferredQuery,
+        item.short_code,
+        `#${item.short_code}`,
+        item.thread_name,
+        item.thread_alias,
+        item.thread_original_name,
+        item.thread_id,
+        item.account_label,
+        item.source_quote,
+        draft,
+        linkHref,
       );
     });
   }, [items, effectiveFilter, deferredQuery]);
@@ -506,19 +520,18 @@ export default function ApprovalsView() {
         actions={
           <>
             {items.length > 0 ? (
-              <Button
-                type="button"
-                variant={selectMode ? "secondary" : "outline"}
+              <Toggle
+                variant="outline"
                 size="sm"
                 disabled={bulkBusy}
-                aria-pressed={selectMode}
-                onClick={toggleSelectMode}
+                pressed={selectMode}
+                onPressedChange={toggleSelectMode}
               >
                 <ListChecksIcon data-icon="inline-start" aria-hidden="true" />
                 <span>
                   {selectMode ? t.approvals.exitSelectModeAction : t.approvals.selectModeAction}
                 </span>
-              </Button>
+              </Toggle>
             ) : null}
             <Button
               type="button"
@@ -581,52 +594,28 @@ export default function ApprovalsView() {
       ) : null}
 
       {selectMode && filteredItems.length > 0 ? (
-        <Card
-          size="sm"
-          role="region"
-          aria-label={t.approvals.selectionToolbarAria}
-        >
-          <CardContent className="flex flex-wrap items-center gap-3">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <Checkbox
-                checked={allPageSelected}
-                indeterminate={somePageSelected}
-                disabled={bulkBusy}
-                aria-label={t.approvals.selectAllPageAria}
-                onCheckedChange={handleTogglePageSelection}
-              />
-              <Badge variant={selectedCount > 0 ? "secondary" : "outline"} className="tabular-nums">
-                {interpolate(t.approvals.selectedCountLabel, {
-                  count: formatNumber(selectedCount, locale),
-                })}
-              </Badge>
-              {allPageSelected && filteredItems.length > pagedItems.length && !allFilteredSelected ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  disabled={bulkBusy}
-                  onClick={handleSelectAllFiltered}
-                >
-                  {interpolate(t.approvals.selectAllFilteredAction, {
-                    count: formatNumber(filteredItems.length, locale),
-                  })}
-                </Button>
-              ) : null}
-              {selectedCount > 0 ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  disabled={bulkBusy}
-                  onClick={handleClearSelection}
-                >
-                  {t.approvals.clearSelectionAction}
-                </Button>
-              ) : null}
-            </div>
-
-            <div className="ms-auto flex flex-wrap items-center gap-2">
+        <BulkSelectionBar
+          ariaLabel={t.approvals.selectionToolbarAria}
+          selectAllAriaLabel={t.approvals.selectAllPageAria}
+          allVisibleSelected={allPageSelected}
+          someVisibleSelected={somePageSelected}
+          selectedCount={selectedCount}
+          selectedCountLabel={interpolate(t.approvals.selectedCountLabel, {
+            count: formatNumber(selectedCount, locale),
+          })}
+          showSelectAllFiltered={
+            allPageSelected && filteredItems.length > pagedItems.length && !allFilteredSelected
+          }
+          selectAllFilteredLabel={interpolate(t.approvals.selectAllFilteredAction, {
+            count: formatNumber(filteredItems.length, locale),
+          })}
+          onSelectAllFiltered={handleSelectAllFiltered}
+          clearSelectionLabel={t.approvals.clearSelectionAction}
+          onToggleVisibleSelection={handleTogglePageSelection}
+          onClearSelection={handleClearSelection}
+          disabled={bulkBusy}
+          actions={
+            <>
               <Button
                 type="button"
                 variant="brand"
@@ -669,9 +658,9 @@ export default function ApprovalsView() {
                 )}
                 <span>{t.approvals.bulkDeleteAction}</span>
               </Button>
-            </div>
-          </CardContent>
-        </Card>
+            </>
+          }
+        />
       ) : null}
 
       {loadError ? (
@@ -869,7 +858,8 @@ export default function ApprovalsView() {
                     <div className="col-span-full flex flex-wrap items-center gap-1.5 pt-1">
                       <AccountBadge
                         label={item.account_label}
-                        colorTag={accountColorMap.get(item.account_id)}
+                        colorTag={accountMap.get(item.account_id)?.color_tag}
+                        account={accountMap.get(item.account_id)}
                       />
                       <Badge variant="secondary">{t.approvals.actionTypes[item.action_type]}</Badge>
                     </div>
@@ -926,10 +916,14 @@ export default function ApprovalsView() {
                             ) : null}
                             {taskStatusLabel || taskPriorityLabel || taskProgress !== null ? (
                               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                                {taskStatusLabel ? (
+                                {isTaskStatus(taskStatusRaw) ? (
+                                  <TaskStatusBadge status={taskStatusRaw} />
+                                ) : taskStatusLabel ? (
                                   <Badge variant="secondary">{taskStatusLabel}</Badge>
                                 ) : null}
-                                {taskPriorityLabel ? (
+                                {isTaskPriority(taskPriorityRaw) ? (
+                                  <TaskPriorityBadge priority={taskPriorityRaw} />
+                                ) : taskPriorityLabel ? (
                                   <Badge variant="outline">{taskPriorityLabel}</Badge>
                                 ) : null}
                                 {taskProgress !== null ? (
@@ -943,6 +937,9 @@ export default function ApprovalsView() {
                         </Item>
                       ) : (
                         <CodeBlock size="sm">
+                          <CodeBlockActions>
+                            <CodeBlockCopyButton value={JSON.stringify(item.payload, null, 2)} />
+                          </CodeBlockActions>
                           <CodeBlockContent wrap className="max-h-48">
                             {JSON.stringify(item.payload, null, 2)}
                           </CodeBlockContent>
@@ -954,6 +951,9 @@ export default function ApprovalsView() {
                       </Bubble>
                     ) : showRawPayloadFallback ? (
                       <CodeBlock size="sm">
+                        <CodeBlockActions>
+                          <CodeBlockCopyButton value={JSON.stringify(item.payload, null, 2)} />
+                        </CodeBlockActions>
                         <CodeBlockContent wrap className="max-h-48">
                           {JSON.stringify(item.payload, null, 2)}
                         </CodeBlockContent>
@@ -1122,10 +1122,16 @@ export default function ApprovalsView() {
                     }}
                     onChange={(e) => setEditedText(e.target.value)}
                   />
-                  <FieldDescription className="tabular-nums">
-                    {interpolate(t.approvals.draftCharsCount, {
-                      count: formatNumber(editedText.trim().length, locale),
-                    })}
+                  <FieldDescription className="flex items-center justify-between gap-2 tabular-nums">
+                    <span>
+                      {interpolate(t.approvals.draftCharsCount, {
+                        count: formatNumber(editedText.trim().length, locale),
+                      })}
+                    </span>
+                    <KbdGroup className="hidden sm:inline-flex">
+                      <Kbd>Ctrl/⌘</Kbd>
+                      <Kbd>↵</Kbd>
+                    </KbdGroup>
                   </FieldDescription>
                 </Field>
               </FieldGroup>

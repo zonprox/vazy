@@ -34,7 +34,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useI18n } from "@/i18n/context";
-import { formatRelativeTime } from "@/i18n/formatters";
+import { formatNumber, formatRelativeTime } from "@/i18n/formatters";
 import { type ZaloFriendRequestDTO, zaloApi } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
@@ -185,7 +185,7 @@ export function RequestsTab({
           <div className="flex items-center gap-2">
             <h2 className="text-base font-semibold">{t.contacts.receivedHeading}</h2>
             <Badge variant="secondary" className="tabular-nums">
-              {grouped.received.length}
+              {formatNumber(grouped.received.length, locale)}
             </Badge>
           </div>
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -269,7 +269,7 @@ export function RequestsTab({
           <div className="flex items-center gap-2">
             <h2 className="text-base font-semibold">{t.contacts.sentHeading}</h2>
             <Badge variant="outline" className="tabular-nums">
-              {grouped.sent.length}
+              {formatNumber(grouped.sent.length, locale)}
             </Badge>
           </div>
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -337,7 +337,7 @@ export function RequestsTab({
           <div className="flex items-center gap-2">
             <h2 className="text-base font-semibold">{t.contacts.recommendationsHeading}</h2>
             <Badge variant="outline" className="tabular-nums">
-              {grouped.recommendations.length}
+              {formatNumber(grouped.recommendations.length, locale)}
             </Badge>
           </div>
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">

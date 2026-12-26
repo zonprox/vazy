@@ -35,13 +35,16 @@ function ItemSeparator({
 }
 
 const itemVariants = cva(
-  "group/item flex w-full min-w-0 flex-wrap items-center rounded-2xl border text-sm transition-colors duration-100 motion-reduce:transition-none outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/30 [a,button]:transition-colors [a,button]:motion-reduce:transition-none [a,button]:hover:bg-muted/70",
+  "group/item flex w-full min-w-0 flex-wrap items-center rounded-2xl border text-sm transition-colors duration-100 motion-reduce:transition-none outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/30 [a,button]:transition-colors [a,button]:motion-reduce:transition-none [a,button]:hover:bg-muted/70",
   {
     variants: {
       variant: {
         default: "border-transparent",
         outline: "border-border",
         muted: "border-transparent bg-muted/50",
+        surface: "border-border/75 bg-surface",
+        card: "border-border/80 bg-card shadow-xs",
+        selected: "border-brand/50 bg-muted/50",
       },
       size: {
         default: "gap-3.5 px-4 py-3.5",
@@ -143,7 +146,7 @@ function ItemDescription({ className, ...props }: React.ComponentProps<"p">) {
     <p
       data-slot="item-description"
       className={cn(
-        "line-clamp-2 text-left text-sm font-normal text-muted-foreground [&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-brand",
+        "line-clamp-2 text-start text-sm font-normal text-muted-foreground [&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-brand",
         className
       )}
       {...props}

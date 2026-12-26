@@ -2,13 +2,16 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
 type migration struct {
 	version int
 	sql     string
+	fn      func(ctx context.Context, tx *sql.Tx) error
 }
 
 var migrations = []migration{
@@ -685,6 +688,64 @@ CREATE INDEX IF NOT EXISTS idx_zalo_conv_inbox_cursor
     ON zalo_conversations(account_id, is_hidden, is_my_cloud DESC, is_pinned DESC, pin_order ASC, last_msg_at DESC, updated_at DESC, thread_id ASC);
 `,
 	},
+	{
+		version: 4,
+		fn: func(ctx context.Context, tx *sql.Tx) error {
+			hasCol, err := tableHasColumn(ctx, tx, "thread_policies", "task_confirm_by")
+			if err != nil {
+				return err
+			}
+			if !hasCol {
+				if _, err := tx.ExecContext(ctx, `
+ALTER TABLE thread_policies
+    ADD COLUMN task_confirm_by TEXT NOT NULL DEFAULT 'assignee'
+    CHECK (task_confirm_by IN ('assignee', 'requester'));
+`); err != nil {
+					return err
+				}
+			}
+			_, err = tx.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS pending_task_confirmations (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES zalo_accounts(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    thread_type TEXT NOT NULL CHECK (thread_type IN ('user', 'group')),
+    requester_uid TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high', 'urgent')),
+    due_at INTEGER NOT NULL DEFAULT 0,
+    source_msg_id TEXT NOT NULL DEFAULT '',
+    source_quote TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'cancelled', 'expired')),
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_task_conf_thread
+    ON pending_task_confirmations(account_id, thread_id, status, expires_at DESC);
+`)
+			return err
+		},
+	},
+}
+
+func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false, fmt.Errorf("inspect columns for %s: %w", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func (d *DB) migrate(ctx context.Context) error {
@@ -710,7 +771,12 @@ func (d *DB) migrate(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("begin migration %d: %w", m.version, err)
 		}
-		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+		if m.fn != nil {
+			if err := m.fn(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("apply migration %d: %w", m.version, err)
+			}
+		} else if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("apply migration %d: %w", m.version, err)
 		}

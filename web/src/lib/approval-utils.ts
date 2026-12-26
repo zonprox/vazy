@@ -53,3 +53,7 @@ export function extractApprovalDraftText(item: ApprovalDTO): string {
   }
   return getApprovalStringField(payload, "text", "title", "note", "question");
 }
+
+export function extractApprovalPreviewText(item: ApprovalDTO): string {
+  return extractApprovalDraftText(item) || item.source_quote || item.action_type;
+}

@@ -534,7 +534,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const startAccountSync = React.useCallback(
     async (accountIds: string[], mode: "sync" | "history") => {
-      const uniqueIds = Array.from(new Set(accountIds.filter(Boolean)));
+      const uniqueIds = [...new Set(accountIds.filter(Boolean))];
       if (uniqueIds.length === 0) return;
 
       let anyStartedAsync = false;
