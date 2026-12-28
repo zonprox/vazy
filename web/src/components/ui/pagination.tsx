@@ -104,7 +104,7 @@ function PaginationPrevious({
     <PaginationButton
       aria-label={ariaLabel ?? t.common.previousPage}
       size="sm"
-      className={className}
+      className={cn("size-8 px-0 sm:w-auto sm:px-3", className)}
       {...props}
     >
       <ChevronLeftIcon data-icon="inline-start" aria-hidden="true" />
@@ -124,7 +124,7 @@ function PaginationNext({
     <PaginationButton
       aria-label={ariaLabel ?? t.common.nextPage}
       size="sm"
-      className={className}
+      className={cn("size-8 px-0 sm:w-auto sm:px-3", className)}
       {...props}
     >
       <span className="hidden sm:inline">{text ?? t.common.next}</span>

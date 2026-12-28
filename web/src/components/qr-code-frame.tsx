@@ -21,7 +21,7 @@ export function QrCodeFrame({
         className,
       )}
     >
-      <AspectRatio ratio="square" className="flex items-center justify-center overflow-hidden rounded-2xl">
+      <AspectRatio ratio="square" className="flex items-center justify-center overflow-clip rounded-2xl">
         {safeSrc ? (
           <img
             src={safeSrc}

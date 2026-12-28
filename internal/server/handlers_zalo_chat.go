@@ -1,12 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -22,11 +24,25 @@ import (
 const (
 	maxAttachmentUploadBytes       = 100 << 20 // 100 MiB
 	maxAttachmentMultipartOverhead = 1 << 20   // 1 MiB header/boundary allowance
+	attachmentUploadMemSpoolBytes  = 2 << 20   // spool uploads > 2 MiB to temp file
 	maxConcurrentUploadsPerAccount = 2
+	maxConcurrentUploadsGlobal     = 2
 	keySafe                        = "safe"
 )
 
+type attachmentStreamUploader interface {
+	UploadAttachmentStream(ctx context.Context, accountID, threadID, threadType, fileName string, r io.ReaderAt, totalSize int64, checksum string) (zalo.AttachmentResult, error)
+}
+
 func (s *Server) acquireUploadSlot(accountID string) (func(), bool) {
+	if s.globalUploadSem != nil {
+		select {
+		case s.globalUploadSem <- struct{}{}:
+		default:
+			return nil, false
+		}
+	}
+
 	s.uploadMu.Lock()
 	if s.uploadSlots == nil {
 		s.uploadSlots = make(map[string]chan struct{})
@@ -40,8 +56,16 @@ func (s *Server) acquireUploadSlot(accountID string) (func(), bool) {
 
 	select {
 	case ch <- struct{}{}:
-		return func() { <-ch }, true
+		return func() {
+			<-ch
+			if s.globalUploadSem != nil {
+				<-s.globalUploadSem
+			}
+		}, true
 	default:
+		if s.globalUploadSem != nil {
+			<-s.globalUploadSem
+		}
 		return nil, false
 	}
 }
@@ -165,9 +189,21 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var (
-		fileName string
-		fileData []byte
+		fileName   string
+		memData    []byte
+		spoolFile  *os.File
+		totalBytes int64
+		sniffBuf   bytes.Buffer
+		hasher     = sha256.New()
 	)
+	defer func() {
+		if spoolFile != nil {
+			name := spoolFile.Name()
+			_ = spoolFile.Close()
+			_ = os.Remove(name)
+		}
+	}()
+
 	for {
 		part, partErr := reader.NextPart()
 		if errors.Is(partErr, io.EOF) {
@@ -186,7 +222,59 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 			continue
 		}
 		fileName = strings.TrimSpace(part.FileName())
-		data, readErr := io.ReadAll(io.LimitReader(part, maxAttachmentUploadBytes+1))
+		limited := io.LimitReader(part, maxAttachmentUploadBytes+1)
+		var memBuf bytes.Buffer
+		buf := make([]byte, 32<<10)
+		var readErr error
+		for {
+			n, rErr := limited.Read(buf)
+			if n > 0 {
+				chunk := buf[:n]
+				totalBytes += int64(n)
+				if totalBytes > maxAttachmentUploadBytes {
+					_ = part.Close()
+					writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "File exceeds 100 MiB upload limit")
+					return
+				}
+				if sniffBuf.Len() < 512 {
+					need := min(512-sniffBuf.Len(), len(chunk))
+					_, _ = sniffBuf.Write(chunk[:need])
+				}
+				_, _ = hasher.Write(chunk)
+				if spoolFile == nil && int64(memBuf.Len()+n) > attachmentUploadMemSpoolBytes {
+					tmp, tmpErr := os.CreateTemp("", "vazy-upload-*")
+					if tmpErr != nil {
+						_ = part.Close()
+						s.writeInternalError(w, "upload_spool_failed", "Failed to spool large upload", tmpErr)
+						return
+					}
+					spoolFile = tmp
+					if memBuf.Len() > 0 {
+						if _, wErr := spoolFile.Write(memBuf.Bytes()); wErr != nil {
+							_ = part.Close()
+							s.writeInternalError(w, "upload_spool_failed", "Failed to spool large upload", wErr)
+							return
+						}
+						memBuf.Reset()
+					}
+				}
+				if spoolFile != nil {
+					if _, wErr := spoolFile.Write(chunk); wErr != nil {
+						_ = part.Close()
+						s.writeInternalError(w, "upload_spool_failed", "Failed to spool large upload", wErr)
+						return
+					}
+				} else {
+					_, _ = memBuf.Write(chunk)
+				}
+			}
+			if rErr != nil {
+				if !errors.Is(rErr, io.EOF) {
+					readErr = rErr
+				}
+				break
+			}
+		}
 		_ = part.Close()
 		if readErr != nil {
 			if _, isMax := errors.AsType[*http.MaxBytesError](readErr); isMax {
@@ -196,15 +284,13 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusBadRequest, "upload_read_failed", readErr.Error())
 			return
 		}
-		if int64(len(data)) > maxAttachmentUploadBytes {
-			writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "File exceeds 100 MiB upload limit")
-			return
+		if spoolFile == nil {
+			memData = memBuf.Bytes()
 		}
-		fileData = data
 		break
 	}
 
-	if len(fileData) == 0 {
+	if totalBytes == 0 {
 		writeError(w, http.StatusBadRequest, "missing_file", "Multipart form field 'file' is required")
 		return
 	}
@@ -212,27 +298,54 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		fileName = "upload.bin"
 	}
 
-	detectedMIME := netguard.DetectMagicMIME(fileData)
+	detectedMIME := netguard.DetectMagicMIME(sniffBuf.Bytes())
 	if !isAllowedUploadMIME(detectedMIME) {
 		writeError(w, http.StatusUnsupportedMediaType, "disallowed_upload_mime", "Unsupported upload file type: "+detectedMIME)
 		return
 	}
 
+	localChecksum := hex.EncodeToString(hasher.Sum(nil))
 	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
-	res, err := s.zaloMgr.UploadAttachment(r.Context(), accountID, threadID, threadType, fileName, fileData)
-	if err != nil {
-		s.writeZaloDomainError(w, "upload_failed", err)
+	var (
+		res   zalo.AttachmentResult
+		upErr error
+	)
+	if streamer, ok := s.zaloMgr.(attachmentStreamUploader); ok {
+		var readerAt io.ReaderAt
+		if spoolFile != nil {
+			readerAt = spoolFile
+		} else {
+			readerAt = bytes.NewReader(memData)
+		}
+		res, upErr = streamer.UploadAttachmentStream(r.Context(), accountID, threadID, threadType, fileName, readerAt, totalBytes, localChecksum)
+	} else {
+		uploadBytes := memData
+		if spoolFile != nil {
+			if _, seekErr := spoolFile.Seek(0, io.SeekStart); seekErr != nil {
+				s.writeInternalError(w, "upload_spool_failed", "Failed to read spooled upload", seekErr)
+				return
+			}
+			var rErr error
+			uploadBytes, rErr = io.ReadAll(io.LimitReader(spoolFile, maxAttachmentUploadBytes))
+			if rErr != nil {
+				s.writeInternalError(w, "upload_spool_failed", "Failed to read spooled upload", rErr)
+				return
+			}
+		}
+		res, upErr = s.zaloMgr.UploadAttachment(r.Context(), accountID, threadID, threadType, fileName, uploadBytes)
+	}
+	if upErr != nil {
+		s.writeZaloDomainError(w, "upload_failed", upErr)
 		return
 	}
 
 	checksum := res.Checksum
 	if checksum == "" {
-		sum := sha256.Sum256(fileData)
-		checksum = hex.EncodeToString(sum[:])
+		checksum = localChecksum
 	}
 	fileSize := res.FileSize
 	if fileSize <= 0 {
-		fileSize = int64(len(fileData))
+		fileSize = totalBytes
 	}
 	outFileName := res.FileName
 	if outFileName == "" {

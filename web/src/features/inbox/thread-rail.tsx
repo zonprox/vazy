@@ -5,7 +5,6 @@ import {
   ArchiveRestoreIcon,
   BellIcon,
   BellOffIcon,
-  CheckIcon,
   CloudIcon,
   EyeIcon,
   EyeOffIcon,
@@ -21,7 +20,7 @@ import {
   SearchIcon,
   TagIcon,
   TimerIcon,
-  Trash2Icon,
+  TrashIcon,
   Undo2Icon,
   UsersIcon,
 } from "lucide-react";
@@ -42,6 +41,8 @@ import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
@@ -56,11 +57,12 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { Item, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
+import { ItemButton, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { useVirtualList } from "@/hooks/use-virtual-list";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber, formatShortTime } from "@/i18n/formatters";
@@ -105,6 +107,7 @@ interface ThreadRailProps {
   hiddenUnlocked: boolean;
   syncingHistory: boolean;
   canSyncHistory: boolean;
+  showSyncHistoryAction?: boolean;
   preserveRecalled?: boolean | undefined;
   hasMoreThreads?: boolean;
   loadingMoreThreads?: boolean;
@@ -239,17 +242,16 @@ function ThreadActionItems({
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent>
             <DropdownMenuGroup>
-              {AUTO_DELETE_TTL_OPTIONS.map((opt) => (
-                <DropdownMenuItem
-                  key={opt.value}
-                  onClick={() => onAutoDeleteChange(thread, opt.value)}
-                >
-                  <span className="flex-1">{ttlLabel(opt.key)}</span>
-                  {(thread.auto_delete_ttl_ms ?? 0) === opt.value ? (
-                    <CheckIcon aria-hidden="true" />
-                  ) : null}
-                </DropdownMenuItem>
-              ))}
+              <DropdownMenuRadioGroup
+                value={String(thread.auto_delete_ttl_ms ?? 0)}
+                onValueChange={(next) => onAutoDeleteChange(thread, Number(next))}
+              >
+                {AUTO_DELETE_TTL_OPTIONS.map((opt) => (
+                  <DropdownMenuRadioItem key={opt.value} value={String(opt.value)}>
+                    {ttlLabel(opt.key)}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
             </DropdownMenuGroup>
           </DropdownMenuSubContent>
         </DropdownMenuSub>
@@ -281,7 +283,7 @@ function ThreadActionItems({
           <DropdownMenuSeparator />
           <DropdownMenuGroup>
             <DropdownMenuItem variant="destructive" onClick={() => onDeleteChat(thread)}>
-              <Trash2Icon aria-hidden="true" />
+              <TrashIcon aria-hidden="true" />
               <span>{t.inbox.deleteChatAction}</span>
             </DropdownMenuItem>
           </DropdownMenuGroup>
@@ -301,6 +303,7 @@ const ThreadRow = React.memo(function ThreadRow({
   preserveRecalled,
   accountColorTag,
   labels,
+  menuOpen,
   onSelect,
   onOpenMenu,
 }: {
@@ -313,8 +316,13 @@ const ThreadRow = React.memo(function ThreadRow({
   preserveRecalled: boolean;
   accountColorTag?: string | undefined;
   labels: ZaloLabelDTO[];
+  menuOpen: boolean;
   onSelect: (threadKey: string) => void;
-  onOpenMenu: (threadKey: string, anchor: ThreadMenuAnchor) => void;
+  onOpenMenu: (
+    threadKey: string,
+    anchor: ThreadMenuAnchor,
+    source: "button" | "context",
+  ) => void;
 }) {
   const { locale, t } = useI18n();
   const unreadCount = thread.unread_count ?? 0;
@@ -339,29 +347,24 @@ const ThreadRow = React.memo(function ThreadRow({
         e.preventDefault();
         const x = e.clientX;
         const y = e.clientY;
-        onOpenMenu(threadKey, {
-          getBoundingClientRect: () => new DOMRect(x, y, 0, 0),
-        });
+        onOpenMenu(
+          threadKey,
+          {
+            getBoundingClientRect: () => new DOMRect(x, y, 0, 0),
+          },
+          "context",
+        );
       }}
     >
-      <Item
+      <ItemButton
         size="xs"
-        variant={active ? "muted" : "default"}
-        render={
-          <button
-            type="button"
-            aria-current={active ? "true" : undefined}
-            onClick={() => onSelect(threadKey)}
-            className="w-full pe-9 text-start"
-          />
-        }
-        className={cn(
-          "min-h-11 cursor-pointer items-start hover:bg-muted/70",
-          active && "ring-1 ring-border/70",
-        )}
+        variant={active ? "selected" : "default"}
+        aria-current={active ? "true" : undefined}
+        onClick={() => onSelect(threadKey)}
+        className="min-h-11 items-start pe-9"
       >
         <ItemMedia>
-          <Avatar className="size-10 shrink-0">
+          <Avatar size="lg" className="shrink-0">
             {safeAvatarUrl ? <AvatarImage src={safeAvatarUrl} alt="" /> : null}
             <AvatarFallback>
               {thread.is_my_cloud ? (
@@ -411,7 +414,7 @@ const ThreadRow = React.memo(function ThreadRow({
             <ItemDescription
               className={cn(
                 "line-clamp-1 flex-1 text-xs",
-                typing && "font-medium text-brand",
+                typing && "font-medium text-brand shimmer motion-reduce:shimmer-none",
                 unread && !typing && "font-medium text-foreground",
               )}
             >
@@ -514,17 +517,20 @@ const ThreadRow = React.memo(function ThreadRow({
             ))}
           </div>
         </ItemContent>
-      </Item>
+      </ItemButton>
 
+      {/* Delegated menu anchor (not a direct DropdownMenuTrigger): omit Tooltip so closing the menu via Escape does not immediately open a tooltip layer that intercepts mobile Drawer Escape dismissal. */}
       <div className="absolute end-1.5 top-2">
         <Button
           type="button"
           variant="ghost"
           size="icon-xs"
           aria-label={interpolate(t.common.actionsForAria, { name: title })}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
           onClick={(e) => {
             e.stopPropagation();
-            onOpenMenu(threadKey, e.currentTarget);
+            onOpenMenu(threadKey, e.currentTarget, "button");
           }}
           className="opacity-80 hover:opacity-100 focus-visible:opacity-100 sm:opacity-0 sm:group-hover/thread-row:opacity-100 sm:group-focus-within/thread-row:opacity-100"
         >
@@ -535,7 +541,7 @@ const ThreadRow = React.memo(function ThreadRow({
   );
 });
 
-export function ThreadRail({
+export const ThreadRail = React.memo(function ThreadRail({
   threads,
   loading,
   error,
@@ -551,6 +557,7 @@ export function ThreadRail({
   hiddenUnlocked,
   syncingHistory,
   canSyncHistory,
+  showSyncHistoryAction = false,
   preserveRecalled = true,
   hasMoreThreads = false,
   loadingMoreThreads = false,
@@ -575,12 +582,14 @@ export function ThreadRail({
   onDeleteChat,
 }: ThreadRailProps) {
   const { locale, t } = useI18n();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
   const deferredQuery = React.useDeferredValue(query);
   const [menuTarget, setMenuTarget] = React.useState<{
     threadKey: string;
     thread: InboxThreadDTO;
     anchor: ThreadMenuAnchor;
   } | null>(null);
+  const lastClosedMenuRef = React.useRef<{ threadKey: string; at: number } | null>(null);
 
   const threadByKey = React.useMemo(() => {
     const map = new Map<string, InboxThreadDTO>();
@@ -591,10 +600,28 @@ export function ThreadRail({
   }, [threads]);
 
   const handleOpenRowMenu = React.useCallback(
-    (threadKey: string, anchor: ThreadMenuAnchor) => {
+    (threadKey: string, anchor: ThreadMenuAnchor, source: "button" | "context") => {
       const th = threadByKey.get(threadKey);
       if (!th) return;
-      setMenuTarget({ threadKey, thread: th, anchor });
+      if (source === "button") {
+        const recentClose = lastClosedMenuRef.current;
+        if (
+          recentClose &&
+          recentClose.threadKey === threadKey &&
+          performance.now() - recentClose.at < 250
+        ) {
+          lastClosedMenuRef.current = null;
+          setMenuTarget(null);
+          return;
+        }
+      }
+      lastClosedMenuRef.current = null;
+      setMenuTarget((prev) => {
+        if (source === "button" && prev?.threadKey === threadKey) {
+          return null;
+        }
+        return { threadKey, thread: th, anchor };
+      });
     },
     [threadByKey],
   );
@@ -768,6 +795,7 @@ export function ThreadRail({
 
   React.useEffect(() => {
     if (!hasMoreThreads || loadingMoreThreads || loading || !onLoadMoreThreads) return;
+    if (deferredQuery.trim() !== "" || filter !== "all" || bucket !== "priority") return;
     if (virtual.totalHeight <= 0) return;
     if (virtual.scrollTop + virtual.clientHeight >= virtual.totalHeight - 240) {
       onLoadMoreThreads(false);
@@ -777,6 +805,9 @@ export function ThreadRail({
     loadingMoreThreads,
     loading,
     onLoadMoreThreads,
+    deferredQuery,
+    filter,
+    bucket,
     virtual.scrollTop,
     virtual.clientHeight,
     virtual.totalHeight,
@@ -843,25 +874,27 @@ export function ThreadRail({
             </TooltipTrigger>
             <TooltipContent side="bottom">{t.inbox.newGroupAction}</TooltipContent>
           </Tooltip>
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon-sm"
-                  disabled={!canSyncHistory || syncingHistory}
-                  aria-label={t.inbox.syncOldMessagesAction}
-                  onClick={onSyncOldMessages}
-                />
-              }
-            >
-              {syncingHistory ? <Spinner /> : <HistoryIcon aria-hidden="true" />}
-            </TooltipTrigger>
-            <TooltipContent side="bottom">
-              {syncingHistory ? t.inbox.syncingHistory : t.inbox.syncOldMessagesAction}
-            </TooltipContent>
-          </Tooltip>
+          {showSyncHistoryAction ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon-sm"
+                    disabled={!canSyncHistory || syncingHistory}
+                    aria-label={t.inbox.syncOldMessagesAction}
+                    onClick={onSyncOldMessages}
+                  />
+                }
+              >
+                {syncingHistory ? <Spinner /> : <HistoryIcon aria-hidden="true" />}
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {syncingHistory ? t.inbox.syncingHistory : t.inbox.syncOldMessagesAction}
+              </TooltipContent>
+            </Tooltip>
+          ) : null}
         </ButtonGroup>
       </div>
 
@@ -870,7 +903,7 @@ export function ThreadRail({
         size="sm"
         variant="outline"
         spacing={0}
-        aria-label={t.inbox.threadsHeading}
+        aria-label={t.inbox.bucketSwitchAria}
         className="w-full"
         value={[bucket]}
         onValueChange={(vals) => {
@@ -901,20 +934,20 @@ export function ThreadRail({
       </ToggleGroup>
 
       {/* Filter Pills */}
-      <div
-        role="toolbar"
-        aria-label={t.inbox.threadsHeading}
-        className="flex flex-wrap items-center gap-1"
-      >
+      <div className="flex flex-wrap items-center gap-1">
         <ToggleGroup
           size="xs"
           variant="outline"
           spacing={1}
-          aria-label={t.inbox.threadsHeading}
+          aria-label={t.inbox.threadFiltersAria}
           className="flex-wrap"
           value={filter === "labels" ? [] : [filter]}
           onValueChange={(vals) => {
             const next = vals[0];
+            if (!next && filter === "hidden" && !hiddenUnlocked) {
+              onFilterChange("hidden");
+              return;
+            }
             if (next !== "all" && next !== "unread" && next !== "groups" && next !== "hidden") {
               return;
             }
@@ -947,43 +980,41 @@ export function ThreadRail({
             </span>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-52">
-            <DropdownMenuGroup>
-              <DropdownMenuItem
-                onClick={() => {
+            <DropdownMenuRadioGroup
+              value={selectedLabelKey ?? "__all"}
+              onValueChange={(next) => {
+                if (next === "__all") {
                   onSelectLabelFilter(null);
                   onFilterChange("all");
-                }}
-              >
-                <span className="flex-1">{t.inbox.allLabels}</span>
-                {selectedLabelKey === null ? <CheckIcon aria-hidden="true" /> : null}
-              </DropdownMenuItem>
-            </DropdownMenuGroup>
-            {allUniqueLabels.length > 0 ? (
-              <>
-                <DropdownMenuSeparator />
-                <DropdownMenuGroup>
-                  {allUniqueLabels.map((entry) => (
-                    <DropdownMenuItem
-                      key={entry.key}
-                      onClick={() => {
-                        onSelectLabelFilter(entry.key);
-                        onFilterChange("labels");
-                      }}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "size-2 shrink-0 rounded-full",
-                          getLabelDotClass(entry.label.color),
-                        )}
-                      />
-                      <span className="flex-1 truncate">{entry.label.text}</span>
-                      {selectedLabelKey === entry.key ? <CheckIcon aria-hidden="true" /> : null}
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuGroup>
-              </>
-            ) : null}
+                  return;
+                }
+                onSelectLabelFilter(next);
+                onFilterChange("labels");
+              }}
+            >
+              <DropdownMenuGroup>
+                <DropdownMenuRadioItem value="__all">{t.inbox.allLabels}</DropdownMenuRadioItem>
+              </DropdownMenuGroup>
+              {allUniqueLabels.length > 0 ? (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuGroup>
+                    {allUniqueLabels.map((entry) => (
+                      <DropdownMenuRadioItem key={entry.key} value={entry.key}>
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "size-2 shrink-0 rounded-full",
+                            getLabelDotClass(entry.label.color),
+                          )}
+                        />
+                        <span className="truncate">{entry.label.text}</span>
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuGroup>
+                </>
+              ) : null}
+            </DropdownMenuRadioGroup>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
@@ -993,26 +1024,25 @@ export function ThreadRail({
 
       {/* My Cloud Dedicated Shortcut */}
       {showMyCloud && myCloudThread ? (
-        <Item
+        <ItemButton
           size="xs"
           variant={
             selectedKey === `${myCloudThread.account_id}:${myCloudThread.thread_id}`
-              ? "muted"
+              ? "selected"
               : "outline"
           }
-          render={
-            <button
-              type="button"
-              onClick={() =>
-                onSelectThread(`${myCloudThread.account_id}:${myCloudThread.thread_id}`)
-              }
-              className="w-full text-start"
-            />
+          aria-current={
+            selectedKey === `${myCloudThread.account_id}:${myCloudThread.thread_id}`
+              ? "true"
+              : undefined
           }
-          className="min-h-11 cursor-pointer hover:bg-muted/70"
+          onClick={() =>
+            onSelectThread(`${myCloudThread.account_id}:${myCloudThread.thread_id}`)
+          }
+          className="min-h-11"
         >
           <ItemMedia>
-            <Avatar className="size-8 shrink-0">
+            <Avatar className="shrink-0">
               <AvatarFallback className="bg-brand/12 text-brand">
                 <CloudIcon aria-hidden="true" />
               </AvatarFallback>
@@ -1051,7 +1081,7 @@ export function ThreadRail({
               )}
             </ItemDescription>
           </ItemContent>
-        </Item>
+        </ItemButton>
       ) : null}
 
       {/* Virtualized Thread List */}
@@ -1112,7 +1142,7 @@ export function ThreadRail({
             <div
               ref={virtual.windowRef}
               role="list"
-              aria-label={t.inbox.threadsHeading}
+              aria-label={t.inbox.threadListAria}
               className="virtual-list-window flex flex-col gap-1"
             >
               {virtual.visibleItems.map(({ item, key }) => {
@@ -1155,6 +1185,7 @@ export function ThreadRail({
                       preserveRecalled={preserveRecalled}
                       accountColorTag={accountColorById?.[th.account_id]}
                       labels={rowLabels}
+                      menuOpen={menuTarget?.threadKey === threadKey}
                       onSelect={onSelectThread}
                       onOpenMenu={handleOpenRowMenu}
                     />
@@ -1184,11 +1215,24 @@ export function ThreadRail({
       <DropdownMenu
         open={menuTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setMenuTarget(null);
+          if (!open) {
+            if (menuTarget) {
+              lastClosedMenuRef.current = {
+                threadKey: menuTarget.threadKey,
+                at: performance.now(),
+              };
+            }
+            setMenuTarget(null);
+          }
         }}
       >
         {menuTarget && menuTargetThread ? (
-          <DropdownMenuContent anchor={menuTarget.anchor} align="end" className="w-56">
+          <DropdownMenuContent
+            anchor={menuTarget.anchor}
+            align="end"
+            className="w-56"
+            finalFocus={menuFinalFocus}
+          >
             <DropdownMenuGroup>
               <DropdownMenuLabel className="truncate">{menuTargetTitle}</DropdownMenuLabel>
             </DropdownMenuGroup>
@@ -1201,14 +1245,14 @@ export function ThreadRail({
               onMutePreset={onMutePreset}
               onUnreadToggle={onUnreadToggle}
               onArchiveToggle={onArchiveToggle}
-              onHideToggle={onHideToggle}
+              onHideToggle={(th) => runDialogAction(() => onHideToggle(th))}
               onAutoDeleteChange={onAutoDeleteChange}
               onToggleThreadLabel={onToggleThreadLabel}
-              onDeleteChat={onDeleteChat}
+              onDeleteChat={(th) => runDialogAction(() => onDeleteChat(th))}
             />
           </DropdownMenuContent>
         ) : null}
       </DropdownMenu>
     </div>
   );
-}
+});

@@ -103,9 +103,9 @@ func (a *Agent) retrieveAccountScopedContextExcluding(
 	}
 
 	seenMsgs := make(map[string]struct{})
-	// 1. Always load chronological recent conversation turns (excluding the current incoming batch)
-	// so the model sees actual recent context with accurate Owner vs AI vs Contact speaker labels.
-	a.loadRecentThreadTurns(ctx, accountID, threadID, excludeIDs, seenMsgs, &out.RecentTurns)
+	// 1 & 3. Load recent chronological conversation turns AND mine authentic historical owner
+	// replies (is_self=1, is_bot_sent=0) in a single index-backed scan over this exact opted-in thread.
+	out.OwnerVoiceSamples = a.loadRecentTurnsAndOwnerVoice(ctx, accountID, threadID, excludeIDs, seenMsgs, &out.RecentTurns)
 
 	// 2. Supplement with older relevant FTS & vector recall hits from this exact opted-in thread.
 	if ftsQuery := buildFTSMatchQuery(queryText); ftsQuery != "" {
@@ -123,11 +123,6 @@ func (a *Agent) retrieveAccountScopedContextExcluding(
 		out.HistorySnippets = append(out.HistorySnippets, formatThreadTurnSnippet(t))
 	}
 
-	// 3. Mine authentic historical owner replies (is_self=1, is_bot_sent=0) from this exact thread
-	// so the AI learns the owner's real phrasing, brevity, punctuation, and addressing habits
-	// without any cross-contact privacy leak.
-	out.OwnerVoiceSamples = a.loadThreadOwnerVoiceSamples(ctx, accountID, threadID, excludeIDs, true)
-
 	// 4. Account-scoped Knowledge Base snippets.
 	if queryVecJSON != "" {
 		a.appendKBVecSnippets(ctx, accountID, queryVecJSON, &out.KBSnippets)
@@ -136,8 +131,9 @@ func (a *Agent) retrieveAccountScopedContextExcluding(
 		a.appendKBTextSnippets(ctx, accountID, queryText, &out.KBSnippets)
 	}
 
-	// 5. Owner-curated style_memory strictly filtered to avoid conflicting pronouns.
-	a.appendStyleMemory(ctx, accountID, relationRole, pronounsProfile, &out.StyleExamples)
+	// 5. Owner-curated style_memory strictly scoped to this thread (or explicit global thread_id='')
+	// and exact pronouns_profile so private quotes/replies from Thread A never leak into Thread B.
+	a.appendStyleMemory(ctx, accountID, threadID, relationRole, pronounsProfile, &out.StyleExamples)
 	return out
 }
 
@@ -187,67 +183,6 @@ func formatThreadTurnSnippet(t ThreadTurn) string {
 			sender = defaultContactSender
 		}
 		return fmt.Sprintf("%s: %s", sender, t.Text)
-	}
-}
-
-func (a *Agent) loadRecentThreadTurns(
-	ctx context.Context,
-	accountID, threadID string,
-	excludeIDs map[string]struct{},
-	seen map[string]struct{},
-	dst *[]ThreadTurn,
-) {
-	rows, err := a.db.SQL().QueryContext(ctx, `
-		SELECT m.id, m.zalo_msg_id, m.sender_uid, m.sender_name, m.msg_type, m.content_text, m.media_extract, m.is_self, m.is_bot_sent, m.sent_at
-		FROM messages m
-		JOIN thread_policies tp ON tp.account_id = m.account_id AND tp.thread_id = m.thread_id AND tp.mode != 'ignore'
-		WHERE m.account_id = ? AND m.thread_id = ?
-		  AND m.is_deleted_local = 0 AND m.is_recalled = 0
-		  AND (TRIM(m.content_text) != '' OR TRIM(m.media_extract) != '')
-		ORDER BY m.sent_at DESC, m.created_at DESC, m.id DESC
-		LIMIT ?
-	`, accountID, threadID, recentThreadQueryLimit)
-	if err != nil {
-		return
-	}
-	defer func() { _ = rows.Close() }()
-
-	desc := make([]ThreadTurn, 0, maxRecentThreadTurns)
-	for rows.Next() {
-		var (
-			t            ThreadTurn
-			msgType      string
-			mediaExtract string
-			isSelfInt    int
-			isBotInt     int
-		)
-		if rows.Scan(&t.ID, &t.ZaloMsgID, &t.SenderUID, &t.SenderName, &msgType, &t.Text, &mediaExtract, &isSelfInt, &isBotInt, &t.SentAt) != nil {
-			continue
-		}
-		if isExcludedTurn(excludeIDs, t.ID, t.ZaloMsgID) {
-			continue
-		}
-		t.Text = strings.TrimSpace(t.Text)
-		mediaExtract = strings.TrimSpace(mediaExtract)
-		if t.Text == "" && mediaExtract != "" {
-			if !isUsableHistoryText(msgType, mediaExtract) {
-				continue
-			}
-			t.Text = "[Media] " + truncateRunes(mediaExtract, 240)
-		} else if !isUsableHistoryText(msgType, t.Text) {
-			continue
-		}
-		t.IsSelf = isSelfInt == 1
-		t.IsBotSent = isBotInt == 1
-		desc = append(desc, t)
-		if len(desc) >= maxRecentThreadTurns {
-			break
-		}
-	}
-	slices.Reverse(desc)
-	for _, t := range desc {
-		seen[t.ID] = struct{}{}
-		*dst = append(*dst, t)
 	}
 }
 
@@ -362,6 +297,93 @@ type groupedVoiceTurn struct {
 	lastSentAt  int64
 }
 
+type rawVoiceMsg struct {
+	text      string
+	isSelf    bool
+	isBotSent bool
+	sentAt    int64
+}
+
+func (a *Agent) loadRecentTurnsAndOwnerVoice(
+	ctx context.Context,
+	accountID, threadID string,
+	excludeIDs map[string]struct{},
+	seen map[string]struct{},
+	recentDst *[]ThreadTurn,
+) []OwnerVoiceExample {
+	rows, err := a.db.SQL().QueryContext(ctx, `
+		SELECT m.id, m.zalo_msg_id, m.sender_uid, m.sender_name, m.msg_type, m.content_text, m.media_extract, m.is_self, m.is_bot_sent, m.sent_at
+		FROM messages m
+		JOIN thread_policies tp ON tp.account_id = m.account_id AND tp.thread_id = m.thread_id AND tp.mode != 'ignore'
+		WHERE m.account_id = ? AND m.thread_id = ?
+		  AND m.is_deleted_local = 0 AND m.is_recalled = 0
+		  AND (TRIM(m.content_text) != '' OR TRIM(m.media_extract) != '')
+		ORDER BY m.sent_at DESC, m.created_at DESC, m.id DESC
+		LIMIT ?
+	`, accountID, threadID, ownerVoiceScanLimit)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+
+	recentDesc := make([]ThreadTurn, 0, maxRecentThreadTurns)
+	voiceDesc := make([]rawVoiceMsg, 0, 32)
+	scanned := 0
+	for rows.Next() {
+		var (
+			t            ThreadTurn
+			msgType      string
+			mediaExtract string
+			isSelfInt    int
+			isBotInt     int
+		)
+		if rows.Scan(&t.ID, &t.ZaloMsgID, &t.SenderUID, &t.SenderName, &msgType, &t.Text, &mediaExtract, &isSelfInt, &isBotInt, &t.SentAt) != nil {
+			continue
+		}
+		scanned++
+		if isExcludedTurn(excludeIDs, t.ID, t.ZaloMsgID) {
+			continue
+		}
+		rawText := strings.TrimSpace(t.Text)
+		mediaExtract = strings.TrimSpace(mediaExtract)
+		t.IsSelf = isSelfInt == 1
+		t.IsBotSent = isBotInt == 1
+
+		if len(recentDesc) < maxRecentThreadTurns && scanned <= recentThreadQueryLimit {
+			turnText := rawText
+			usableRecent := false
+			if turnText == "" && mediaExtract != "" {
+				if isUsableHistoryText(msgType, mediaExtract) {
+					turnText = "[Media] " + truncateRunes(mediaExtract, 240)
+					usableRecent = true
+				}
+			} else if isUsableHistoryText(msgType, turnText) {
+				usableRecent = true
+			}
+			if usableRecent {
+				t.Text = turnText
+				recentDesc = append(recentDesc, t)
+			}
+		}
+
+		if rawText != "" && isUsableHistoryText(msgType, rawText) {
+			voiceDesc = append(voiceDesc, rawVoiceMsg{
+				text:      rawText,
+				isSelf:    t.IsSelf,
+				isBotSent: t.IsBotSent,
+				sentAt:    t.SentAt,
+			})
+		}
+	}
+
+	slices.Reverse(recentDesc)
+	for _, t := range recentDesc {
+		seen[t.ID] = struct{}{}
+		*recentDst = append(*recentDst, t)
+	}
+	return buildOwnerVoiceSamples(voiceDesc)
+}
+
 func (a *Agent) loadThreadOwnerVoiceSamples(
 	ctx context.Context,
 	accountID, threadID string,
@@ -396,13 +418,7 @@ func (a *Agent) loadThreadOwnerVoiceSamples(
 	}
 	defer func() { _ = rows.Close() }()
 
-	type rawMsg struct {
-		text      string
-		isSelf    bool
-		isBotSent bool
-		sentAt    int64
-	}
-	var desc []rawMsg
+	var desc []rawVoiceMsg
 	for rows.Next() {
 		var (
 			id, zaloMsgID, msgType, text string
@@ -419,13 +435,17 @@ func (a *Agent) loadThreadOwnerVoiceSamples(
 		if !isUsableHistoryText(msgType, text) {
 			continue
 		}
-		desc = append(desc, rawMsg{
+		desc = append(desc, rawVoiceMsg{
 			text:      text,
 			isSelf:    isSelfInt == 1,
 			isBotSent: isBotInt == 1,
 			sentAt:    sentAt,
 		})
 	}
+	return buildOwnerVoiceSamples(desc)
+}
+
+func buildOwnerVoiceSamples(desc []rawVoiceMsg) []OwnerVoiceExample {
 	if len(desc) == 0 {
 		return nil
 	}
@@ -592,15 +612,16 @@ func (a *Agent) appendKBTextSnippets(ctx context.Context, accountID, queryText s
 	}
 }
 
-func (a *Agent) appendStyleMemory(ctx context.Context, accountID, relationRole, pronounsProfile string, dst *[]StyleExample) {
+func (a *Agent) appendStyleMemory(ctx context.Context, accountID, threadID, relationRole, pronounsProfile string, dst *[]StyleExample) {
 	pronouns := strings.TrimSpace(pronounsProfile)
 	if pronouns == "" {
 		pronouns = "neutral"
 	}
 	role := strings.TrimSpace(relationRole)
+	cleanThread := strings.TrimSpace(threadID)
 
-	// Strictly filter by exact pronouns_profile so owner-approved examples from another
-	// pronoun profile (e.g. minh_ban vs anh_em) never poison this conversation's addressing.
+	// Strictly scope auto-captured style_memory rows to the exact thread_id (while permitting
+	// explicit owner-curated global rows with thread_id = '') and exact pronouns_profile.
 	var (
 		rows *sql.Rows
 		err  error
@@ -610,9 +631,12 @@ func (a *Agent) appendStyleMemory(ctx context.Context, accountID, relationRole, 
 		FROM style_memory
 		WHERE account_id = ? AND created_by_owner = 1
 		  AND pronouns_profile = ?
-		ORDER BY CASE WHEN relation_role = ? THEN 0 ELSE 1 END, created_at DESC
+		  AND (thread_id = ? OR thread_id = '')
+		ORDER BY CASE WHEN thread_id = ? THEN 0 ELSE 1 END,
+		         CASE WHEN relation_role = ? THEN 0 ELSE 1 END,
+		         created_at DESC
 		LIMIT 4
-	`, accountID, pronouns, role)
+	`, accountID, pronouns, cleanThread, cleanThread, role)
 	if err != nil {
 		return
 	}

@@ -16,7 +16,18 @@ import {
   ResponsiveDialogHeader,
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
+import { TimeInput } from "@/components/time-input";
 import { Button } from "@/components/ui/button";
+import {
+  ContextMenu,
+  ContextMenuCheckboxItem,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   Empty,
   EmptyContent,
@@ -33,7 +44,6 @@ import {
   FieldLegend,
   FieldSet,
 } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
 import {
   Item,
   ItemActions,
@@ -48,6 +58,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { zaloApi, type ZaloAutoReplyDTO } from "@/lib/api-zalo";
 
 const PAGE_SIZE = 10;
@@ -83,6 +94,7 @@ export function ZaloAutoRepliesSection({
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
   const { t } = useI18n();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
 
   const [page, setPage] = React.useState(1);
   const [dialogOpen, setDialogOpen] = React.useState(false);
@@ -256,9 +268,13 @@ export function ZaloAutoRepliesSection({
             {paginatedAutoReplies.map((ar) => {
               const ruleLabel = ar.content.slice(0, 48);
               return (
-                <Item key={ar.id} role="listitem" variant="muted" size="sm" className="items-start">
+                <ContextMenu key={ar.id}>
+                  <ContextMenuTrigger
+                    className="select-text"
+                    render={<Item role="listitem" variant="muted" size="sm" className="items-start" />}
+                  >
                   <ItemContent className="min-w-0">
-                    <ItemTitle className="whitespace-pre-wrap break-words font-normal">
+                    <ItemTitle className="line-clamp-none whitespace-pre-wrap wrap-break-word font-normal">
                       {ar.content}
                     </ItemTitle>
                     <ItemDescription className="tabular-nums">
@@ -270,7 +286,7 @@ export function ZaloAutoRepliesSection({
                       size="sm"
                       checked={ar.enabled}
                       disabled={togglingId === ar.id}
-                      aria-label={t.connections.zaloSettings.autoReplyEnabledLabel}
+                      aria-label={`${t.connections.zaloSettings.autoReplyEnabledLabel} — ${ruleLabel}`}
                       onCheckedChange={(checked) => void handleToggle(ar, checked)}
                     />
                     <Tooltip>
@@ -306,7 +322,37 @@ export function ZaloAutoRepliesSection({
                       <TooltipContent>{t.common.delete}</TooltipContent>
                     </Tooltip>
                   </ItemActions>
-                </Item>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                    <ContextMenuGroup>
+                      <ContextMenuLabel className="truncate">{ruleLabel}</ContextMenuLabel>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuCheckboxItem
+                        checked={ar.enabled}
+                        disabled={togglingId === ar.id}
+                        onCheckedChange={(checked) => void handleToggle(ar, checked)}
+                      >
+                        {t.connections.zaloSettings.autoReplyEnabledLabel}
+                      </ContextMenuCheckboxItem>
+                      <ContextMenuItem onClick={() => runDialogAction(() => openEdit(ar))}>
+                        <PencilIcon aria-hidden="true" />
+                        <span>{t.common.edit}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        variant="destructive"
+                        onClick={() => runDialogAction(() => setDeleteTarget(ar))}
+                      >
+                        <TrashIcon aria-hidden="true" />
+                        <span>{t.common.delete}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })}
           </ItemGroup>
@@ -323,7 +369,7 @@ export function ZaloAutoRepliesSection({
             <EmptyMedia variant="icon">
               <ReplyIcon aria-hidden="true" />
             </EmptyMedia>
-            <EmptyTitle className="text-sm">
+            <EmptyTitle>
               {t.connections.zaloSettings.noAutoRepliesTitle}
             </EmptyTitle>
             <EmptyDescription>
@@ -380,6 +426,11 @@ export function ZaloAutoRepliesSection({
                         });
                       }
                     }}
+                    onBlur={() => {
+                      if (!content.trim()) {
+                        setErrors((prev) => ({ ...prev, content: t.common.fieldRequired }));
+                      }
+                    }}
                   />
                   {errors.content ? (
                     <FieldError id="zalo-ar-content-error">{errors.content}</FieldError>
@@ -390,15 +441,14 @@ export function ZaloAutoRepliesSection({
                   <FieldLegend variant="label">
                     {t.connections.zaloSettings.scheduleTimeLegend}
                   </FieldLegend>
-                  <div className="grid grid-cols-2 gap-3">
+                  <FieldGroup className="grid grid-cols-2 gap-3">
                     <Field
                       data-invalid={errors.timeRange ? true : undefined}
                       data-disabled={saving || undefined}
                     >
                       <FieldLabel htmlFor="zalo-ar-start">{t.common.startTime}</FieldLabel>
-                      <Input
+                      <TimeInput
                         id="zalo-ar-start"
-                        type="time"
                         disabled={saving}
                         value={startTime}
                         aria-invalid={Boolean(errors.timeRange)}
@@ -424,10 +474,9 @@ export function ZaloAutoRepliesSection({
                       data-disabled={saving || undefined}
                     >
                       <FieldLabel htmlFor="zalo-ar-end">{t.common.endTime}</FieldLabel>
-                      <Input
+                      <TimeInput
                         ref={endTimeRef}
                         id="zalo-ar-end"
-                        type="time"
                         disabled={saving}
                         value={endTime}
                         aria-invalid={Boolean(errors.timeRange)}
@@ -448,7 +497,7 @@ export function ZaloAutoRepliesSection({
                         }}
                       />
                     </Field>
-                  </div>
+                  </FieldGroup>
                   {errors.timeRange ? (
                     <FieldError id="zalo-ar-time-error">{errors.timeRange}</FieldError>
                   ) : null}
@@ -484,7 +533,13 @@ export function ZaloAutoRepliesSection({
       <ConfirmAlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
-        title={t.common.confirmDeleteTitle}
+        title={
+          deleteTarget
+            ? interpolate(t.connections.zaloSettings.deleteItemConfirmTitle, {
+                name: deleteTarget.content.slice(0, 48),
+              })
+            : t.common.confirmDeleteTitle
+        }
         description={t.common.confirmDeleteDescription}
         busy={deleting}
         onConfirm={confirmDelete}

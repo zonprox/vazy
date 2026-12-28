@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 	"uuid"
 
 	"vazy/internal/ai"
@@ -50,7 +51,7 @@ func (s *Server) handleSetupAdmin(w http.ResponseWriter, r *http.Request) {
 		SetupCode       string `json:"setup_code"`
 		TurnstileToken  string `json:"turnstile_token"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
+	if err := decodeLimitedJSONBody(w, r, maxAuthJSONBodyBytes, 10*time.Second, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
@@ -97,16 +98,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Password       string `json:"password"`
 		TurnstileToken string `json:"turnstile_token"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
+	if err := decodeLimitedJSONBody(w, r, maxAuthJSONBodyBytes, 10*time.Second, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
 
+	priorToken := s.readSessionToken(r)
 	res, err := s.auth.Login(r.Context(), auth.LoginRequest{
 		Username:       req.Username,
 		Password:       req.Password,
 		TurnstileToken: req.TurnstileToken,
-		PriorToken:     s.readSessionToken(r),
+		PriorToken:     priorToken,
 		ClientIP:       auth.ClientIP(r, s.cfg.TrustCFHeaders),
 		UserAgent:      r.UserAgent(),
 	})
@@ -124,6 +126,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if priorToken != "" {
+		s.wsHub.DisconnectSession(auth.SessionHash(priorToken))
+	}
 	s.setSessionCookie(w, r, res.Token, res.ExpiresAt)
 	writeJSON(w, http.StatusOK, map[string]any{
 		adminActor: res.Admin,
@@ -162,6 +167,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
 		case errors.Is(err, auth.ErrInvalidCredentials):
 			writeError(w, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect")
+		case errors.Is(err, auth.ErrRateLimited):
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "Too many concurrent password verification requests")
 		default:
 			writeError(w, http.StatusInternalServerError, "password_change_failed", "Failed to update password")
 		}

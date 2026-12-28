@@ -1,6 +1,7 @@
 import * as React from "react";
 import {
   CheckIcon,
+  CopyIcon,
   LinkIcon,
   MessageSquareIcon,
   PlusIcon,
@@ -9,7 +10,7 @@ import {
   UsersIcon,
 } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
-import { CopyButton } from "@/components/copy-button";
+import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -26,6 +27,7 @@ import { SearchInput } from "@/components/search-input";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import {
   Card,
   CardContent,
@@ -35,6 +37,15 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   Empty,
   EmptyContent,
@@ -74,6 +85,7 @@ import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { matchesSearchQuery } from "@/lib/search-normalize";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
@@ -181,7 +193,7 @@ function CreateGroupDialog({
       <ResponsiveDialogContent className="sm:max-w-lg">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.inbox.newGroupTitle}</ResponsiveDialogTitle>
-          <ResponsiveDialogDescription>{t.contacts.noGroupsDescription}</ResponsiveDialogDescription>
+          <ResponsiveDialogDescription>{t.contacts.createGroupDialogDescription}</ResponsiveDialogDescription>
         </ResponsiveDialogHeader>
 
         <ResponsiveDialogBody>
@@ -218,14 +230,13 @@ function CreateGroupDialog({
               </Field>
             </FieldGroup>
 
-            <FieldSet>
+            <FieldSet className="gap-2">
               <FieldLegend variant="label">{t.inbox.selectContactsLabel}</FieldLegend>
               {friends.length > 0 ? (
                 <SearchInput
                   value={friendQuery}
                   onValueChange={setFriendQuery}
                   placeholder={t.contacts.searchPlaceholder}
-                  className="mb-2"
                 />
               ) : null}
 
@@ -256,13 +267,17 @@ function CreateGroupDialog({
                       const checked = selectedUids.has(friend.user_id);
                       const checkboxId = `create-grp-friend-${friend.user_id}`;
                       return (
-                        <Field
+                        <FieldLabel
                           key={friend.user_id}
-                          orientation="horizontal"
-                          data-disabled={submitting || undefined}
-                          className="items-center rounded-2xl border border-border/70 bg-surface px-3 py-2"
+                          htmlFor={checkboxId}
+                          size="sm"
+                          className="font-normal"
                         >
-                          <FieldLabel htmlFor={checkboxId} className="min-w-0 flex-1 font-normal">
+                          <Field
+                            orientation="horizontal"
+                            data-disabled={submitting || undefined}
+                            className="items-center"
+                          >
                             <Checkbox
                               id={checkboxId}
                               disabled={submitting}
@@ -273,9 +288,9 @@ function CreateGroupDialog({
                               {avatarSrc ? <AvatarImage src={avatarSrc} alt={label} /> : null}
                               <AvatarFallback>{initialsFromName(label)}</AvatarFallback>
                             </Avatar>
-                            <span className="truncate font-medium">{label}</span>
-                          </FieldLabel>
-                        </Field>
+                            <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
+                          </Field>
+                        </FieldLabel>
                       );
                     })}
                   </FieldGroup>
@@ -307,7 +322,7 @@ function JoinGroupLinkDialog({
   onOpenChange: (open: boolean) => void;
   onJoined: () => Promise<void>;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
   const linkInputRef = React.useRef<HTMLInputElement | null>(null);
 
@@ -379,7 +394,7 @@ function JoinGroupLinkDialog({
       <ResponsiveDialogContent className="sm:max-w-md">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.contacts.joinByLinkAction}</ResponsiveDialogTitle>
-          <ResponsiveDialogDescription>{t.inbox.inviteLinkTitle}</ResponsiveDialogDescription>
+          <ResponsiveDialogDescription>{t.contacts.joinGroupDialogDescription}</ResponsiveDialogDescription>
         </ResponsiveDialogHeader>
 
         <ResponsiveDialogBody>
@@ -416,13 +431,16 @@ function JoinGroupLinkDialog({
                         setPreview(null);
                         setError(null);
                       }}
+                      onBlur={() => {
+                        if (!link.trim()) setLinkError(t.common.fieldRequired);
+                      }}
                     />
                     <InputGroupAddon align="inline-end">
                       <InputGroupButton
                         type="submit"
                         variant="outline"
                         size="xs"
-                        disabled={previewing}
+                        disabled={joining || previewing}
                       >
                         {previewing ? <Spinner data-icon="inline-start" /> : null}
                         <span>{t.contacts.previewLinkAction}</span>
@@ -456,7 +474,9 @@ function JoinGroupLinkDialog({
                         ) : null}
                       </div>
                       <CardDescription className="text-xs tabular-nums">
-                        {interpolate(t.contacts.membersSummary, { count: preview.total_members })}
+                        {interpolate(t.contacts.membersSummary, {
+                          count: formatNumber(preview.total_members, locale),
+                        })}
                       </CardDescription>
                     </div>
                   </div>
@@ -482,7 +502,7 @@ function JoinGroupLinkDialog({
           <Button
             type="button"
             variant="brand"
-            disabled={!link.trim() || joining || preview?.is_member === true}
+            disabled={joining || previewing || preview?.is_member === true}
             onClick={() => void handleJoin()}
           >
             {joining ? <Spinner data-icon="inline-start" /> : null}
@@ -514,6 +534,8 @@ export function GroupsTab({
   onOpenGroupChat: (group: ZaloGroupDTO) => void;
 }) {
   const { locale, t } = useI18n();
+  const { copy } = useCopyToClipboard();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
 
   const [query, setQuery] = React.useState("");
   const [typeFilter, setTypeFilter] = React.useState<GroupTypeFilter>("all");
@@ -609,53 +631,53 @@ export function GroupsTab({
 
   return (
     <div className="flex flex-col gap-5">
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-center">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <ToggleGroup
+          size="sm"
+          variant="outline"
+          spacing={0}
+          aria-label={t.contacts.groupsTab}
+          value={[typeFilter]}
+          onValueChange={(vals) => {
+            const next = vals[0];
+            if (next === "all" || next === "group" || next === "community") {
+              setTypeFilter(next);
+            }
+          }}
+        >
+          <ToggleGroupItem value="all" className="tabular-nums">
+            {interpolate(t.contacts.filterAll, { count: formatNumber(counts.all, locale) })}
+          </ToggleGroupItem>
+          <ToggleGroupItem value="group" className="tabular-nums">
+            {interpolate(t.contacts.filterGroups, {
+              count: formatNumber(counts.group, locale),
+            })}
+          </ToggleGroupItem>
+          <ToggleGroupItem value="community" className="tabular-nums">
+            {interpolate(t.contacts.filterCommunities, {
+              count: formatNumber(counts.community, locale),
+            })}
+          </ToggleGroupItem>
+        </ToggleGroup>
+
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
           <SearchInput
             value={query}
             onValueChange={setQuery}
             placeholder={t.contacts.searchPlaceholder}
-            className="w-full sm:max-w-xs"
+            className="w-full sm:w-72"
           />
 
-          <ToggleGroup
-            size="sm"
-            variant="outline"
-            spacing={0}
-            aria-label={t.contacts.groupsTab}
-            value={[typeFilter]}
-            onValueChange={(vals) => {
-              const next = vals[0];
-              if (next === "all" || next === "group" || next === "community") {
-                setTypeFilter(next);
-              }
-            }}
-          >
-            <ToggleGroupItem value="all" className="tabular-nums">
-              {interpolate(t.contacts.filterAll, { count: formatNumber(counts.all, locale) })}
-            </ToggleGroupItem>
-            <ToggleGroupItem value="group" className="tabular-nums">
-              {interpolate(t.contacts.filterGroups, {
-                count: formatNumber(counts.group, locale),
-              })}
-            </ToggleGroupItem>
-            <ToggleGroupItem value="community" className="tabular-nums">
-              {interpolate(t.contacts.filterCommunities, {
-                count: formatNumber(counts.community, locale),
-              })}
-            </ToggleGroupItem>
-          </ToggleGroup>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={() => setJoinLinkOpen(true)}>
-            <LinkIcon data-icon="inline-start" aria-hidden="true" />
-            <span>{t.contacts.joinByLinkAction}</span>
-          </Button>
-          <Button type="button" variant="brand" size="sm" onClick={() => setCreateOpen(true)}>
-            <PlusIcon data-icon="inline-start" aria-hidden="true" />
-            <span>{t.contacts.createGroupAction}</span>
-          </Button>
+          <ButtonGroup>
+            <Button type="button" variant="outline" size="sm" onClick={() => setJoinLinkOpen(true)}>
+              <LinkIcon data-icon="inline-start" aria-hidden="true" />
+              <span>{t.contacts.joinByLinkAction}</span>
+            </Button>
+            <Button type="button" variant="brand" size="sm" onClick={() => setCreateOpen(true)}>
+              <PlusIcon data-icon="inline-start" aria-hidden="true" />
+              <span>{t.contacts.createGroupAction}</span>
+            </Button>
+          </ButtonGroup>
         </div>
       </div>
 
@@ -674,57 +696,91 @@ export function GroupsTab({
               {invites.map((invite) => {
                 const isBusy = busyInviteId === invite.group_id;
                 const avatarSrc = sanitizeImageSrc(invite.avatar_url);
+                const inviteName = invite.group_name || invite.group_id;
                 return (
-                  <Item key={invite.group_id} role="listitem" variant="muted" size="sm">
-                    <ItemMedia>
-                      <Avatar className="size-10 shrink-0">
-                        {avatarSrc ? (
-                          <AvatarImage src={avatarSrc} alt={invite.group_name} />
-                        ) : null}
-                        <AvatarFallback>{initialsFromName(invite.group_name)}</AvatarFallback>
-                      </Avatar>
-                    </ItemMedia>
-                    <ItemContent className="min-w-0">
-                      <ItemTitle className="truncate">
-                        {invite.group_name || invite.group_id}
-                      </ItemTitle>
-                      <ItemDescription className="text-xs tabular-nums">
-                        {interpolate(t.contacts.membersSummary, { count: invite.total_members })}
-                      </ItemDescription>
-                    </ItemContent>
-                    <ItemActions className="flex-wrap justify-end">
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={isBusy}
-                        onClick={() => void handleJoinInvite(invite)}
-                      >
-                        {isBusy ? (
-                          <Spinner data-icon="inline-start" />
-                        ) : (
-                          <CheckIcon data-icon="inline-start" aria-hidden="true" />
-                        )}
-                        <span>{t.contacts.acceptInviteAction}</span>
-                      </Button>
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="icon-sm"
-                              disabled={isBusy}
-                              aria-label={t.contacts.declineInviteAction}
-                              onClick={() => setConfirmDeleteInvite(invite)}
-                            />
-                          }
+                  <ContextMenu key={invite.group_id}>
+                    <ContextMenuTrigger
+                      className="select-text"
+                      render={<Item role="listitem" variant="muted" size="sm" />}
+                    >
+                      <ItemMedia>
+                        <Avatar className="size-10 shrink-0">
+                          {avatarSrc ? (
+                            <AvatarImage src={avatarSrc} alt={invite.group_name} />
+                          ) : null}
+                          <AvatarFallback>{initialsFromName(invite.group_name)}</AvatarFallback>
+                        </Avatar>
+                      </ItemMedia>
+                      <ItemContent className="min-w-0">
+                        <ItemTitle>
+                          <span className="truncate">{inviteName}</span>
+                        </ItemTitle>
+                        <ItemDescription className="text-xs tabular-nums">
+                          {interpolate(t.contacts.membersSummary, {
+                            count: formatNumber(invite.total_members, locale),
+                          })}
+                        </ItemDescription>
+                      </ItemContent>
+                      <ItemActions className="flex-wrap justify-end">
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={isBusy}
+                          onClick={() => void handleJoinInvite(invite)}
+                        >
+                          {isBusy ? (
+                            <Spinner data-icon="inline-start" />
+                          ) : (
+                            <CheckIcon data-icon="inline-start" aria-hidden="true" />
+                          )}
+                          <span>{t.contacts.acceptInviteAction}</span>
+                        </Button>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                disabled={isBusy}
+                                aria-label={t.contacts.declineInviteAction}
+                                onClick={() => setConfirmDeleteInvite(invite)}
+                              />
+                            }
+                          >
+                            <TrashIcon aria-hidden="true" />
+                          </TooltipTrigger>
+                          <TooltipContent>{t.contacts.declineInviteAction}</TooltipContent>
+                        </Tooltip>
+                      </ItemActions>
+                    </ContextMenuTrigger>
+                    <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                      <ContextMenuGroup>
+                        <ContextMenuLabel className="truncate">{inviteName}</ContextMenuLabel>
+                      </ContextMenuGroup>
+                      <ContextMenuSeparator />
+                      <ContextMenuGroup>
+                        <ContextMenuItem
+                          disabled={isBusy}
+                          onClick={() => void handleJoinInvite(invite)}
+                        >
+                          <CheckIcon aria-hidden="true" />
+                          <span>{t.contacts.acceptInviteAction}</span>
+                        </ContextMenuItem>
+                      </ContextMenuGroup>
+                      <ContextMenuSeparator />
+                      <ContextMenuGroup>
+                        <ContextMenuItem
+                          variant="destructive"
+                          disabled={isBusy}
+                          onClick={() => runDialogAction(() => setConfirmDeleteInvite(invite))}
                         >
                           <TrashIcon aria-hidden="true" />
-                        </TooltipTrigger>
-                        <TooltipContent>{t.contacts.declineInviteAction}</TooltipContent>
-                      </Tooltip>
-                    </ItemActions>
-                  </Item>
+                          <span>{t.contacts.declineInviteAction}</span>
+                        </ContextMenuItem>
+                      </ContextMenuGroup>
+                    </ContextMenuContent>
+                  </ContextMenu>
                 );
               })}
             </ItemGroup>
@@ -755,7 +811,7 @@ export function GroupsTab({
               <SearchIcon aria-hidden="true" />
             </EmptyMedia>
             <EmptyTitle>{t.contacts.noSearchResultsTitle}</EmptyTitle>
-            <EmptyDescription>{t.contacts.noGroupsDescription}</EmptyDescription>
+            <EmptyDescription>{t.contacts.noGroupMatchesDescription}</EmptyDescription>
           </EmptyHeader>
           <EmptyContent>
             <Button
@@ -779,10 +835,14 @@ export function GroupsTab({
               const isCommunity = group.group_type === 2;
 
               return (
-                <Card key={group.group_id} size="sm" className="flex flex-col">
+                <ContextMenu key={group.group_id}>
+                  <ContextMenuTrigger
+                    className="select-text"
+                    render={<Card size="sm" />}
+                  >
                   <CardHeader>
                     <div className="flex items-start gap-3">
-                      <Avatar className="size-10 shrink-0">
+                      <Avatar size="lg" className="shrink-0">
                         {avatarSrc ? <AvatarImage src={avatarSrc} alt={group.name} /> : null}
                         <AvatarFallback>{initialsFromName(group.name)}</AvatarFallback>
                       </Avatar>
@@ -796,7 +856,9 @@ export function GroupsTab({
                           ) : null}
                         </div>
                         <CardDescription className="text-xs tabular-nums">
-                          {interpolate(t.contacts.membersSummary, { count: group.total_members })}
+                          {interpolate(t.contacts.membersSummary, {
+                            count: formatNumber(group.total_members, locale),
+                          })}
                         </CardDescription>
                       </div>
                     </div>
@@ -835,7 +897,28 @@ export function GroupsTab({
                       />
                     ) : null}
                   </CardFooter>
-                </Card>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="min-w-44">
+                    <ContextMenuGroup>
+                      <ContextMenuLabel className="truncate">
+                        {group.name || group.group_id}
+                      </ContextMenuLabel>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem onClick={() => onOpenGroupChat(group)}>
+                        <MessageSquareIcon aria-hidden="true" />
+                        <span>{t.contacts.messageAction}</span>
+                      </ContextMenuItem>
+                      {group.invite_link_enabled && group.invite_link ? (
+                        <ContextMenuItem onClick={() => void copy(group.invite_link)}>
+                          <CopyIcon aria-hidden="true" />
+                          <span>{t.inbox.copyLinkAction}</span>
+                        </ContextMenuItem>
+                      ) : null}
+                    </ContextMenuGroup>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })}
           </div>

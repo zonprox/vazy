@@ -11,6 +11,7 @@ import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
@@ -56,6 +57,8 @@ const ZaloAccountSettingsSheet = React.lazy(() =>
 export default function ConnectionsView() {
   const {
     accounts,
+    accountsLoading,
+    accountsError,
     activeAccountId,
     setActiveAccountId,
     refreshAccounts,
@@ -600,7 +603,7 @@ export default function ConnectionsView() {
   }, [refreshAccounts, loadBots]);
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex w-full min-w-0 flex-col gap-6">
       <PageHeader
         eyebrow={t.connections.eyebrow}
         title={t.connections.title}
@@ -653,7 +656,7 @@ export default function ConnectionsView() {
 
           <div className="flex flex-wrap items-center gap-2">
             {activeTab === "personal" ? (
-              <>
+              <ButtonGroup>
                 <Button type="button" variant="brand" size="sm" onClick={openNewQRDialog}>
                   <QrCodeIcon data-icon="inline-start" aria-hidden="true" />
                   <span>{t.connections.addQrAction}</span>
@@ -667,7 +670,7 @@ export default function ConnectionsView() {
                   <KeyRoundIcon data-icon="inline-start" aria-hidden="true" />
                   <span>{t.connections.importCookieAction}</span>
                 </Button>
-              </>
+              </ButtonGroup>
             ) : (
               <Button type="button" variant="brand" size="sm" onClick={() => setBotOpen(true)}>
                 <PlusIcon data-icon="inline-start" aria-hidden="true" />
@@ -680,6 +683,9 @@ export default function ConnectionsView() {
         <TabsContent value="personal" className="pt-4">
           <PersonalAccountsSection
             accounts={accounts}
+            loading={accountsLoading}
+            loadError={accountsError}
+            onRetryLoad={() => void refreshAccounts()}
             activeAccountId={activeAccountId}
             busyIds={busyIds}
             qrStarting={qrStarting}
@@ -804,7 +810,11 @@ export default function ConnectionsView() {
             ? interpolate(t.connections.confirmDeleteAccountTitle, {
                 name: deleteTarget.account.label,
               })
-            : t.common.confirmDeleteTitle
+            : deleteTarget?.kind === "bot"
+              ? interpolate(t.connections.deleteBotConfirmTitle, {
+                  name: deleteTarget.bot.label,
+                })
+              : t.common.confirmDeleteTitle
         }
         description={
           deleteTarget?.kind === "account"

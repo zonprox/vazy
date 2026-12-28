@@ -6,6 +6,8 @@ services:
     restart: unless-stopped
     stop_grace_period: 20s
     read_only: true
+    mem_limit: 512m
+    pids_limit: 256
     tmpfs:
       - /tmp:size=64m,noexec,nosuid,nodev
     cap_drop:
@@ -20,6 +22,7 @@ services:
       VAZY_LISTEN_ADDR: 0.0.0.0:8080
       VAZY_DATA_DIR: /data
       VAZY_TZ: ${VAZY_TZ:-Asia/Ho_Chi_Minh}
+      VAZY_LOG_LEVEL: ${VAZY_LOG_LEVEL:-info}
       VAZY_MASTER_KEY: ${VAZY_MASTER_KEY:-}
       VAZY_REQUIRE_SETUP_CODE: ${VAZY_REQUIRE_SETUP_CODE:-true}
       VAZY_TRUST_CF_HEADERS: ${VAZY_TRUST_CF_HEADERS:-false}
@@ -35,11 +38,13 @@ services:
       VAZY_EOD_DIGEST_CRON: ${VAZY_EOD_DIGEST_CRON:-17:30}
 
   cloudflared:
-    image: cloudflare/cloudflared:2026.12.2
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e
     profiles:
       - webhook
     restart: unless-stopped
     read_only: true
+    mem_limit: 128m
+    pids_limit: 128
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}

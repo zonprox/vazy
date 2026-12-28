@@ -27,13 +27,12 @@ import {
   AccountHoverCardContent,
 } from "@/components/account-badge";
 import { BRAND_CREDIT_URL, BrandCredit } from "@/components/brand-credit";
-import { CommandPalette } from "@/components/command-palette";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import {
   Breadcrumb,
+  BreadcrumbButton,
   BreadcrumbItem,
-  BreadcrumbLink,
   BreadcrumbList,
   BreadcrumbPage,
   BreadcrumbSeparator,
@@ -52,7 +51,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { HoverCard, HoverCardTrigger } from "@/components/ui/hover-card";
-import { Kbd } from "@/components/ui/kbd";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -87,14 +86,13 @@ import { api, type Locale, type ZaloAccountDTO } from "@/lib/api";
 import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
 import { prefetchRoute } from "@/lib/route-loaders";
+import { COMMAND_SHORTCUT_KEYS, SIDEBAR_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { useColorScheme } from "@/lib/theme";
 import { type AppRoute, useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 
-const IS_APPLE_PLATFORM =
-  typeof navigator !== "undefined" &&
-  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
-const SIDEBAR_SHORTCUT = IS_APPLE_PLATFORM ? "⌘B" : "Ctrl+B";
-const COMMAND_SHORTCUT = IS_APPLE_PLATFORM ? "⌘K" : "Ctrl+K";
+const CommandPalette = React.lazy(() =>
+  import("@/components/command-palette").then((m) => ({ default: m.CommandPalette })),
+);
 
 type NavGroupId = "workspace" | "manage";
 
@@ -153,7 +151,7 @@ function SidebarAccountSwitcher({
             }
           >
             {activeAccount ? (
-              <Avatar>
+              <Avatar className="group-data-[collapsible=icon]:size-7">
                 {activeAvatarSrc ? (
                   <AvatarImage
                     src={activeAvatarSrc}
@@ -164,9 +162,11 @@ function SidebarAccountSwitcher({
                 <AccountAvatarBadge status={activeAccount.status} />
               </Avatar>
             ) : (
-              <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-sidebar-accent text-sidebar-accent-foreground">
-                <LayersIcon aria-hidden="true" />
-              </div>
+              <Avatar className="group-data-[collapsible=icon]:size-7">
+                <AvatarFallback className="bg-sidebar-accent text-sidebar-accent-foreground">
+                  <LayersIcon aria-hidden="true" />
+                </AvatarFallback>
+              </Avatar>
             )}
             <div className="grid min-w-0 flex-1 text-start text-sm leading-tight group-data-[collapsible=icon]:hidden">
               <span className="truncate font-medium">{activeAccountDisplay}</span>
@@ -237,6 +237,39 @@ function SidebarAccountSwitcher({
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
+      </SidebarMenuItem>
+    </SidebarMenu>
+  );
+}
+
+function SidebarBrandButton({
+  label,
+  navigate,
+}: {
+  label: string;
+  navigate: (next: AppRoute) => void;
+}) {
+  const { isMobile, setOpenMobile } = useSidebar();
+  return (
+    <SidebarMenu>
+      <SidebarMenuItem>
+        <SidebarMenuButton
+          tooltip={label}
+          onClick={() => {
+            navigate("inbox");
+            if (isMobile) setOpenMobile(false);
+          }}
+        >
+          <span
+            aria-hidden="true"
+            className="inline-flex size-4 shrink-0 items-center justify-center [&>svg]:size-4"
+          >
+            <VazyMark />
+          </span>
+          <span className="font-heading text-base font-semibold tracking-tight">
+            {label}
+          </span>
+        </SidebarMenuButton>
       </SidebarMenuItem>
     </SidebarMenu>
   );
@@ -401,6 +434,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const { locale, setLocale, t } = useI18n();
   const { isDark, preference, setPreference, toggle: toggleTheme } = useColorScheme();
   const [commandOpen, setCommandOpen] = React.useState(false);
+  const [commandMounted, setCommandMounted] = React.useState(false);
+  const handleCommandOpenChange = React.useCallback((next: boolean) => {
+    if (next) setCommandMounted(true);
+    setCommandOpen(next);
+  }, []);
+
+  React.useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandMounted(true);
+        setCommandOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   const navItems = React.useMemo<NavItem[]>(
     () => [
@@ -434,6 +485,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const currentNav = navItems.find((item) => item.id === route) ?? navItems[0];
   const currentGroupLabel =
     currentNav?.group === "manage" ? t.nav.manageGroup : t.nav.workspaceGroup;
+
+  React.useEffect(() => {
+    if (typeof document !== "undefined" && currentNav) {
+      document.title = `${currentNav.label} — ${t.common.appName}`;
+    }
+  }, [currentNav, t.common.appName]);
   const activeAccount = React.useMemo(
     () => accounts.find((acc) => acc.id === activeAccountId) ?? null,
     [accounts, activeAccountId],
@@ -470,46 +527,33 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <SidebarProvider>
-      <CommandPalette
-        open={commandOpen}
-        onOpenChange={setCommandOpen}
-        route={route}
-        accounts={accounts}
-        activeAccountId={activeAccountId}
-        pendingCount={pendingCount}
-        themePreference={preference}
-        onNavigate={navigate}
-        onSelectAccount={setActiveAccountId}
-        onSetTheme={setPreference}
-        onToggleLocale={() => void handleToggleLocale()}
-      />
+        {commandMounted ? (
+          <React.Suspense fallback={null}>
+            <CommandPalette
+              open={commandOpen}
+              onOpenChange={handleCommandOpenChange}
+              route={route}
+              accounts={accounts}
+              activeAccountId={activeAccountId}
+              pendingCount={pendingCount}
+              themePreference={preference}
+              onNavigate={navigate}
+              onSelectAccount={setActiveAccountId}
+              onSetTheme={setPreference}
+              onToggleLocale={() => void handleToggleLocale()}
+            />
+          </React.Suspense>
+        ) : null}
       <a
           href="#main-content"
-          className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:start-4 focus:z-50 focus:rounded-xl focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-foreground focus:shadow-md focus:ring-2 focus:ring-ring focus:outline-none"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:start-4 focus:z-50 focus:rounded-xl focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-foreground focus:shadow-md focus:ring-3 focus:ring-ring/30 focus:outline-none"
         >
           {t.common.skipToContent}
         </a>
 
         <Sidebar variant="inset" collapsible="icon">
           <SidebarHeader className="gap-2">
-            <SidebarMenu>
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  tooltip={t.common.appName}
-                  onClick={() => navigate("inbox")}
-                >
-                  <span
-                    aria-hidden="true"
-                    className="inline-flex size-4 shrink-0 items-center justify-center [&>svg]:size-4"
-                  >
-                    <VazyMark />
-                  </span>
-                  <span className="font-heading text-base font-semibold tracking-tight">
-                    {t.common.appName}
-                  </span>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            </SidebarMenu>
+            <SidebarBrandButton label={t.common.appName} navigate={navigate} />
 
             <SidebarAccountSwitcher
               accounts={accounts}
@@ -563,7 +607,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <TooltipTrigger render={<SidebarTrigger />} />
               <TooltipContent side="bottom">
                 <span>{t.common.toggleSidebar}</span>
-                <Kbd>{SIDEBAR_SHORTCUT}</Kbd>
+                <KbdGroup>
+                  {SIDEBAR_SHORTCUT_KEYS.map((key) => (
+                    <Kbd key={key}>{key}</Kbd>
+                  ))}
+                </KbdGroup>
               </TooltipContent>
             </Tooltip>
 
@@ -572,19 +620,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Breadcrumb className="min-w-0">
               <BreadcrumbList className="flex-nowrap">
                 <BreadcrumbItem className="hidden sm:inline-flex">
-                  <BreadcrumbLink
-                    render={
-                      <button
-                        type="button"
-                        className="cursor-pointer"
-                        onClick={() =>
-                          navigate(currentNav?.group === "manage" ? "connections" : "inbox")
-                        }
-                      />
+                  <BreadcrumbButton
+                    onClick={() =>
+                      navigate(currentNav?.group === "manage" ? "scopes" : "inbox")
                     }
                   >
                     {currentGroupLabel}
-                  </BreadcrumbLink>
+                  </BreadcrumbButton>
                 </BreadcrumbItem>
                 <BreadcrumbSeparator className="hidden sm:inline-flex" />
                 <BreadcrumbItem className="min-w-0">
@@ -635,16 +677,35 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   </Tooltip>
                 </ButtonGroup>
 
-                <AccountBadge
-                  label={activeAccount.label}
-                  colorTag={activeAccount.color_tag}
-                  variant="secondary"
-                  className="max-w-28 md:hidden"
-                />
+                <ButtonGroup className="max-w-32 md:hidden">
+                  <AccountBadge
+                    label={activeAccount.label}
+                    colorTag={activeAccount.color_tag}
+                    account={activeAccount}
+                    variant="secondary"
+                    className="h-6 max-w-24 rounded-e-none"
+                  />
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="icon-xs"
+                          aria-label={t.common.clearAccountFilter}
+                          onClick={() => setActiveAccountId(null)}
+                        />
+                      }
+                    >
+                      <XIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">{t.common.clearAccountFilter}</TooltipContent>
+                  </Tooltip>
+                </ButtonGroup>
               </>
             ) : null}
 
-            <div className="ms-auto flex items-center gap-1.5 sm:gap-2">
+            <div className="ms-auto flex shrink-0 items-center gap-1 sm:gap-2">
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -652,26 +713,36 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       type="button"
                       variant="outline"
                       size="sm"
-                      className="min-h-11 min-w-11 sm:min-h-8 sm:min-w-0"
+                      className="w-8 px-0 sm:w-auto sm:px-3"
                       aria-label={t.nav.commandPaletteAction}
-                      onClick={() => setCommandOpen(true)}
+                      onClick={() => handleCommandOpenChange(true)}
                     />
                   }
                 >
                   <SearchIcon data-icon="inline-start" aria-hidden="true" />
                   <span className="hidden lg:inline">{t.nav.commandPaletteAction}</span>
-                  <Kbd className="hidden sm:inline-flex">{COMMAND_SHORTCUT}</Kbd>
+                  <KbdGroup className="hidden sm:inline-flex">
+                    {COMMAND_SHORTCUT_KEYS.map((key) => (
+                      <Kbd key={key}>{key}</Kbd>
+                    ))}
+                  </KbdGroup>
                 </TooltipTrigger>
                 <TooltipContent side="bottom">
                   <span>{t.nav.commandPaletteTitle}</span>
-                  <Kbd>{COMMAND_SHORTCUT}</Kbd>
+                  <KbdGroup>
+                    {COMMAND_SHORTCUT_KEYS.map((key) => (
+                      <Kbd key={key}>{key}</Kbd>
+                    ))}
+                  </KbdGroup>
                 </TooltipContent>
               </Tooltip>
 
               {activeSyncLabel ? (
                 <Badge variant="secondary" role="status" className="hidden sm:inline-flex">
                   <Spinner data-icon="inline-start" />
-                  <span className="max-w-44 truncate">{activeSyncLabel}</span>
+                  <span className="max-w-44 truncate shimmer motion-reduce:shimmer-none">
+                    {activeSyncLabel}
+                  </span>
                 </Badge>
               ) : null}
 
@@ -683,7 +754,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        className="min-h-11 min-w-11 sm:min-h-8 sm:min-w-0"
                         onClick={() => navigate("approvals")}
                         aria-label={pendingApprovalsLabel}
                       />
@@ -705,6 +775,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       role="status"
                       aria-atomic="true"
                       tabIndex={0}
+                      aria-label={wsConnected ? t.common.live : t.common.offline}
                     />
                   }
                 >
@@ -713,7 +784,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   ) : (
                     <WifiOffIcon data-icon="inline-start" aria-hidden="true" />
                   )}
-                  <span>{wsConnected ? t.common.live : t.common.offline}</span>
+                  <span className="hidden min-[380px]:inline">
+                    {wsConnected ? t.common.live : t.common.offline}
+                  </span>
                 </TooltipTrigger>
                 <TooltipContent side="bottom">
                   {wsConnected ? t.nav.liveStatusTooltip : t.nav.offlineStatusTooltip}
@@ -727,7 +800,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="min-h-11 min-w-11 sm:min-h-8 sm:min-w-0"
                       onClick={() => void handleToggleLocale()}
                       aria-label={localeButtonLabel}
                     />

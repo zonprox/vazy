@@ -88,6 +88,7 @@ type IncomingEvent struct {
 	IsEncrypted    bool              `json:"is_encrypted,omitempty"`
 	IsHistorical   bool              `json:"is_historical,omitempty"`
 	PersistedMsgID string            `json:"persisted_msg_id,omitempty"`
+	FTSIndexed     bool              `json:"-"`
 	IsRecalled     bool              `json:"is_recalled,omitempty"`
 	RecalledAt     int64             `json:"recalled_at,omitempty"`
 	RecalledBy     string            `json:"recalled_by,omitempty"`

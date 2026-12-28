@@ -4,10 +4,12 @@ const KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000;
 const INACTIVITY_TIMEOUT_MS = 600_000;
 const ACTIVITY_TOUCH_THROTTLE_MS = 60_000;
 const CONTAINER_READY_TIMEOUT_MS = 15_000;
+const MIN_SNAPSHOT_BYTES = 40;
 const MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024;
 const MAX_BLOB_BYTES = 512 * 1024 * 1024;
 const SNAPSHOT_KEY = "snapshots/vazy.db.enc";
 const BLOB_KEY_REGEX = /^blobs\/(?:sticker|[0-9a-f]{32})\/[0-9a-f]{2}\/[0-9a-f]{64}\.vzb$/;
+const FILE_EXTENSION_RE = /\/[^/]+\.[a-z0-9]{1,16}$/i;
 
 function hasUnsafePathChars(value: string): boolean {
   return (
@@ -16,6 +18,69 @@ function hasUnsafePathChars(value: string): boolean {
     value.includes("\\") ||
     value.includes("\0")
   );
+}
+
+function hasNonCanonicalRequestPath(rawUrl: string): boolean {
+  const pathPart = rawUrl.split("?")[0] ?? rawUrl;
+  const protoIdx = pathPart.indexOf("://");
+  const slashIdx = protoIdx >= 0 ? pathPart.indexOf("/", protoIdx + 3) : 0;
+  const afterHost = slashIdx >= 0 ? pathPart.slice(slashIdx) : "";
+  return (
+    afterHost.includes("//") ||
+    afterHost.includes("\\") ||
+    afterHost.includes("\0") ||
+    /%(?:2f|5c|00|2e)/i.test(afterHost)
+  );
+}
+
+function isBackendPath(pathname: string): boolean {
+  return (
+    pathname === "/api" ||
+    pathname.startsWith("/api/") ||
+    pathname === "/webhooks" ||
+    pathname.startsWith("/webhooks/") ||
+    pathname === "/healthz" ||
+    pathname.startsWith("/healthz/")
+  );
+}
+
+function generateGatewayToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length === 0 || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function deriveAllowedOriginsFromEnv(env: Cloudflare.Env): string {
+  const explicit = (env.VAZY_ALLOWED_ORIGINS ?? "").trim();
+  if (explicit) return explicit;
+  const origins = new Set<string>();
+  const publicBase = (env.VAZY_PUBLIC_BASE_URL ?? "").trim();
+  if (publicBase) {
+    try {
+      const parsed = new URL(publicBase);
+      if (parsed.protocol === "https:" && parsed.host) {
+        origins.add(`https://${parsed.host.toLowerCase()}`);
+      }
+    } catch {
+      // Ignore malformed public base URL; Go config validation will fail closed.
+    }
+  }
+  for (const rawHost of (env.VAZY_TURNSTILE_HOSTNAMES ?? "").split(",")) {
+    const host = rawHost.trim().toLowerCase().replace(/\.+$/, "");
+    if (host && !host.includes("://") && !host.includes("/")) {
+      origins.add(`https://${host}`);
+    }
+  }
+  return Array.from(origins).join(",");
 }
 
 type ParsedByteRange =
@@ -97,16 +162,55 @@ function buildCsp(url: URL): string {
   ].join("; ");
 }
 
+function isMissingStaticAssetPath(pathname: string): boolean {
+  return pathname.startsWith("/assets/") || FILE_EXTENSION_RE.test(pathname);
+}
+
+function withErrorSecurityHeaders(
+  url: URL,
+  response: Response,
+): Response {
+  const headers = new Headers(response.headers);
+  headers.set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+  if (url.protocol === "https:") {
+    headers.set(
+      "Strict-Transport-Security",
+      "max-age=31536000; includeSubDomains; preload",
+    );
+  }
+  headers.set("X-Frame-Options", "DENY");
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  headers.set("Cross-Origin-Resource-Policy", "same-origin");
+  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  headers.set("Permissions-Policy", "camera=(), geolocation=(), microphone=()");
+  headers.set("Vary", "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Origin");
+  headers.set("Cache-Control", "no-store");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function isAllowMicRecording(raw: string | undefined): boolean {
+  const norm = (raw ?? "").trim().toLowerCase();
+  return norm === "true" || norm === "1";
+}
+
 function withSecurityHeaders(
   url: URL,
   response: Response,
   env: Cloudflare.Env,
 ): Response {
   const headers = new Headers(response.headers);
-  const allowMicRecording = env.VAZY_ALLOW_MIC_RECORDING === "true";
+  const allowMicRecording = isAllowMicRecording(env.VAZY_ALLOW_MIC_RECORDING);
   headers.set("Content-Security-Policy", buildCsp(url));
   if (url.protocol === "https:") {
-    headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    headers.set(
+      "Strict-Transport-Security",
+      "max-age=31536000; includeSubDomains; preload",
+    );
   }
   headers.set("X-Frame-Options", "DENY");
   headers.set("X-Content-Type-Options", "nosniff");
@@ -122,9 +226,7 @@ function withSecurityHeaders(
   headers.set("Vary", "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Origin, Accept-Encoding");
   headers.set(
     "Cache-Control",
-    response.ok && url.pathname.startsWith("/assets/")
-      ? "public, max-age=31536000, immutable"
-      : "no-cache",
+    response.ok ? "no-cache" : "no-store",
   );
   return new Response(response.body, {
     status: response.status,
@@ -141,7 +243,9 @@ async function waitForContainerReady(
   let delayMs = 150;
   while (Date.now() < deadline) {
     try {
-      const res = await port.fetch("http://vazy.internal/healthz");
+      const res = await port.fetch("http://vazy.internal/healthz", {
+        signal: AbortSignal.timeout(1500),
+      });
       if (res.ok) {
         await res.body?.cancel();
         return;
@@ -152,15 +256,29 @@ async function waitForContainerReady(
     }
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    await new Promise<void>((resolve) =>
-      setTimeout(resolve, Math.min(delayMs, remaining)),
-    );
+    await scheduler.wait(Math.min(delayMs, remaining));
     delayMs = Math.min(500, Math.round(delayMs * 1.5));
   }
   throw new Error("Timed out waiting for Vazy container /healthz readiness");
 }
 
 export class R2StateGateway extends WorkerEntrypoint<Cloudflare.Env> {
+  private async authorizeGatewayRequest(
+    request: Request,
+    requiredGen: number | null,
+  ): Promise<boolean> {
+    const authHeader = (request.headers.get("Authorization") ?? "").trim();
+    if (!authHeader.startsWith("Bearer ")) {
+      return false;
+    }
+    const token = authHeader.slice(7).trim();
+    if (!token) {
+      return false;
+    }
+    const stub = this.ctx.exports.VazyRuntimeDO.getByName("singleton");
+    return stub.verifyGatewayAuth(token, requiredGen);
+  }
+
   override async fetch(request: Request): Promise<Response> {
     const rawPathPart = request.url.split("?")[0] ?? request.url;
     if (request.url.includes("\0") || hasUnsafePathChars(rawPathPart)) {
@@ -168,12 +286,23 @@ export class R2StateGateway extends WorkerEntrypoint<Cloudflare.Env> {
     }
     const url = new URL(request.url);
     if (url.pathname === `/${SNAPSHOT_KEY}`) {
+      const requiredGen =
+        request.method === "PUT" ? parseNonNegativeInt(url.searchParams.get("gen")) : null;
+      if (!(await this.authorizeGatewayRequest(request, requiredGen))) {
+        return new Response("Forbidden", { status: 403 });
+      }
       return this.handleSnapshot(request, url);
     }
     if (url.pathname === "/blobs") {
+      if (!(await this.authorizeGatewayRequest(request, null))) {
+        return new Response("Forbidden", { status: 403 });
+      }
       return this.handleListBlobs(request, url);
     }
     if (url.pathname.startsWith("/blobs/")) {
+      if (!(await this.authorizeGatewayRequest(request, null))) {
+        return new Response("Forbidden", { status: 403 });
+      }
       return this.handleBlob(request, url);
     }
     return new Response("Not Found", { status: 404 });
@@ -204,6 +333,9 @@ export class R2StateGateway extends WorkerEntrypoint<Cloudflare.Env> {
       if (contentLength === null || contentLength > MAX_SNAPSHOT_BYTES) {
         return new Response("Snapshot exceeds maximum size", { status: 413 });
       }
+      if (contentLength < MIN_SNAPSHOT_BYTES) {
+        return new Response("Snapshot payload is too small", { status: 400 });
+      }
       const incomingGen = parseNonNegativeInt(url.searchParams.get("gen"));
       const incomingEpoch = parseNonNegativeInt(
         request.headers.get("X-Vazy-Snapshot-Epoch"),
@@ -223,7 +355,8 @@ export class R2StateGateway extends WorkerEntrypoint<Cloudflare.Env> {
         }
       }
 
-      const written = await this.env.VAZY_STATE.put(SNAPSHOT_KEY, request.body, {
+      const fixedBody = request.body.pipeThrough(new FixedLengthStream(contentLength));
+      const written = await this.env.VAZY_STATE.put(SNAPSHOT_KEY, fixedBody, {
         onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" },
         httpMetadata: { contentType: "application/octet-stream" },
         customMetadata: {
@@ -375,7 +508,8 @@ export class R2StateGateway extends WorkerEntrypoint<Cloudflare.Env> {
       if (contentLength === null || contentLength > MAX_BLOB_BYTES) {
         return new Response("Blob exceeds maximum size", { status: 413 });
       }
-      await this.env.VAZY_STATE.put(key, request.body, {
+      const fixedBody = request.body.pipeThrough(new FixedLengthStream(contentLength));
+      await this.env.VAZY_STATE.put(key, fixedBody, {
         httpMetadata: { contentType: "application/octet-stream" },
       });
       return new Response(null, { status: 204 });
@@ -396,24 +530,36 @@ export class VazyRuntimeDO extends DurableObject<Cloudflare.Env> {
   private lastActivityTouchMs = 0;
   private startPromise: Promise<NonNullable<typeof this.ctx.container>> | null = null;
   private leaseTableInitialized = false;
+  private currentLeaseGen = 0;
+  private currentGatewayToken = "";
 
-  private nextLeaseGeneration(): number {
-    if (!this.leaseTableInitialized) {
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS runtime_lease (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          generation INTEGER NOT NULL,
-          updated_at INTEGER NOT NULL
-        )
-      `);
-      this.leaseTableInitialized = true;
-    }
+  private ensureLeaseTables(): void {
+    if (this.leaseTableInitialized) return;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS runtime_lease (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        generation INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS runtime_gateway_auth (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        generation INTEGER NOT NULL,
+        token TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `);
+    this.leaseTableInitialized = true;
+  }
+
+  private nextLeaseGeneration(): { generation: number; gatewayToken: string } {
+    this.ensureLeaseTables();
 
     const now = Date.now();
     const rows = this.ctx.storage.sql
       .exec<{ generation: number }>("SELECT generation FROM runtime_lease WHERE id = 1")
       .toArray();
     const nextGen = (rows[0]?.generation ?? 0) + 1;
+    const gatewayToken = generateGatewayToken();
 
     this.ctx.storage.sql.exec(
       `INSERT INTO runtime_lease (id, generation, updated_at)
@@ -422,7 +568,43 @@ export class VazyRuntimeDO extends DurableObject<Cloudflare.Env> {
       nextGen,
       now,
     );
-    return nextGen;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO runtime_gateway_auth (id, generation, token, updated_at)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         generation = excluded.generation,
+         token = excluded.token,
+         updated_at = excluded.updated_at`,
+      nextGen,
+      gatewayToken,
+      now,
+    );
+    this.currentLeaseGen = nextGen;
+    this.currentGatewayToken = gatewayToken;
+    return { generation: nextGen, gatewayToken };
+  }
+
+  verifyGatewayAuth(token: string, incomingGen: number | null): boolean {
+    if (!token) return false;
+    if (!this.currentGatewayToken || this.currentLeaseGen <= 0) {
+      this.ensureLeaseTables();
+      const rows = this.ctx.storage.sql
+        .exec<{ generation: number; token: string }>(
+          "SELECT generation, token FROM runtime_gateway_auth WHERE id = 1",
+        )
+        .toArray();
+      if (rows[0]) {
+        this.currentLeaseGen = rows[0].generation;
+        this.currentGatewayToken = rows[0].token;
+      }
+    }
+    if (!constantTimeEqual(token, this.currentGatewayToken)) {
+      return false;
+    }
+    if (incomingGen !== null && incomingGen !== this.currentLeaseGen) {
+      return false;
+    }
+    return true;
   }
 
   private async ensureContainerRunning(): Promise<NonNullable<typeof this.ctx.container>> {
@@ -459,7 +641,7 @@ export class VazyRuntimeDO extends DurableObject<Cloudflare.Env> {
   ): Promise<NonNullable<typeof this.ctx.container>> {
     if (!container.running) {
       this.ready = false;
-      const leaseGen = this.nextLeaseGeneration();
+      const { generation: leaseGen, gatewayToken } = this.nextLeaseGeneration();
 
       // Intercept outbound HTTP to r2.vazy.internal BEFORE container.start()
       // so R2 credentials never enter the Go container environment.
@@ -477,16 +659,21 @@ export class VazyRuntimeDO extends DurableObject<Cloudflare.Env> {
         VAZY_REQUIRE_SETUP_CODE: "true",
         VAZY_R2_SYNC_URL: `http://r2.vazy.internal/${SNAPSHOT_KEY}?gen=${leaseGen}`,
         VAZY_R2_BLOBS_URL: "http://r2.vazy.internal/blobs",
+        VAZY_R2_GATEWAY_TOKEN: gatewayToken,
         VAZY_MASTER_KEY: this.env.VAZY_MASTER_KEY,
         TURNSTILE_SECRET: this.env.TURNSTILE_SECRET,
         TURNSTILE_SITE_KEY: this.env.TURNSTILE_SITE_KEY,
         VAZY_TURNSTILE_HOSTNAMES: this.env.VAZY_TURNSTILE_HOSTNAMES,
         VAZY_TZ: this.env.VAZY_TZ || "Asia/Ho_Chi_Minh",
-        VAZY_ALLOW_MIC_RECORDING:
-          this.env.VAZY_ALLOW_MIC_RECORDING === "true" ? "true" : "false",
+        VAZY_ALLOW_MIC_RECORDING: isAllowMicRecording(
+          this.env.VAZY_ALLOW_MIC_RECORDING,
+        )
+          ? "true"
+          : "false",
       };
-      if (this.env.VAZY_ALLOWED_ORIGINS) {
-        env["VAZY_ALLOWED_ORIGINS"] = this.env.VAZY_ALLOWED_ORIGINS;
+      const allowedOrigins = deriveAllowedOriginsFromEnv(this.env);
+      if (allowedOrigins) {
+        env["VAZY_ALLOWED_ORIGINS"] = allowedOrigins;
       }
       if (this.env.VAZY_PUBLIC_BASE_URL) {
         env["VAZY_PUBLIC_BASE_URL"] = this.env.VAZY_PUBLIC_BASE_URL;
@@ -551,7 +738,9 @@ export class VazyRuntimeDO extends DurableObject<Cloudflare.Env> {
     try {
       const container = await this.ensureContainerRunning();
       await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
-      const res = await container.getTcpPort(8080).fetch("http://vazy.internal/healthz");
+      const res = await container
+        .getTcpPort(8080)
+        .fetch("http://vazy.internal/healthz", { signal: AbortSignal.timeout(5_000) });
       await res.body?.cancel();
       if (!res.ok) {
         console.error("Vazy container /healthz returned non-OK status:", res.status);
@@ -577,18 +766,67 @@ export class VazyRuntimeDO extends DurableObject<Cloudflare.Env> {
 }
 
 export default {
-  async fetch(request: Request, env: Cloudflare.Env): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Cloudflare.Env,
+    ctx: ExecutionContext,
+  ): Promise<Response> {
     const url = new URL(request.url);
-    if (
-      url.pathname.startsWith("/api/") ||
-      url.pathname.startsWith("/webhooks/") ||
-      url.pathname === "/healthz"
-    ) {
-      const id = env.VAZY_RUNTIME.idFromName("singleton");
-      const stub = env.VAZY_RUNTIME.get(id);
-      return stub.fetch(request);
+    if (hasNonCanonicalRequestPath(request.url)) {
+      return withErrorSecurityHeaders(
+        url,
+        new Response("Bad Request", { status: 400 }),
+      );
     }
-    const assetResponse = await env.ASSETS.fetch(request);
-    return withSecurityHeaders(url, assetResponse, env);
+    if (isBackendPath(url.pathname)) {
+      try {
+        const stub = ctx.exports.VazyRuntimeDO.getByName("singleton");
+        return await stub.fetch(request);
+      } catch (err: unknown) {
+        console.error("VazyRuntimeDO dispatch failed:", err);
+        return withErrorSecurityHeaders(
+          url,
+          Response.json(
+            {
+              error: {
+                code: "runtime_unavailable",
+                message: "Vazy runtime is temporarily unavailable",
+              },
+            },
+            { status: 503 },
+          ),
+        );
+      }
+    }
+
+    // Missing hashed chunks or file assets must return 404 (never SPA HTML).
+    if (isMissingStaticAssetPath(url.pathname)) {
+      return withErrorSecurityHeaders(
+        url,
+        new Response("Not Found", { status: 404 }),
+      );
+    }
+
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      const headers = new Headers({ Allow: "GET, HEAD" });
+      return withErrorSecurityHeaders(
+        url,
+        new Response("Method Not Allowed", { status: 405, headers }),
+      );
+    }
+
+    const spaRequest = new Request(new URL("/index.html", url), {
+      method: request.method,
+      headers: request.headers,
+    });
+    const spaResponse = await env.ASSETS.fetch(spaRequest);
+    if (!spaResponse.ok) {
+      await spaResponse.body?.cancel();
+      return withErrorSecurityHeaders(
+        url,
+        new Response("Not Found", { status: 404 }),
+      );
+    }
+    return withSecurityHeaders(url, spaResponse, env);
   },
 } satisfies ExportedHandler<Cloudflare.Env>;

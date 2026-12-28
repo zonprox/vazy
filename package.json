@@ -2,16 +2,20 @@
   "name": "vazy-root",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@12.31.0",
+  "engines": {
+    "node": ">=26.15.0",
+    "pnpm": ">=12.31.0"
+  },
   "scripts": {
     "check:cf": "cf workers types --config cloudflare.config.ts --output cloudflare/env.d.ts && tsc -p tsconfig.cloudflare.json --noEmit",
     "build:cf": "pnpm --dir web build && cf build",
-    "deploy:cf": "pnpm build:cf && cf deploy",
+    "deploy:cf": "pnpm build:cf && cf deploy --prebuilt",
     "build:cf:web": "pnpm --dir web build && cf build --mode edge",
     "deploy:cf:web": "pnpm build:cf:web && cf deploy --prebuilt --mode edge"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^2.2.3",
-    "@cloudflare/workers-types": "^5.20261223.1",
     "cf": "^1.4.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.6"

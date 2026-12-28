@@ -8,7 +8,6 @@ import {
   TriangleAlertIcon,
   UserPlusIcon,
   UsersIcon,
-  UsersRoundIcon,
 } from "lucide-react";
 import { AccountColorDot, isAttentionAccountStatus } from "@/components/account-badge";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -127,9 +126,14 @@ export default function ContactsView() {
   const [detailTarget, setDetailTarget] = React.useState<ZaloContactDTO | null>(null);
   const [inviteTarget, setInviteTarget] = React.useState<ZaloContactDTO | null>(null);
   const loadedTabsRef = React.useRef<Set<string>>(new Set());
+  const friendsReqIdRef = React.useRef(0);
+  const requestsReqIdRef = React.useRef(0);
+  const groupsReqIdRef = React.useRef(0);
 
   const activeAccountRef = React.useRef<string | null>(selectedAccountId);
-  activeAccountRef.current = selectedAccountId;
+  React.useLayoutEffect(() => {
+    activeAccountRef.current = selectedAccountId;
+  });
 
   const accountSyncState = selectedAccountId ? syncProgressByAccount[selectedAccountId] : undefined;
   const syncing = Boolean(accountSyncState && !accountSyncState.done);
@@ -138,13 +142,26 @@ export default function ContactsView() {
     async (forceRefresh = false) => {
       const accountId = activeAccountRef.current;
       if (!accountId) return;
+      const reqId = ++friendsReqIdRef.current;
       const friendsKey = `contacts:${accountId}:friends`;
       const cachedFriends = getCached<ZaloContactDTO[]>(friendsKey);
+      const cachedOnline = getCached<ZaloContactDTO[]>(`contacts:${accountId}:online`);
+      const cachedClose = getCached<ZaloContactDTO[]>(`contacts:${accountId}:close`);
       if (cachedFriends && !forceRefresh) {
         setFriends(cachedFriends.data);
-        setOnlineIds(new Set(cachedFriends.data.filter((c) => c.is_online).map((c) => c.user_id)));
+        setOnlineIds(
+          new Set(
+            cachedOnline
+              ? cachedOnline.data.map((c) => c.user_id)
+              : cachedFriends.data.filter((c) => c.is_online).map((c) => c.user_id),
+          ),
+        );
         setCloseIds(
-          new Set(cachedFriends.data.filter((c) => c.is_close_friend).map((c) => c.user_id)),
+          new Set(
+            cachedClose
+              ? cachedClose.data.map((c) => c.user_id)
+              : cachedFriends.data.filter((c) => c.is_close_friend).map((c) => c.user_id),
+          ),
         );
         setFriendsLoading(false);
       } else {
@@ -170,7 +187,7 @@ export default function ContactsView() {
             { ttlMs: 60_000, force: forceRefresh },
           ),
         ]);
-        if (activeAccountRef.current !== accountId) return;
+        if (activeAccountRef.current !== accountId || friendsReqIdRef.current !== reqId) return;
 
         if (allRes.status === "rejected") {
           throw allRes.reason;
@@ -191,10 +208,10 @@ export default function ContactsView() {
           ),
         );
       } catch (err) {
-        if (activeAccountRef.current !== accountId) return;
+        if (activeAccountRef.current !== accountId || friendsReqIdRef.current !== reqId) return;
         setFriendsError(err instanceof Error ? err.message : t.common.errorGeneric);
       } finally {
-        if (activeAccountRef.current === accountId) {
+        if (activeAccountRef.current === accountId && friendsReqIdRef.current === reqId) {
           setFriendsLoading(false);
         }
       }
@@ -206,6 +223,7 @@ export default function ContactsView() {
     async (forceRefresh = false) => {
       const accountId = activeAccountRef.current;
       if (!accountId) return;
+      const reqId = ++requestsReqIdRef.current;
       const reqKey = `contacts:${accountId}:requests`;
       const cached = getCached<ZaloFriendRequestDTO[]>(reqKey);
       if (cached && !forceRefresh) {
@@ -220,13 +238,13 @@ export default function ContactsView() {
           ttlMs: 60_000,
           force: forceRefresh,
         });
-        if (activeAccountRef.current !== accountId) return;
+        if (activeAccountRef.current !== accountId || requestsReqIdRef.current !== reqId) return;
         setRequests(list);
       } catch (err) {
-        if (activeAccountRef.current !== accountId) return;
+        if (activeAccountRef.current !== accountId || requestsReqIdRef.current !== reqId) return;
         setRequestsError(err instanceof Error ? err.message : t.common.errorGeneric);
       } finally {
-        if (activeAccountRef.current === accountId) {
+        if (activeAccountRef.current === accountId && requestsReqIdRef.current === reqId) {
           setRequestsLoading(false);
         }
       }
@@ -238,6 +256,7 @@ export default function ContactsView() {
     async (forceRefresh = false) => {
       const accountId = activeAccountRef.current;
       if (!accountId) return;
+      const reqId = ++groupsReqIdRef.current;
       const groupsKey = `groups:${accountId}:list`;
       const invitesKey = `groups:${accountId}:invites`;
       const cachedGroups = getCached<ZaloGroupDTO[]>(groupsKey);
@@ -251,7 +270,7 @@ export default function ContactsView() {
       }
       setGroupsError(null);
       try {
-        const [groupList, inviteList] = await Promise.all([
+        const [groupsRes, invitesRes] = await Promise.allSettled([
           fetchCached(
             groupsKey,
             () => zaloApi.groups.list(accountId, forceRefresh ? { refresh: true } : undefined),
@@ -262,14 +281,23 @@ export default function ContactsView() {
             force: forceRefresh,
           }),
         ]);
-        if (activeAccountRef.current !== accountId) return;
-        setGroups(groupList);
-        setInvites(inviteList);
+        if (activeAccountRef.current !== accountId || groupsReqIdRef.current !== reqId) return;
+        if (groupsRes.status === "rejected") {
+          throw groupsRes.reason;
+        }
+        setGroups(groupsRes.value);
+        if (invitesRes.status === "fulfilled") {
+          setInvites(invitesRes.value);
+        } else {
+          setInvites([]);
+          const err = invitesRes.reason;
+          setGroupsError(err instanceof Error ? err.message : t.common.errorGeneric);
+        }
       } catch (err) {
-        if (activeAccountRef.current !== accountId) return;
+        if (activeAccountRef.current !== accountId || groupsReqIdRef.current !== reqId) return;
         setGroupsError(err instanceof Error ? err.message : t.common.errorGeneric);
       } finally {
-        if (activeAccountRef.current === accountId) {
+        if (activeAccountRef.current === accountId && groupsReqIdRef.current === reqId) {
           setGroupsLoading(false);
         }
       }
@@ -291,8 +319,15 @@ export default function ContactsView() {
 
   // Hydrate immediately from cache on account switch and fetch active tab first (lazy-load other tabs).
   React.useEffect(() => {
+    friendsReqIdRef.current += 1;
+    requestsReqIdRef.current += 1;
+    groupsReqIdRef.current += 1;
+
     setDetailTarget(null);
     setInviteTarget(null);
+    setFriendsLoading(false);
+    setRequestsLoading(false);
+    setGroupsLoading(false);
     setFriendsError(null);
     setRequestsError(null);
     setGroupsError(null);
@@ -305,7 +340,11 @@ export default function ContactsView() {
       setRequests([]);
       setGroups([]);
       setInvites([]);
-      return;
+      return () => {
+        friendsReqIdRef.current += 1;
+        requestsReqIdRef.current += 1;
+        groupsReqIdRef.current += 1;
+      };
     }
 
     const cachedFriends = getCached<ZaloContactDTO[]>(`contacts:${selectedAccountId}:friends`)?.data;
@@ -333,6 +372,12 @@ export default function ContactsView() {
     // Warm DB-first groups count quietly without blocking Friends paint.
     loadedTabsRef.current.add("groups");
     void loadGroupsData();
+
+    return () => {
+      friendsReqIdRef.current += 1;
+      requestsReqIdRef.current += 1;
+      groupsReqIdRef.current += 1;
+    };
   }, [selectedAccountId, loadFriendsData, loadGroupsData]);
 
   // Lazy-load Requests tab only when user visits it.
@@ -508,7 +553,7 @@ export default function ContactsView() {
   const isRefreshing = friendsLoading || requestsLoading || groupsLoading;
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex w-full min-w-0 flex-col gap-6">
       <PageHeader
         eyebrow={t.contacts.eyebrow}
         title={t.contacts.title}
@@ -531,7 +576,7 @@ export default function ContactsView() {
                   <LayersIcon aria-hidden="true" className="text-muted-foreground" />
                   <SelectValue />
                 </SelectTrigger>
-                <SelectContent align="end">
+                <SelectContent align="end" alignItemWithTrigger={false}>
                   <SelectGroup>
                     {accounts.map((acc) => (
                       <SelectItem key={acc.id} value={acc.id}>
@@ -640,7 +685,7 @@ export default function ContactsView() {
           >
             <TabsList>
               <TabsTrigger value="friends">
-                <UsersIcon data-icon="inline-start" aria-hidden="true" />
+                <ContactRoundIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{t.contacts.friendsTab}</span>
                 {friends.length > 0 ? (
                   <Badge variant="secondary" className="tabular-nums">
@@ -662,7 +707,7 @@ export default function ContactsView() {
                 <span>{t.contacts.findTab}</span>
               </TabsTrigger>
               <TabsTrigger value="groups">
-                <UsersRoundIcon data-icon="inline-start" aria-hidden="true" />
+                <UsersIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{t.contacts.groupsTab}</span>
                 {groups.length > 0 ? (
                   <Badge variant="secondary" className="tabular-nums">

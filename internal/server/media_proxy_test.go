@@ -351,7 +351,7 @@ func TestMediaProxyHTTPStreamingRangeSSRFAndResign(t *testing.T) {
 		if !strings.HasPrefix(r.Header.Get("Content-Disposition"), "attachment;") {
 			t.Fatalf("%s missing attachment disposition: %q", tc.path, r.Header.Get("Content-Disposition"))
 		}
-		if r.Header.Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		if r.Header.Get("Content-Security-Policy") != "default-src 'none'; frame-ancestors 'none'; sandbox" {
 			t.Fatalf("%s missing sandbox CSP: %q", tc.path, r.Header.Get("Content-Security-Policy"))
 		}
 	}
@@ -443,6 +443,63 @@ func TestMediaProxyHTTPStreamingRangeSSRFAndResign(t *testing.T) {
 	}
 	if !strings.HasPrefix(freshResp.Header.Get("Content-Disposition"), "attachment;") {
 		t.Fatalf("resigned dl=true missing attachment header: %q", freshResp.Header.Get("Content-Disposition"))
+	}
+
+	// 6b. POST /media/resign must NOT act as an arbitrary HTTPS signing oracle:
+	// reject unverified arbitrary external URLs, cross-account signed URLs, and other-account DB URLs,
+	// while permitting verified raw HTTPS URLs persisted in SQLite for the requested account.
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_contacts (account_id, user_id, display_name, avatar_url, updated_at)
+		VALUES (?, 'u-a', 'Alice', 'https://cdn.zadn.vn/photo.png', ?),
+		       (?, 'u-b', 'Bob', 'https://cdn.zadn.vn/bob-only.png', ?)
+	`, acctA, now, acctB, now); err != nil {
+		t.Fatalf("seed contacts for resign check: %v", err)
+	}
+
+	postResign := func(acct string, urls []string) *http.Response {
+		b, _ := json.Marshal(map[string]any{"urls": urls})
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost,
+			ts.URL+"/api/v1/zalo/accounts/"+acct+"/media/resign", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(cookie)
+		r, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST resign: %v", err)
+		}
+		return r
+	}
+
+	// Arbitrary external URL not in DB -> 403.
+	evilResign := postResign(acctA, []string{"https://evil.example/payload.png"})
+	_ = evilResign.Body.Close()
+	if evilResign.StatusCode != http.StatusForbidden {
+		t.Fatalf("arbitrary external URL resign status=%d, want 403", evilResign.StatusCode)
+	}
+
+	// Cross-account signed URL (signed for acctB) -> 403 on acctA.
+	acctBSigned := srv.mediaSigner.SignURL(acctB, "https://cdn.zadn.vn/bob-only.png", false)
+	crossResign := postResign(acctA, []string{acctBSigned})
+	_ = crossResign.Body.Close()
+	if crossResign.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-account signed URL resign status=%d, want 403", crossResign.StatusCode)
+	}
+
+	// Raw URL owned only by acctB -> 403 on acctA.
+	otherAcctRawResign := postResign(acctA, []string{"https://cdn.zadn.vn/bob-only.png"})
+	_ = otherAcctRawResign.Body.Close()
+	if otherAcctRawResign.StatusCode != http.StatusForbidden {
+		t.Fatalf("other-account raw DB URL resign status=%d, want 403", otherAcctRawResign.StatusCode)
+	}
+
+	// Raw URL persisted in acctA's zalo_contacts -> 200 OK & signed.
+	ownedRawResign := postResign(acctA, []string{"https://cdn.zadn.vn/photo.png"})
+	var ownedOut struct {
+		URLs map[string]string `json:"urls"`
+	}
+	_ = json.UnmarshalRead(ownedRawResign.Body, &ownedOut)
+	_ = ownedRawResign.Body.Close()
+	if ownedRawResign.StatusCode != http.StatusOK || ownedOut.URLs["https://cdn.zadn.vn/photo.png"] == "" {
+		t.Fatalf("owned raw DB URL resign failed: status=%d out=%+v", ownedRawResign.StatusCode, ownedOut)
 	}
 
 	// 7. Zalo .jxl avatars rewrite transparently to .jpg sibling for browsers without image/jxl Accept,
@@ -754,7 +811,7 @@ func TestArchiveFirstMediaProxyStorageAPIAndRecalledViews(t *testing.T) {
 	respSVG, _ := ts.Client().Do(reqSVG)
 	_ = respSVG.Body.Close()
 	if respSVG.StatusCode != http.StatusOK || !strings.HasPrefix(respSVG.Header.Get("Content-Disposition"), "attachment;") ||
-		respSVG.Header.Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		respSVG.Header.Get("Content-Security-Policy") != "default-src 'none'; frame-ancestors 'none'; sandbox" {
 		t.Fatalf("archived risky MIME headers wrong: status=%d disp=%q csp=%q",
 			respSVG.StatusCode, respSVG.Header.Get("Content-Disposition"), respSVG.Header.Get("Content-Security-Policy"))
 	}
@@ -957,7 +1014,7 @@ func TestArchiveFirstMediaProxyStorageAPIAndRecalledViews(t *testing.T) {
 	_ = svgBlobResp.Body.Close()
 	if svgBlobResp.StatusCode != http.StatusOK ||
 		!strings.HasPrefix(svgBlobResp.Header.Get("Content-Disposition"), "attachment;") ||
-		svgBlobResp.Header.Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		svgBlobResp.Header.Get("Content-Security-Policy") != "default-src 'none'; frame-ancestors 'none'; sandbox" {
 		t.Fatalf("GET blob risky MIME headers wrong: status=%d disp=%q csp=%q",
 			svgBlobResp.StatusCode, svgBlobResp.Header.Get("Content-Disposition"), svgBlobResp.Header.Get("Content-Security-Policy"))
 	}
@@ -1006,5 +1063,38 @@ func TestArchiveFirstMediaProxyStorageAPIAndRecalledViews(t *testing.T) {
 	_ = okPreview.Body.Close()
 	if okPreview.StatusCode != http.StatusOK || !strings.Contains(string(previewBody), `"kind":"table"`) || !strings.Contains(string(previewBody), `"Coffee"`) {
 		t.Fatalf("valid CSV preview failed: status=%d body=%s", okPreview.StatusCode, previewBody)
+	}
+}
+
+// Regression test for S4-6: SignURLWithOptions must validate already-prefixed media proxy paths
+// instead of passing through cross-account or forged /media/proxy?token= strings verbatim.
+func TestSignURLWithOptionsRejectsForgedOrCrossAccountProxyPaths(t *testing.T) {
+	t.Parallel()
+
+	signer, err := NewMediaProxySigner(bytes.Repeat([]byte{0x42}, 32))
+	if err != nil {
+		t.Fatalf("NewMediaProxySigner: %v", err)
+	}
+
+	validA := signer.SignURL("acct-a", "https://cdn.zdn.vn/pic.jpg", false)
+	if validA == "" {
+		t.Fatal("expected valid signed URL for acct-a")
+	}
+	// Re-signing the same valid URL for acct-a is idempotent.
+	if again := signer.SignURL("acct-a", validA, false); again != validA {
+		t.Fatalf("idempotent re-sign failed: got %q, want %q", again, validA)
+	}
+	// Passing acct-a's signed URL under acct-b MUST be rejected.
+	if cross := signer.SignURL("acct-b", validA, false); cross != "" {
+		t.Fatalf("cross-account proxy URL must be rejected, got %q", cross)
+	}
+	// Passing a forged path-traversal or bogus-signature URL MUST be rejected.
+	forged := "/api/v1/zalo/accounts/acct-a/media/proxy?token=forged.badmac"
+	if res := signer.SignURL("acct-a", forged, false); res != "" {
+		t.Fatalf("forged proxy URL must be rejected, got %q", res)
+	}
+	smuggled := "/api/v1/zalo/accounts/acct-a/../../admin/logout?/media/proxy?token=abc.def"
+	if res := signer.SignURL("acct-a", smuggled, false); res != "" {
+		t.Fatalf("smuggled path must be rejected, got %q", res)
 	}
 }

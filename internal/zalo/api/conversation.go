@@ -340,9 +340,9 @@ func (c *Client) GetHiddenConversations(ctx context.Context) ([]HiddenConversati
 
 // SetHiddenConversations hides or unhides conversations. The PIN is used only for the wire payload
 // and is NEVER persisted or logged.
-func (c *Client) SetHiddenConversations(ctx context.Context, threadIDs []string, hidden bool, pin string) error {
-	if len(threadIDs) == 0 {
-		return errors.New("thread_ids must not be empty")
+func (c *Client) SetHiddenConversations(ctx context.Context, threads []HiddenConversation, hidden bool, pin string) error {
+	if len(threads) == 0 {
+		return errors.New("threads must not be empty")
 	}
 	isHide := 0
 	if hidden {
@@ -350,13 +350,28 @@ func (c *Client) SetHiddenConversations(ctx context.Context, threadIDs []string,
 	}
 	delThreads := make([]map[string]any, 0)
 	addThreads := make([]map[string]any, 0)
-	for _, tid := range threadIDs {
-		entry := map[string]any{"thread_id": tid, "is_group": 0}
+	firstThreadID := ""
+	for _, t := range threads {
+		tid := strings.TrimSpace(t.ThreadID)
+		if tid == "" {
+			continue
+		}
+		if firstThreadID == "" {
+			firstThreadID = tid
+		}
+		isGroup := 0
+		if strings.EqualFold(strings.TrimSpace(t.ThreadType), threadTypeGroup) {
+			isGroup = 1
+		}
+		entry := map[string]any{"thread_id": tid, "is_group": isGroup}
 		if hidden {
 			addThreads = append(addThreads, entry)
 		} else {
 			delThreads = append(delThreads, entry)
 		}
+	}
+	if firstThreadID == "" {
+		return errors.New("threads must contain at least one non-empty thread_id")
 	}
 	params := map[string]any{
 		"add_threads": addThreads,
@@ -366,7 +381,7 @@ func (c *Client) SetHiddenConversations(ctx context.Context, threadIDs []string,
 	if pin != "" {
 		params["pin"] = crypto.MD5Hex(pin)
 	}
-	_, err := c.DoClassEncryptedPOST(ctx, svcConversation, "/api/hiddenconvers/add-remove", antiban.ClassWrite, threadIDs[0], params)
+	_, err := c.DoClassEncryptedPOST(ctx, svcConversation, "/api/hiddenconvers/add-remove", antiban.ClassWrite, firstThreadID, params)
 	return err
 }
 

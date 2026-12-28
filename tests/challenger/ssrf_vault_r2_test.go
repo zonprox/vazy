@@ -226,7 +226,7 @@ func TestR2SnapshotBitflipTamperRejected(t *testing.T) {
 		if err := restorer.RestoreOnBoot(t.Context()); !errors.Is(err, storage.ErrSnapshotCorrupt) {
 			t.Fatalf("bitflip at %s (idx=%d): expected ErrSnapshotCorrupt, got %v", pos.name, pos.idx, err)
 		}
-		if _, statErr := os.Stat(restorePath); !os.IsNotExist(statErr) {
+		if _, statErr := os.Stat(restorePath); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("bitflip at %s wrote restorePath despite auth failure", pos.name)
 		}
 	}

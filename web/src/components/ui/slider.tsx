@@ -33,18 +33,18 @@ function Slider({
       <SliderPrimitive.Control className="relative flex w-full touch-none items-center py-2 select-none data-disabled:opacity-50 data-vertical:h-full data-vertical:min-h-40 data-vertical:w-auto data-vertical:flex-col data-vertical:px-2 data-vertical:py-0">
         <SliderPrimitive.Track
           data-slot="slider-track"
-          className="relative grow overflow-hidden rounded-full bg-input/90 select-none data-horizontal:h-2 data-horizontal:w-full data-vertical:h-full data-vertical:w-2"
+          className="relative grow overflow-clip rounded-full bg-input/90 select-none forced-colors:border forced-colors:border-[CanvasText] data-horizontal:h-2 data-horizontal:w-full data-vertical:h-full data-vertical:w-2"
         >
           <SliderPrimitive.Indicator
             data-slot="slider-range"
-            className="bg-primary select-none data-horizontal:h-full data-vertical:w-full"
+            className="bg-primary select-none forced-colors:bg-[Highlight] data-horizontal:h-full data-vertical:w-full"
           />
         </SliderPrimitive.Track>
         {Array.from({ length: _values.length }, (_, index) => (
           <SliderPrimitive.Thumb
             data-slot="slider-thumb"
             key={index}
-            className="relative block h-4 w-6 shrink-0 rounded-full bg-background shadow-md ring-1 ring-input-border transition-[color,box-shadow,background-color] motion-reduce:transition-none select-none after:absolute after:-inset-2.5 sm:after:inset-0 hover:ring-4 hover:ring-ring/30 focus-visible:ring-4 focus-visible:ring-ring/30 focus-visible:outline-hidden forced-colors:border forced-colors:border-[CanvasText] disabled:pointer-events-none disabled:opacity-50 data-vertical:h-6 data-vertical:w-4"
+            className="relative block h-4 w-6 shrink-0 rounded-full bg-background shadow-md ring-1 ring-input-border transition-[color,box-shadow,background-color] motion-reduce:transition-none select-none after:absolute after:-inset-2.5 sm:after:inset-0 hover:ring-3 hover:ring-ring/30 focus-visible:ring-3 focus-visible:ring-ring/30 focus-visible:outline-hidden forced-colors:border forced-colors:border-[CanvasText] data-disabled:pointer-events-none data-disabled:opacity-50 data-vertical:h-6 data-vertical:w-4"
           />
         ))}
       </SliderPrimitive.Control>

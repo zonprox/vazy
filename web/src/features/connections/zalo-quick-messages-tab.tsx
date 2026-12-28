@@ -1,11 +1,13 @@
 import * as React from "react";
 import {
+  CopyIcon,
   PencilIcon,
   PlusIcon,
   TrashIcon,
   ZapIcon,
 } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -20,6 +22,15 @@ import {
 } from "@/components/responsive-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   Empty,
   EmptyContent,
@@ -43,11 +54,13 @@ import {
   ItemGroup,
   ItemTitle,
 } from "@/components/ui/item";
+import { Kbd } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { zaloApi, type ZaloQuickMessageDTO } from "@/lib/api-zalo";
 
 const PAGE_SIZE = 16;
@@ -62,6 +75,8 @@ export function ZaloQuickMessagesTab({
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
   const { t } = useI18n();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
+  const { copy } = useCopyToClipboard();
 
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
@@ -101,6 +116,8 @@ export function ZaloQuickMessagesTab({
 
   React.useEffect(() => {
     setPage(1);
+    setDialogOpen(false);
+    setDeleteTarget(null);
     void load();
     return () => {
       reqIdRef.current += 1;
@@ -242,21 +259,24 @@ export function ZaloQuickMessagesTab({
               const hasMedia = Boolean(qm.media && Object.keys(qm.media).length > 0);
               const shortcutLabel = `/${qm.keyword}`;
               return (
-                <Item key={qm.id} role="listitem" variant="muted" size="sm" className="items-start">
+                <ContextMenu key={qm.id}>
+                  <ContextMenuTrigger
+                    className="select-text"
+                    render={<Item role="listitem" variant="muted" size="sm" className="items-start" />}
+                  >
                   <ItemContent className="min-w-0">
                     <ItemTitle>
-                      <Badge variant="outline" className="font-mono">
-                        {shortcutLabel}
-                      </Badge>
+                      <Kbd className="font-mono">{shortcutLabel}</Kbd>
                       {hasMedia ? (
                         <Badge variant="secondary">{t.connections.zaloSettings.hasMediaBadge}</Badge>
                       ) : null}
                     </ItemTitle>
-                    <ItemDescription className="line-clamp-none whitespace-pre-wrap break-words text-foreground">
+                    <ItemDescription className="line-clamp-none whitespace-pre-wrap wrap-break-word text-foreground">
                       {qm.title}
                     </ItemDescription>
                   </ItemContent>
                   <ItemActions className="gap-1">
+                    <CopyButton value={qm.title} label={t.common.copy} size="icon-sm" />
                     <Tooltip>
                       <TooltipTrigger
                         render={
@@ -290,7 +310,36 @@ export function ZaloQuickMessagesTab({
                       <TooltipContent>{t.common.delete}</TooltipContent>
                     </Tooltip>
                   </ItemActions>
-                </Item>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                    <ContextMenuGroup>
+                      <ContextMenuLabel className="truncate font-mono">
+                        {shortcutLabel}
+                      </ContextMenuLabel>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem onClick={() => void copy(qm.title)}>
+                        <CopyIcon aria-hidden="true" />
+                        <span>{t.common.copy}</span>
+                      </ContextMenuItem>
+                      <ContextMenuItem onClick={() => runDialogAction(() => openEdit(qm))}>
+                        <PencilIcon aria-hidden="true" />
+                        <span>{t.common.edit}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        variant="destructive"
+                        onClick={() => runDialogAction(() => setDeleteTarget(qm))}
+                      >
+                        <TrashIcon aria-hidden="true" />
+                        <span>{t.common.delete}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })}
           </ItemGroup>
@@ -343,12 +392,17 @@ export function ZaloQuickMessagesTab({
                       onKeyDown={blockImeEnter}
                       onChange={(e) => {
                         setKeyword(e.target.value);
-                        if (errors.keyword && e.target.value.trim()) {
+                        if (errors.keyword && e.target.value.trim().replace(/^\/+/, "")) {
                           setErrors((prev) => {
                             const next = { ...prev };
                             delete next.keyword;
                             return next;
                           });
+                        }
+                      }}
+                      onBlur={() => {
+                        if (!keyword.trim().replace(/^\/+/, "")) {
+                          setErrors((prev) => ({ ...prev, keyword: t.common.fieldRequired }));
                         }
                       }}
                     />
@@ -386,6 +440,11 @@ export function ZaloQuickMessagesTab({
                         });
                       }
                     }}
+                    onBlur={() => {
+                      if (!content.trim()) {
+                        setErrors((prev) => ({ ...prev, content: t.common.fieldRequired }));
+                      }
+                    }}
                   />
                   {errors.content ? (
                     <FieldError id="zalo-qm-content-error">{errors.content}</FieldError>
@@ -406,7 +465,13 @@ export function ZaloQuickMessagesTab({
       <ConfirmAlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
-        title={t.common.confirmDeleteTitle}
+        title={
+          deleteTarget
+            ? interpolate(t.connections.zaloSettings.deleteItemConfirmTitle, {
+                name: `/${deleteTarget.keyword}`,
+              })
+            : t.common.confirmDeleteTitle
+        }
         description={t.common.confirmDeleteDescription}
         busy={deleting}
         onConfirm={confirmDelete}

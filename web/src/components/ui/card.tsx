@@ -7,26 +7,34 @@ function Card({
   className,
   size = "default",
   variant = "default",
+  padding = "default",
   layout = "flex",
+  selected = false,
   ...props
 }: React.ComponentProps<"div"> & {
   size?: "default" | "sm"
   variant?: "default" | "surface"
+  padding?: "default" | "none"
   layout?: "flex" | "subgrid"
+  selected?: boolean
 }) {
   return (
     <div
       data-slot="card"
       data-size={size}
       data-variant={variant}
+      data-padding={padding}
+      data-selected={selected ? "true" : undefined}
       className={cn(
-        "group/card min-w-0 gap-(--card-spacing) overflow-clip rounded-4xl border py-(--card-spacing) text-sm text-card-foreground [--card-spacing:--spacing(6)] has-data-[slot=card-media]:pt-0 has-[>img:first-child]:pt-0 data-[size=sm]:[--card-spacing:--spacing(4)] in-[.density-compact]:[--card-spacing:--spacing(4)] *:[img:first-child]:rounded-t-4xl *:[img:last-child]:rounded-b-4xl",
+        "group/card min-w-0 gap-(--card-spacing) overflow-clip rounded-4xl border text-sm text-card-foreground [--card-spacing:--spacing(6)] has-data-[slot=card-media]:pt-0 has-[>img:first-child]:pt-0 data-[size=sm]:[--card-spacing:--spacing(4)] in-[.density-compact]:[--card-spacing:--spacing(4)] *:[img:first-child]:rounded-t-4xl *:[img:last-child]:rounded-b-4xl",
+        padding === "none" ? "gap-0 py-0" : "py-(--card-spacing)",
         layout === "subgrid"
           ? "flex flex-col md:grid md:grid-rows-subgrid"
           : "flex flex-col",
         variant === "surface"
           ? "border-border/75 bg-surface shadow-none"
           : "border-border/80 bg-card shadow-md",
+        selected && "border-primary ring-2 ring-primary/40",
         className
       )}
       {...props}
@@ -56,7 +64,7 @@ function CardTitle({
     defaultTagName: "div",
     props: mergeProps<"div">(
       {
-        className: cn("font-heading text-base font-medium", className),
+        className: cn("font-heading text-base font-medium [&_svg:not([class*='size-'])]:size-4", className),
       },
       props
     ),

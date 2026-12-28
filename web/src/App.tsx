@@ -1,26 +1,15 @@
 import * as React from "react";
 import { CSPProvider } from "@base-ui/react/csp-provider";
 import { LoadErrorAlert } from "@/components/load-error-alert";
-import { SectionLoadingSkeleton, type SectionLoadingVariant } from "@/components/loading-state";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { Spinner } from "@/components/ui/spinner";
 import { Toaster } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { I18nProvider, useI18n } from "@/i18n/context";
 import type { Messages } from "@/i18n/schema";
-import type { Locale } from "@/lib/api";
+import type { AuthStatusResponse, Locale } from "@/lib/api";
 import { ROUTE_LOADERS } from "@/lib/route-loaders";
-import { WorkspaceProvider, useWorkspace, type AppRoute } from "@/lib/workspace-context";
-
-const ROUTE_SKELETON_VARIANTS: Record<AppRoute, SectionLoadingVariant> = {
-  inbox: "messages",
-  contacts: "grid",
-  approvals: "cards",
-  tasks: "board",
-  scopes: "table",
-  connections: "cards",
-  assistant: "table",
-  settings: "form",
-};
+import { WorkspaceProvider, useWorkspace } from "@/lib/workspace-context";
 
 const AuthViews = React.lazy(() =>
   import("@/features/auth/auth-views").then((m) => ({ default: m.AuthViews })),
@@ -65,6 +54,16 @@ class RouteErrorBoundary extends React.Component<
   }
 
   private handleRetry = () => {
+    const msg = this.state.error?.message ?? "";
+    const isChunkError =
+      this.state.error?.name === "ChunkLoadError" ||
+      /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module/i.test(
+        msg,
+      );
+    if (isChunkError && typeof window !== "undefined") {
+      window.location.reload();
+      return;
+    }
     this.setState({ error: null });
   };
 
@@ -95,9 +94,19 @@ function FullScreenLoading() {
   );
 }
 
+function RouteFallbackLoading() {
+  return <SectionLoadingSkeleton variant="page" rows={4} />;
+}
+
 function RouteContent() {
   const { route } = useWorkspace();
   const { t } = useI18n();
+
+  React.useEffect(() => {
+    if (typeof window !== "undefined") {
+      window.scrollTo({ top: 0, behavior: "instant" });
+    }
+  }, [route]);
 
   const view = (() => {
     switch (route) {
@@ -122,7 +131,7 @@ function RouteContent() {
 
   return (
     <RouteErrorBoundary resetKey={route} fallbackMessage={t.common.errorGeneric}>
-      <React.Suspense fallback={<SectionLoadingSkeleton variant={ROUTE_SKELETON_VARIANTS[route]} rows={5} />}>
+      <React.Suspense fallback={<RouteFallbackLoading />}>
         {view}
       </React.Suspense>
     </RouteErrorBoundary>
@@ -174,15 +183,17 @@ function RootRouter() {
 export function App({
   initialLocale,
   initialMessages,
+  initialAuthStatus = null,
 }: {
   initialLocale: Locale;
   initialMessages: Messages;
+  initialAuthStatus?: AuthStatusResponse | null | undefined;
 }) {
   return (
     <CSPProvider disableStyleElements>
       <I18nProvider initialLocale={initialLocale} initialMessages={initialMessages}>
         <TooltipProvider>
-          <WorkspaceProvider>
+          <WorkspaceProvider initialAuthStatus={initialAuthStatus}>
             <RootRouter />
             <Toaster />
           </WorkspaceProvider>

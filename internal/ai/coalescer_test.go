@@ -12,6 +12,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"vazy/internal/approval"
 	"vazy/internal/policy"
@@ -81,6 +82,29 @@ func TestCoalescerRemoveMessageSynctest(t *testing.T) {
 		}
 		mu.Unlock()
 	})
+}
+
+func TestCoalescerStopContextPopulatesCombinedAndUTF8Truncation(t *testing.T) {
+	t.Parallel()
+
+	var flushed []CoalescedBatch
+	c := NewCoalescer(t.Context(), 10*time.Second, 30*time.Second, time.Now, func(_ context.Context, b CoalescedBatch) {
+		flushed = append(flushed, b)
+	})
+	c.AddMessage(zalo.IncomingEvent{AccountID: "a1", ThreadID: "t1", ThreadType: "user", SenderUID: "u1", Text: "Xin chào"})
+	c.AddMessage(zalo.IncomingEvent{AccountID: "a1", ThreadID: "t1", ThreadType: "user", SenderUID: "u1", Text: "Gửi báo giá giúp em"})
+	c.StopContext(t.Context(), true)
+
+	if len(flushed) != 1 || flushed[0].Combined != "Xin chào\nGửi báo giá giúp em" {
+		t.Fatalf("StopContext flush did not populate Combined: %+v", flushed)
+	}
+
+	// Verify UTF-8 rune-safe truncation for multi-byte Vietnamese strings.
+	vn := strings.Repeat("ệ", 20) // 60 bytes (3 bytes/rune)
+	got := truncateUTF8Bytes(vn, 10)
+	if len(got) > 10 || !utf8.ValidString(got) || got != "ệệệ" {
+		t.Fatalf("truncateUTF8Bytes broken: got=%q len=%d valid=%v", got, len(got), utf8.ValidString(got))
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

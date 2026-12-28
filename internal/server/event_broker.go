@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"log/slog"
 	"sync"
@@ -102,16 +103,31 @@ func (b *EventBroker) Broadcast(ev ai.RealtimeEvent) {
 		ev.Payload = map[string]any{}
 	}
 
+	// Pre-marshal the payload outside b.mu so slow JSON encoding never stalls other publishers
+	// or subscriber registration, then wrap with the assigned monotonic sequence number.
+	payloadRaw, err := json.Marshal(ev.Payload)
+	if err != nil {
+		b.logger.Warn("failed to marshal realtime event payload", "type", ev.Type, "error", err)
+		return
+	}
+
+	type wireEventEnvelope struct {
+		Seq       uint64         `json:"seq"`
+		Type      string         `json:"type"`
+		AccountID string         `json:"account_id,omitempty"`
+		Timestamp int64          `json:"timestamp"`
+		Payload   jsontext.Value `json:"payload"`
+	}
+
 	b.mu.Lock()
 	seq := b.latestSeq + 1
-	wireEv := RealtimeWireEvent{
+	raw, err := json.Marshal(wireEventEnvelope{
 		Seq:       seq,
 		Type:      ev.Type,
 		AccountID: ev.AccountID,
 		Timestamp: ev.Timestamp,
-		Payload:   ev.Payload,
-	}
-	raw, err := json.Marshal(wireEv)
+		Payload:   jsontext.Value(payloadRaw),
+	})
 	if err != nil {
 		b.mu.Unlock()
 		b.logger.Warn("failed to marshal realtime event", "type", ev.Type, "error", err)

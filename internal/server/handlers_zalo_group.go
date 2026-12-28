@@ -338,7 +338,7 @@ func (s *Server) handleGetGroupDetail(w http.ResponseWriter, r *http.Request) {
 					userMap[u.UID] = u
 				}
 			}
-			contactNames := s.loadContactNamesMap(ctx, accountID)
+			contactNames := s.loadContactNamesForUIDs(ctx, accountID, g.MemberUIDs)
 			for _, uid := range g.MemberUIDs {
 				u := userMap[uid]
 				c := contactNames[uid]
@@ -1180,7 +1180,7 @@ func (s *Server) resolveGroupMemberDTOs(r *http.Request, accountID string, uids 
 			}
 		}
 	}
-	contactNames := s.loadContactNamesMap(r.Context(), accountID)
+	contactNames := s.loadContactNamesForUIDs(r.Context(), accountID, uids)
 	for _, uid := range uids {
 		u := userMap[uid]
 		c := contactNames[uid]

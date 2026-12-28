@@ -20,8 +20,11 @@ export interface ConfirmAlertDialogProps {
   confirmLabel?: string;
   cancelLabel?: string;
   variant?: "destructive" | "default" | "brand";
+  size?: "default" | "sm";
   busy?: boolean;
   confirmIcon?: React.ReactNode;
+  initialFocus?: React.ComponentProps<typeof AlertDialogContent>["initialFocus"];
+  finalFocus?: React.ComponentProps<typeof AlertDialogContent>["finalFocus"];
   children?: React.ReactNode;
   onConfirm: () => void | Promise<void>;
 }
@@ -34,8 +37,11 @@ export function ConfirmAlertDialog({
   confirmLabel,
   cancelLabel,
   variant = "destructive",
+  size = "default",
   busy = false,
   confirmIcon,
+  initialFocus,
+  finalFocus,
   children,
   onConfirm,
 }: ConfirmAlertDialogProps) {
@@ -43,7 +49,7 @@ export function ConfirmAlertDialog({
 
   return (
     <AlertDialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
-      <AlertDialogContent>
+      <AlertDialogContent size={size} initialFocus={initialFocus} finalFocus={finalFocus}>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>

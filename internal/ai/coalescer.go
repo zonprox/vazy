@@ -40,11 +40,12 @@ type Coalescer struct {
 	onFlush   func(ctx context.Context, batch CoalescedBatch)
 	now       func() time.Time
 
-	mu      sync.Mutex
-	buckets map[string]*coalesceBucket
-	closed  bool
-	runCtx  context.Context
-	wg      sync.WaitGroup
+	mu       sync.Mutex
+	buckets  map[string]*coalesceBucket
+	closed   bool
+	runCtx   context.Context
+	flushSem chan struct{}
+	wg       sync.WaitGroup
 }
 
 // NewCoalescer constructs a Coalescer. If window <= 0, DefaultCoalesceWindow (8s) is used;
@@ -73,8 +74,15 @@ func NewCoalescer(
 		now:       nowFn,
 		buckets:   make(map[string]*coalesceBucket),
 		runCtx:    ctx,
+		flushSem:  make(chan struct{}, maxConcurrentCoalesceJobs),
 	}
 }
+
+const (
+	maxCoalesceEventsPerBatch = 25
+	maxCoalesceBuckets        = 256
+	maxConcurrentCoalesceJobs = 4
+)
 
 // AddMessage appends ev to the (account_id, thread_id) bucket and schedules/resets the sliding flush timer.
 func (c *Coalescer) AddMessage(ev zalo.IncomingEvent) {
@@ -89,6 +97,20 @@ func (c *Coalescer) AddMessage(ev zalo.IncomingEvent) {
 
 	b, exists := c.buckets[key]
 	if !exists {
+		// Evict oldest bucket immediately if active bucket count hits cap.
+		if len(c.buckets) >= maxCoalesceBuckets {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, cand := range c.buckets {
+				if oldestKey == "" || cand.batch.FirstAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = cand.batch.FirstAt
+				}
+			}
+			if oldestKey != "" {
+				c.flushBucketLocked(oldestKey)
+			}
+		}
 		b = &coalesceBucket{
 			batch: CoalescedBatch{
 				AccountID:  ev.AccountID,
@@ -103,8 +125,11 @@ func (c *Coalescer) AddMessage(ev zalo.IncomingEvent) {
 
 	b.batch.Events = append(b.batch.Events, ev)
 	b.batch.LastAt = now
-	b.batch.Combined = rebuildCombined(b.batch.Events)
 
+	if len(b.batch.Events) >= maxCoalesceEventsPerBatch {
+		c.flushBucketLocked(key)
+		return
+	}
 	c.rescheduleLocked(key, b, now)
 }
 
@@ -249,7 +274,9 @@ func (c *Coalescer) StopContext(flushCtx context.Context, flushPending bool) {
 			b.timer.Stop()
 		}
 		if flushPending {
-			pending = append(pending, b.batch)
+			batch := b.batch
+			batch.Combined = rebuildCombined(batch.Events)
+			pending = append(pending, batch)
 		}
 		delete(c.buckets, k)
 	}
@@ -288,25 +315,45 @@ func (c *Coalescer) rescheduleLocked(key string, b *coalesceBucket, now time.Tim
 	})
 }
 
+func (c *Coalescer) flushBucketLocked(key string) {
+	b, exists := c.buckets[key]
+	if !exists {
+		return
+	}
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	b.gen++
+	delete(c.buckets, key)
+	batch := b.batch
+	batch.Combined = rebuildCombined(batch.Events)
+	if c.onFlush != nil {
+		sem := c.flushSem
+		c.wg.Go(func() {
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-c.runCtx.Done():
+					return
+				}
+			}
+			c.onFlush(c.runCtx, batch)
+		})
+	}
+}
+
 func (c *Coalescer) fireBucket(key string, gen uint64) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closed {
-		c.mu.Unlock()
 		return
 	}
 	b, exists := c.buckets[key]
 	if !exists || b.gen != gen {
-		c.mu.Unlock()
 		return
 	}
-	delete(c.buckets, key)
-	batch := b.batch
-	if c.onFlush != nil {
-		c.wg.Go(func() {
-			c.onFlush(c.runCtx, batch)
-		})
-	}
-	c.mu.Unlock()
+	c.flushBucketLocked(key)
 }
 
 func scopeKey(accountID, threadID string) string {

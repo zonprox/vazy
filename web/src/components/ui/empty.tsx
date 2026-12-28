@@ -2,11 +2,11 @@ import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "cn"
 
 const emptyVariants = cva(
-  "flex w-full min-w-0 flex-1 flex-col items-center justify-center rounded-2xl text-center text-balance",
+  "group/empty flex w-full min-w-0 flex-1 flex-col items-center justify-center rounded-2xl text-center text-balance",
   {
     variants: {
       variant: {
-        default: "border-dashed",
+        default: "",
         outline: "border border-border/75",
       },
       size: {
@@ -83,7 +83,7 @@ function EmptyTitle({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="empty-title"
       className={cn(
-        "font-heading text-lg font-medium tracking-tight",
+        "font-heading text-lg font-medium tracking-tight group-data-[size=sm]/empty:text-sm",
         className
       )}
       {...props}

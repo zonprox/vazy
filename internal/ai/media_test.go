@@ -350,7 +350,7 @@ func TestAllRealProvidersDescribeImageWirePayloads(t *testing.T) {
 		p := NewOpenAIProvider(OpenAIConfig{
 			APIKey:        "test-key",
 			BaseURL:       srv.URL,
-			ReasonerModel: "gpt-5",
+			ReasonerModel: "gpt-5.5",
 			HTTPClient:    srv.Client(),
 		})
 		got, err := p.DescribeImage(t.Context(), samplePNG, "image/png", "Read text")
@@ -378,7 +378,7 @@ func TestAllRealProvidersDescribeImageWirePayloads(t *testing.T) {
 		p := NewAnthropicProvider(AnthropicConfig{
 			APIKey:        "test-key",
 			BaseURL:       srv.URL,
-			ReasonerModel: "claude-sonnet-4-6",
+			ReasonerModel: "claude-sonnet-5-5",
 			HTTPClient:    srv.Client(),
 		})
 		got, err := p.DescribeImage(t.Context(), samplePNG, "image/png", "Sticker?")

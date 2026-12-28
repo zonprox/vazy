@@ -192,6 +192,12 @@ func (a *Archiver) Start(ctx context.Context) {
 	if a.cancel != nil {
 		return
 	}
+	if res, err := a.db.SQL().ExecContext(ctx, `UPDATE media_blobs SET status = ? WHERE status = ?`, statusPending, statusDownloading); err != nil {
+		a.logger.Warn("mediaarchive reset stale downloading blobs failed", "error", err)
+	} else if n, _ := res.RowsAffected(); n > 0 {
+		a.db.MarkDirty()
+		a.logger.Info("mediaarchive reset stale downloading blobs to pending", "count", n)
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	a.runCtx = runCtx
 	a.cancel = cancel
@@ -887,12 +893,21 @@ func (a *Archiver) processStickerJob(ctx context.Context, job archiveJob, st sto
 		}
 	}
 
+	committed := false
+	defer func() {
+		if !committed {
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			a.deleteUnreferencedSealedBlob(cleanCtx, sealedAnim.StorageKey, job.BlobID)
+			if hasStatic {
+				a.deleteUnreferencedSealedBlob(cleanCtx, staticSealed.StorageKey, "")
+			}
+			a.markBlobFailed(cleanCtx, job.BlobID, statusFailed, reasonStorageError)
+		}
+	}()
+
 	tx, err := a.db.BeginImmediate(ctx)
 	if err != nil {
-		_ = a.vault.Backend().Delete(ctx, sealedAnim.StorageKey)
-		if hasStatic {
-			_ = a.vault.Backend().Delete(ctx, staticSealed.StorageKey)
-		}
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
@@ -957,8 +972,25 @@ func (a *Archiver) processStickerJob(ctx context.Context, job archiveJob, st sto
 	if err := tx.Commit(); err != nil {
 		return
 	}
+	committed = true
 	a.db.MarkDirty()
 	a.triggerWatermarkAsync(ctx)
+}
+
+func (a *Archiver) deleteUnreferencedSealedBlob(ctx context.Context, storageKey, excludeBlobID string) {
+	if strings.TrimSpace(storageKey) == "" {
+		return
+	}
+	var referenced int
+	if err := a.db.SQL().QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM media_blobs
+			WHERE storage_key = ? AND status = 'stored' AND id != ?
+		)
+	`, storageKey, excludeBlobID).Scan(&referenced); err == nil && referenced == 1 {
+		return
+	}
+	_ = a.vault.Backend().Delete(ctx, storageKey)
 }
 
 func (a *Archiver) ensureStaticStickerLinked(ctx context.Context, primaryBlobID, originHash string) {
@@ -1032,7 +1064,7 @@ func (a *Archiver) openAllowedStream(ctx context.Context, rawURL string, maxByte
 	if !a.isAllowedURL(rawURL) {
 		return nil, netguard.ErrDisallowedURL
 	}
-	return a.fetcher.FetchStream(ctx, rawURL, maxBytes, "")
+	return a.fetcher.FetchStreamWithAllowedHosts(ctx, rawURL, maxBytes, "", a.allowedHosts)
 }
 
 func (a *Archiver) fetchBoundedBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
@@ -1079,15 +1111,13 @@ func (a *Archiver) triggerWatermarkAsync(ctx context.Context) {
 	if !a.watermarkRunning.CompareAndSwap(false, true) {
 		return
 	}
-	baseCtx := a.activeContext()
-	if baseCtx.Err() != nil {
+	if ctx.Err() != nil {
 		a.watermarkRunning.Store(false)
 		return
 	}
-	detached := context.WithoutCancel(ctx)
 	a.wg.Go(func() {
 		defer a.watermarkRunning.Store(false)
-		wCtx, cancel := context.WithTimeout(detached, 30*time.Second)
+		wCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if _, err := a.storageSvc.EnforceQuotaWatermark(wCtx); err != nil && !errors.Is(err, context.Canceled) {
 			a.logger.Warn("mediaarchive watermark enforcement failed", "error", err)

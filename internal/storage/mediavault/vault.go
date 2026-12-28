@@ -514,6 +514,13 @@ func (v *Vault) ReadRange(ctx context.Context, storageKey, accountID, sha256Hex 
 		}
 	}
 
+	// If the backend returned a hot-cache tee reader, mark verified ONLY after every requested
+	// chunk passed AES-256-GCM authentication (including the final chunk) so corrupt R2 bytes
+	// are never promoted into the local hot cache.
+	if verifier, ok := rc.(interface{ MarkVerified() }); ok && lastChunk == totalChunks-1 {
+		verifier.MarkVerified()
+	}
+
 	return nil
 }
 
@@ -667,9 +674,11 @@ func (b *LocalBackend) Close() error {
 	return b.root.Close()
 }
 
+const localTmpDir = ".tmp"
+
 // TempDir returns the writable temporary directory inside <DataDir>/media/.tmp.
 func (b *LocalBackend) TempDir() string {
-	return filepath.Join(b.mediaDir, ".tmp")
+	return filepath.Join(b.mediaDir, localTmpDir)
 }
 
 // Put writes an encrypted blob atomically to <DataDir>/media/<key>.
@@ -827,7 +836,7 @@ func (b *LocalBackend) List(ctx context.Context, prefix, cursor string, limit in
 			return ctx.Err()
 		}
 		if d.IsDir() {
-			if rel == ".tmp" {
+			if rel == localTmpDir {
 				return fs.SkipDir
 			}
 			return nil
@@ -874,22 +883,39 @@ func (b *LocalBackend) List(ctx context.Context, prefix, cursor string, limit in
 	return page, nil
 }
 
-// TotalBytes returns the total byte size of all stored .vzb files on local disk.
+// TotalBytes returns the total byte size of all stored .vzb files on local disk
+// in a single WalkDir pass (O(N) instead of O(N^2) paginated List calls).
 func (b *LocalBackend) TotalBytes(ctx context.Context) (int64, error) {
+	if b == nil || b.root == nil {
+		return 0, nil
+	}
 	var total int64
-	cursor := ""
-	for {
-		page, err := b.List(ctx, "", cursor, 500)
-		if err != nil {
-			return 0, err
+	err := fs.WalkDir(b.root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, fs.ErrNotExist) {
+				return fs.SkipDir
+			}
+			return walkErr
 		}
-		for _, obj := range page.Objects {
-			total += obj.Size
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if !page.Truncated || page.Cursor == "" {
-			break
+		if d.IsDir() {
+			if rel == localTmpDir {
+				return fs.SkipDir
+			}
+			return nil
 		}
-		cursor = page.Cursor
+		if !ValidateStorageKey(filepath.ToSlash(rel)) {
+			return nil
+		}
+		if info, infoErr := d.Info(); infoErr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("walk local media total bytes: %w", err)
 	}
 	return total, nil
 }
@@ -961,11 +987,16 @@ func (b *LocalBackend) enforceMaxBytes(ctx context.Context, maxBytes int64) {
 // R2Backend persists encrypted .vzb blobs to Cloudflare R2 via R2StateGateway
 // while maintaining a bounded local disk LRU hot cache under <DataDir>/media/.
 type R2Backend struct {
-	endpoint    *url.URL
-	client      *http.Client
-	local       *LocalBackend
-	maxHotBytes atomic.Int64
+	endpoint       *url.URL
+	client         *http.Client
+	local          *LocalBackend
+	maxHotBytes    atomic.Int64
+	localUsedBytes atomic.Int64
+	evictRunning   atomic.Bool
+	evictWG        sync.WaitGroup
 }
+
+const maxR2ListResponseBytes = 4 << 20 // 4 MiB hard cap on R2 List JSON response
 
 // NewR2Backend initializes an R2Backend using endpoint (e.g. "http://r2.vazy.internal/blobs")
 // and a bounded local hot cache under <dataDir>/media/.
@@ -985,18 +1016,82 @@ func NewR2Backend(endpoint, dataDir string, maxHotCacheBytes int64) (*R2Backend,
 	if maxHotCacheBytes <= 0 {
 		maxHotCacheBytes = defaultHotCacheBytes
 	}
+	var transport *http.Transport
+	if baseTransport, ok := http.DefaultTransport.(*http.Transport); ok && baseTransport != nil {
+		transport = baseTransport.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 16
 	rb := &R2Backend{
 		endpoint: parsed,
-		client:   &http.Client{Timeout: 60 * time.Second},
-		local:    local,
+		client: &http.Client{
+			Timeout:   60 * time.Second,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		local: local,
 	}
 	rb.maxHotBytes.Store(maxHotCacheBytes)
+	if initialBytes, szErr := local.TotalBytes(context.Background()); szErr == nil {
+		rb.localUsedBytes.Store(initialBytes)
+	}
 	return rb, nil
 }
 
-// Close closes the local hot cache handle.
+func attachR2GatewayAuth(req *http.Request) {
+	if tok := os.Getenv("VAZY_R2_GATEWAY_TOKEN"); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+}
+
+func (b *R2Backend) noteLocalCacheAdd(ctx context.Context, size int64) {
+	if size <= 0 {
+		return
+	}
+	used := b.localUsedBytes.Add(size)
+	maxHot := b.maxHotBytes.Load()
+	if maxHot <= 0 || used <= maxHot {
+		return
+	}
+	if !b.evictRunning.CompareAndSwap(false, true) {
+		return
+	}
+	baseCtx := context.WithoutCancel(ctx)
+	b.evictWG.Go(func() {
+		defer b.evictRunning.Store(false)
+		evictCtx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
+		defer cancel()
+		b.local.enforceMaxBytes(evictCtx, b.maxHotBytes.Load())
+		if after, err := b.local.TotalBytes(evictCtx); err == nil {
+			b.localUsedBytes.Store(after)
+		}
+	})
+}
+
+func (b *R2Backend) subLocalUsedBytes(delta int64) {
+	if delta <= 0 {
+		return
+	}
+	for {
+		cur := b.localUsedBytes.Load()
+		next := max(int64(0), cur-delta)
+		if b.localUsedBytes.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// Close waits for any in-flight hot-cache eviction goroutines and closes the local hot cache handle.
 func (b *R2Backend) Close() error {
-	if b == nil || b.local == nil {
+	if b == nil {
+		return nil
+	}
+	b.evictWG.Wait()
+	if b.local == nil {
 		return nil
 	}
 	return b.local.Close()
@@ -1022,6 +1117,9 @@ func (b *R2Backend) SetLocalHotCacheBytes(ctx context.Context, maxBytes int64) {
 	}
 	b.maxHotBytes.Store(maxBytes)
 	b.local.enforceMaxBytes(ctx, maxBytes)
+	if after, err := b.local.TotalBytes(ctx); err == nil {
+		b.localUsedBytes.Store(after)
+	}
 }
 
 func (b *R2Backend) blobURL(key string) (*url.URL, error) {
@@ -1056,12 +1154,16 @@ func (b *R2Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 	}
 	req.ContentLength = size
 	req.Header.Set("Content-Type", "application/octet-stream")
+	attachR2GatewayAuth(req)
 
 	resp, err := b.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("r2 put blob %s: %w", key, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("r2 put blob %s failed with HTTP %d", key, resp.StatusCode)
 	}
@@ -1070,7 +1172,7 @@ func (b *R2Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 	if seeker, ok := r.(io.ReadSeeker); ok && maxHot > 0 && size <= maxHot/4 {
 		if _, seekErr := seeker.Seek(0, io.SeekStart); seekErr == nil {
 			if putErr := b.local.Put(ctx, key, seeker, size); putErr == nil {
-				b.local.enforceMaxBytes(ctx, maxHot)
+				b.noteLocalCacheAdd(ctx, size)
 			}
 		}
 	}
@@ -1106,6 +1208,7 @@ func (b *R2Backend) OpenRange(ctx context.Context, key string, start, end int64)
 	} else {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
 	}
+	attachR2GatewayAuth(req)
 
 	resp, err := b.client.Do(req)
 	if err != nil {
@@ -1113,14 +1216,17 @@ func (b *R2Backend) OpenRange(ctx context.Context, key string, start, end int64)
 	}
 
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		return nil, 0, ErrBlobNotFound
 	}
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		return nil, 0, ErrRangeUnsatisfiable
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		return nil, 0, fmt.Errorf("r2 get blob %s failed with HTTP %d", key, resp.StatusCode)
 	}
@@ -1163,11 +1269,15 @@ func (b *R2Backend) Head(ctx context.Context, key string) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("build r2 head request: %w", err)
 	}
+	attachR2GatewayAuth(req)
 	resp, err := b.client.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("r2 head blob %s: %w", key, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode == http.StatusNotFound {
 		return 0, ErrBlobNotFound
 	}
@@ -1185,8 +1295,12 @@ func (b *R2Backend) Delete(ctx context.Context, key string) error {
 	if !ValidateStorageKey(key) {
 		return ErrInvalidStorageKey
 	}
+	localSize, headErr := b.local.Head(ctx, key)
 	if err := b.local.Delete(ctx, key); err != nil {
 		return err
+	}
+	if headErr == nil && localSize > 0 {
+		b.subLocalUsedBytes(localSize)
 	}
 	targetURL, err := b.blobURL(key)
 	if err != nil {
@@ -1196,11 +1310,15 @@ func (b *R2Backend) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return fmt.Errorf("build r2 delete request: %w", err)
 	}
+	attachR2GatewayAuth(req)
 	resp, err := b.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("r2 delete blob %s: %w", key, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode == http.StatusNotFound {
 		return nil
 	}
@@ -1237,13 +1355,25 @@ func (b *R2Backend) List(ctx context.Context, prefix, cursor string, limit int) 
 	if err != nil {
 		return BlobListPage{}, fmt.Errorf("build r2 list request: %w", err)
 	}
+	attachR2GatewayAuth(req)
 	resp, err := b.client.Do(req)
 	if err != nil {
 		return BlobListPage{}, fmt.Errorf("r2 list blobs: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return BlobListPage{}, fmt.Errorf("r2 list blobs failed with HTTP %d", resp.StatusCode)
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxR2ListResponseBytes+1))
+	if err != nil {
+		return BlobListPage{}, fmt.Errorf("read r2 list response: %w", err)
+	}
+	if int64(len(rawBody)) > maxR2ListResponseBytes {
+		return BlobListPage{}, fmt.Errorf("r2 list response exceeds %d bytes", maxR2ListResponseBytes)
 	}
 
 	var raw struct {
@@ -1251,7 +1381,7 @@ func (b *R2Backend) List(ctx context.Context, prefix, cursor string, limit int) 
 		Truncated bool             `json:"truncated"`
 		Cursor    string           `json:"cursor"`
 	}
-	if err := json.UnmarshalRead(resp.Body, &raw); err != nil {
+	if err := json.Unmarshal(rawBody, &raw); err != nil {
 		return BlobListPage{}, fmt.Errorf("decode r2 list response: %w", err)
 	}
 	objs := make([]BlobObjectInfo, 0, len(raw.Keys))
@@ -1298,9 +1428,14 @@ type hotCacheTeeReader struct {
 	expectedSize int64
 	written      int64
 	failed       bool
+	verified     bool
 	backend      *R2Backend
 	ctx          context.Context
 	closed       bool
+}
+
+func (h *hotCacheTeeReader) MarkVerified() {
+	h.verified = true
 }
 
 func (h *hotCacheTeeReader) Read(p []byte) (int, error) {
@@ -1323,9 +1458,9 @@ func (h *hotCacheTeeReader) Close() error {
 	bodyErr := h.body.Close()
 	if h.file != nil {
 		_ = h.file.Close()
-		if !h.failed && h.written == h.expectedSize {
+		if h.verified && !h.failed && h.written == h.expectedSize {
 			if err := h.backend.local.root.Rename(h.tmpRel, h.key); err == nil {
-				h.backend.local.enforceMaxBytes(h.ctx, h.backend.maxHotBytes.Load())
+				h.backend.noteLocalCacheAdd(h.ctx, h.expectedSize)
 			} else {
 				_ = h.backend.local.root.Remove(h.tmpRel)
 			}

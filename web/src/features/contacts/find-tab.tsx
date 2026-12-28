@@ -1,11 +1,17 @@
 import * as React from "react";
 import {
+  AtSignIcon,
+  CheckIcon,
+  CopyIcon,
   MessageSquareIcon,
+  PhoneIcon,
   QrCodeIcon,
   RefreshCwIcon,
   SearchIcon,
   UserPlusIcon,
+  XIcon,
 } from "lucide-react";
+import { useCopyToClipboard } from "@/components/copy-button";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { QrCodeFrame } from "@/components/qr-code-frame";
@@ -22,6 +28,15 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -30,6 +45,12 @@ import {
 } from "@/components/ui/empty";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/components/ui/input-group";
 import { Item, ItemContent, ItemDescription } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
@@ -57,6 +78,7 @@ export function FindTab({
   onRequestSent: () => Promise<void>;
 }) {
   const { t } = useI18n();
+  const { copy } = useCopyToClipboard();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
 
   const [mode, setMode] = React.useState<FindMode>("phone");
@@ -246,41 +268,79 @@ export function FindTab({
           </CardHeader>
           <CardContent>
             <search>
-              <form onSubmit={handleSearch} noValidate className="flex flex-col gap-4">
+              <form id="find-contact-form" onSubmit={handleSearch} noValidate className="flex flex-col gap-4">
                 <FieldGroup>
                   {mode === "phone" ? (
-                    <Field data-invalid={inputError ? true : undefined}>
+                    <Field
+                      data-invalid={inputError ? true : undefined}
+                      data-disabled={searching || undefined}
+                    >
                       <FieldLabel htmlFor="find-phone-input">
                         {t.contacts.findModePhone}
                       </FieldLabel>
-                      <Input
-                        ref={phoneInputRef}
-                        id="find-phone-input"
-                        type="tel"
-                        inputMode="tel"
-                        required
-                        autoCorrect="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                        placeholder={t.contacts.phonePlaceholder}
-                        value={phoneInput}
-                        aria-invalid={Boolean(inputError)}
-                        aria-describedby={inputError ? "find-query-error" : undefined}
-                        onCompositionEnd={onCompositionEnd}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
-                        }}
-                        onChange={(e) => {
-                          setPhoneInput(e.target.value);
-                          if (inputError && e.target.value.trim()) setInputError(null);
-                        }}
-                      />
+                      <InputGroup data-disabled={searching ? "true" : undefined}>
+                        <InputGroupAddon align="inline-start">
+                          <PhoneIcon aria-hidden="true" />
+                        </InputGroupAddon>
+                        <InputGroupInput
+                          ref={phoneInputRef}
+                          id="find-phone-input"
+                          type="tel"
+                          inputMode="tel"
+                          required
+                          disabled={searching}
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          placeholder={t.contacts.phonePlaceholder}
+                          value={phoneInput}
+                          aria-invalid={Boolean(inputError)}
+                          aria-describedby={inputError ? "find-query-error" : undefined}
+                          onCompositionEnd={onCompositionEnd}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
+                          }}
+                          onChange={(e) => {
+                            setPhoneInput(e.target.value);
+                            if (inputError && e.target.value.trim()) setInputError(null);
+                          }}
+                          onBlur={() => {
+                            if (hasSearched && !phoneInput.trim()) setInputError(t.common.fieldRequired);
+                          }}
+                        />
+                        {phoneInput ? (
+                          <InputGroupAddon align="inline-end">
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <InputGroupButton
+                                    type="button"
+                                    size="icon-xs"
+                                    disabled={searching}
+                                    aria-label={t.common.clear}
+                                    onClick={() => {
+                                      setPhoneInput("");
+                                      phoneInputRef.current?.focus();
+                                    }}
+                                  />
+                                }
+                              >
+                                <XIcon aria-hidden="true" />
+                              </TooltipTrigger>
+                              <TooltipContent>{t.common.clear}</TooltipContent>
+                            </Tooltip>
+                          </InputGroupAddon>
+                        ) : null}
+                      </InputGroup>
                       {inputError ? (
                         <FieldError id="find-query-error">{inputError}</FieldError>
                       ) : null}
                     </Field>
                   ) : mode === "batch" ? (
-                    <Field data-invalid={inputError ? true : undefined}>
+                    <Field
+                      data-invalid={inputError ? true : undefined}
+                      data-disabled={searching || undefined}
+                    >
                       <FieldLabel htmlFor="find-batch-input">
                         {t.contacts.findModeBatch}
                       </FieldLabel>
@@ -288,6 +348,7 @@ export function FindTab({
                         ref={batchInputRef}
                         id="find-batch-input"
                         required
+                        disabled={searching}
                         rows={4}
                         autoCorrect="off"
                         autoCapitalize="none"
@@ -301,56 +362,98 @@ export function FindTab({
                           setBatchInput(e.target.value);
                           if (inputError && e.target.value.trim()) setInputError(null);
                         }}
+                        onBlur={() => {
+                          if (hasSearched && !batchInput.trim()) setInputError(t.common.fieldRequired);
+                        }}
                       />
                       {inputError ? (
                         <FieldError id="find-query-error">{inputError}</FieldError>
                       ) : null}
                     </Field>
                   ) : (
-                    <Field data-invalid={inputError ? true : undefined}>
+                    <Field
+                      data-invalid={inputError ? true : undefined}
+                      data-disabled={searching || undefined}
+                    >
                       <FieldLabel htmlFor="find-username-input">
                         {t.contacts.findModeUsername}
                       </FieldLabel>
-                      <Input
-                        ref={usernameInputRef}
-                        id="find-username-input"
-                        required
-                        autoCorrect="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                        placeholder={t.contacts.usernamePlaceholder}
-                        value={usernameInput}
-                        aria-invalid={Boolean(inputError)}
-                        aria-describedby={inputError ? "find-query-error" : undefined}
-                        onCompositionEnd={onCompositionEnd}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
-                        }}
-                        onChange={(e) => {
-                          setUsernameInput(e.target.value);
-                          if (inputError && e.target.value.trim()) setInputError(null);
-                        }}
-                      />
+                      <InputGroup data-disabled={searching ? "true" : undefined}>
+                        <InputGroupAddon align="inline-start">
+                          <AtSignIcon aria-hidden="true" />
+                        </InputGroupAddon>
+                        <InputGroupInput
+                          ref={usernameInputRef}
+                          id="find-username-input"
+                          required
+                          disabled={searching}
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          placeholder={t.contacts.usernamePlaceholder}
+                          value={usernameInput}
+                          aria-invalid={Boolean(inputError)}
+                          aria-describedby={inputError ? "find-query-error" : undefined}
+                          onCompositionEnd={onCompositionEnd}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
+                          }}
+                          onChange={(e) => {
+                            setUsernameInput(e.target.value);
+                            if (inputError && e.target.value.trim().replace(/^@+/, "")) {
+                              setInputError(null);
+                            }
+                          }}
+                          onBlur={() => {
+                            if (hasSearched && !usernameInput.trim().replace(/^@+/, "")) {
+                              setInputError(t.common.fieldRequired);
+                            }
+                          }}
+                        />
+                        {usernameInput ? (
+                          <InputGroupAddon align="inline-end">
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <InputGroupButton
+                                    type="button"
+                                    size="icon-xs"
+                                    disabled={searching}
+                                    aria-label={t.common.clear}
+                                    onClick={() => {
+                                      setUsernameInput("");
+                                      usernameInputRef.current?.focus();
+                                    }}
+                                  />
+                                }
+                              >
+                                <XIcon aria-hidden="true" />
+                              </TooltipTrigger>
+                              <TooltipContent>{t.common.clear}</TooltipContent>
+                            </Tooltip>
+                          </InputGroupAddon>
+                        ) : null}
+                      </InputGroup>
                       {inputError ? (
                         <FieldError id="find-query-error">{inputError}</FieldError>
                       ) : null}
                     </Field>
                   )}
                 </FieldGroup>
-
-                <div className="flex justify-end">
-                  <Button type="submit" variant="brand" disabled={searching}>
-                    {searching ? (
-                      <Spinner data-icon="inline-start" />
-                    ) : (
-                      <SearchIcon data-icon="inline-start" aria-hidden="true" />
-                    )}
-                    <span>{t.contacts.searchAction}</span>
-                  </Button>
-                </div>
               </form>
             </search>
           </CardContent>
+          <Separator />
+          <CardFooter className="justify-end">
+            <Button type="submit" form="find-contact-form" variant="brand" disabled={searching}>
+              {searching ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <SearchIcon data-icon="inline-start" aria-hidden="true" />
+              )}
+              <span>{t.contacts.searchAction}</span>
+            </Button>
+          </CardFooter>
         </Card>
 
         {searchError ? <LoadErrorAlert message={searchError} /> : null}
@@ -378,103 +481,138 @@ export function FindTab({
               const greetingInputId = `find-greeting-${user.user_id}`;
 
               return (
-                <Card key={user.user_id} size="sm" className="flex flex-col">
-                  <CardHeader>
-                    <div className="flex items-center gap-3">
-                      <Avatar className="size-11 shrink-0">
-                        {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
-                        <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
-                      </Avatar>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
-                          {user.is_friend ? (
-                            <Badge variant="secondary">{t.contacts.friendsTab}</Badge>
-                          ) : null}
+                <ContextMenu key={user.user_id}>
+                  <ContextMenuTrigger className="select-text" render={<Card size="sm" />}>
+                    <CardHeader>
+                      <div className="flex items-center gap-3">
+                        <Avatar size="lg" className="shrink-0">
+                          {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
+                          <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
+                        </Avatar>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
+                            {user.is_friend ? (
+                              <Badge variant="secondary">{t.contacts.friendsTab}</Badge>
+                            ) : null}
+                          </div>
+                          <CardDescription className="flex flex-wrap items-center gap-2 text-xs">
+                            {user.username ? <span className="font-mono">@{user.username}</span> : null}
+                            {user.phone_number ? (
+                              <span className="font-mono tabular-nums">{user.phone_number}</span>
+                            ) : null}
+                          </CardDescription>
                         </div>
-                        <CardDescription className="flex flex-wrap items-center gap-2 text-xs">
-                          {user.username ? <span className="font-mono">@{user.username}</span> : null}
-                          {user.phone_number ? (
-                            <span className="font-mono tabular-nums">{user.phone_number}</span>
-                          ) : null}
-                        </CardDescription>
                       </div>
-                    </div>
-                  </CardHeader>
+                    </CardHeader>
 
-                  {user.bio_status || (!user.is_friend && !isSent) ? (
-                    <CardContent className="flex flex-1 flex-col gap-3">
-                      {user.bio_status ? (
-                        <Item variant="muted" size="xs">
-                          <ItemContent>
-                            <ItemDescription className="line-clamp-3">
-                              {user.bio_status}
-                            </ItemDescription>
-                          </ItemContent>
-                        </Item>
+                    {user.bio_status || (!user.is_friend && !isSent) ? (
+                      <CardContent className="flex flex-1 flex-col gap-3">
+                        {user.bio_status ? (
+                          <Item variant="muted" size="xs">
+                            <ItemContent>
+                              <ItemDescription className="line-clamp-3">
+                                {user.bio_status}
+                              </ItemDescription>
+                            </ItemContent>
+                          </Item>
+                        ) : null}
+
+                        {!user.is_friend && !isSent ? (
+                          <FieldGroup>
+                            <Field data-disabled={isSending || undefined}>
+                              <FieldLabel htmlFor={greetingInputId} className="sr-only">
+                                {t.contacts.requestMessageLabel}
+                              </FieldLabel>
+                              <Input
+                                id={greetingInputId}
+                                disabled={isSending}
+                                placeholder={t.contacts.requestMessagePlaceholder}
+                                value={greeting}
+                                onCompositionEnd={onCompositionEnd}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && !isImeComposing(e)) {
+                                    e.preventDefault();
+                                    void handleSendRequest(user);
+                                  }
+                                }}
+                                onChange={(e) =>
+                                  setGreetings((prev) => ({ ...prev, [user.user_id]: e.target.value }))
+                                }
+                              />
+                            </Field>
+                          </FieldGroup>
+                        ) : null}
+                      </CardContent>
+                    ) : (
+                      <div className="flex-1" />
+                    )}
+
+                    <Separator />
+
+                    <CardFooter className="flex flex-wrap items-center gap-2">
+                      {!user.is_friend ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="flex-1"
+                          disabled={isSending || isSent}
+                          onClick={() => void handleSendRequest(user)}
+                        >
+                          {isSending ? (
+                            <Spinner data-icon="inline-start" />
+                          ) : isSent ? (
+                            <CheckIcon data-icon="inline-start" aria-hidden="true" />
+                          ) : (
+                            <UserPlusIcon data-icon="inline-start" aria-hidden="true" />
+                          )}
+                          <span>
+                            {isSent ? t.contacts.requestSentBadge : t.contacts.sendRequestAction}
+                          </span>
+                        </Button>
                       ) : null}
-
-                      {!user.is_friend && !isSent ? (
-                        <Field>
-                          <FieldLabel htmlFor={greetingInputId} className="sr-only">
-                            {t.contacts.requestMessagePlaceholder}
-                          </FieldLabel>
-                          <Input
-                            id={greetingInputId}
-                            disabled={isSending}
-                            placeholder={t.contacts.requestMessagePlaceholder}
-                            value={greeting}
-                            onCompositionEnd={onCompositionEnd}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" && !isImeComposing(e)) {
-                                e.preventDefault();
-                                void handleSendRequest(user);
-                              }
-                            }}
-                            onChange={(e) =>
-                              setGreetings((prev) => ({ ...prev, [user.user_id]: e.target.value }))
-                            }
-                          />
-                        </Field>
-                      ) : null}
-                    </CardContent>
-                  ) : (
-                    <div className="flex-1" />
-                  )}
-
-                  <Separator />
-
-                  <CardFooter className="flex flex-wrap items-center gap-2">
-                    {!user.is_friend ? (
                       <Button
                         type="button"
+                        variant={user.is_friend ? "default" : "outline"}
                         size="sm"
                         className="flex-1"
-                        disabled={isSending || isSent}
-                        onClick={() => void handleSendRequest(user)}
+                        onClick={() => onOpenChat(user)}
                       >
-                        {isSending ? (
-                          <Spinner data-icon="inline-start" />
-                        ) : (
-                          <UserPlusIcon data-icon="inline-start" aria-hidden="true" />
-                        )}
-                        <span>
-                          {isSent ? t.contacts.sentHeading : t.contacts.sendRequestAction}
-                        </span>
+                        <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
+                        <span>{t.contacts.messageAction}</span>
                       </Button>
-                    ) : null}
-                    <Button
-                      type="button"
-                      variant={user.is_friend ? "default" : "outline"}
-                      size="sm"
-                      className="flex-1"
-                      onClick={() => onOpenChat(user)}
-                    >
-                      <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
-                      <span>{t.contacts.messageAction}</span>
-                    </Button>
-                  </CardFooter>
-                </Card>
+                    </CardFooter>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="w-52">
+                    <ContextMenuGroup>
+                      <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem onClick={() => onOpenChat(user)}>
+                        <MessageSquareIcon aria-hidden="true" />
+                        <span>{t.contacts.messageAction}</span>
+                      </ContextMenuItem>
+                      {!user.is_friend && !isSent ? (
+                        <ContextMenuItem
+                          disabled={isSending}
+                          onClick={() => void handleSendRequest(user)}
+                        >
+                          <UserPlusIcon aria-hidden="true" />
+                          <span>{t.contacts.sendRequestAction}</span>
+                        </ContextMenuItem>
+                      ) : null}
+                      <ContextMenuItem
+                        onClick={() =>
+                          void copy(user.phone_number || (user.username ? `@${user.username}` : name))
+                        }
+                      >
+                        <CopyIcon aria-hidden="true" />
+                        <span>{t.common.copy}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })}
           </div>

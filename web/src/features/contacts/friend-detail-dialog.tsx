@@ -7,6 +7,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { ContactName } from "@/components/contact-name";
+import { CopyButton } from "@/components/copy-button";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { OnlineStatusIndicator } from "@/components/online-status";
@@ -20,7 +21,7 @@ import {
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Avatar, AvatarBadge, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -56,10 +57,12 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { toast } from "@/components/ui/toast";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { matchesSearchQuery } from "@/lib/search-normalize";
 import { interpolate, useI18n } from "@/i18n/context";
+import { formatNumber } from "@/i18n/formatters";
 import {
   type ZaloContactDTO,
   type ZaloGroupDTO,
@@ -84,7 +87,7 @@ export function FriendDetailDialog({
   onOpenInviteToGroups: (contact: ZaloContactDTO) => void;
   onContactChanged: () => Promise<void>;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
 
   const [detailContact, setDetailContact] = React.useState<ZaloContactDTO | null>(null);
@@ -189,8 +192,8 @@ export function FriendDetailDialog({
       activeContact.username ? `@${activeContact.username}` : null,
       activeContact.phone_number || null,
     ].filter(Boolean);
-    return parts.join(" · ") || t.contacts.subtitle;
-  }, [activeContact, t.contacts.subtitle]);
+    return parts.join(" · ") || activeContact.user_id;
+  }, [activeContact]);
 
   return (
     <ResponsiveDialog open={contact !== null} busy={savingAlias} onOpenChange={onOpenChange}>
@@ -207,6 +210,9 @@ export function FriendDetailDialog({
                 <Avatar size="lg" className="size-12 shrink-0">
                   {avatarSrc ? <AvatarImage src={avatarSrc} alt={displayName} /> : null}
                   <AvatarFallback>{initialsFromName(displayName)}</AvatarFallback>
+                  {activeContact.is_online ? (
+                    <AvatarBadge aria-hidden="true" className="bg-status-live" />
+                  ) : null}
                 </Avatar>
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -231,11 +237,21 @@ export function FriendDetailDialog({
                       lastOnlineAt={activeContact.last_online_at}
                     />
                     {activeContact.username ? (
-                      <span className="font-mono">@{activeContact.username}</span>
+                      <span className="inline-flex items-center gap-1 font-mono">
+                        <span>@{activeContact.username}</span>
+                        <CopyButton value={`@${activeContact.username}`} label={t.common.copy} />
+                      </span>
                     ) : null}
                     {activeContact.phone_number ? (
-                      <span className="font-mono tabular-nums">{activeContact.phone_number}</span>
+                      <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                        <span>{activeContact.phone_number}</span>
+                        <CopyButton value={activeContact.phone_number} label={t.common.copy} />
+                      </span>
                     ) : null}
+                    <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                      <span>{activeContact.user_id}</span>
+                      <CopyButton value={activeContact.user_id} label={t.common.copy} />
+                    </span>
                   </div>
                 </div>
               </div>
@@ -298,14 +314,21 @@ export function FriendDetailDialog({
                       />
                       <InputGroupAddon align="inline-end" className="gap-1">
                         {activeContact.alias ? (
-                          <InputGroupButton
-                            size="icon-xs"
-                            aria-label={t.inbox.clearAliasAction}
-                            disabled={savingAlias}
-                            onClick={() => void handleClearAlias()}
-                          >
-                            <XIcon aria-hidden="true" />
-                          </InputGroupButton>
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <InputGroupButton
+                                  size="icon-xs"
+                                  aria-label={t.inbox.clearAliasAction}
+                                  disabled={savingAlias}
+                                  onClick={() => void handleClearAlias()}
+                                />
+                              }
+                            >
+                              <XIcon aria-hidden="true" />
+                            </TooltipTrigger>
+                            <TooltipContent>{t.inbox.clearAliasAction}</TooltipContent>
+                          </Tooltip>
                         ) : null}
                         <InputGroupButton
                           type="submit"
@@ -329,7 +352,7 @@ export function FriendDetailDialog({
               <Separator />
 
               <div className="flex flex-col gap-2.5">
-                <h3 className="text-sm font-medium">{t.inbox.mutualGroupsTitle}</h3>
+                <h3 className="font-heading text-sm font-medium">{t.inbox.mutualGroupsTitle}</h3>
                 {loadError ? (
                   <LoadErrorAlert message={loadError} onRetry={() => void loadDetail()} />
                 ) : loading ? (
@@ -357,14 +380,14 @@ export function FriendDetailDialog({
                               </Avatar>
                             </ItemMedia>
                             <ItemContent className="min-w-0">
-                              <ItemTitle className="truncate">
-                                {grp.name || grp.group_id}
+                              <ItemTitle>
+                                <span className="truncate">{grp.name || grp.group_id}</span>
                               </ItemTitle>
                             </ItemContent>
                             <ItemActions>
                               <Badge variant="outline" className="shrink-0 tabular-nums">
                                 {interpolate(t.contacts.membersSummary, {
-                                  count: grp.total_members,
+                                  count: formatNumber(grp.total_members, locale),
                                 })}
                               </Badge>
                             </ItemActions>
@@ -394,7 +417,7 @@ export function InviteToGroupsDialog({
   contact: ZaloContactDTO | null;
   onOpenChange: (open: boolean) => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
 
   const [groups, setGroups] = React.useState<ZaloGroupDTO[]>([]);
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(new Set());
@@ -529,13 +552,17 @@ export function InviteToGroupsDialog({
                       const grpAvatar = sanitizeImageSrc(grp.avatar_url);
                       const checkboxId = `invite-grp-${grp.group_id}`;
                       return (
-                        <Field
+                        <FieldLabel
                           key={grp.group_id}
-                          orientation="horizontal"
-                          data-disabled={submitting || undefined}
-                          className="items-center justify-between rounded-2xl border border-border/70 bg-surface px-3 py-2"
+                          htmlFor={checkboxId}
+                          size="sm"
+                          className="font-normal"
                         >
-                          <FieldLabel htmlFor={checkboxId} className="min-w-0 flex-1 font-normal">
+                          <Field
+                            orientation="horizontal"
+                            data-disabled={submitting || undefined}
+                            className="items-center"
+                          >
                             <Checkbox
                               id={checkboxId}
                               disabled={submitting}
@@ -546,12 +573,16 @@ export function InviteToGroupsDialog({
                               {grpAvatar ? <AvatarImage src={grpAvatar} alt={grp.name} /> : null}
                               <AvatarFallback>{initialsFromName(grp.name)}</AvatarFallback>
                             </Avatar>
-                            <span className="truncate font-medium">{grp.name || grp.group_id}</span>
-                          </FieldLabel>
-                          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                            {interpolate(t.contacts.membersSummary, { count: grp.total_members })}
-                          </span>
-                        </Field>
+                            <span className="min-w-0 flex-1 truncate font-medium">
+                              {grp.name || grp.group_id}
+                            </span>
+                            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                              {interpolate(t.contacts.membersSummary, {
+                                count: formatNumber(grp.total_members, locale),
+                              })}
+                            </span>
+                          </Field>
+                        </FieldLabel>
                       );
                     })}
                   </FieldGroup>

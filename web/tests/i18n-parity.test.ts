@@ -1,7 +1,25 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { en } from "../src/i18n/en.ts";
 import { vi } from "../src/i18n/vi.ts";
+
+const WEB_SRC = resolve(import.meta.dirname, "../src");
+
+function walkSourceFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      out.push(...walkSourceFiles(full));
+    } else if (st.isFile() && (entry.endsWith(".ts") || entry.endsWith(".tsx"))) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
 
 function flattenLeaves(obj: Record<string, unknown>, prefix = ""): Record<string, string> {
   const out: Record<string, string> = {};
@@ -114,5 +132,46 @@ describe("Bilingual EN/VI i18n parity", () => {
         );
       }
     }
+  });
+
+  it("passes all required placeholders to direct interpolate(t.section.key, {...}) calls in web/src", () => {
+    const enLeaves = flattenLeaves(en as unknown as Record<string, unknown>);
+    const mismatches: string[] = [];
+
+    for (const file of walkSourceFiles(WEB_SRC)) {
+      const content = readFileSync(file, "utf8");
+      const rel = relative(WEB_SRC, file);
+      for (const m of content.matchAll(
+        /interpolate\(\s*t\.([a-zA-Z0-9_.]+)\s*,\s*\{([\s\S]*?)\}\s*,?\s*\)/g,
+      )) {
+        const keyPath = m[1] ?? "";
+        const objBody = m[2] ?? "";
+        const template = enLeaves[keyPath];
+        if (!template) continue;
+
+        const required = new Set(extractPlaceholders(template));
+        if (required.size === 0) continue;
+
+        // Strip nested parenthesized/braced expressions so only top-level keys remain.
+        let flat = objBody;
+        for (let pass = 0; pass < 6; pass += 1) {
+          flat = flat.replace(/\([^()]*\)/g, "").replace(/\{[^{}]*\}/g, "");
+        }
+        const passed = new Set<string>();
+        for (const km of flat.matchAll(/(?:^|,)\s*([a-zA-Z0-9_]+)\s*(?::|,|$)/g)) {
+          if (km[1]) passed.add(km[1]);
+        }
+
+        const missing = [...required].filter((k) => !passed.has(k));
+        if (missing.length > 0) {
+          const line = content.slice(0, m.index).split("\n").length;
+          mismatches.push(
+            `${rel}:${line} interpolate(t.${keyPath}) missing {${missing.join(", ")}} for ${JSON.stringify(template)}`,
+          );
+        }
+      }
+    }
+
+    assert.deepEqual(mismatches, [], `i18n interpolation mismatches:\n${mismatches.join("\n")}`);
   });
 });

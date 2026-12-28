@@ -146,7 +146,7 @@ describe("R3 Personal-Chat Scope Challenger Probes", () => {
     );
 
     const saveMatch = infoDrawerSrc.match(
-      /const handleSaveScopeDraft = async[\s\S]*?finally\s*\{\s*setSavingScope\(false\);\s*\}\s*\};/,
+      /const handleSaveScopeDraft = async[\s\S]*?finally\s*\{[\s\S]*?setSavingScope\(false\);[\s\S]*?\}\s*\};/,
     );
     assert.ok(saveMatch, "Expected handleSaveScopeDraft in info-drawer.tsx");
     const saveFnBody = saveMatch[0];

@@ -7,9 +7,12 @@ import {
   CalendarClockIcon,
   CheckIcon,
   ClockIcon,
+  ContactRoundIcon,
   FileAudioIcon,
+  FileTextIcon,
   FilmIcon,
   FlameIcon,
+  ImageIcon,
   ItalicIcon,
   LandmarkIcon,
   Link2Icon,
@@ -26,11 +29,12 @@ import {
   StrikethroughIcon,
   TimerIcon,
   UnderlineIcon,
-  UserSquare2Icon,
   VoteIcon,
   XIcon,
   ZapIcon,
 } from "lucide-react";
+import { ContactName, formatContactNameText } from "@/components/contact-name";
+import { FileInput } from "@/components/file-input";
 import { SearchInput } from "@/components/search-input";
 import { AspectRatio } from "@/components/ui/aspect-ratio";
 import {
@@ -45,6 +49,8 @@ import {
 } from "@/components/ui/attachment";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -57,18 +63,20 @@ import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empt
 import {
   InputGroup,
   InputGroupAddon,
+  InputGroupButton,
   InputGroupTextarea,
 } from "@/components/ui/input-group";
 import {
   Item,
   ItemActions,
+  ItemButton,
   ItemContent,
   ItemDescription,
   ItemGroup,
   ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
-import { Kbd } from "@/components/ui/kbd";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -88,6 +96,7 @@ import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import {
   resolveStickerDisplayUrl,
   usePrefersReducedMotion,
@@ -110,10 +119,9 @@ import {
   replaceRecentStickers,
 } from "@/lib/recent-stickers";
 import { matchesSearchQuery } from "@/lib/search-normalize";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { fetchCached, getCached } from "@/lib/swr-cache";
 import { TEXT_STYLE_COLOR_OPTIONS } from "@/lib/text-style-colors";
-
-const STICKER_SWR_TTL_MS = 10 * 60_000;
 import {
   COMPOSER_TTL_OPTIONS,
   DEFAULT_DRAFT_STYLE_STATE,
@@ -121,6 +129,8 @@ import {
   type DraftStyleState,
   type QueuedAttachment,
 } from "./types";
+
+const STICKER_SWR_TTL_MS = 10 * 60_000;
 
 interface ChatComposerProps {
   thread: InboxThreadDTO;
@@ -197,6 +207,7 @@ export function ChatComposer({
   const { locale, t } = useI18n();
   const prefersReducedMotion = usePrefersReducedMotion();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const audioInputRef = React.useRef<HTMLInputElement | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
@@ -208,6 +219,7 @@ export function ChatComposer({
   }, [focusNonce]);
 
   const [dragging, setDragging] = React.useState(false);
+  const [caretPos, setCaretPos] = React.useState(() => draft.length);
   const [formattingOpen, setFormattingOpen] = React.useState(false);
   const [stickerPopoverOpen, setStickerPopoverOpen] = React.useState(false);
   const [stickerTab, setStickerTab] = React.useState<"stickers" | "gifs">("stickers");
@@ -231,6 +243,14 @@ export function ChatComposer({
 
   const [quickMessages, setQuickMessages] = React.useState<ZaloQuickMessageDTO[]>([]);
   const [loadedQuickForAccount, setLoadedQuickForAccount] = React.useState<string | null>(null);
+  const [activeSuggestionIdx, setActiveSuggestionIdx] = React.useState(0);
+  const [dismissedPopupKey, setDismissedPopupKey] = React.useState<string | null>(null);
+  const [sendingVoice, setSendingVoice] = React.useState(false);
+
+  const selectedCatKeyRef = React.useRef(selectedCatKey);
+  React.useLayoutEffect(() => {
+    selectedCatKeyRef.current = selectedCatKey;
+  });
 
   // Voice recording state (only active when allowMicRecording === true)
   const [recording, setRecording] = React.useState(false);
@@ -240,6 +260,7 @@ export function ChatComposer({
   const recordingChunksRef = React.useRef<Blob[]>([]);
   const recordingStartRef = React.useRef<number>(0);
   const abortRecordingRef = React.useRef(false);
+  const startingRecordingRef = React.useRef(false);
 
   const cancelRecording = React.useCallback(() => {
     abortRecordingRef.current = true;
@@ -263,6 +284,8 @@ export function ChatComposer({
 
   React.useEffect(() => {
     cancelRecording();
+    setDragging(false);
+    setCaretPos(0);
   }, [thread.account_id, thread.thread_id, cancelRecording]);
 
   React.useEffect(() => {
@@ -295,9 +318,11 @@ export function ChatComposer({
     };
   }, [slashMatch, thread.account_id, loadedQuickForAccount]);
 
-  // Reset per-account sticker/GIF view cleanly when switching accounts
+  // Reset per-account sticker/GIF/quick-messages view cleanly when switching accounts
   React.useEffect(() => {
     const aid = thread.account_id;
+    setQuickMessages([]);
+    setLoadedQuickForAccount(null);
     const recents = getRecentStickers(aid);
     setRecentStickers(recents);
     setStickerQuery("");
@@ -341,7 +366,7 @@ export function ChatComposer({
     if (stickerTab === "stickers") {
       const recents = getRecentStickers(aid);
       if (recents.length > 0) {
-        if (selectedCatKey === null) {
+        if (selectedCatKeyRef.current === null) {
           setSelectedCatKey("recent");
           setStickers(recents);
         }
@@ -383,7 +408,9 @@ export function ChatComposer({
               const saved = replaceRecentStickers(aid, refreshed);
               setRecentStickers(saved);
               setStickers((prev) =>
-                selectedCatKey === "recent" || selectedCatKey === null ? saved : prev,
+                selectedCatKeyRef.current === "recent" || selectedCatKeyRef.current === null
+                  ? saved
+                  : prev,
               );
             }
           })
@@ -445,7 +472,6 @@ export function ChatComposer({
     stickerTab,
     thread.account_id,
     stickerCategories.length,
-    selectedCatKey,
     gifs.length,
     giphyQuery,
   ]);
@@ -588,8 +614,10 @@ export function ChatComposer({
     [thread.account_id, onSendSticker],
   );
 
-  // Detect @mention query at end of draft — always prefer alias (tên gợi nhớ) over original name.
-  const mentionQueryMatch = /(?:^|\s)@([^\s@]*)$/.exec(draft);
+  // Detect @mention query at the current caret position — always prefer alias over original name.
+  const effectiveCaret = Math.min(caretPos, draft.length);
+  const textBeforeCaret = draft.slice(0, effectiveCaret);
+  const mentionQueryMatch = /(?:^|\s)@([^\s@]*)$/.exec(textBeforeCaret);
   const mentionQuery = mentionQueryMatch ? (mentionQueryMatch[1] ?? "").toLowerCase() : null;
   const mentionCandidates = React.useMemo(() => {
     if (mentionQuery === null) return [];
@@ -630,33 +658,80 @@ export function ChatComposer({
       .slice(0, 8);
   }, [slashMatch, quickMessages]);
 
+  const currentPopupKey =
+    mentionQuery !== null
+      ? `mention:${mentionQuery}`
+      : slashMatch !== null
+        ? `slash:${slashMatch}`
+        : null;
+  const popupDismissed = currentPopupKey !== null && dismissedPopupKey === currentPopupKey;
+  const activeMentionPopup = !popupDismissed && mentionCandidates.length > 0;
+  const activeQuickPopup = !popupDismissed && slashMatch !== null && !activeMentionPopup;
+  const activeSuggestionCount = activeMentionPopup
+    ? mentionCandidates.length
+    : activeQuickPopup
+      ? filteredQuickMessages.length
+      : 0;
+
+  React.useEffect(() => {
+    setActiveSuggestionIdx(0);
+    if (currentPopupKey === null) {
+      setDismissedPopupKey(null);
+    }
+  }, [currentPopupKey]);
+
+  const clampedSuggestionIdx =
+    activeSuggestionCount > 0 ? Math.min(activeSuggestionIdx, activeSuggestionCount - 1) : 0;
+
   const insertMention = (candidate: { uid: string; label: string }) => {
-    const next = draft.replace(/@([^\s@]*)$/, `@${candidate.label} `);
+    const caret = Math.min(
+      textareaRef.current?.selectionStart ?? effectiveCaret,
+      draft.length,
+    );
+    const prefix = draft.slice(0, caret);
+    const suffix = draft.slice(caret);
+    const replacedPrefix = prefix.replace(/@([^\s@]*)$/, `@${candidate.label} `);
+    const next = `${replacedPrefix}${suffix}`;
+    const nextCaret = replacedPrefix.length;
     onAddMentionSelection(candidate);
     onDraftChange(next);
-    textareaRef.current?.focus();
+    setCaretPos(nextCaret);
+    setActiveSuggestionIdx(0);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
   };
 
   const applyQuickMessage = (qm: ZaloQuickMessageDTO) => {
     onDraftChange(qm.title);
+    setCaretPos(qm.title.length);
+    setActiveSuggestionIdx(0);
     textareaRef.current?.focus();
   };
 
   const handleToggleVoiceRecord = async () => {
-    if (!allowMicRecording) return;
+    if (!allowMicRecording || sendingVoice) return;
     if (recording) {
       abortRecordingRef.current = false;
       mediaRecorderRef.current?.stop();
       setRecording(false);
       return;
     }
+    if (startingRecordingRef.current) return;
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
       toast.add({ title: t.inbox.micUnsupported, type: "warning" });
       return;
     }
+    startingRecordingRef.current = true;
     abortRecordingRef.current = false;
+    let acquiredStream: MediaStream | null = null;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      acquiredStream = stream;
       if (abortRecordingRef.current) {
         stream.getTracks().forEach((tr) => tr.stop());
         return;
@@ -691,7 +766,10 @@ export function ChatComposer({
         recordingChunksRef.current = [];
         const ext = (recorder.mimeType || "").includes("mp4") ? "m4a" : "webm";
         if (blob.size > 0) {
-          void onSendVoiceBlob(blob, `voice-${Date.now()}.${ext}`, elapsed);
+          setSendingVoice(true);
+          void onSendVoiceBlob(blob, `voice-${Date.now()}.${ext}`, elapsed).finally(() => {
+            setSendingVoice(false);
+          });
         }
       };
 
@@ -699,10 +777,17 @@ export function ChatComposer({
       recorder.start();
       setRecording(true);
     } catch (err) {
+      acquiredStream?.getTracks().forEach((tr) => tr.stop());
+      mediaStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+      mediaStreamRef.current = null;
+      mediaRecorderRef.current = null;
+      setRecording(false);
       toast.add({
         title: err instanceof Error ? err.message : t.inbox.micUnsupported,
         type: "error",
       });
+    } finally {
+      startingRecordingRef.current = false;
     }
   };
 
@@ -744,6 +829,7 @@ export function ChatComposer({
         dragging && "ring-2 ring-brand bg-brand/5",
       )}
       onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes("Files")) return;
         e.preventDefault();
         setDragging(true);
       }}
@@ -751,6 +837,7 @@ export function ChatComposer({
         if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
         setDragging(false);
       }}
+      onDragEnd={() => setDragging(false)}
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
@@ -760,104 +847,130 @@ export function ChatComposer({
       }}
     >
       {/* @Mention Popup */}
-      {mentionCandidates.length > 0 ? (
-        <Item
-          variant="card"
-          size="xs"
+      {activeMentionPopup ? (
+        <Card
           role="region"
           aria-label={t.inbox.mentionHint}
-          className="gap-1.5"
+          size="sm"
+          padding="none"
+          className="rounded-2xl shadow-xs"
         >
-          <span className="flex items-center gap-1 px-1 text-xs text-muted-foreground">
-            <AtSignIcon aria-hidden="true" className="size-3.5" />
-            <span>{t.inbox.mentionHint}</span>
-          </span>
-          {mentionCandidates.map((cand) =>
-            cand.originalName ? (
-              <Tooltip key={cand.uid}>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="xs"
-                      onClick={() => insertMention({ uid: cand.uid, label: cand.label })}
-                    />
-                  }
-                >
-                  @{cand.label}
-                </TooltipTrigger>
-                <TooltipContent side="top">
-                  {interpolate(t.contacts.originalNameTooltip, { name: cand.originalName })}
-                </TooltipContent>
-              </Tooltip>
-            ) : (
-              <Button
-                key={cand.uid}
-                type="button"
-                variant="secondary"
-                size="xs"
-                onClick={() => insertMention({ uid: cand.uid, label: cand.label })}
+          <CardHeader className="px-3 pt-2.5 pb-1">
+            <CardTitle className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <AtSignIcon aria-hidden="true" className="text-brand" />
+              <span>{t.inbox.mentionHint}</span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="px-2 pb-2">
+            <ScrollArea className="max-h-40">
+              <ItemGroup
+                role="listbox"
+                id="composer-mention-listbox"
+                aria-label={t.inbox.mentionHint}
+                className="gap-1 pe-1"
               >
-                {cand.uid === "-1" ? t.inbox.mentionAll : `@${cand.label}`}
-              </Button>
-            ),
-          )}
-        </Item>
+                {mentionCandidates.map((cand, idx) => {
+                  const isSelected = idx === clampedSuggestionIdx;
+                  const optionId = `composer-mention-opt-${idx}`;
+                  return (
+                    <ItemButton
+                      key={cand.uid}
+                      id={optionId}
+                      role="option"
+                      aria-selected={isSelected}
+                      size="xs"
+                      variant={isSelected ? "selected" : "default"}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onMouseEnter={() => setActiveSuggestionIdx(idx)}
+                      onClick={() => insertMention({ uid: cand.uid, label: cand.label })}
+                    >
+                      <ItemContent className="flex-row items-center gap-2">
+                        {cand.uid === "-1" ? (
+                          <Badge variant="brand" className="shrink-0">
+                            {t.inbox.mentionAll}
+                          </Badge>
+                        ) : (
+                          <ContactName
+                            displayName={`@${cand.label}`}
+                            originalName={cand.originalName}
+                            showOriginalInline
+                            focusable={false}
+                            className="text-xs font-medium text-foreground"
+                          />
+                        )}
+                      </ItemContent>
+                    </ItemButton>
+                  );
+                })}
+              </ItemGroup>
+            </ScrollArea>
+          </CardContent>
+        </Card>
       ) : null}
 
       {/* '/' Quick Messages Popup */}
-      {slashMatch !== null ? (
-        <Item
-          variant="card"
-          size="xs"
+      {activeQuickPopup ? (
+        <Card
           role="region"
           aria-label={t.inbox.quickMsgHint}
-          className="flex-col flex-nowrap items-stretch gap-1.5"
+          size="sm"
+          padding="none"
+          className="rounded-2xl shadow-xs"
         >
-          <div className="flex items-center gap-1.5 px-1 text-xs font-medium text-muted-foreground">
-            <ZapIcon aria-hidden="true" className="size-3.5 text-brand" />
-            <span>{t.inbox.quickMsgHint}</span>
-          </div>
-          {filteredQuickMessages.length === 0 ? (
-            <Empty size="sm">
-              <EmptyHeader>
-                <EmptyMedia variant="icon">
-                  <ZapIcon aria-hidden="true" />
-                </EmptyMedia>
-                <EmptyTitle>{t.inbox.noQuickMessages}</EmptyTitle>
-              </EmptyHeader>
-            </Empty>
-          ) : (
-            <ScrollArea className="max-h-40">
-              <ItemGroup className="gap-1 pe-1">
-                {filteredQuickMessages.map((qm) => (
-                  <Item
-                    key={qm.id}
-                    role="listitem"
-                    size="xs"
-                    render={
-                      <button
-                        type="button"
+          <CardHeader className="px-3 pt-2.5 pb-1">
+            <CardTitle className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <ZapIcon aria-hidden="true" className="text-brand" />
+              <span>{t.inbox.quickMsgHint}</span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="px-2 pb-2">
+            {filteredQuickMessages.length === 0 ? (
+              <Empty size="sm">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <ZapIcon aria-hidden="true" />
+                  </EmptyMedia>
+                  <EmptyTitle>{t.inbox.noQuickMessages}</EmptyTitle>
+                </EmptyHeader>
+              </Empty>
+            ) : (
+              <ScrollArea className="max-h-40">
+                <ItemGroup
+                  role="listbox"
+                  id="composer-quick-listbox"
+                  aria-label={t.inbox.quickMsgHint}
+                  className="gap-1 pe-1"
+                >
+                  {filteredQuickMessages.map((qm, idx) => {
+                    const isSelected = idx === clampedSuggestionIdx;
+                    return (
+                      <ItemButton
+                        key={qm.id}
+                        id={`composer-quick-opt-${idx}`}
+                        role="option"
+                        aria-selected={isSelected}
+                        size="xs"
+                        variant={isSelected ? "selected" : "default"}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onMouseEnter={() => setActiveSuggestionIdx(idx)}
                         onClick={() => applyQuickMessage(qm)}
-                        className="w-full cursor-pointer text-start hover:bg-muted"
-                      />
-                    }
-                  >
-                    <ItemContent className="flex-row items-center gap-2">
-                      <Badge variant="brand" className="shrink-0 font-mono">
-                        /{qm.keyword}
-                      </Badge>
-                      <span className="min-w-0 flex-1 truncate text-xs text-foreground">
-                        {qm.title}
-                      </span>
-                    </ItemContent>
-                  </Item>
-                ))}
-              </ItemGroup>
-            </ScrollArea>
-          )}
-        </Item>
+                      >
+                        <ItemContent className="flex-row items-center gap-2">
+                          <Badge variant="brand" className="shrink-0 font-mono">
+                            /{qm.keyword}
+                          </Badge>
+                          <span className="min-w-0 flex-1 truncate text-xs text-foreground">
+                            {qm.title}
+                          </span>
+                        </ItemContent>
+                      </ItemButton>
+                    );
+                  })}
+                </ItemGroup>
+              </ScrollArea>
+            )}
+          </CardContent>
+        </Card>
       ) : null}
 
       {/* Linked Pending AI Approval Banner */}
@@ -912,7 +1025,12 @@ export function ChatComposer({
               {interpolate(t.inbox.replyingTo, {
                 name: replyTo.is_self
                   ? t.inbox.youLabel
-                  : replyTo.sender_name || replyTo.sender_uid,
+                  : formatContactNameText({
+                      displayName: replyTo.sender_name,
+                      alias: replyTo.sender_alias,
+                      originalName: replyTo.sender_original_name,
+                      fallback: replyTo.sender_uid,
+                    }),
               })}
             </ItemTitle>
             <ItemDescription className="line-clamp-1 text-xs">
@@ -945,39 +1063,63 @@ export function ChatComposer({
       {/* Queued Uploaded Attachments */}
       {queuedAttachments.length > 0 ? (
         <AttachmentGroup>
-          {queuedAttachments.map((item) => (
-            <Attachment key={item.localId} state={item.state} size="sm">
-              <AttachmentMedia variant="icon">
-                {item.state === "uploading" ? <Spinner /> : <PaperclipIcon aria-hidden="true" />}
-              </AttachmentMedia>
-              <AttachmentContent>
-                <AttachmentTitle>{item.fileName}</AttachmentTitle>
-                <AttachmentDescription>
-                  {item.errorMessage ?? formatFileSize(item.fileSize, locale)}
-                </AttachmentDescription>
-              </AttachmentContent>
-              <AttachmentActions>
-                <AttachmentAction
-                  aria-label={t.common.delete}
-                  onClick={() => onRemoveQueuedAttachment(item.localId)}
-                >
-                  <XIcon aria-hidden="true" />
-                </AttachmentAction>
-              </AttachmentActions>
-            </Attachment>
-          ))}
+          {queuedAttachments.map((item) => {
+            const lowerName = item.fileName.toLowerCase();
+            const AttachmentKindIcon = /\.(png|jpe?g|gif|webp|avif|bmp|heic)$/i.test(lowerName)
+              ? ImageIcon
+              : /\.(mp4|mov|webm|mkv|avi)$/i.test(lowerName)
+                ? FilmIcon
+                : /\.(mp3|m4a|aac|wav|ogg|opus|flac)$/i.test(lowerName)
+                  ? FileAudioIcon
+                  : /\.(pdf|docx?|xlsx?|pptx?|txt|md|csv|json)$/i.test(lowerName)
+                    ? FileTextIcon
+                    : PaperclipIcon;
+            return (
+              <Attachment key={item.localId} state={item.state} size="sm">
+                <AttachmentMedia variant="icon">
+                  <AttachmentKindIcon aria-hidden="true" />
+                </AttachmentMedia>
+                <AttachmentContent>
+                  <AttachmentTitle>{item.fileName}</AttachmentTitle>
+                  <AttachmentDescription>
+                    {item.errorMessage ?? formatFileSize(item.fileSize, locale)}
+                  </AttachmentDescription>
+                </AttachmentContent>
+                <AttachmentActions>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <AttachmentAction
+                          aria-label={t.common.delete}
+                          onClick={() => onRemoveQueuedAttachment(item.localId)}
+                        />
+                      }
+                    >
+                      <XIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent>{t.common.delete}</TooltipContent>
+                  </Tooltip>
+                </AttachmentActions>
+              </Attachment>
+            );
+          })}
         </AttachmentGroup>
       ) : null}
 
-      {/* Active Formatting / Urgency / TTL Toolbar */}
-      {formattingOpen ? (
-        <Item
-          variant="surface"
-          size="xs"
-          role="toolbar"
-          aria-label={t.inbox.formattingAction}
-          className="gap-2 py-2"
-        >
+      {/* Active Formatting / Urgency / TTL Toolbar + Main Composer */}
+      <Collapsible
+        open={formattingOpen}
+        onOpenChange={setFormattingOpen}
+        className="flex flex-col gap-2"
+      >
+        <CollapsibleContent id="composer-formatting-toolbar">
+          <Item
+            variant="surface"
+            size="xs"
+            role="toolbar"
+            aria-label={t.inbox.formattingAction}
+            className="gap-2 py-2"
+          >
           <ToggleGroup
             multiple
             size="sm"
@@ -1000,18 +1142,38 @@ export function ChatComposer({
               }))
             }
           >
-            <ToggleGroupItem value="bold" aria-label={t.inbox.styleBold}>
-              <BoldIcon aria-hidden="true" />
-            </ToggleGroupItem>
-            <ToggleGroupItem value="italic" aria-label={t.inbox.styleItalic}>
-              <ItalicIcon aria-hidden="true" />
-            </ToggleGroupItem>
-            <ToggleGroupItem value="underline" aria-label={t.inbox.styleUnderline}>
-              <UnderlineIcon aria-hidden="true" />
-            </ToggleGroupItem>
-            <ToggleGroupItem value="strike" aria-label={t.inbox.styleStrike}>
-              <StrikethroughIcon aria-hidden="true" />
-            </ToggleGroupItem>
+            <Tooltip>
+              <TooltipTrigger
+                render={<ToggleGroupItem value="bold" aria-label={t.inbox.styleBold} />}
+              >
+                <BoldIcon aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="top">{t.inbox.styleBold}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger
+                render={<ToggleGroupItem value="italic" aria-label={t.inbox.styleItalic} />}
+              >
+                <ItalicIcon aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="top">{t.inbox.styleItalic}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger
+                render={<ToggleGroupItem value="underline" aria-label={t.inbox.styleUnderline} />}
+              >
+                <UnderlineIcon aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="top">{t.inbox.styleUnderline}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger
+                render={<ToggleGroupItem value="strike" aria-label={t.inbox.styleStrike} />}
+              >
+                <StrikethroughIcon aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="top">{t.inbox.styleStrike}</TooltipContent>
+            </Tooltip>
           </ToggleGroup>
 
           <ToggleGroup
@@ -1051,70 +1213,62 @@ export function ChatComposer({
           >
             {TEXT_STYLE_COLOR_OPTIONS.map((opt) => {
               const selected = styleState.colorCode === opt.wireCode;
+              const colorName = t.inbox.styleColors[opt.id];
+              const colorAria = `${t.inbox.styleColor}: ${colorName}`;
               return (
-                <ToggleGroupItem
-                  key={opt.id}
-                  value={opt.wireCode}
-                  aria-label={`${t.inbox.styleColor}: ${opt.id}`}
-                  className="px-2"
-                >
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "flex size-3.5 items-center justify-center rounded-full ring-2 ring-offset-1 ring-offset-background",
-                      opt.swatchClass,
-                      selected ? "ring-ring" : "ring-transparent",
-                    )}
+                <Tooltip key={opt.id}>
+                  <TooltipTrigger
+                    render={
+                      <ToggleGroupItem
+                        value={opt.wireCode}
+                        aria-label={colorAria}
+                        className="px-2"
+                      />
+                    }
                   >
-                    {selected ? <CheckIcon aria-hidden="true" className="size-2.5 text-primary-foreground" /> : null}
-                  </span>
-                </ToggleGroupItem>
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "flex size-3.5 items-center justify-center rounded-full ring-2 ring-offset-1 ring-offset-background",
+                        opt.swatchClass,
+                        selected ? "ring-ring" : "ring-transparent",
+                      )}
+                    >
+                      {selected ? (
+                        <CheckIcon aria-hidden="true" className="size-2.5 text-primary-foreground" />
+                      ) : null}
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">{colorName}</TooltipContent>
+                </Tooltip>
               );
             })}
           </ToggleGroup>
 
-          {hasActiveStyle ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              className="ms-auto"
-              onClick={() => onStyleStateChange(DEFAULT_DRAFT_STYLE_STATE)}
-            >
-              {t.common.clear}
-            </Button>
-          ) : null}
-        </Item>
-      ) : null}
+            {hasActiveStyle ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="ms-auto"
+                onClick={() => onStyleStateChange(DEFAULT_DRAFT_STYLE_STATE)}
+              >
+                {t.common.clear}
+              </Button>
+            ) : null}
+          </Item>
+        </CollapsibleContent>
 
       {/* Hidden File & Audio Inputs */}
-      <input
+      <FileInput
         ref={fileInputRef}
-        type="file"
         multiple
-        tabIndex={-1}
-        aria-hidden="true"
-        className="sr-only"
-        onChange={(e) => {
-          if (e.target.files && e.target.files.length > 0) {
-            onUploadFiles(e.target.files);
-            e.target.value = "";
-          }
-        }}
+        onFilesChange={(files) => onUploadFiles(files)}
       />
-      <input
+      <FileInput
         ref={audioInputRef}
-        type="file"
         accept="audio/*"
-        tabIndex={-1}
-        aria-hidden="true"
-        className="sr-only"
-        onChange={(e) => {
-          if (e.target.files && e.target.files.length > 0) {
-            onUploadFiles(e.target.files);
-            e.target.value = "";
-          }
-        }}
+        onFilesChange={(files) => onUploadFiles(files)}
       />
 
       {/* Main Composer InputGroup */}
@@ -1122,27 +1276,109 @@ export function ChatComposer({
         <InputGroupTextarea
           ref={textareaRef}
           rows={2}
+          role={
+            activeMentionPopup || (activeQuickPopup && filteredQuickMessages.length > 0)
+              ? "combobox"
+              : undefined
+          }
+          aria-autocomplete={
+            activeMentionPopup || (activeQuickPopup && filteredQuickMessages.length > 0)
+              ? "list"
+              : undefined
+          }
+          aria-haspopup={
+            activeMentionPopup || (activeQuickPopup && filteredQuickMessages.length > 0)
+              ? "listbox"
+              : undefined
+          }
+          aria-expanded={
+            activeMentionPopup || (activeQuickPopup && filteredQuickMessages.length > 0)
+              ? true
+              : undefined
+          }
           aria-label={t.inbox.composerPlaceholder}
+          aria-controls={
+            activeMentionPopup
+              ? "composer-mention-listbox"
+              : activeQuickPopup && filteredQuickMessages.length > 0
+                ? "composer-quick-listbox"
+                : undefined
+          }
+          aria-activedescendant={
+            activeMentionPopup
+              ? `composer-mention-opt-${clampedSuggestionIdx}`
+              : activeQuickPopup && filteredQuickMessages.length > 0
+                ? `composer-quick-opt-${clampedSuggestionIdx}`
+                : undefined
+          }
           placeholder={
             enterToSend ? t.inbox.composerPlaceholder : t.inbox.composerCtrlEnterPlaceholder
           }
           value={draft}
           onChange={(e) => {
             onDraftChange(e.target.value);
+            setCaretPos(e.target.selectionStart ?? e.target.value.length);
             if (e.target.value.trim().length > 0) {
               onNotifyTyping();
             }
           }}
+          onClick={(e) => {
+            setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+          }}
+          onKeyUp={(e) => {
+            setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+          }}
+          onSelect={(e) => {
+            setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+          }}
           onPaste={(e) => {
+            const plainText = e.clipboardData?.getData("text/plain") ?? "";
             const files = e.clipboardData?.files;
             if (files && files.length > 0) {
+              const allInlineImageBlobs = Array.from(files).every((f) =>
+                f.type.startsWith("image/"),
+              );
+              if (plainText.length > 0 && allInlineImageBlobs) {
+                return;
+              }
               e.preventDefault();
               onUploadFiles(files);
             }
           }}
           onCompositionEnd={onCompositionEnd}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !isImeComposing(e)) {
+            if (isImeComposing(e)) return;
+            if (e.key === "Escape" && (activeMentionPopup || activeQuickPopup)) {
+              e.preventDefault();
+              setDismissedPopupKey(currentPopupKey);
+              return;
+            }
+            if (activeSuggestionCount > 0) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setActiveSuggestionIdx((prev) => (prev + 1) % activeSuggestionCount);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setActiveSuggestionIdx(
+                  (prev) => (prev - 1 + activeSuggestionCount) % activeSuggestionCount,
+                );
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                if (activeMentionPopup) {
+                  const cand = mentionCandidates[clampedSuggestionIdx];
+                  if (cand) insertMention({ uid: cand.uid, label: cand.label });
+                } else if (activeQuickPopup) {
+                  const qm = filteredQuickMessages[clampedSuggestionIdx];
+                  if (qm) applyQuickMessage(qm);
+                }
+                return;
+              }
+            }
+            if (e.key === "Enter") {
               const shouldSend = enterToSend ? !e.shiftKey : e.ctrlKey || e.metaKey;
               if (shouldSend) {
                 e.preventDefault();
@@ -1189,7 +1425,7 @@ export function ChatComposer({
             <Tooltip>
               <TooltipTrigger
                 render={
-                  <Button
+                  <InputGroupButton
                     type="button"
                     variant="ghost"
                     size="icon-sm"
@@ -1210,7 +1446,7 @@ export function ChatComposer({
                   render={
                     <PopoverTrigger
                       render={
-                        <Button
+                        <InputGroupButton
                           type="button"
                           variant="ghost"
                           size="icon-sm"
@@ -1224,7 +1460,11 @@ export function ChatComposer({
                 </TooltipTrigger>
                 <TooltipContent side="top">{t.inbox.stickersTab}</TooltipContent>
               </Tooltip>
-              <PopoverContent align="start" side="top" className="w-80 gap-3 p-3">
+              <PopoverContent
+                align="start"
+                side="top"
+                className="w-80 max-w-[calc(100dvw-2rem)] gap-3 p-3"
+              >
                 <Tabs
                   value={stickerTab}
                   onValueChange={(val) => setStickerTab(val as "stickers" | "gifs")}
@@ -1456,11 +1696,15 @@ export function ChatComposer({
             <Tooltip>
               <TooltipTrigger
                 render={
-                  <Toggle
-                    size="icon-sm"
-                    pressed={formattingOpen || hasActiveStyle}
-                    aria-label={t.inbox.formattingAction}
-                    onPressedChange={() => setFormattingOpen((prev) => !prev)}
+                  <CollapsibleTrigger
+                    render={
+                      <InputGroupButton
+                        type="button"
+                        variant={hasActiveStyle || formattingOpen ? "secondary" : "ghost"}
+                        size="icon-sm"
+                        aria-label={t.inbox.formattingAction}
+                      />
+                    }
                   />
                 }
               >
@@ -1473,7 +1717,7 @@ export function ChatComposer({
             <Tooltip>
               <TooltipTrigger
                 render={
-                  <Button
+                  <InputGroupButton
                     type="button"
                     variant="ghost"
                     size="icon-sm"
@@ -1493,16 +1737,19 @@ export function ChatComposer({
                 <Tooltip>
                   <TooltipTrigger
                     render={
-                      <Button
+                      <InputGroupButton
                         type="button"
                         variant={recording ? "destructive" : "ghost"}
                         size={recording ? "sm" : "icon-sm"}
+                        disabled={sendingVoice}
                         aria-label={recording ? t.inbox.stopRecordingAction : t.inbox.recordVoiceAction}
                         onClick={() => void handleToggleVoiceRecord()}
                       />
                     }
                   >
-                    {recording ? (
+                    {sendingVoice ? (
+                      <Spinner />
+                    ) : recording ? (
                       <>
                         <SquareIcon data-icon="inline-start" aria-hidden="true" />
                         <span className="tabular-nums">
@@ -1523,7 +1770,7 @@ export function ChatComposer({
                   <Tooltip>
                     <TooltipTrigger
                       render={
-                        <Button
+                        <InputGroupButton
                           type="button"
                           variant="ghost"
                           size="icon-sm"
@@ -1547,7 +1794,7 @@ export function ChatComposer({
                   render={
                     <DropdownMenuTrigger
                       render={
-                        <Button
+                        <InputGroupButton
                           type="button"
                           variant="ghost"
                           size="icon-sm"
@@ -1561,17 +1808,28 @@ export function ChatComposer({
                 </TooltipTrigger>
                 <TooltipContent side="top">{t.common.actions}</TooltipContent>
               </Tooltip>
-              <DropdownMenuContent align="start" side="top" className="w-56">
+              <DropdownMenuContent
+                align="start"
+                side="top"
+                className="w-56"
+                finalFocus={menuFinalFocus}
+              >
                 <DropdownMenuGroup>
-                  <DropdownMenuItem onClick={() => onOpenModal({ kind: "link" })}>
+                  <DropdownMenuItem
+                    onClick={() => runDialogAction(() => onOpenModal({ kind: "link" }))}
+                  >
                     <Link2Icon aria-hidden="true" />
                     <span>{t.inbox.linkPreviewLabel}</span>
                   </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => onOpenModal({ kind: "card" })}>
-                    <UserSquare2Icon aria-hidden="true" />
+                  <DropdownMenuItem
+                    onClick={() => runDialogAction(() => onOpenModal({ kind: "card" }))}
+                  >
+                    <ContactRoundIcon aria-hidden="true" />
                     <span>{t.inbox.sendCardAction}</span>
                   </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => onOpenModal({ kind: "bank_card" })}>
+                  <DropdownMenuItem
+                    onClick={() => runDialogAction(() => onOpenModal({ kind: "bank_card" }))}
+                  >
                     <LandmarkIcon aria-hidden="true" />
                     <span>{t.inbox.sendBankCardAction}</span>
                   </DropdownMenuItem>
@@ -1580,17 +1838,23 @@ export function ChatComposer({
                 <DropdownMenuGroup>
                   {thread.thread_type === "group" ? (
                     <>
-                      <DropdownMenuItem onClick={() => onOpenModal({ kind: "poll" })}>
+                      <DropdownMenuItem
+                        onClick={() => runDialogAction(() => onOpenModal({ kind: "poll" }))}
+                      >
                         <VoteIcon aria-hidden="true" />
                         <span>{t.inbox.createPollTitle}</span>
                       </DropdownMenuItem>
-                      <DropdownMenuItem onClick={() => onOpenModal({ kind: "note" })}>
+                      <DropdownMenuItem
+                        onClick={() => runDialogAction(() => onOpenModal({ kind: "note" }))}
+                      >
                         <StickyNoteIcon aria-hidden="true" />
                         <span>{t.inbox.createNoteTitle}</span>
                       </DropdownMenuItem>
                     </>
                   ) : null}
-                  <DropdownMenuItem onClick={() => onOpenModal({ kind: "reminder" })}>
+                  <DropdownMenuItem
+                    onClick={() => runDialogAction(() => onOpenModal({ kind: "reminder" }))}
+                  >
                     <CalendarClockIcon aria-hidden="true" />
                     <span>{t.inbox.createReminderTitle}</span>
                   </DropdownMenuItem>
@@ -1666,12 +1930,20 @@ export function ChatComposer({
               </Badge>
             ) : null}
             <span className="hidden items-center gap-1 text-xs text-muted-foreground xl:inline-flex">
-              <Kbd>{enterToSend ? "Enter" : "Ctrl+Enter"}</Kbd>
+              {enterToSend ? (
+                <Kbd>Enter</Kbd>
+              ) : (
+                <KbdGroup>
+                  {SUBMIT_SHORTCUT_KEYS.map((key) => (
+                    <Kbd key={key}>{key}</Kbd>
+                  ))}
+                </KbdGroup>
+              )}
             </span>
             <Tooltip>
               <TooltipTrigger
                 render={
-                  <Button
+                  <InputGroupButton
                     focusableWhenDisabled
                     type="button"
                     variant="brand"
@@ -1695,6 +1967,7 @@ export function ChatComposer({
           </div>
         </InputGroupAddon>
       </InputGroup>
+      </Collapsible>
     </div>
   );
 }

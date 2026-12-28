@@ -109,6 +109,18 @@ type SessionResult struct {
 	ExpiresAt time.Time
 }
 
+const (
+	sessionCacheTTL     = 30 * time.Second
+	maxSessionCacheSize = 128
+	maxArgonConcurrent  = 2
+)
+
+type cachedSessionEntry struct {
+	verified    VerifiedSession
+	uaHash      string
+	cachedUntil time.Time
+}
+
 // Service manages admin account bootstrap, Argon2id credentials, operator sessions,
 // setup-code / login rate limiting, and Turnstile verification.
 type Service struct {
@@ -126,6 +138,10 @@ type Service struct {
 
 	setupLimiter *attemptLimiter
 	loginLimiter *attemptLimiter
+	argonSem     chan struct{}
+
+	sessCacheMu sync.RWMutex
+	sessCache   map[string]cachedSessionEntry
 }
 
 // Options configures the auth Service.
@@ -166,6 +182,8 @@ func NewService(ctx context.Context, db *storage.DB, opts Options) (*Service, er
 		now:              nowFn,
 		setupLimiter:     newAttemptLimiter(maxSetupAttempts, rateLimitWindow, nowFn),
 		loginLimiter:     newAttemptLimiter(maxLoginAttempts, rateLimitWindow, nowFn),
+		argonSem:         make(chan struct{}, maxArgonConcurrent),
+		sessCache:        make(map[string]cachedSessionEntry),
 	}
 	svc.initialized.Store(exists == 1)
 
@@ -259,16 +277,30 @@ func (s *Service) SetupAdmin(ctx context.Context, req SetupRequest) (SessionResu
 
 	clientKey := clientLimitKey(req.ClientIP)
 	if s.requireSetupCode {
-		if !s.setupLimiter.allow(clientKey) {
+		// Atomically verify rate-limit budget and constant-time setup code under the limiter lock:
+		// failed codes immediately consume attempts with zero concurrent TOCTOU bypass, while valid
+		// concurrent setup requests proceed cleanly to single-admin BEGIN IMMEDIATE arbitration.
+		allowed, matched := s.setupLimiter.verifyUnderLimit(clientKey, func() bool {
+			return s.verifySetupCode(req.SetupCode)
+		})
+		if !allowed {
 			return SessionResult{}, ErrRateLimited
 		}
-		if !s.verifySetupCode(req.SetupCode) {
-			s.setupLimiter.recordFailure(clientKey)
+		if !matched {
 			return SessionResult{}, ErrInvalidSetupCode
 		}
 	}
 
+	releaseArgon, err := s.acquireArgonSlot(ctx)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	if s.initialized.Load() {
+		releaseArgon()
+		return SessionResult{}, ErrAlreadyInitialized
+	}
 	passwordHash, err := HashPassword(req.Password)
+	releaseArgon()
 	if err != nil {
 		return SessionResult{}, fmt.Errorf("hash password: %w", err)
 	}
@@ -356,6 +388,17 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (SessionResult, e
 		}
 	}
 
+	// Atomically reserve the login attempt AND bound concurrent Argon2id calls (max 2 × 64 MiB = 128 MiB)
+	// before password hashing so concurrent bursts cannot OOM-kill a 512 MiB container or bypass maxLoginAttempts.
+	if !s.loginLimiter.reserve(clientKey) {
+		return SessionResult{}, ErrRateLimited
+	}
+	releaseArgon, err := s.acquireArgonSlot(ctx)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	defer releaseArgon()
+
 	var (
 		storedUsername string
 		displayName    string
@@ -370,7 +413,6 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (SessionResult, e
 	if errors.Is(err, sql.ErrNoRows) {
 		// Perform equivalent Argon2id work to prevent username-existence timing side-channels.
 		_ = argon2.IDKey([]byte(req.Password), make([]byte, argonSaltLen), argonTime, argonMemory, argonThreads, argonKeyLen)
-		s.loginLimiter.recordFailure(clientKey)
 		return SessionResult{}, ErrInvalidCredentials
 	}
 	if err != nil {
@@ -386,7 +428,6 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (SessionResult, e
 		sha256DigestBytes(storedUsername),
 	) == 1
 	if !ok || !usernameMatch {
-		s.loginLimiter.recordFailure(clientKey)
 		return SessionResult{}, ErrInvalidCredentials
 	}
 
@@ -410,9 +451,11 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (SessionResult, e
 	}
 
 	if prior := strings.TrimSpace(req.PriorToken); prior != "" {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM operator_sessions WHERE session_hash = ?`, hashToken(prior)); err != nil {
+		priorHash := hashToken(prior)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM operator_sessions WHERE session_hash = ?`, priorHash); err != nil {
 			return SessionResult{}, fmt.Errorf("rotate prior session: %w", err)
 		}
+		s.invalidateSessionCache(priorHash)
 	}
 
 	if _, err := tx.ExecContext(ctx, `
@@ -474,7 +517,20 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken, userAgent s
 		return VerifiedSession{}, ErrUnauthorized
 	}
 	tokenHash := hashToken(rawToken)
-	nowUnix := s.now().UTC().Unix()
+	now := s.now().UTC()
+	nowUnix := now.Unix()
+	expectedUAHash := hashUserAgent(userAgent)
+
+	// Fast-path RAM cache avoids 2-table SQLite WASM JOIN on every parallel media/API request.
+	s.sessCacheMu.RLock()
+	cached, hit := s.sessCache[tokenHash]
+	s.sessCacheMu.RUnlock()
+	if hit && now.Before(cached.cachedUntil) && cached.verified.ExpiresAt.Unix() > nowUnix {
+		if subtle.ConstantTimeCompare([]byte(cached.uaHash), []byte(expectedUAHash)) != 1 {
+			return VerifiedSession{}, ErrUnauthorized
+		}
+		return cached.verified, nil
+	}
 
 	var (
 		profile       AdminProfile
@@ -488,23 +544,30 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken, userAgent s
 		WHERE s.session_hash = ? AND a.id = 1
 	`, tokenHash).Scan(&profile.Username, &profile.DisplayName, &profile.PreferredLocale, &storedUAHash, &expiresAtUnix)
 	if errors.Is(err, sql.ErrNoRows) {
+		s.invalidateSessionCache(tokenHash)
 		return VerifiedSession{}, ErrUnauthorized
 	}
 	if err != nil {
 		return VerifiedSession{}, fmt.Errorf("query session: %w", err)
 	}
 	if expiresAtUnix <= nowUnix {
+		s.invalidateSessionCache(tokenHash)
 		return VerifiedSession{}, ErrUnauthorized
 	}
-	expectedUAHash := hashUserAgent(userAgent)
 	if subtle.ConstantTimeCompare([]byte(storedUAHash), []byte(expectedUAHash)) != 1 {
 		return VerifiedSession{}, ErrUnauthorized
 	}
-	return VerifiedSession{
+	verified := VerifiedSession{
 		Admin:       profile,
 		SessionHash: tokenHash,
 		ExpiresAt:   time.Unix(expiresAtUnix, 0).UTC(),
-	}, nil
+	}
+	s.putSessionCache(tokenHash, cachedSessionEntry{
+		verified:    verified,
+		uaHash:      storedUAHash,
+		cachedUntil: now.Add(sessionCacheTTL),
+	})
+	return verified, nil
 }
 
 // Logout revokes the operator session associated with rawToken.
@@ -544,6 +607,7 @@ func (s *Service) Logout(ctx context.Context, rawToken string) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit logout tx: %w", err)
 	}
+	s.invalidateSessionCache(tokenHash)
 	s.db.MarkDirty()
 	return nil
 }
@@ -571,6 +635,12 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	if err != nil {
 		return SessionResult{}, fmt.Errorf("query admin password: %w", err)
 	}
+
+	releaseArgon, err := s.acquireArgonSlot(ctx)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	defer releaseArgon()
 
 	ok, err := VerifyPassword(currentPassword, passwordHash)
 	if err != nil {
@@ -625,6 +695,7 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 		return SessionResult{}, fmt.Errorf("commit password rotation: %w", err)
 	}
 
+	s.clearSessionCache()
 	s.db.MarkDirty()
 	return SessionResult{
 		Admin: AdminProfile{
@@ -653,6 +724,7 @@ func (s *Service) UpdateLocale(ctx context.Context, locale string) (string, erro
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return "", ErrUnauthorized
 	}
+	s.clearSessionCache()
 	s.db.MarkDirty()
 	return norm, nil
 }
@@ -812,10 +884,49 @@ func clientLimitKey(clientIP string) string {
 	return k
 }
 
+func (s *Service) acquireArgonSlot(ctx context.Context) (func(), error) {
+	if s.argonSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case s.argonSem <- struct{}{}:
+		return func() { <-s.argonSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Service) putSessionCache(tokenHash string, entry cachedSessionEntry) {
+	s.sessCacheMu.Lock()
+	defer s.sessCacheMu.Unlock()
+	if len(s.sessCache) >= maxSessionCacheSize {
+		now := s.now().UTC()
+		for k, v := range s.sessCache {
+			if !now.Before(v.cachedUntil) || v.verified.ExpiresAt.Before(now) {
+				delete(s.sessCache, k)
+			}
+		}
+		if len(s.sessCache) >= maxSessionCacheSize {
+			clear(s.sessCache)
+		}
+	}
+	s.sessCache[tokenHash] = entry
+}
+
+func (s *Service) invalidateSessionCache(tokenHash string) {
+	s.sessCacheMu.Lock()
+	delete(s.sessCache, tokenHash)
+	s.sessCacheMu.Unlock()
+}
+
+func (s *Service) clearSessionCache() {
+	s.sessCacheMu.Lock()
+	clear(s.sessCache)
+	s.sessCacheMu.Unlock()
+}
+
 const (
 	maxLimiterEntries = 4096
-	globalLimitKey    = "__global__"
-	globalLimitFactor = 10
 )
 
 type attemptWindow struct {
@@ -844,13 +955,6 @@ func (l *attemptLimiter) allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	if g, ok := l.entries[globalLimitKey]; ok {
-		if !now.Before(g.resetAt) {
-			delete(l.entries, globalLimitKey)
-		} else if g.failures >= l.maxAttempts*globalLimitFactor {
-			return false
-		}
-	}
 	entry, ok := l.entries[key]
 	if !ok {
 		return true
@@ -862,38 +966,74 @@ func (l *attemptLimiter) allow(key string) bool {
 	return entry.failures < l.maxAttempts
 }
 
-func (l *attemptLimiter) recordFailure(key string) {
+// verifyUnderLimit atomically checks whether key is under maxAttempts and runs a fast,
+// constant-time checkFn under the limiter mutex. A failing check immediately consumes an attempt
+// (zero concurrent TOCTOU brute-force window), while a passing check does not charge failure budget.
+func (l *attemptLimiter) verifyUnderLimit(key string, checkFn func() bool) (allowed bool, matched bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	// Bound map size by evicting expired or earliest-expiring non-locked entries
-	// rather than wiping active lockouts via clear().
-	if len(l.entries) >= maxLimiterEntries {
-		for k, v := range l.entries {
-			if k != globalLimitKey && !now.Before(v.resetAt) {
-				delete(l.entries, k)
-			}
-		}
-		for len(l.entries) >= maxLimiterEntries {
-			var evictKey string
-			var earliest time.Time
-			for k, v := range l.entries {
-				if k == globalLimitKey || k == key {
-					continue
-				}
-				if evictKey == "" || v.resetAt.Before(earliest) {
-					evictKey = k
-					earliest = v.resetAt
-				}
-			}
-			if evictKey == "" {
-				break
-			}
-			delete(l.entries, evictKey)
+	if entry, ok := l.entries[key]; ok {
+		if !now.Before(entry.resetAt) {
+			delete(l.entries, key)
+		} else if entry.failures >= l.maxAttempts {
+			return false, false
 		}
 	}
+	if checkFn() {
+		return true, true
+	}
+	l.evictOverflowLocked(key, now)
 	l.incrementLocked(key, now)
-	l.incrementLocked(globalLimitKey, now)
+	return true, false
+}
+
+// reserve atomically verifies that key is under maxAttempts and increments its counter
+// before slow verification runs, eliminating concurrent TOCTOU rate-limit bypasses without
+// imposing a global cross-IP lockout.
+func (l *attemptLimiter) reserve(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if entry, ok := l.entries[key]; ok {
+		if !now.Before(entry.resetAt) {
+			delete(l.entries, key)
+		} else if entry.failures >= l.maxAttempts {
+			return false
+		}
+	}
+	l.evictOverflowLocked(key, now)
+	l.incrementLocked(key, now)
+	return true
+}
+
+func (l *attemptLimiter) evictOverflowLocked(keepKey string, now time.Time) {
+	// Bound map size by evicting expired or earliest-expiring entries rather than wiping active lockouts.
+	if len(l.entries) < maxLimiterEntries {
+		return
+	}
+	for k, v := range l.entries {
+		if !now.Before(v.resetAt) {
+			delete(l.entries, k)
+		}
+	}
+	for len(l.entries) >= maxLimiterEntries {
+		var evictKey string
+		var earliest time.Time
+		for k, v := range l.entries {
+			if k == keepKey {
+				continue
+			}
+			if evictKey == "" || v.resetAt.Before(earliest) {
+				evictKey = k
+				earliest = v.resetAt
+			}
+		}
+		if evictKey == "" {
+			break
+		}
+		delete(l.entries, evictKey)
+	}
 }
 
 func (l *attemptLimiter) incrementLocked(key string, now time.Time) {

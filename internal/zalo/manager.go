@@ -138,6 +138,9 @@ type accountRuntime struct {
 	friendsCache   []UserInfo
 	friendsCacheAt time.Time
 
+	groupsSF singleflight.Group
+	labelsSF singleflight.Group
+
 	unresolvedMu sync.Mutex
 	unresolvedAt map[string]time.Time
 
@@ -922,6 +925,7 @@ func (m *Manager) LogoutAccount(ctx context.Context, accountID string) error {
 	if rt.apiClient != nil {
 		rt.apiClient.SetWSTransport(nil)
 	}
+	oldClient := rt.httpClient
 	rt.jar = freshJar
 	rt.httpClient = freshClient
 	rt.session = nil
@@ -930,6 +934,9 @@ func (m *Manager) LogoutAccount(ctx context.Context, accountID string) error {
 	rt.status = StatusDisconnected
 	rt.lastError = ""
 	rt.mu.Unlock()
+	if oldClient != nil && oldClient != freshClient {
+		oldClient.CloseIdleConnections()
+	}
 
 	if _, err := m.db.SQL().ExecContext(ctx, `
 		UPDATE zalo_accounts
@@ -967,6 +974,9 @@ func (m *Manager) DeleteAccount(ctx context.Context, accountID string) error {
 		if sess != nil && client != nil {
 			_ = auth.Logout(ctx, client, m.getEndpoints(), *sess)
 		}
+		if client != nil {
+			client.CloseIdleConnections()
+		}
 	}
 
 	if sink := m.getMediaArchiveSink(); sink != nil {
@@ -982,17 +992,70 @@ func (m *Manager) DeleteAccount(ctx context.Context, accountID string) error {
 	_ = m.vault.Delete(ctx, storage.PurposeZaloSession, accountID)
 	_ = m.vault.Delete(ctx, storage.PurposeZaloProxy, accountID)
 
-	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM message_media WHERE account_id = ?`, accountID)
-	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM media_blobs WHERE account_id = ?`, accountID)
-	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM pending_recalls WHERE account_id = ?`, accountID)
-	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM anti_recall_settings WHERE account_id = ?`, accountID)
+	tx, err := m.db.BeginImmediate(ctx)
+	if err != nil {
+		return fmt.Errorf("begin delete zalo_account tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 
-	res, err := m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_accounts WHERE id = ?`, accountID)
+	// Explicitly remove virtual-table rows (FTS5 & vec1) BEFORE deleting zalo_accounts,
+	// because SQLite ON DELETE CASCADE removes the index tables without cascading into virtual tables.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM message_fts
+		WHERE rowid IN (
+			SELECT mfi.fts_rowid
+			FROM message_fts_index mfi
+			JOIN messages m ON m.id = mfi.msg_id
+			WHERE m.account_id = ?
+		)
+	`, accountID); err != nil {
+		return fmt.Errorf("delete account message_fts: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM message_vectors
+		WHERE rowid IN (
+			SELECT mvi.vec_rowid
+			FROM message_vector_index mvi
+			LEFT JOIN messages m ON m.id = mvi.msg_id
+			WHERE mvi.account_id = ? OR m.account_id = ?
+		)
+	`, accountID, accountID); err != nil {
+		return fmt.Errorf("delete account message_vectors: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM kb_vectors
+		WHERE rowid IN (
+			SELECT kvi.vec_rowid
+			FROM kb_vector_index kvi
+			LEFT JOIN kb_documents kd ON kd.id = kvi.doc_id
+			WHERE kvi.account_id = ? OR kd.account_id = ?
+		)
+	`, accountID, accountID); err != nil {
+		return fmt.Errorf("delete account kb_vectors: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM message_media WHERE account_id = ?`, accountID); err != nil {
+		return fmt.Errorf("delete account message_media: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM media_blobs WHERE account_id = ? AND account_id != ''`, accountID); err != nil {
+		return fmt.Errorf("delete account media_blobs: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pending_recalls WHERE account_id = ?`, accountID); err != nil {
+		return fmt.Errorf("delete account pending_recalls: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM anti_recall_settings WHERE account_id = ?`, accountID); err != nil {
+		return fmt.Errorf("delete account anti_recall_settings: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM zalo_accounts WHERE id = ?`, accountID)
 	if err != nil {
 		return fmt.Errorf("delete zalo_account: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrAccountNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete zalo_account tx: %w", err)
 	}
 	m.db.MarkDirty()
 	return nil
@@ -1110,6 +1173,7 @@ func (m *Manager) UpdateProxy(ctx context.Context, accountID string, proxyURL st
 		rt.mu.Unlock()
 		return err
 	}
+	oldClient := rt.httpClient
 	rt.httpClient = newClient
 	if rt.session != nil {
 		if apiClient, cliErr := api.NewClient(newClient, rt.limiter, *rt.session); cliErr == nil {
@@ -1122,6 +1186,9 @@ func (m *Manager) UpdateProxy(ctx context.Context, accountID string, proxyURL st
 	}
 	shouldStart := rt.enabled && rt.session != nil && rt.status != StatusPausedDuplicateSession
 	rt.mu.Unlock()
+	if oldClient != nil && oldClient != newClient {
+		oldClient.CloseIdleConnections()
+	}
 
 	if shouldStart {
 		m.enqueueRuntimeStart(rt)
@@ -1577,7 +1644,9 @@ func (m *Manager) finalizeAuthenticatedSessionWithClient(
 	if newJar != nil {
 		rt.jar = newJar
 	}
+	var oldClient *http.Client
 	if newClient != nil {
+		oldClient = rt.httpClient
 		rt.httpClient = newClient
 	}
 	rt.zaloUID = sess.UID
@@ -1588,6 +1657,9 @@ func (m *Manager) finalizeAuthenticatedSessionWithClient(
 	rt.status = StatusConnecting
 	rt.lastError = ""
 	rt.mu.Unlock()
+	if oldClient != nil && oldClient != newClient {
+		oldClient.CloseIdleConnections()
+	}
 
 	if sess.Send2MeID != "" {
 		m.seedMyCloudConversation(ctx, rt.accountID, sess.Send2MeID)
@@ -2636,13 +2708,11 @@ func (m *Manager) persistIncomingMessageDB(ctx context.Context, ev *IncomingEven
 			return "", false, false, 0, ""
 		}
 		if qErr == nil && mode != "" && mode != "ignore" {
-			if _, fErr := tx.ExecContext(ctx, `
-				INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
-				VALUES (?, ?, ?, ?, '')
-			`, msgID, ev.AccountID, ev.ThreadID, contentText); fErr != nil {
+			if fErr := storage.InsertMessageFTS(ctx, tx, msgID, ev.AccountID, ev.ThreadID, contentText, ""); fErr != nil {
 				m.logger.Warn("insert message_fts failed", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", fErr)
 				return "", false, false, 0, ""
 			}
+			ev.FTSIndexed = true
 		}
 	}
 
@@ -2881,7 +2951,7 @@ func (m *Manager) markMessageRecalledDB(
 			m.logger.Warn("mark message recalled failed", "account_id", accountID, "error", err)
 			return nil, ""
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM message_fts WHERE account_id = ? AND msg_id = ?`, accountID, id); err != nil {
+		if err := storage.DeleteMessageFTS(ctx, tx, id); err != nil {
 			m.logger.Warn("delete recalled message_fts failed", "account_id", accountID, "error", err)
 			return nil, ""
 		}
@@ -2917,16 +2987,26 @@ func (m *Manager) markMessageRecalledDB(
 }
 
 func findMessagesForRecallTx(ctx context.Context, tx *sql.Tx, accountID, zaloMsgID, cliMsgID, realMsgID string) (activeIDs, deletedLocalIDs, threadIDs []string, err error) {
-	rows, err := tx.QueryContext(ctx, `
-		SELECT id, thread_id, is_deleted_local
-		FROM messages
-		WHERE account_id = ?
-		  AND (
-			  (? != '' AND zalo_msg_id = ?)
-		   OR (? != '' AND cli_msg_id = ?)
-		   OR (? != '' AND real_msg_id = ?)
-		  )
-	`, accountID, zaloMsgID, zaloMsgID, cliMsgID, cliMsgID, realMsgID, realMsgID)
+	var (
+		parts []string
+		args  []any
+	)
+	if zaloMsgID != "" {
+		parts = append(parts, `SELECT id, thread_id, is_deleted_local FROM messages WHERE account_id = ? AND zalo_msg_id = ?`)
+		args = append(args, accountID, zaloMsgID)
+	}
+	if cliMsgID != "" {
+		parts = append(parts, `SELECT id, thread_id, is_deleted_local FROM messages WHERE account_id = ? AND cli_msg_id = ?`)
+		args = append(args, accountID, cliMsgID)
+	}
+	if realMsgID != "" {
+		parts = append(parts, `SELECT id, thread_id, is_deleted_local FROM messages WHERE account_id = ? AND real_msg_id = ?`)
+		args = append(args, accountID, realMsgID)
+	}
+	if len(parts) == 0 {
+		return nil, nil, nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, strings.Join(parts, " UNION "), args...)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -2965,7 +3045,7 @@ func (m *Manager) markMessageDeletedLocalDB(ctx context.Context, accountID, zalo
 	}
 	for _, id := range msgIDs {
 		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE messages SET is_deleted_local = 1 WHERE id = ? AND account_id = ?`, id, accountID)
-		_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM message_fts WHERE msg_id = ? AND account_id = ?`, id, accountID)
+		_ = storage.DeleteMessageFTS(ctx, m.db.SQL(), id)
 	}
 	for _, tid := range threadIDs {
 		m.refreshConversationLastMessageDB(ctx, accountID, tid)
@@ -2978,12 +3058,22 @@ func (m *Manager) markMessageDeletedLocalDB(ctx context.Context, accountID, zalo
 }
 
 func (m *Manager) findActiveMessagesForDeleteDB(ctx context.Context, accountID, zaloMsgID, cliMsgID string) ([]string, []string) {
-	rows, err := m.db.SQL().QueryContext(ctx, `
-		SELECT id, thread_id
-		FROM messages
-		WHERE account_id = ? AND is_deleted_local = 0
-		  AND ((? != '' AND zalo_msg_id = ?) OR (? != '' AND cli_msg_id = ?))
-	`, accountID, zaloMsgID, zaloMsgID, cliMsgID, cliMsgID)
+	var (
+		parts []string
+		args  []any
+	)
+	if zaloMsgID != "" {
+		parts = append(parts, `SELECT id, thread_id FROM messages WHERE account_id = ? AND zalo_msg_id = ? AND is_deleted_local = 0`)
+		args = append(args, accountID, zaloMsgID)
+	}
+	if cliMsgID != "" {
+		parts = append(parts, `SELECT id, thread_id FROM messages WHERE account_id = ? AND cli_msg_id = ? AND is_deleted_local = 0`)
+		args = append(args, accountID, cliMsgID)
+	}
+	if len(parts) == 0 {
+		return nil, nil
+	}
+	rows, err := m.db.SQL().QueryContext(ctx, strings.Join(parts, " UNION "), args...)
 	if err != nil {
 		return nil, nil
 	}
@@ -3107,11 +3197,23 @@ func (m *Manager) applyMessageReactionDB(ctx context.Context, accountID, zaloMsg
 		return
 	}
 	var msgRowID, rawReacts string
-	err := m.db.SQL().QueryRowContext(ctx, `
-		SELECT id, reactions_json FROM messages
-		WHERE account_id = ? AND ((? != '' AND zalo_msg_id = ?) OR (? != '' AND cli_msg_id = ?))
-		LIMIT 1
-	`, accountID, zaloMsgID, zaloMsgID, cliMsgID, cliMsgID).Scan(&msgRowID, &rawReacts)
+	var err error
+	if zaloMsgID != "" {
+		err = m.db.SQL().QueryRowContext(ctx, `
+			SELECT id, reactions_json FROM messages
+			WHERE account_id = ? AND zalo_msg_id = ?
+			LIMIT 1
+		`, accountID, zaloMsgID).Scan(&msgRowID, &rawReacts)
+	} else {
+		err = sql.ErrNoRows
+	}
+	if errors.Is(err, sql.ErrNoRows) && cliMsgID != "" {
+		err = m.db.SQL().QueryRowContext(ctx, `
+			SELECT id, reactions_json FROM messages
+			WHERE account_id = ? AND cli_msg_id = ?
+			LIMIT 1
+		`, accountID, cliMsgID).Scan(&msgRowID, &rawReacts)
+	}
 	if err != nil {
 		return
 	}
@@ -3381,7 +3483,8 @@ func ValidateProxyURL(raw string) error {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidProxyURL, err)
+		// Never wrap url.Parse's raw *url.Error which echoes plaintext user:password@ credentials.
+		return fmt.Errorf("%w: malformed proxy URL", ErrInvalidProxyURL)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, scheme) {
@@ -3396,11 +3499,24 @@ func ValidateProxyURL(raw string) error {
 		return fmt.Errorf("%w: internal or cloud metadata host prohibited", ErrInvalidProxyURL)
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.Equal(net.ParseIP("fd00:ec2::254")) {
-			return fmt.Errorf("%w: link-local or cloud metadata IP prohibited", ErrInvalidProxyURL)
+		if isBlockedZaloIP(ip) {
+			return fmt.Errorf("%w: link-local, unspecified, multicast, or cloud metadata IP prohibited", ErrInvalidProxyURL)
 		}
 	}
 	return nil
+}
+
+func isBlockedZaloIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return true
+	}
+	if ip.Equal(net.ParseIP("fd00:ec2::254")) || ip.Equal(net.ParseIP("100.100.100.200")) {
+		return true
+	}
+	return false
 }
 
 func buildIsolatedHTTPClient(jar http.CookieJar, proxyURL string) (*http.Client, error) {
@@ -3424,7 +3540,8 @@ func buildIsolatedHTTPClient(jar http.CookieJar, proxyURL string) (*http.Client,
 		Proxy:                 proxyFn,
 		DialContext:           dialZaloMetadataSafe(baseDialer),
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          16,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -3434,14 +3551,16 @@ func buildIsolatedHTTPClient(jar http.CookieJar, proxyURL string) (*http.Client,
 		Jar:       jar,
 		Transport: transport,
 		Timeout:   45 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}, nil
 }
 
 // dialZaloMetadataSafe resolves hostnames at dial time, rejects cloud metadata / link-local /
-// internal *.vazy.internal targets (preventing DNS-rebinding bypasses of ValidateProxyURL),
-// and prefers IPv4 addresses before IPv6 so IPv4-only VPSes never stall on dead IPv6 routes.
+// unspecified / multicast / internal *.vazy.internal targets (preventing DNS-rebinding bypasses
+// of ValidateProxyURL), and prefers IPv4 addresses before IPv6 so IPv4-only VPSes never stall.
 func dialZaloMetadataSafe(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	awsIMDSv6 := net.ParseIP("fd00:ec2::254")
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -3466,8 +3585,8 @@ func dialZaloMetadataSafe(dialer *net.Dialer) func(ctx context.Context, network,
 		}
 		var v4, v6 []net.IP
 		for _, ip := range ips {
-			if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || (awsIMDSv6 != nil && ip.Equal(awsIMDSv6)) {
-				return nil, fmt.Errorf("%w: link-local or cloud metadata IP prohibited", ErrInvalidProxyURL)
+			if isBlockedZaloIP(ip) {
+				return nil, fmt.Errorf("%w: link-local, unspecified, multicast, or cloud metadata IP prohibited", ErrInvalidProxyURL)
 			}
 			if ip4 := ip.To4(); ip4 != nil {
 				v4 = append(v4, ip4)

@@ -1,9 +1,13 @@
 import * as React from "react"
+import { Button as ButtonPrimitive } from "@base-ui/react/button"
 import { mergeProps } from "@base-ui/react/merge-props"
 import { useRender } from "@base-ui/react/use-render"
 import { cn } from "cn"
 import { useOptionalI18n } from "@/i18n/context"
 import { ChevronRightIcon, MoreHorizontalIcon } from "lucide-react"
+
+const breadcrumbLinkClassName =
+  "inline-flex min-h-11 min-w-11 items-center rounded-sm transition-colors motion-reduce:transition-none outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/30 sm:min-h-0 sm:min-w-0"
 
 function Breadcrumb({
   className,
@@ -55,10 +59,7 @@ function BreadcrumbLink({
     defaultTagName: "a",
     props: mergeProps<"a">(
       {
-        className: cn(
-          "inline-flex min-h-11 min-w-11 items-center rounded-sm transition-colors motion-reduce:transition-none outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/30 sm:min-h-0 sm:min-w-0",
-          className
-        ),
+        className: cn(breadcrumbLinkClassName, className),
       },
       props
     ),
@@ -67,6 +68,21 @@ function BreadcrumbLink({
       slot: "breadcrumb-link",
     },
   })
+}
+
+function BreadcrumbButton({
+  className,
+  type = "button",
+  ...props
+}: ButtonPrimitive.Props) {
+  return (
+    <ButtonPrimitive
+      data-slot="breadcrumb-link"
+      type={type}
+      className={cn(breadcrumbLinkClassName, "cursor-pointer", className)}
+      {...props}
+    />
+  )
 }
 
 function BreadcrumbPage({ className, ...props }: React.ComponentProps<"span">) {
@@ -131,6 +147,7 @@ export {
   BreadcrumbList,
   BreadcrumbItem,
   BreadcrumbLink,
+  BreadcrumbButton,
   BreadcrumbPage,
   BreadcrumbSeparator,
   BreadcrumbEllipsis,

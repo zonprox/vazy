@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -339,11 +340,9 @@ func extractPlainTextFile(data []byte, format, lang string) Result {
 	if format == fmtJSON && !truncated && len(decoded) <= 128<<10 {
 		var anyVal any
 		if err := json.Unmarshal([]byte(decoded), &anyVal); err == nil {
-			if pretty, err := json.Marshal(anyVal); err == nil {
-				var indented bytes.Buffer
-				if indentJSON(&indented, pretty) == nil && indented.Len() <= maxTextBytes {
-					decoded = indented.String()
-				}
+			var indented bytes.Buffer
+			if indentJSONValue(&indented, anyVal, maxTextBytes, 64) == nil && indented.Len() <= maxTextBytes {
+				decoded = indented.String()
 			}
 		}
 	}
@@ -363,56 +362,66 @@ func extractPlainTextFile(data []byte, format, lang string) Result {
 	}
 }
 
-func indentJSON(dst *bytes.Buffer, raw []byte) error {
-	var parsed any
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return err
-	}
-	writeIndentedJSON(dst, parsed, 0)
-	return nil
+var errJSONIndentCap = errors.New("json indentation exceeds preview cap")
+
+func indentJSONValue(dst *bytes.Buffer, parsed any, maxBytes, maxDepth int) error {
+	return writeIndentedJSON(dst, parsed, 0, maxBytes, maxDepth)
 }
 
-func writeIndentedJSON(dst *bytes.Buffer, v any, depth int) {
+func writeIndentedJSON(dst *bytes.Buffer, v any, depth, maxBytes, maxDepth int) error {
+	if depth > maxDepth || dst.Len() > maxBytes {
+		return errJSONIndentCap
+	}
 	indent := strings.Repeat("  ", depth)
 	nextIndent := strings.Repeat("  ", depth+1)
 	switch val := v.(type) {
 	case map[string]any:
 		if len(val) == 0 {
 			dst.WriteString("{}")
-			return
+			return nil
 		}
 		dst.WriteString("{\n")
 		keys := make([]string, 0, len(val))
 		for k := range val {
 			keys = append(keys, k)
 		}
-		sortStrings(keys)
+		slices.Sort(keys)
 		for i, k := range keys {
 			dst.WriteString(nextIndent)
 			kb, _ := json.Marshal(k)
 			dst.Write(kb)
 			dst.WriteString(": ")
-			writeIndentedJSON(dst, val[k], depth+1)
+			if err := writeIndentedJSON(dst, val[k], depth+1, maxBytes, maxDepth); err != nil {
+				return err
+			}
 			if i+1 < len(keys) {
 				dst.WriteByte(',')
 			}
 			dst.WriteByte('\n')
+			if dst.Len() > maxBytes {
+				return errJSONIndentCap
+			}
 		}
 		dst.WriteString(indent)
 		dst.WriteByte('}')
 	case []any:
 		if len(val) == 0 {
 			dst.WriteString("[]")
-			return
+			return nil
 		}
 		dst.WriteString("[\n")
 		for i, item := range val {
 			dst.WriteString(nextIndent)
-			writeIndentedJSON(dst, item, depth+1)
+			if err := writeIndentedJSON(dst, item, depth+1, maxBytes, maxDepth); err != nil {
+				return err
+			}
 			if i+1 < len(val) {
 				dst.WriteByte(',')
 			}
 			dst.WriteByte('\n')
+			if dst.Len() > maxBytes {
+				return errJSONIndentCap
+			}
 		}
 		dst.WriteString(indent)
 		dst.WriteByte(']')
@@ -420,18 +429,10 @@ func writeIndentedJSON(dst *bytes.Buffer, v any, depth int) {
 		b, _ := json.Marshal(val)
 		dst.Write(b)
 	}
-}
-
-func sortStrings(s []string) {
-	for i := 1; i < len(s); i++ {
-		cur := s[i]
-		j := i - 1
-		for j >= 0 && s[j] > cur {
-			s[j+1] = s[j]
-			j--
-		}
-		s[j+1] = cur
+	if dst.Len() > maxBytes {
+		return errJSONIndentCap
 	}
+	return nil
 }
 
 func decodeTextBytes(data []byte) string {

@@ -155,15 +155,17 @@ func (s *Server) handleSetHiddenConversation(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var req struct {
-		Hidden bool   `json:"hidden"`
-		Pin    string `json:"pin"`
+		Hidden     bool   `json:"hidden"`
+		Pin        string `json:"pin"`
+		ThreadType string `json:"thread_type"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, req.ThreadType)
 	// Pass PIN purely in-memory to Zalo API; NEVER persist or log req.Pin.
-	if err := s.zaloMgr.SetHiddenConversations(r.Context(), accountID, []string{threadID}, req.Hidden, req.Pin); err != nil {
+	if err := s.zaloMgr.SetHiddenConversations(r.Context(), accountID, []zalo.HiddenConversation{{ThreadID: threadID, ThreadType: tt}}, req.Hidden, req.Pin); err != nil {
 		s.writeZaloDomainError(w, "hide_failed", err)
 		return
 	}

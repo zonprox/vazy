@@ -460,11 +460,14 @@ func (s *Service) QueryForExternalContactForThread(ctx context.Context, accountI
 
 	return s.scanTaskList(ctx, taskSelectFrom+`
 		WHERE t.account_id = ?
-		  AND ((t.requester_uid != '' AND t.requester_uid = ?) OR (t.source_thread_id != '' AND t.source_thread_id = ? AND t.visibility = 'shared'))
+		  AND (
+		    (t.source_thread_id != '' AND t.source_thread_id = ? AND (t.visibility = 'shared' OR (t.requester_uid != '' AND t.requester_uid = ?)))
+		    OR (t.requester_uid != '' AND t.requester_uid = ? AND t.visibility = 'shared')
+		  )
 		  AND t.status != 'archived'
 		ORDER BY t.updated_at DESC
 		LIMIT 25
-	`, accountID, requesterUID, threadID)
+	`, accountID, threadID, requesterUID, requesterUID)
 }
 
 // UpdateTask updates mutable task fields, appends a task_updates record when note/status/progress changes,
@@ -945,16 +948,17 @@ func (s *Service) QueryTasksNeedingFollowup(
 	dueSec := max(int64(dueWithin.Seconds()), 0)
 
 	staleCutoff := nowUnix - staleSec
+	followupCutoff := nowUnix - cooldownSec
 	dueWindowEnd := nowUnix + dueSec
 
 	query := taskSelectFrom + `
 		WHERE t.status IN ('new', 'in_progress', 'waiting', 'overdue')
-		  AND (t.last_followup_at = 0 OR (? - t.last_followup_at) >= ?)
+		  AND (t.last_followup_at = 0 OR t.last_followup_at <= ?)
 		  AND (t.updated_at <= ? OR (t.due_at > ? AND t.due_at <= ?))
 		ORDER BY CASE WHEN t.due_at > 0 THEN 0 ELSE 1 END ASC, t.due_at ASC, t.updated_at ASC
 		LIMIT 10
 	`
-	return s.scanTaskList(ctx, query, nowUnix, cooldownSec, staleCutoff, nowUnix, dueWindowEnd)
+	return s.scanTaskList(ctx, query, followupCutoff, staleCutoff, nowUnix, dueWindowEnd)
 }
 
 // MarkFollowupSent persists last_followup_at and increments followup_count after an owner follow-up.

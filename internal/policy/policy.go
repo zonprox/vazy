@@ -343,17 +343,45 @@ func (e *Engine) getScopeWith(ctx context.Context, q sqlRunner, accountID, threa
 // ListScopes returns all thread policies, optionally filtered by accountID.
 func (e *Engine) ListScopes(ctx context.Context, accountID string) ([]Scope, error) {
 	accountID = strings.TrimSpace(accountID)
-	query := scopeSelectFrom
+	whereClause := ""
 	var args []any
 	if accountID != "" {
-		query += ` WHERE tp.account_id = ?`
+		whereClause = ` WHERE tp.account_id = ?`
 		args = append(args, accountID)
 	}
-	query += `
-		ORDER BY CASE WHEN tp.mode != 'ignore' THEN 0 ELSE 1 END,
-		         CASE WHEN (` + scopeResolvedNameExpr + `) != '' THEN 0 ELSE 1 END,
-		         LOWER(COALESCE(NULLIF(` + scopeResolvedNameExpr + `, ''), tp.thread_id)) ASC,
-		         tp.thread_id ASC
+	// Evaluate scopeResolvedNameExpr once per row inside a CTE so sorting never
+	// re-runs the correlated messages lookup 3x per thread.
+	query := `
+		WITH scoped AS (
+			SELECT tp.account_id, tp.thread_id,
+			       CASE WHEN zg.group_id IS NOT NULL THEN 'group' ELSE tp.thread_type END AS eff_thread_type,
+			       (` + scopeResolvedNameExpr + `) AS resolved_name,
+			       CASE WHEN zg.group_id IS NULL AND tp.thread_type = 'user' THEN COALESCE(NULLIF(NULLIF(TRIM(zc.alias), ''), tp.thread_id), '') ELSE '' END AS alias_name,
+			       CASE WHEN zg.group_id IS NULL AND tp.thread_type = 'user' THEN COALESCE(NULLIF(NULLIF(TRIM(zc.zalo_name), ''), tp.thread_id), '') ELSE '' END AS orig_name,
+			       COALESCE(NULLIF(zg.avatar_url, ''), NULLIF(zc.avatar_url, ''), NULLIF(zconv.avatar_url, ''), tp.avatar_url, '') AS eff_avatar,
+			       tp.labels_json,
+			       tp.mode, tp.relation_role, tp.pronouns_profile, tp.allow_auto_task, tp.allow_status_query,
+			       tp.confidence_threshold, tp.takeover_until, tp.quiet_hours_json,
+			       tp.custom_prompt, tp.reply_tone, tp.reply_language, tp.reply_length,
+			       tp.quote_reply, tp.group_reply_policy, tp.takeover_cooldown_minutes, tp.task_creation_mode, tp.task_confirm_by
+			FROM thread_policies tp
+			LEFT JOIN zalo_groups zg ON zg.account_id = tp.account_id AND zg.group_id = tp.thread_id
+			LEFT JOIN zalo_conversations zconv ON zconv.account_id = tp.account_id AND zconv.thread_id = tp.thread_id
+			LEFT JOIN zalo_contacts zc ON zc.account_id = tp.account_id AND zc.user_id = tp.thread_id AND zg.group_id IS NULL AND tp.thread_type = 'user'
+			` + whereClause + `
+		)
+		SELECT account_id, thread_id, eff_thread_type,
+		       COALESCE(NULLIF(resolved_name, ''), thread_id),
+		       alias_name, orig_name, eff_avatar, labels_json,
+		       mode, relation_role, pronouns_profile, allow_auto_task, allow_status_query,
+		       confidence_threshold, takeover_until, quiet_hours_json,
+		       custom_prompt, reply_tone, reply_language, reply_length,
+		       quote_reply, group_reply_policy, takeover_cooldown_minutes, task_creation_mode, task_confirm_by
+		FROM scoped
+		ORDER BY CASE WHEN mode != 'ignore' THEN 0 ELSE 1 END,
+		         CASE WHEN resolved_name != '' THEN 0 ELSE 1 END,
+		         LOWER(COALESCE(NULLIF(resolved_name, ''), thread_id)) ASC,
+		         thread_id ASC
 	`
 
 	rows, err := e.db.SQL().QueryContext(ctx, query, args...)
@@ -582,7 +610,7 @@ func (e *Engine) backfillThreadFTS(ctx context.Context, accountID, threadID stri
 			  AND m.is_deleted_local = 0 AND m.is_recalled = 0
 			  AND m.msg_type != ?
 			  AND TRIM(m.content_text) != ''
-			  AND NOT EXISTS (SELECT 1 FROM message_fts mf WHERE mf.msg_id = m.id)
+			  AND NOT EXISTS (SELECT 1 FROM message_fts_index mfi WHERE mfi.msg_id = m.id)
 			ORDER BY m.sent_at DESC
 			LIMIT ?
 		`, accountID, threadID, zalo.MsgTypeE2EE, maxBackfillFTSMessages)
@@ -615,11 +643,7 @@ func (e *Engine) backfillThreadFTS(ctx context.Context, accountID, threadID stri
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, r := range toIndex {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
-			SELECT ?, ?, ?, ?, ?
-			WHERE NOT EXISTS (SELECT 1 FROM message_fts WHERE msg_id = ?)
-		`, r.id, accountID, threadID, r.text, r.media, r.id); err != nil {
+		if err := storage.EnsureMessageFTS(ctx, tx, r.id, accountID, threadID, r.text, r.media); err != nil {
 			return
 		}
 	}
@@ -746,10 +770,7 @@ func (e *Engine) IsBotSent(ctx context.Context, accountID, zaloMsgID string) (bo
 	return e.IsBotSentMessage(ctx, accountID, zaloMsgID, "")
 }
 
-// IsBotSentMessage checks whether either zaloMsgID or cliMsgID belongs to a recent bot-sent message
-// (in-memory anti-loop cache or persisted messages.is_bot_sent = 1). Checking cliMsgID closes the
-// race window where Zalo delivers the WebSocket echo before the outbound HTTP SendText response returns.
-func (e *Engine) IsBotSentMessage(ctx context.Context, accountID, zaloMsgID, cliMsgID string) (bool, error) {
+func (e *Engine) isBotSentMessage(ctx context.Context, accountID, zaloMsgID, cliMsgID string, queryDB bool) (bool, error) {
 	accountID = strings.TrimSpace(accountID)
 	zaloMsgID = strings.TrimSpace(zaloMsgID)
 	cliMsgID = strings.TrimSpace(cliMsgID)
@@ -768,6 +789,9 @@ func (e *Engine) IsBotSentMessage(ctx context.Context, accountID, zaloMsgID, cli
 	e.mu.Unlock()
 	if cached {
 		return true, nil
+	}
+	if !queryDB {
+		return false, nil
 	}
 
 	if zaloMsgID != "" {
@@ -797,6 +821,13 @@ func (e *Engine) IsBotSentMessage(ctx context.Context, accountID, zaloMsgID, cli
 	return false, nil
 }
 
+// IsBotSentMessage checks whether either zaloMsgID or cliMsgID belongs to a recent bot-sent message
+// (in-memory anti-loop cache or persisted messages.is_bot_sent = 1). Checking cliMsgID closes the
+// race window where Zalo delivers the WebSocket echo before the outbound HTTP SendText response returns.
+func (e *Engine) IsBotSentMessage(ctx context.Context, accountID, zaloMsgID, cliMsgID string) (bool, error) {
+	return e.isBotSentMessage(ctx, accountID, zaloMsgID, cliMsgID, true)
+}
+
 // EvaluateIncoming applies policy mode, anti-loop suppression, human takeover cooldown,
 // and quiet hours to decide how the AI pipeline should process an incoming Personal Zalo event.
 func (e *Engine) EvaluateIncoming(ctx context.Context, ev zalo.IncomingEvent) (EvaluationResult, error) {
@@ -805,8 +836,9 @@ func (e *Engine) EvaluateIncoming(ctx context.Context, ev zalo.IncomingEvent) (E
 		return EvaluationResult{}, err
 	}
 
-	// 1. Anti-loop check for bot-sent echo events (matching either server msg_id or pre-registered cli_msg_id).
-	botSent, err := e.IsBotSentMessage(ctx, ev.AccountID, ev.ZaloMsgID, ev.CliMsgID)
+	// 1. Anti-loop check for bot-sent echo events (always checks O(1) in-memory cache;
+	// only hits SQLite when ev.IsSelf is true since bot messages always originate from self).
+	botSent, err := e.isBotSentMessage(ctx, ev.AccountID, ev.ZaloMsgID, ev.CliMsgID, ev.IsSelf)
 	if err != nil {
 		return EvaluationResult{}, err
 	}

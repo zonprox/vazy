@@ -106,6 +106,7 @@ func (s *Server) handleStartQRLogin(w http.ResponseWriter, r *http.Request) {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), 5*time.Second)
 		defer cancel()
 		_ = s.zaloMgr.DeleteAccount(cleanupCtx, accountID)
+		s.invalidateAccountExistsCache(accountID)
 	}
 
 	var (
@@ -346,6 +347,7 @@ func (s *Server) handleDeleteZaloAccount(w http.ResponseWriter, r *http.Request)
 	s.uploadMu.Lock()
 	delete(s.uploadSlots, id)
 	s.uploadMu.Unlock()
+	s.invalidateAccountExistsCache(id)
 	s.recordAudit(r.Context(), "zalo.account_deleted", id, "Deleted Personal Zalo account "+id)
 	w.WriteHeader(http.StatusNoContent)
 }

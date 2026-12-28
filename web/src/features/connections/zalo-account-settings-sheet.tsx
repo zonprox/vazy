@@ -77,7 +77,7 @@ export function ZaloAccountSettingsSheet({
     <Sheet open={account !== null} onOpenChange={onOpenChange}>
       <SheetContent
         side="right"
-        className="flex flex-col gap-0 overflow-hidden p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-2xl"
+        className="flex flex-col gap-0 overflow-clip p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-2xl"
       >
         <SheetHeader className="px-6 py-4 pe-14">
           <SheetTitle>{t.connections.zaloSettings.title}</SheetTitle>
@@ -147,9 +147,9 @@ export function ZaloAccountSettingsSheet({
             <Separator />
 
             <ScrollArea className="min-h-0 flex-1">
-              <div className="px-6 pb-6 pt-3">
+              <div className="px-6 pb-6">
                 <React.Suspense fallback={<SectionLoadingSkeleton variant="list" rows={3} />}>
-                  <TabsContent value="profile" className="pt-3">
+                  <TabsContent value="profile" className="pt-4">
                     {activeTab === "profile" ? (
                       <ZaloProfileTab
                         accountId={account.id}
@@ -160,15 +160,15 @@ export function ZaloAccountSettingsSheet({
                     ) : null}
                   </TabsContent>
 
-                  <TabsContent value="privacy" className="pt-3">
+                  <TabsContent value="privacy" className="pt-4">
                     {activeTab === "privacy" ? <ZaloPrivacyTab accountId={account.id} /> : null}
                   </TabsContent>
 
-                  <TabsContent value="devices" className="pt-3">
+                  <TabsContent value="devices" className="pt-4">
                     {activeTab === "devices" ? <ZaloDevicesTab accountId={account.id} /> : null}
                   </TabsContent>
 
-                  <TabsContent value="labels" className="pt-3">
+                  <TabsContent value="labels" className="pt-4">
                     {activeTab === "labels" ? (
                       <ZaloLabelsTab
                         accountId={account.id}
@@ -178,7 +178,7 @@ export function ZaloAccountSettingsSheet({
                     ) : null}
                   </TabsContent>
 
-                  <TabsContent value="quick_messages" className="pt-3">
+                  <TabsContent value="quick_messages" className="pt-4">
                     {activeTab === "quick_messages" ? (
                       <ZaloQuickMessagesTab
                         accountId={account.id}
@@ -188,7 +188,7 @@ export function ZaloAccountSettingsSheet({
                     ) : null}
                   </TabsContent>
 
-                  <TabsContent value="business" className="pt-3">
+                  <TabsContent value="business" className="pt-4">
                     {activeTab === "business" ? (
                       <ZaloBusinessTab
                         accountId={account.id}

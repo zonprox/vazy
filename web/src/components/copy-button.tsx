@@ -55,8 +55,9 @@ export function CopyButton({
   label,
   copiedLabel,
   variant = "ghost",
-  size = "icon-xs",
+  size,
   iconOnly = true,
+  disabled = false,
   className,
 }: {
   value: string;
@@ -65,6 +66,7 @@ export function CopyButton({
   variant?: React.ComponentProps<typeof Button>["variant"];
   size?: React.ComponentProps<typeof Button>["size"];
   iconOnly?: boolean;
+  disabled?: boolean;
   className?: string;
 }) {
   const { t } = useOptionalI18n();
@@ -72,13 +74,16 @@ export function CopyButton({
   const copied = isCopied();
   const resolvedLabel = label ?? t.common.copy;
   const resolvedCopied = copiedLabel ?? t.common.copied;
+  const resolvedSize = size ?? (iconOnly ? "icon-xs" : "sm");
+  const isDisabled = disabled || !value;
 
   if (!iconOnly) {
     return (
       <Button
         type="button"
         variant={variant}
-        size={size}
+        size={resolvedSize}
+        disabled={isDisabled}
         className={className}
         onClick={() => void copy(value)}
       >
@@ -99,7 +104,8 @@ export function CopyButton({
           <Button
             type="button"
             variant={variant}
-            size={size}
+            size={resolvedSize}
+            disabled={isDisabled}
             className={className}
             aria-label={copied ? resolvedCopied : resolvedLabel}
             onClick={() => void copy(value)}

@@ -558,3 +558,50 @@ func TestArchiverConcurrentRecallDuringDownloadPreservesPinAndRetention(t *testi
 		t.Fatalf("computeExpiresAt(pinned=true, retention=0) = %d, want 0", got)
 	}
 }
+
+func TestArchiverStartResetsStaleDownloadingRows(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	db, err := storage.Open(t.Context(), filepath.Join(tmpDir, "vazy.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	localBackend, err := mediavault.NewLocalBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer func() { _ = localBackend.Close() }()
+
+	mv, err := mediavault.NewVault(bytes.Repeat([]byte{0x42}, 32), localBackend, localBackend.TempDir())
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO media_blobs (
+			id, account_id, sha256, origin_url_hash, origin_url, kind,
+			storage_backend, status, created_at
+		) VALUES ('b-stale-dl', '', '', 'h-stale', 'https://cdn.zadn.vn/stale.png', 'sticker', 'none', 'downloading', ?)
+	`, now); err != nil {
+		t.Fatalf("seed stale downloading blob: %v", err)
+	}
+
+	arch, err := New(Options{DB: db, Vault: mv, Workers: 1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	arch.Start(t.Context())
+	defer func() { _ = arch.Stop(context.Background()) }()
+
+	var status string
+	if err := db.SQL().QueryRowContext(t.Context(), `SELECT status FROM media_blobs WHERE id = 'b-stale-dl'`).Scan(&status); err != nil {
+		t.Fatalf("query status: %v", err)
+	}
+	if status != statusPending {
+		t.Fatalf("expected stale 'downloading' row reset to 'pending' on Start, got %q", status)
+	}
+}

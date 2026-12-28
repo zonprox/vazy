@@ -28,9 +28,10 @@ export function OnlineStatusIndicator({
     >
       <span
         aria-hidden="true"
+        data-status-dot=""
         className={cn(
           "size-2 shrink-0 rounded-full",
-          online ? "bg-status-live" : "bg-muted-foreground/50",
+          online ? "bg-status-live" : "bg-input-border",
         )}
       />
       <span className={cn(online && "text-foreground", "tabular-nums")}>{label}</span>

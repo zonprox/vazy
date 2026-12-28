@@ -76,7 +76,7 @@ func (o *OllamaProvider) Triage(ctx context.Context, req TriageRequest) (TriageR
 
 	res, err := o.chatCompletion(ctx, o.triageModel, triageSystemInstruction(), []ChatMessage{
 		{Role: roleUser, Content: prompt},
-	}, nil)
+	}, nil, 0)
 	if err != nil {
 		return TriageResult{}, err
 	}
@@ -84,7 +84,7 @@ func (o *OllamaProvider) Triage(ctx context.Context, req TriageRequest) (TriageR
 }
 
 func (o *OllamaProvider) Reason(ctx context.Context, req ReasonRequest) (ReasonResponse, error) {
-	return o.chatCompletion(ctx, o.reasonerModel, req.SystemInstruction, req.Messages, req.Tools)
+	return o.chatCompletion(ctx, o.reasonerModel, req.SystemInstruction, req.Messages, req.Tools, req.MaxOutputTokens)
 }
 
 func (o *OllamaProvider) Transcribe(context.Context, []byte, string) (string, error) {
@@ -219,7 +219,7 @@ const (
 	wireKeyDescription = "description"
 )
 
-func (o *OllamaProvider) chatCompletion(ctx context.Context, model, system string, messages []ChatMessage, tools []ToolDefinition) (ReasonResponse, error) {
+func (o *OllamaProvider) chatCompletion(ctx context.Context, model, system string, messages []ChatMessage, tools []ToolDefinition, maxOutputTokens int) (ReasonResponse, error) {
 	wireMsgs := make([]map[string]any, 0, len(messages)+1)
 	if strings.TrimSpace(system) != "" {
 		wireMsgs = append(wireMsgs, map[string]any{
@@ -239,7 +239,14 @@ func (o *OllamaProvider) chatCompletion(ctx context.Context, model, system strin
 			if len(m.ToolCalls) > 0 {
 				tcs := make([]map[string]any, len(m.ToolCalls))
 				for i, tc := range m.ToolCalls {
-					argBytes, _ := json.Marshal(tc.Arguments)
+					args := tc.Arguments
+					if args == nil {
+						args = map[string]any{}
+					}
+					argBytes, err := json.Marshal(args)
+					if err != nil {
+						argBytes = []byte("{}")
+					}
 					tcs[i] = map[string]any{
 						"id":        tc.ID,
 						wireKeyType: wireKeyFunction,
@@ -267,6 +274,9 @@ func (o *OllamaProvider) chatCompletion(ctx context.Context, model, system strin
 		keyModel:   model,
 		"messages": wireMsgs,
 		"stream":   false,
+	}
+	if maxOutputTokens > 0 {
+		payload["max_tokens"] = maxOutputTokens
 	}
 	if len(tools) > 0 {
 		wireTools := make([]map[string]any, len(tools))

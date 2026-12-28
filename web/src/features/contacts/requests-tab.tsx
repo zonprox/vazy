@@ -1,11 +1,14 @@
 import * as React from "react";
 import {
   CheckIcon,
+  CopyIcon,
   Undo2Icon,
   UserPlusIcon,
   UsersIcon,
   XIcon,
 } from "lucide-react";
+import { useCopyToClipboard } from "@/components/copy-button";
+import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -20,13 +23,22 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
   Empty,
   EmptyDescription,
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { Field, FieldLabel } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Item, ItemContent, ItemDescription } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
@@ -38,6 +50,8 @@ import { formatNumber, formatRelativeTime } from "@/i18n/formatters";
 import { type ZaloFriendRequestDTO, zaloApi } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
+
+const RECOMMENDATIONS_PAGE_SIZE = 24;
 
 export function RequestsTab({
   accountId,
@@ -53,14 +67,17 @@ export function RequestsTab({
   onReload: () => Promise<void>;
 }) {
   const { locale, t } = useI18n();
+  const { copy } = useCopyToClipboard();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
 
   const [busyKey, setBusyKey] = React.useState<string | null>(null);
   const [greetings, setGreetings] = React.useState<Record<string, string>>({});
+  const [recPage, setRecPage] = React.useState(1);
 
   React.useEffect(() => {
     setGreetings({});
     setBusyKey(null);
+    setRecPage(1);
   }, [accountId]);
 
   const grouped = React.useMemo(() => {
@@ -74,6 +91,23 @@ export function RequestsTab({
     }
     return { received, sent, recommendations };
   }, [requests]);
+
+  const recTotalPages = Math.max(
+    1,
+    Math.ceil(grouped.recommendations.length / RECOMMENDATIONS_PAGE_SIZE),
+  );
+  const safeRecPage = Math.min(recPage, recTotalPages);
+
+  React.useEffect(() => {
+    if (recPage > recTotalPages) {
+      setRecPage(recTotalPages);
+    }
+  }, [recPage, recTotalPages]);
+
+  const paginatedRecommendations = React.useMemo(() => {
+    const start = (safeRecPage - 1) * RECOMMENDATIONS_PAGE_SIZE;
+    return grouped.recommendations.slice(start, start + RECOMMENDATIONS_PAGE_SIZE);
+  }, [grouped.recommendations, safeRecPage]);
 
   const handleAccept = async (req: ZaloFriendRequestDTO) => {
     if (busyKey !== null) return;
@@ -183,7 +217,7 @@ export function RequestsTab({
       {grouped.received.length > 0 ? (
         <section className="flex flex-col gap-3">
           <div className="flex items-center gap-2">
-            <h2 className="text-base font-semibold">{t.contacts.receivedHeading}</h2>
+            <h2 className="font-heading text-base font-semibold">{t.contacts.receivedHeading}</h2>
             <Badge variant="secondary" className="tabular-nums">
               {formatNumber(grouped.received.length, locale)}
             </Badge>
@@ -197,67 +231,99 @@ export function RequestsTab({
               const name = req.display_name || req.user_id;
               const avatarSrc = sanitizeImageSrc(req.avatar_url);
               return (
-                <Card key={key} size="sm" className="flex flex-col">
-                  <CardHeader>
-                    <div className="flex items-center gap-3">
-                      <Avatar className="size-10 shrink-0">
-                        {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
-                        <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
-                      </Avatar>
-                      <div className="min-w-0 flex-1">
-                        <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
-                        {req.created_at > 0 ? (
-                          <CardDescription className="text-xs tabular-nums">
-                            {formatRelativeTime(req.created_at, locale)}
-                          </CardDescription>
-                        ) : null}
+                <ContextMenu key={key}>
+                  <ContextMenuTrigger className="select-text" render={<Card size="sm" />}>
+                    <CardHeader>
+                      <div className="flex items-center gap-3">
+                        <Avatar size="lg" className="shrink-0">
+                          {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
+                          <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
+                        </Avatar>
+                        <div className="min-w-0 flex-1">
+                          <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
+                          {req.created_at > 0 ? (
+                            <CardDescription className="text-xs tabular-nums">
+                              {formatRelativeTime(req.created_at, locale)}
+                            </CardDescription>
+                          ) : null}
+                        </div>
                       </div>
-                    </div>
-                  </CardHeader>
-                  {req.message ? (
-                    <CardContent className="flex-1">
-                      <Item variant="muted" size="xs">
-                        <ItemContent>
-                          <ItemDescription className="line-clamp-3">{req.message}</ItemDescription>
-                        </ItemContent>
-                      </Item>
-                    </CardContent>
-                  ) : (
-                    <div className="flex-1" />
-                  )}
-                  <Separator />
-                  <CardFooter className="flex flex-wrap items-center gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      className="flex-1"
-                      disabled={isRowBusy || busyKey !== null}
-                      onClick={() => void handleAccept(req)}
-                    >
-                      {isAccepting ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <CheckIcon data-icon="inline-start" aria-hidden="true" />
-                      )}
-                      <span>{t.contacts.acceptAction}</span>
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="flex-1"
-                      disabled={isRowBusy || busyKey !== null}
-                      onClick={() => void handleReject(req)}
-                    >
-                      {isRejecting ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <XIcon data-icon="inline-start" aria-hidden="true" />
-                      )}
-                      <span>{t.contacts.rejectAction}</span>
-                    </Button>
-                  </CardFooter>
-                </Card>
+                    </CardHeader>
+                    {req.message ? (
+                      <CardContent className="flex-1">
+                        <Item variant="muted" size="xs">
+                          <ItemContent>
+                            <ItemDescription className="line-clamp-3">{req.message}</ItemDescription>
+                          </ItemContent>
+                        </Item>
+                      </CardContent>
+                    ) : (
+                      <div className="flex-1" />
+                    )}
+                    <Separator />
+                    <CardFooter className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="flex-1"
+                        disabled={isRowBusy || busyKey !== null}
+                        onClick={() => void handleAccept(req)}
+                      >
+                        {isAccepting ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : (
+                          <CheckIcon data-icon="inline-start" aria-hidden="true" />
+                        )}
+                        <span>{t.contacts.acceptAction}</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="flex-1"
+                        disabled={isRowBusy || busyKey !== null}
+                        onClick={() => void handleReject(req)}
+                      >
+                        {isRejecting ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : (
+                          <XIcon data-icon="inline-start" aria-hidden="true" />
+                        )}
+                        <span>{t.contacts.rejectAction}</span>
+                      </Button>
+                    </CardFooter>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="w-52">
+                    <ContextMenuGroup>
+                      <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        disabled={isRowBusy || busyKey !== null}
+                        onClick={() => void handleAccept(req)}
+                      >
+                        <CheckIcon aria-hidden="true" />
+                        <span>{t.contacts.acceptAction}</span>
+                      </ContextMenuItem>
+                      <ContextMenuItem onClick={() => void copy(name)}>
+                        <CopyIcon aria-hidden="true" />
+                        <span>{t.common.copy}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        variant="destructive"
+                        disabled={isRowBusy || busyKey !== null}
+                        onClick={() => void handleReject(req)}
+                      >
+                        <XIcon aria-hidden="true" />
+                        <span>{t.contacts.rejectAction}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })}
           </div>
@@ -267,8 +333,8 @@ export function RequestsTab({
       {grouped.sent.length > 0 ? (
         <section className="flex flex-col gap-3">
           <div className="flex items-center gap-2">
-            <h2 className="text-base font-semibold">{t.contacts.sentHeading}</h2>
-            <Badge variant="outline" className="tabular-nums">
+            <h2 className="font-heading text-base font-semibold">{t.contacts.sentHeading}</h2>
+            <Badge variant="secondary" className="tabular-nums">
               {formatNumber(grouped.sent.length, locale)}
             </Badge>
           </div>
@@ -279,53 +345,78 @@ export function RequestsTab({
               const name = req.display_name || req.user_id;
               const avatarSrc = sanitizeImageSrc(req.avatar_url);
               return (
-                <Card key={key} size="sm" className="flex flex-col">
-                  <CardHeader>
-                    <div className="flex items-center gap-3">
-                      <Avatar className="size-10 shrink-0">
-                        {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
-                        <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
-                      </Avatar>
-                      <div className="min-w-0 flex-1">
-                        <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
-                        {req.created_at > 0 ? (
-                          <CardDescription className="text-xs tabular-nums">
-                            {formatRelativeTime(req.created_at, locale)}
-                          </CardDescription>
-                        ) : null}
+                <ContextMenu key={key}>
+                  <ContextMenuTrigger className="select-text" render={<Card size="sm" />}>
+                    <CardHeader>
+                      <div className="flex items-center gap-3">
+                        <Avatar size="lg" className="shrink-0">
+                          {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
+                          <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
+                        </Avatar>
+                        <div className="min-w-0 flex-1">
+                          <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
+                          {req.created_at > 0 ? (
+                            <CardDescription className="text-xs tabular-nums">
+                              {formatRelativeTime(req.created_at, locale)}
+                            </CardDescription>
+                          ) : null}
+                        </div>
                       </div>
-                    </div>
-                  </CardHeader>
-                  {req.message ? (
-                    <CardContent className="flex-1">
-                      <Item variant="muted" size="xs">
-                        <ItemContent>
-                          <ItemDescription className="line-clamp-3">{req.message}</ItemDescription>
-                        </ItemContent>
-                      </Item>
-                    </CardContent>
-                  ) : (
-                    <div className="flex-1" />
-                  )}
-                  <Separator />
-                  <CardFooter>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="w-full"
-                      disabled={isUndoing || busyKey !== null}
-                      onClick={() => void handleUndo(req)}
-                    >
-                      {isUndoing ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <Undo2Icon data-icon="inline-start" aria-hidden="true" />
-                      )}
-                      <span>{t.contacts.undoRequestAction}</span>
-                    </Button>
-                  </CardFooter>
-                </Card>
+                    </CardHeader>
+                    {req.message ? (
+                      <CardContent className="flex-1">
+                        <Item variant="muted" size="xs">
+                          <ItemContent>
+                            <ItemDescription className="line-clamp-3">{req.message}</ItemDescription>
+                          </ItemContent>
+                        </Item>
+                      </CardContent>
+                    ) : (
+                      <div className="flex-1" />
+                    )}
+                    <Separator />
+                    <CardFooter>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="w-full"
+                        disabled={isUndoing || busyKey !== null}
+                        onClick={() => void handleUndo(req)}
+                      >
+                        {isUndoing ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : (
+                          <Undo2Icon data-icon="inline-start" aria-hidden="true" />
+                        )}
+                        <span>{t.contacts.undoRequestAction}</span>
+                      </Button>
+                    </CardFooter>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="w-52">
+                    <ContextMenuGroup>
+                      <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem onClick={() => void copy(name)}>
+                        <CopyIcon aria-hidden="true" />
+                        <span>{t.common.copy}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        variant="destructive"
+                        disabled={isUndoing || busyKey !== null}
+                        onClick={() => void handleUndo(req)}
+                      >
+                        <Undo2Icon aria-hidden="true" />
+                        <span>{t.contacts.undoRequestAction}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })}
           </div>
@@ -335,13 +426,15 @@ export function RequestsTab({
       {grouped.recommendations.length > 0 ? (
         <section className="flex flex-col gap-3">
           <div className="flex items-center gap-2">
-            <h2 className="text-base font-semibold">{t.contacts.recommendationsHeading}</h2>
-            <Badge variant="outline" className="tabular-nums">
+            <h2 className="font-heading text-base font-semibold">
+              {t.contacts.recommendationsHeading}
+            </h2>
+            <Badge variant="secondary" className="tabular-nums">
               {formatNumber(grouped.recommendations.length, locale)}
             </Badge>
           </div>
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {grouped.recommendations.map((req) => {
+            {paginatedRecommendations.map((req) => {
               const key = `recommendation:${req.user_id}`;
               const isSending = busyKey === `send:${req.user_id}`;
               const name = req.display_name || req.user_id;
@@ -349,67 +442,96 @@ export function RequestsTab({
               const greeting = greetings[req.user_id] ?? "";
               const greetingInputId = `req-greeting-${req.user_id}`;
               return (
-                <Card key={key} size="sm" className="flex flex-col">
-                  <CardHeader>
-                    <div className="flex items-center gap-3">
-                      <Avatar className="size-10 shrink-0">
-                        {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
-                        <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
-                      </Avatar>
-                      <div className="min-w-0 flex-1">
-                        <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
-                        {req.message ? (
-                          <CardDescription className="truncate text-xs">
-                            {req.message}
-                          </CardDescription>
-                        ) : null}
+                <ContextMenu key={key}>
+                  <ContextMenuTrigger className="select-text" render={<Card size="sm" />}>
+                    <CardHeader>
+                      <div className="flex items-center gap-3">
+                        <Avatar size="lg" className="shrink-0">
+                          {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
+                          <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
+                        </Avatar>
+                        <div className="min-w-0 flex-1">
+                          <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
+                          {req.message ? (
+                            <CardDescription className="truncate text-xs">
+                              {req.message}
+                            </CardDescription>
+                          ) : null}
+                        </div>
                       </div>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="flex-1">
-                    <Field>
-                      <FieldLabel htmlFor={greetingInputId} className="sr-only">
-                        {t.contacts.requestMessagePlaceholder}
-                      </FieldLabel>
-                      <Input
-                        id={greetingInputId}
+                    </CardHeader>
+                    <CardContent className="flex-1">
+                      <FieldGroup>
+                        <Field data-disabled={isSending || busyKey !== null || undefined}>
+                          <FieldLabel htmlFor={greetingInputId} className="sr-only">
+                            {t.contacts.requestMessageLabel}
+                          </FieldLabel>
+                          <Input
+                            id={greetingInputId}
+                            disabled={isSending || busyKey !== null}
+                            placeholder={t.contacts.requestMessagePlaceholder}
+                            value={greeting}
+                            onCompositionEnd={onCompositionEnd}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !isImeComposing(e)) {
+                                e.preventDefault();
+                                void handleSendRecommendation(req);
+                              }
+                            }}
+                            onChange={(e) =>
+                              setGreetings((prev) => ({ ...prev, [req.user_id]: e.target.value }))
+                            }
+                          />
+                        </Field>
+                      </FieldGroup>
+                    </CardContent>
+                    <Separator />
+                    <CardFooter>
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="w-full"
                         disabled={isSending || busyKey !== null}
-                        placeholder={t.contacts.requestMessagePlaceholder}
-                        value={greeting}
-                        onCompositionEnd={onCompositionEnd}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && !isImeComposing(e)) {
-                            e.preventDefault();
-                            void handleSendRecommendation(req);
-                          }
-                        }}
-                        onChange={(e) =>
-                          setGreetings((prev) => ({ ...prev, [req.user_id]: e.target.value }))
-                        }
-                      />
-                    </Field>
-                  </CardContent>
-                  <Separator />
-                  <CardFooter>
-                    <Button
-                      type="button"
-                      size="sm"
-                      className="w-full"
-                      disabled={isSending || busyKey !== null}
-                      onClick={() => void handleSendRecommendation(req)}
-                    >
-                      {isSending ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <UserPlusIcon data-icon="inline-start" aria-hidden="true" />
-                      )}
-                      <span>{t.contacts.sendRequestAction}</span>
-                    </Button>
-                  </CardFooter>
-                </Card>
+                        onClick={() => void handleSendRecommendation(req)}
+                      >
+                        {isSending ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : (
+                          <UserPlusIcon data-icon="inline-start" aria-hidden="true" />
+                        )}
+                        <span>{t.contacts.sendRequestAction}</span>
+                      </Button>
+                    </CardFooter>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="w-52">
+                    <ContextMenuGroup>
+                      <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        disabled={isSending || busyKey !== null}
+                        onClick={() => void handleSendRecommendation(req)}
+                      >
+                        <UserPlusIcon aria-hidden="true" />
+                        <span>{t.contacts.sendRequestAction}</span>
+                      </ContextMenuItem>
+                      <ContextMenuItem onClick={() => void copy(name)}>
+                        <CopyIcon aria-hidden="true" />
+                        <span>{t.common.copy}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })}
           </div>
+          <ListPagination
+            page={safeRecPage}
+            pageSize={RECOMMENDATIONS_PAGE_SIZE}
+            totalItems={grouped.recommendations.length}
+            onPageChange={setRecPage}
+          />
         </section>
       ) : null}
     </div>

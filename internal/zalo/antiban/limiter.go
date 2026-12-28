@@ -69,6 +69,7 @@ type Config struct {
 	OpenCooldown          time.Duration
 	RateLimitCooldown     time.Duration
 	MaxRateLimitCooldown  time.Duration
+	HalfOpenProbeTimeout  time.Duration
 }
 
 // DefaultConfig returns conservative Personal Zalo Anti-Ban defaults strictly safer than raw wrappers.
@@ -93,6 +94,7 @@ func DefaultConfig() Config {
 		OpenCooldown:          45 * time.Second,
 		RateLimitCooldown:     3 * time.Minute,
 		MaxRateLimitCooldown:  30 * time.Minute,
+		HalfOpenProbeTimeout:  60 * time.Second,
 	}
 }
 
@@ -109,6 +111,7 @@ type Limiter struct {
 	rateLimitStreak       int
 	openUntil             time.Time
 	halfOpenBusy          bool
+	halfOpenStartedAt     time.Time
 	writeTimestamps       []time.Time
 	destructiveTimestamps []time.Time
 	lastDestructiveAt     time.Time
@@ -162,6 +165,9 @@ func NewLimiter(cfg Config) *Limiter {
 	}
 	if cfg.MaxRateLimitCooldown < cfg.RateLimitCooldown {
 		cfg.MaxRateLimitCooldown = max(def.MaxRateLimitCooldown, cfg.RateLimitCooldown)
+	}
+	if cfg.HalfOpenProbeTimeout <= 0 {
+		cfg.HalfOpenProbeTimeout = def.HalfOpenProbeTimeout
 	}
 
 	return &Limiter{
@@ -240,7 +246,7 @@ func (l *Limiter) acquireClassInternal(ctx context.Context, class ActionClass, t
 			return err
 		}
 
-		waitDur, err := l.tryConsumeOrWait(time.Now(), class, threadID)
+		waitDur, acquiredProbe, err := l.tryConsumeOrWait(time.Now(), class, threadID)
 		if err != nil {
 			return err
 		}
@@ -248,6 +254,9 @@ func (l *Limiter) acquireClassInternal(ctx context.Context, class ActionClass, t
 			jitter := l.randomJitterForClass(class)
 			if jitter > 0 {
 				if err := sleepContext(ctx, jitter); err != nil {
+					if acquiredProbe {
+						l.ReleaseProbe()
+					}
 					return err
 				}
 			}
@@ -259,6 +268,18 @@ func (l *Limiter) acquireClassInternal(ctx context.Context, class ActionClass, t
 	}
 }
 
+// ReleaseProbe clears an in-flight half-open probe slot without tripping or closing the circuit.
+// Callers that exit after AcquireClass without recording a success, failure, or rate limit MUST
+// call ReleaseProbe so the account circuit breaker never stalls in half-open state.
+func (l *Limiter) ReleaseProbe() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.state == StateHalfOpen && l.halfOpenBusy {
+		l.halfOpenBusy = false
+		l.halfOpenStartedAt = time.Time{}
+	}
+}
+
 // RecordSuccess notifies the limiter of a successful outbound request.
 func (l *Limiter) RecordSuccess() {
 	l.mu.Lock()
@@ -267,6 +288,7 @@ func (l *Limiter) RecordSuccess() {
 	l.rateLimitStreak = 0
 	l.state = StateClosed
 	l.halfOpenBusy = false
+	l.halfOpenStartedAt = time.Time{}
 	l.openUntil = time.Time{}
 }
 
@@ -276,6 +298,7 @@ func (l *Limiter) RecordFailure() {
 	defer l.mu.Unlock()
 	now := time.Now()
 	l.halfOpenBusy = false
+	l.halfOpenStartedAt = time.Time{}
 	if l.state == StateHalfOpen {
 		l.tripLocked(now, l.cfg.OpenCooldown)
 		return
@@ -302,6 +325,7 @@ func (l *Limiter) RecordRateLimit(cooldown time.Duration) {
 	}
 	effective := min(base*time.Duration(mult), l.cfg.MaxRateLimitCooldown)
 	l.halfOpenBusy = false
+	l.halfOpenStartedAt = time.Time{}
 	l.tripLocked(time.Now(), effective)
 }
 
@@ -324,6 +348,8 @@ func (l *Limiter) DestructiveLastHour() int {
 func (l *Limiter) tripLocked(now time.Time, cooldown time.Duration) {
 	l.state = StateOpen
 	l.openUntil = now.Add(cooldown)
+	l.halfOpenBusy = false
+	l.halfOpenStartedAt = time.Time{}
 	l.tokens = 0
 	l.lastRefill = now
 }
@@ -332,6 +358,12 @@ func (l *Limiter) advanceBreakerLocked(now time.Time) {
 	if l.state == StateOpen && !now.Before(l.openUntil) {
 		l.state = StateHalfOpen
 		l.halfOpenBusy = false
+		l.halfOpenStartedAt = time.Time{}
+	}
+	if l.state == StateHalfOpen && l.halfOpenBusy && l.cfg.HalfOpenProbeTimeout > 0 &&
+		!l.halfOpenStartedAt.IsZero() && now.Sub(l.halfOpenStartedAt) >= l.cfg.HalfOpenProbeTimeout {
+		l.halfOpenBusy = false
+		l.halfOpenStartedAt = time.Time{}
 	}
 }
 
@@ -366,7 +398,7 @@ func (l *Limiter) pruneWritesLocked(now time.Time) {
 	}
 }
 
-func (l *Limiter) tryConsumeOrWait(now time.Time, class ActionClass, threadID string) (time.Duration, error) {
+func (l *Limiter) tryConsumeOrWait(now time.Time, class ActionClass, threadID string) (time.Duration, bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -374,35 +406,36 @@ func (l *Limiter) tryConsumeOrWait(now time.Time, class ActionClass, threadID st
 	switch l.state {
 	case StateOpen:
 		remaining := l.openUntil.Sub(now)
-		return 0, fmt.Errorf("%w: retry in %s", ErrCircuitOpen, remaining.Round(time.Second))
+		return 0, false, fmt.Errorf("%w: retry in %s", ErrCircuitOpen, remaining.Round(time.Second))
 	case StateHalfOpen:
 		if l.halfOpenBusy {
-			return 0, fmt.Errorf("%w: probe in progress", ErrCircuitOpen)
+			return 0, false, fmt.Errorf("%w: probe in progress", ErrCircuitOpen)
 		}
 		l.halfOpenBusy = true
-		return 0, nil
+		l.halfOpenStartedAt = now
+		return 0, true, nil
 	case StateClosed:
 	}
 
 	if class == ClassWrite || class == ClassDestructive {
 		l.pruneWritesLocked(now)
 		if l.cfg.MaxWritesPerHour > 0 && len(l.writeTimestamps) >= l.cfg.MaxWritesPerHour {
-			return 0, fmt.Errorf("%w: %d/%d writes in the last hour", ErrHourlyQuotaExceeded, len(l.writeTimestamps), l.cfg.MaxWritesPerHour)
+			return 0, false, fmt.Errorf("%w: %d/%d writes in the last hour", ErrHourlyQuotaExceeded, len(l.writeTimestamps), l.cfg.MaxWritesPerHour)
 		}
 		if class == ClassDestructive {
 			if l.cfg.MaxDestructivePerHour > 0 && len(l.destructiveTimestamps) >= l.cfg.MaxDestructivePerHour {
-				return 0, fmt.Errorf("%w (%w): %d/%d destructive actions in the last hour", ErrHourlyQuotaExceeded, ErrDestructiveQuotaExceeded, len(l.destructiveTimestamps), l.cfg.MaxDestructivePerHour)
+				return 0, false, fmt.Errorf("%w (%w): %d/%d destructive actions in the last hour", ErrHourlyQuotaExceeded, ErrDestructiveQuotaExceeded, len(l.destructiveTimestamps), l.cfg.MaxDestructivePerHour)
 			}
 			if l.cfg.DestructiveMinSpacing > 0 && !l.lastDestructiveAt.IsZero() {
 				if wait := l.cfg.DestructiveMinSpacing - now.Sub(l.lastDestructiveAt); wait > 0 {
-					return wait, nil
+					return wait, false, nil
 				}
 			}
 		}
 		if threadID != "" && l.cfg.PerThreadCooldown > 0 {
 			if prev, ok := l.lastThreadWrite[threadID]; ok {
 				if wait := l.cfg.PerThreadCooldown - now.Sub(prev); wait > 0 {
-					return wait, nil
+					return wait, false, nil
 				}
 			}
 		}
@@ -434,13 +467,13 @@ func (l *Limiter) tryConsumeOrWait(now time.Time, class ActionClass, threadID st
 				l.lastDestructiveAt = now
 			}
 		}
-		return 0, nil
+		return 0, false, nil
 	}
 
 	needed := cost - l.tokens
 	waitSec := needed / l.cfg.RefillPerSecond
 	waitDur := max(time.Duration(waitSec*float64(time.Second)), time.Millisecond)
-	return waitDur, nil
+	return waitDur, false, nil
 }
 
 func (l *Limiter) randomJitterForClass(class ActionClass) time.Duration {

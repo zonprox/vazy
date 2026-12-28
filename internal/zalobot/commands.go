@@ -9,13 +9,22 @@ import (
 	"vazy/internal/locale"
 )
 
-const unauthorizedAuditCooldown = time.Minute
+const (
+	unauthorizedAuditCooldown = time.Minute
+	maxUnauthAuditEntries     = 1024
+)
 
 func (m *BotManager) processUpdate(ctx context.Context, botID string, upd Update) {
 	if upd.Message == nil {
 		return
 	}
 	msg := upd.Message
+	// Drop messages from bots or shared group chats so owner commands/StudioChat
+	// never leak private RAG/approvals/recalled data into group conversations.
+	chatType := strings.TrimSpace(msg.Chat.ChatType)
+	if msg.From.IsBot || (chatType != "" && !strings.EqualFold(chatType, "PRIVATE")) {
+		return
+	}
 	fromID := strings.TrimSpace(msg.From.ID)
 	chatID := strings.TrimSpace(msg.Chat.ID)
 	if chatID == "" {
@@ -200,15 +209,19 @@ func (m *BotManager) allowUnauthorizedAudit(botID, fromID string) bool {
 	now := time.Now()
 	m.unauthAuditMu.Lock()
 	defer m.unauthAuditMu.Unlock()
-	if len(m.unauthAuditLastAt) > 1024 {
+	if last, ok := m.unauthAuditLastAt[key]; ok && now.Sub(last) < unauthorizedAuditCooldown {
+		return false
+	}
+	if len(m.unauthAuditLastAt) >= maxUnauthAuditEntries {
 		for k, ts := range m.unauthAuditLastAt {
 			if now.Sub(ts) >= unauthorizedAuditCooldown {
 				delete(m.unauthAuditLastAt, k)
 			}
 		}
-	}
-	if last, ok := m.unauthAuditLastAt[key]; ok && now.Sub(last) < unauthorizedAuditCooldown {
-		return false
+		// Hard cap: refuse new keys when saturated to prevent unbounded RAM / O(N^2) scans.
+		if len(m.unauthAuditLastAt) >= maxUnauthAuditEntries {
+			return false
+		}
 	}
 	m.unauthAuditLastAt[key] = now
 	return true

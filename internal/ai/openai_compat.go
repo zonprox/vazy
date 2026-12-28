@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
-	"github.com/openai/openai-go/v3/shared"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
+	"github.com/openai/openai-go/v4/shared"
 )
 
 func normalizeOpenAICompatBaseURL(raw string) string {
@@ -82,6 +82,9 @@ func NewOpenAICompatibleProvider(cfg OpenAICompatibleConfig) *OpenAICompatiblePr
 	}
 	if base := normalizeOpenAICompatBaseURL(cfg.BaseURL); base != "" {
 		opts = append(opts, option.WithBaseURL(base))
+		if isLoopbackHTTPURL(base) {
+			opts = append(opts, option.WithUnsafeAllowHTTP())
+		}
 	}
 	if cfg.HTTPClient != nil {
 		opts = append(opts, option.WithHTTPClient(cfg.HTTPClient))
@@ -115,7 +118,7 @@ func (p *OpenAICompatibleProvider) Triage(ctx context.Context, req TriageRequest
 		},
 	})
 	if err != nil {
-		return TriageResult{}, fmt.Errorf("openai-compatible triage completion (%s): %w", SanitizeProviderError(err, p.apiKey), err)
+		return TriageResult{}, fmt.Errorf("openai-compatible triage completion: %s", SanitizeProviderError(err, p.apiKey))
 	}
 	if len(res.Choices) == 0 {
 		return TriageResult{}, fmt.Errorf("openai-compatible triage returned no choices")
@@ -201,7 +204,7 @@ func (p *OpenAICompatibleProvider) Reason(ctx context.Context, req ReasonRequest
 		}
 	}
 	if err != nil {
-		return ReasonResponse{}, fmt.Errorf("openai-compatible chat completion (%s): %w", SanitizeProviderError(err, p.apiKey), err)
+		return ReasonResponse{}, fmt.Errorf("openai-compatible chat completion: %s", SanitizeProviderError(err, p.apiKey))
 	}
 	if len(resp.Choices) == 0 {
 		return ReasonResponse{}, nil
@@ -264,7 +267,7 @@ func (p *OpenAICompatibleProvider) DescribeImage(ctx context.Context, imageBytes
 		resp, err = p.client.Chat.Completions.New(ctx, params, option.WithJSONSet("max_tokens", 512))
 	}
 	if err != nil {
-		return "", fmt.Errorf("openai-compatible describe image (%s): %w", SanitizeProviderError(err, p.apiKey), err)
+		return "", fmt.Errorf("openai-compatible describe image: %s", SanitizeProviderError(err, p.apiKey))
 	}
 	if len(resp.Choices) == 0 {
 		return "", nil
@@ -286,7 +289,7 @@ func (p *OpenAICompatibleProvider) Embed(ctx context.Context, texts []string) ([
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("openai-compatible embeddings: %w", err)
+		return nil, fmt.Errorf("openai-compatible embeddings: %s", SanitizeProviderError(err, p.apiKey))
 	}
 	if len(res.Data) != len(texts) {
 		return nil, fmt.Errorf("openai-compatible embeddings returned %d vectors, want %d", len(res.Data), len(texts))
@@ -294,9 +297,9 @@ func (p *OpenAICompatibleProvider) Embed(ctx context.Context, texts []string) ([
 
 	out := make([][]float32, len(res.Data))
 	for i, item := range res.Data {
-		f32 := make([]float32, len(item.Embedding))
-		for j, v := range item.Embedding {
-			f32[j] = float32(v)
+		f32, err := decodeOpenAIEmbedding(item.Embedding)
+		if err != nil {
+			return nil, fmt.Errorf("openai-compatible embeddings[%d]: %w", i, err)
 		}
 		normed, err := NormalizeOrProjectVector(f32)
 		if err != nil {

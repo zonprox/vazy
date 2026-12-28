@@ -1,10 +1,12 @@
 import { cn } from "cn";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { Item, ItemContent, ItemGroup, ItemMedia } from "@/components/ui/item";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { useOptionalI18n } from "@/i18n/context";
 
 export type SectionLoadingVariant =
+  | "page"
   | "table"
   | "cards"
   | "grid"
@@ -28,6 +30,32 @@ export function SectionLoadingSkeleton({
 }) {
   const { t } = useOptionalI18n();
 
+  if (variant === "page") {
+    return (
+      <div
+        role="status"
+        aria-label={t.common.loading}
+        className={cn("flex w-full min-w-0 flex-col gap-6", className)}
+      >
+        <div className="flex flex-col gap-2">
+          <Skeleton className="h-3 w-24" />
+          <Skeleton className="h-8 w-52" />
+          <Skeleton className="h-4 w-80 max-w-full" />
+        </div>
+        <Card>
+          <CardHeader>
+            <Skeleton className="h-4 w-44" />
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            {Array.from({ length: rows }, (_, idx) => (
+              <Skeleton key={idx} className="h-10 w-full rounded-xl" />
+            ))}
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
   if (variant === "inline") {
     return (
       <div
@@ -50,12 +78,17 @@ export function SectionLoadingSkeleton({
       >
         {Array.from({ length: rows }, (_, idx) => (
           <Card key={idx} size="sm">
-            <CardContent className="flex items-center gap-3">
-              <Skeleton className="size-10 shrink-0 rounded-full" />
-              <div className="flex flex-1 flex-col gap-2">
-                <Skeleton className="h-4 w-36" />
-                <Skeleton className="h-3.5 w-24" />
+            <CardHeader>
+              <div className="flex items-center gap-3">
+                <Skeleton className="size-10 shrink-0 rounded-full" />
+                <div className="flex flex-1 flex-col gap-2">
+                  <Skeleton className="h-4 w-36" />
+                  <Skeleton className="h-3.5 w-24" />
+                </div>
               </div>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-2">
+              <Skeleton className="h-12 w-full rounded-2xl" />
             </CardContent>
           </Card>
         ))}
@@ -89,21 +122,23 @@ export function SectionLoadingSkeleton({
 
   if (variant === "list") {
     return (
-      <div
+      <ItemGroup
         role="status"
         aria-label={t.common.loading}
-        className={cn("flex flex-col gap-2", className)}
+        className={cn("gap-2", className)}
       >
         {Array.from({ length: rows }, (_, idx) => (
-          <div key={idx} className="flex items-center gap-3 rounded-2xl border border-border/60 p-3">
-            <Skeleton className="size-9 shrink-0 rounded-full" />
-            <div className="flex flex-1 flex-col gap-1.5">
+          <Item key={idx} variant="outline" size="sm" className="flex-nowrap">
+            <ItemMedia>
+              <Skeleton className="size-9 shrink-0 rounded-full" />
+            </ItemMedia>
+            <ItemContent className="gap-1.5">
               <Skeleton className="h-4 w-36" />
               <Skeleton className="h-3 w-24" />
-            </div>
-          </div>
+            </ItemContent>
+          </Item>
         ))}
-      </div>
+      </ItemGroup>
     );
   }
 

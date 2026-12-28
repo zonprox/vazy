@@ -55,6 +55,7 @@ export function ListPagination({
   className?: string;
 }) {
   const { locale, t } = useI18n();
+  if (pageSize <= 0 || totalItems <= 0) return null;
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
   if (totalPages <= 1) return null;
 

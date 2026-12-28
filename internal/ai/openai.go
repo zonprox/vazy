@@ -4,15 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
 
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
-	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
+	"github.com/openai/openai-go/v4/responses"
 )
 
 // OpenAIConfig configures the OpenAI Responses + Embeddings + Transcribe adapter.
@@ -25,7 +29,7 @@ type OpenAIConfig struct {
 	HTTPClient     *http.Client
 }
 
-// OpenAIProvider implements Provider and VisionProvider using github.com/openai/openai-go/v3/responses.
+// OpenAIProvider implements Provider and VisionProvider using github.com/openai/openai-go/v4/responses.
 type OpenAIProvider struct {
 	client         openai.Client
 	triageModel    string
@@ -42,6 +46,9 @@ func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
 	}
 	if base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"); base != "" {
 		opts = append(opts, option.WithBaseURL(base))
+		if isLoopbackHTTPURL(base) {
+			opts = append(opts, option.WithUnsafeAllowHTTP())
+		}
 	}
 	if cfg.HTTPClient != nil {
 		opts = append(opts, option.WithHTTPClient(cfg.HTTPClient))
@@ -49,11 +56,11 @@ func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
 
 	triageModel := strings.TrimSpace(cfg.TriageModel)
 	if triageModel == "" {
-		triageModel = "gpt-5-mini"
+		triageModel = "gpt-5.4-mini"
 	}
 	reasonerModel := strings.TrimSpace(cfg.ReasonerModel)
 	if reasonerModel == "" {
-		reasonerModel = "gpt-5"
+		reasonerModel = "gpt-5.5"
 	}
 	embedModel := strings.TrimSpace(cfg.EmbeddingModel)
 	if embedModel == "" {
@@ -98,7 +105,14 @@ func (o *OpenAIProvider) Reason(ctx context.Context, req ReasonRequest) (ReasonR
 				items = append(items, responses.ResponseInputItemParamOfMessage(msg.Content, responses.EasyInputMessageRoleAssistant))
 			}
 			for _, tc := range msg.ToolCalls {
-				argsJSON, _ := json.Marshal(tc.Arguments)
+				args := tc.Arguments
+				if args == nil {
+					args = map[string]any{}
+				}
+				argsJSON, err := json.Marshal(args)
+				if err != nil {
+					argsJSON = []byte("{}")
+				}
 				items = append(items, responses.ResponseInputItemParamOfFunctionCall(string(argsJSON), tc.ID, tc.Name))
 			}
 		case roleTool:
@@ -242,9 +256,9 @@ func (o *OpenAIProvider) Embed(ctx context.Context, texts []string) ([][]float32
 
 	out := make([][]float32, len(res.Data))
 	for i, item := range res.Data {
-		f32 := make([]float32, len(item.Embedding))
-		for j, v := range item.Embedding {
-			f32[j] = float32(v)
+		f32, err := decodeOpenAIEmbedding(item.Embedding)
+		if err != nil {
+			return nil, fmt.Errorf("openai embeddings[%d]: %w", i, err)
 		}
 		normed, err := ValidateAndNormalizeVector(f32)
 		if err != nil {
@@ -253,4 +267,42 @@ func (o *OpenAIProvider) Embed(ctx context.Context, texts []string) ([][]float32
 		out[i] = normed
 	}
 	return out, nil
+}
+
+func isLoopbackHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "http") || u.Opaque != "" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" {
+		return true
+	}
+	ip, parseErr := netip.ParseAddr(host)
+	return parseErr == nil && ip.Unmap().IsLoopback()
+}
+
+func decodeOpenAIEmbedding(u openai.EmbeddingEmbeddingUnion) ([]float32, error) {
+	if floats := u.AsFloatArray(); len(floats) > 0 {
+		f32 := make([]float32, len(floats))
+		for j, v := range floats {
+			f32[j] = float32(v)
+		}
+		return f32, nil
+	}
+	if b64 := strings.TrimSpace(u.AsString()); b64 != "" {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil, fmt.Errorf("decode base64 embedding: %w", err)
+		}
+		if len(raw) == 0 || len(raw)%4 != 0 {
+			return nil, fmt.Errorf("invalid base64 embedding byte length %d", len(raw))
+		}
+		f32 := make([]float32, len(raw)/4)
+		for j := range f32 {
+			f32[j] = math.Float32frombits(binary.LittleEndian.Uint32(raw[j*4 : j*4+4]))
+		}
+		return f32, nil
+	}
+	return nil, errors.New("embedding vector is empty")
 }

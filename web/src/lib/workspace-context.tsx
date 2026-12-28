@@ -11,9 +11,10 @@ import {
   type WSEventEnvelope,
   type ZaloAccountDTO,
 } from "@/lib/api";
-import { zaloApi } from "@/lib/api-zalo";
 import { clearRecentStickers } from "@/lib/recent-stickers";
-import { clearAllCache, invalidateCache } from "@/lib/swr-cache";
+import { clearAllCache, invalidateCache, setCached } from "@/lib/swr-cache";
+
+const AUTH_BROADCAST_CHANNEL = "vazy-auth";
 
 export type AppRoute =
   | "inbox"
@@ -36,7 +37,7 @@ const ROUTE_PATHS: Record<AppRoute, string> = {
   settings: "/settings",
 };
 
-function parseRouteFromPath(pathname: string): AppRoute {
+export function parseRouteFromPath(pathname: string): AppRoute {
   const clean = pathname.replace(/\/+$/, "") || "/";
   for (const [route, path] of Object.entries(ROUTE_PATHS) as [AppRoute, string][]) {
     if (clean === path) return route;
@@ -70,6 +71,8 @@ interface WorkspaceContextValue {
   allowMicRecording: boolean;
   admin: AdminUser | null;
   accounts: ZaloAccountDTO[];
+  accountsLoading: boolean;
+  accountsError: string | null;
   activeAccountId: string | null;
   setActiveAccountId: (id: string | null) => void;
   pendingCount: number;
@@ -90,12 +93,22 @@ interface WorkspaceContextValue {
 const WorkspaceContext = React.createContext<WorkspaceContextValue | null>(null);
 const SyncProgressContext = React.createContext<Record<string, SyncProgressState>>({});
 
-export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
+export function WorkspaceProvider({
+  initialAuthStatus = null,
+  children,
+}: {
+  initialAuthStatus?: AuthStatusResponse | null | undefined;
+  children: React.ReactNode;
+}) {
   const { locale, t } = useI18n();
-  const [authStatus, setAuthStatus] = React.useState<AuthStatusResponse | null>(null);
-  const [authLoading, setAuthLoading] = React.useState(true);
+  const [authStatus, setAuthStatus] = React.useState<AuthStatusResponse | null>(
+    initialAuthStatus,
+  );
+  const [authLoading, setAuthLoading] = React.useState(initialAuthStatus === null);
   const [authError, setAuthError] = React.useState<string | null>(null);
   const [accounts, setAccounts] = React.useState<ZaloAccountDTO[]>([]);
+  const [accountsLoading, setAccountsLoading] = React.useState(false);
+  const [accountsError, setAccountsError] = React.useState<string | null>(null);
   const [activeAccountId, setActiveAccountId] = React.useState<string | null>(null);
   const [pendingInboxTarget, setPendingInboxTarget] = React.useState<InboxThreadTarget | null>(null);
   const [pendingCount, setPendingCount] = React.useState(0);
@@ -158,10 +171,22 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const pendingReqIdRef = React.useRef(0);
   const accountsRef = React.useRef<ZaloAccountDTO[]>(accounts);
-  accountsRef.current = accounts;
   const activeAccountIdRef = React.useRef<string | null>(activeAccountId);
-  activeAccountIdRef.current = activeAccountId;
   const pendingIdsRef = React.useRef<Set<string> | null>(null);
+  const errorGenericRef = React.useRef(t.common.errorGeneric);
+  const hadInitialAuthRef = React.useRef(initialAuthStatus !== null);
+
+  React.useEffect(() => {
+    accountsRef.current = accounts;
+  }, [accounts]);
+
+  React.useEffect(() => {
+    activeAccountIdRef.current = activeAccountId;
+  }, [activeAccountId]);
+
+  React.useEffect(() => {
+    errorGenericRef.current = t.common.errorGeneric;
+  }, [t.common.errorGeneric]);
 
   const refreshAuth = React.useCallback(async () => {
     setAuthLoading(true);
@@ -172,20 +197,32 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       return status;
     } catch (err) {
       setAuthStatus(null);
-      setAuthError(err instanceof Error ? err.message : t.common.errorGeneric);
+      setAuthError(err instanceof Error ? err.message : errorGenericRef.current);
       return null;
     } finally {
       setAuthLoading(false);
     }
-  }, [t.common.errorGeneric]);
+  }, []);
 
+  const accountsReqIdRef = React.useRef(0);
   const refreshAccounts = React.useCallback(async () => {
+    const reqId = ++accountsReqIdRef.current;
+    if (accountsRef.current.length === 0) {
+      setAccountsLoading(true);
+    }
+    setAccountsError(null);
     try {
       const list = await api.accounts.list();
+      if (reqId !== accountsReqIdRef.current) return;
       setAccounts(list);
       setActiveAccountId((prev) => (prev && list.some((a) => a.id === prev) ? prev : null));
-    } catch {
-      // Keep prior state on transient failure
+    } catch (err) {
+      if (reqId !== accountsReqIdRef.current) return;
+      setAccountsError(err instanceof Error ? err.message : errorGenericRef.current);
+    } finally {
+      if (reqId === accountsReqIdRef.current) {
+        setAccountsLoading(false);
+      }
     }
   }, []);
 
@@ -194,6 +231,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     try {
       const pending = await api.approvals.list(activeAccountId, "pending", { priority: "low" });
       if (reqId !== pendingReqIdRef.current) return;
+      setCached(`approvals:${activeAccountId ?? "all"}`, pending, 30_000);
       pendingIdsRef.current = new Set(pending.map((item) => item.id));
       setPendingCount(pending.length);
     } catch {
@@ -231,6 +269,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }, [refreshPendingCount]);
 
   React.useEffect(() => {
+    if (hadInitialAuthRef.current) {
+      hadInitialAuthRef.current = false;
+      return;
+    }
     void refreshAuth();
   }, [refreshAuth]);
 
@@ -239,8 +281,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   React.useEffect(() => {
     if (!authenticated) {
       clearRefreshTimers();
+      clearAllCache();
+      clearRecentStickers();
       pendingIdsRef.current = null;
+      accountsReqIdRef.current += 1;
       setAccounts([]);
+      setAccountsLoading(false);
+      setAccountsError(null);
       setActiveAccountId(null);
       setPendingCount(0);
       setSyncProgressByAccount({});
@@ -249,6 +296,37 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     }
     void refreshAccounts();
   }, [authenticated, refreshAccounts, clearRefreshTimers]);
+
+  React.useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
+    const channel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+    channel.onmessage = (ev: MessageEvent) => {
+      if (ev.data && typeof ev.data === "object" && (ev.data as { type?: string }).type === "logout") {
+        clearRefreshTimers();
+        trackedSyncModeRef.current.clear();
+        clearAllCache();
+        clearRecentStickers();
+        setAccounts([]);
+        setActiveAccountId(null);
+        setPendingCount(0);
+        setSyncProgressByAccount({});
+        setPendingInboxTarget(null);
+        setAuthStatus((prev) => {
+          if (!prev) return null;
+          return {
+            initialized: prev.initialized,
+            authenticated: false,
+            requires_setup_code: prev.requires_setup_code,
+            turnstile_site_key: prev.turnstile_site_key,
+            allow_mic_recording: prev.allow_mic_recording,
+          };
+        });
+      }
+    };
+    return () => {
+      channel.close();
+    };
+  }, [clearRefreshTimers]);
 
   React.useEffect(() => {
     if (authenticated) {
@@ -549,7 +627,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           try {
             const res =
               mode === "history"
-                ? await zaloApi.inbox.syncOldMessages(aid, { async: true })
+                ? await (await import("@/lib/api-zalo")).zaloApi.inbox.syncOldMessages(aid, {
+                    async: true,
+                  })
                 : await api.accounts.sync(aid, { async: true });
             if (res.async || res.in_progress) {
               if (res.started === false) {
@@ -573,7 +653,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                 }));
               }
             } else {
-              // Immediate synchronous response (e.g. legacy mock or fast sync).
+              // Synchronous response when sync completes inline without queuing a background job.
               trackedSyncModeRef.current.delete(aid);
               anySyncImmediate = true;
               syncCompletedThreads += res.threads_synced ?? 0;
@@ -678,6 +758,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     trackedSyncModeRef.current.clear();
     clearAllCache();
     clearRecentStickers();
+    if (typeof BroadcastChannel !== "undefined") {
+      try {
+        const ch = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+        ch.postMessage({ type: "logout" });
+        ch.close();
+      } catch {
+        // Ignore cross-tab broadcast errors
+      }
+    }
     try {
       await api.auth.logout();
     } finally {
@@ -701,6 +790,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       allowMicRecording,
       admin: authStatus?.admin ?? null,
       accounts,
+      accountsLoading,
+      accountsError,
       activeAccountId,
       setActiveAccountId,
       pendingCount,
@@ -723,6 +814,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       authError,
       allowMicRecording,
       accounts,
+      accountsLoading,
+      accountsError,
       activeAccountId,
       pendingCount,
       wsConnected,
@@ -741,11 +834,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <WorkspaceContext.Provider value={value}>
-      <SyncProgressContext.Provider value={syncProgressByAccount}>
+    <WorkspaceContext value={value}>
+      <SyncProgressContext value={syncProgressByAccount}>
         {children}
-      </SyncProgressContext.Provider>
-    </WorkspaceContext.Provider>
+      </SyncProgressContext>
+    </WorkspaceContext>
   );
 }
 

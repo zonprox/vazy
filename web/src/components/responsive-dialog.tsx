@@ -19,6 +19,7 @@ import {
   DrawerTitle,
 } from "@/components/ui/drawer";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Separator } from "@/components/ui/separator";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useOptionalI18n } from "@/i18n/context";
 
@@ -47,8 +48,10 @@ export function ResponsiveDialog({
     [busy, onOpenChange],
   );
 
+  const contextValue = React.useMemo(() => ({ isMobile, busy }), [isMobile, busy]);
+
   return (
-    <ResponsiveDialogContext.Provider value={{ isMobile, busy }}>
+    <ResponsiveDialogContext value={contextValue}>
       {isMobile ? (
         <Drawer open={open} onOpenChange={handleOpenChange} showSwipeHandle>
           {children}
@@ -58,7 +61,7 @@ export function ResponsiveDialog({
           {children}
         </Dialog>
       )}
-    </ResponsiveDialogContext.Provider>
+    </ResponsiveDialogContext>
   );
 }
 
@@ -120,7 +123,12 @@ export function ResponsiveDialogHeader({
   const { isMobile } = React.useContext(ResponsiveDialogContext);
   if (isMobile) {
     return (
-      <DrawerHeader className={cn("px-5 pt-3 pb-2 pe-14 text-start", className)}>
+      <DrawerHeader
+        className={cn(
+          "px-5 pt-3 pb-2 pe-14 text-start group-data-[swipe-axis=y]/drawer-popup:text-start",
+          className,
+        )}
+      >
         {children}
       </DrawerHeader>
     );
@@ -200,17 +208,20 @@ export function ResponsiveDialogFooter({
 
   if (isMobile) {
     return (
-      <DrawerFooter className={cn("border-t border-border/60 px-5 pt-3 pb-5", className)}>
-        {children}
-        {showCloseButton ? (
-          <DrawerClose
-            disabled={busy}
-            render={<Button type="button" variant="outline" disabled={busy} className="w-full" />}
-          >
-            {resolvedCloseLabel}
-          </DrawerClose>
-        ) : null}
-      </DrawerFooter>
+      <>
+        <Separator />
+        <DrawerFooter className={cn("px-5 pt-3 pb-5", className)}>
+          {children}
+          {showCloseButton ? (
+            <DrawerClose
+              disabled={busy}
+              render={<Button type="button" variant="outline" disabled={busy} className="w-full" />}
+            >
+              {resolvedCloseLabel}
+            </DrawerClose>
+          ) : null}
+        </DrawerFooter>
+      </>
     );
   }
 

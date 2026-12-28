@@ -67,7 +67,7 @@ export function ContactName({
             className={cn(
               "min-w-0 truncate underline decoration-muted-foreground/40 decoration-dotted underline-offset-2",
               focusable &&
-                "rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/30",
+                "rounded-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/30",
               primaryClassName,
               className,
             )}

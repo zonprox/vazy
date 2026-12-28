@@ -133,14 +133,20 @@ export function formatRelativeTime(unixSecondsOrMs: number, locale: Locale): str
   const diffHr = Math.round(diffMin / 60);
   if (Math.abs(diffHr) < 24) return rtf.format(diffHr, "hour");
   const diffDay = Math.round(diffHr / 24);
-  return rtf.format(diffDay, "day");
+  if (Math.abs(diffDay) < 7) return rtf.format(diffDay, "day");
+  const diffWeek = Math.round(diffDay / 7);
+  if (Math.abs(diffWeek) < 5) return rtf.format(diffWeek, "week");
+  const diffMonth = Math.round(diffDay / 30);
+  if (Math.abs(diffMonth) < 12) return rtf.format(diffMonth, "month");
+  const diffYear = Math.round(diffDay / 365);
+  return rtf.format(diffYear, "year");
 }
 
 export function formatMediaDuration(durationMs: number, locale: Locale): string {
   const totalSec = Math.max(0, Math.round(durationMs / 1000));
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
-  return `${mins}:${getNumberFormatter(locale, "2d", { minimumIntegerDigits: 2 }).format(secs)}`;
+  return `${formatNumber(mins, locale)}:${getNumberFormatter(locale, "2d", { minimumIntegerDigits: 2 }).format(secs)}`;
 }
 
 export function formatFileSize(bytes: number, locale: Locale): string {

@@ -2,28 +2,46 @@ import * as React from "react";
 
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
+let sharedMql: MediaQueryList | null = null;
+const listeners = new Set<() => void>();
+
+function getSharedMql(): MediaQueryList | null {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return null;
+  }
+  if (!sharedMql) {
+    sharedMql = window.matchMedia(REDUCED_MOTION_QUERY);
+    sharedMql.addEventListener("change", () => {
+      for (const listener of listeners) {
+        listener();
+      }
+    });
+  }
+  return sharedMql;
+}
+
+function subscribeReducedMotion(onStoreChange: () => void): () => void {
+  getSharedMql();
+  listeners.add(onStoreChange);
+  return () => {
+    listeners.delete(onStoreChange);
+  };
+}
+
+function getReducedMotionSnapshot(): boolean {
+  return getSharedMql()?.matches ?? false;
+}
+
+function getReducedMotionServerSnapshot(): boolean {
+  return false;
+}
+
 export function usePrefersReducedMotion(): boolean {
-  const [reduced, setReduced] = React.useState<boolean>(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return false;
-    }
-    return window.matchMedia(REDUCED_MOTION_QUERY).matches;
-  });
-
-  React.useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return;
-    }
-    const mql = window.matchMedia(REDUCED_MOTION_QUERY);
-    setReduced(mql.matches);
-    const onChange = (event: MediaQueryListEvent) => {
-      setReduced(event.matches);
-    };
-    mql.addEventListener("change", onChange);
-    return () => mql.removeEventListener("change", onChange);
-  }, []);
-
-  return reduced;
+  return React.useSyncExternalStore(
+    subscribeReducedMotion,
+    getReducedMotionSnapshot,
+    getReducedMotionServerSnapshot,
+  );
 }
 
 /**

@@ -3,6 +3,7 @@ import { cn } from "cn";
 import {
   ChevronDownIcon,
   CircleCheckIcon,
+  ClockIcon,
   QrCodeIcon,
   RefreshCwIcon,
   TriangleAlertIcon,
@@ -19,7 +20,7 @@ import {
   ResponsiveDialogHeader,
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,6 +33,7 @@ import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { interpolate, useI18n } from "@/i18n/context";
+import { formatNumber } from "@/i18n/formatters";
 import type { QRStartResponse } from "@/lib/api";
 
 export function QRLoginDialog({
@@ -75,7 +77,7 @@ export function QRLoginDialog({
   onCompositionEnd: React.CompositionEventHandler<HTMLElement>;
   blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [advancedOpen, setAdvancedOpen] = React.useState(false);
   const [labelError, setLabelError] = React.useState<string | null>(null);
   const labelInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -138,6 +140,7 @@ export function QRLoginDialog({
               <div className="flex w-full max-w-xs flex-col items-center gap-2">
                 <div className="flex flex-wrap items-center justify-center gap-2">
                   <Badge
+                    data-status-indicator=""
                     variant={
                       qrStatus === "confirmed"
                         ? "success"
@@ -148,24 +151,39 @@ export function QRLoginDialog({
                             : "secondary"
                     }
                   >
-                    {qrStatus === "confirmed"
-                      ? t.connections.qrConfirmed
-                      : qrStatus === "second_scan_required"
-                        ? t.connections.qrSecondScanBadge
-                        : qrStatus === "waiting_confirm"
-                          ? t.connections.qrWaitingConfirm
-                          : qrStatus === "declined"
-                            ? t.connections.qrDeclined
-                            : qrStatus === "expired"
-                              ? t.connections.qrExpired
-                              : qrStatus === "error"
-                                ? t.connections.qrError
-                                : t.connections.qrWaitingScan}
+                    {qrStatus === "confirmed" ? (
+                      <CircleCheckIcon data-icon="inline-start" aria-hidden="true" />
+                    ) : qrStatus === "expired" ||
+                      qrStatus === "declined" ||
+                      qrStatus === "error" ? (
+                      <TriangleAlertIcon data-icon="inline-start" aria-hidden="true" />
+                    ) : qrStatus === "waiting_confirm" ? (
+                      <ClockIcon data-icon="inline-start" aria-hidden="true" />
+                    ) : (
+                      <QrCodeIcon data-icon="inline-start" aria-hidden="true" />
+                    )}
+                    <span>
+                      {qrStatus === "confirmed"
+                        ? t.connections.qrConfirmed
+                        : qrStatus === "second_scan_required"
+                          ? t.connections.qrSecondScanBadge
+                          : qrStatus === "waiting_confirm"
+                            ? t.connections.qrWaitingConfirm
+                            : qrStatus === "declined"
+                              ? t.connections.qrDeclined
+                              : qrStatus === "expired"
+                                ? t.connections.qrExpired
+                                : qrStatus === "error"
+                                  ? t.connections.qrError
+                                  : t.connections.qrWaitingScan}
+                    </span>
                   </Badge>
 
                   {!isQrTerminal && qrSession.expires_at > 0 ? (
                     <span className="text-xs text-muted-foreground tabular-nums">
-                      {interpolate(t.connections.qrExpiresIn, { seconds: secondsLeft })}
+                      {interpolate(t.connections.qrExpiresIn, {
+                        seconds: formatNumber(secondsLeft, locale),
+                      })}
                     </span>
                   ) : null}
                 </div>
@@ -182,6 +200,7 @@ export function QRLoginDialog({
               {qrStatus === "second_scan_required" ? (
                 <Alert>
                   <QrCodeIcon aria-hidden="true" />
+                  <AlertTitle>{t.connections.qrSecondScanBadge}</AlertTitle>
                   <AlertDescription>{t.connections.qrSecondScanNotice}</AlertDescription>
                 </Alert>
               ) : null}
@@ -189,6 +208,7 @@ export function QRLoginDialog({
               {qrStatus === "waiting_confirm" && qrSession.display_name ? (
                 <Alert>
                   <CircleCheckIcon aria-hidden="true" />
+                  <AlertTitle>{t.connections.qrWaitingConfirm}</AlertTitle>
                   <AlertDescription>
                     {interpolate(t.connections.qrWaitingConfirmNotice, {
                       name: qrSession.display_name,
@@ -201,6 +221,13 @@ export function QRLoginDialog({
               qrSession.error_message ? (
                 <Alert variant="destructive">
                   <TriangleAlertIcon aria-hidden="true" />
+                  <AlertTitle>
+                    {qrStatus === "declined"
+                      ? t.connections.qrDeclined
+                      : qrStatus === "expired"
+                        ? t.connections.qrExpired
+                        : t.connections.qrError}
+                  </AlertTitle>
                   <AlertDescription>{qrSession.error_message}</AlertDescription>
                 </Alert>
               ) : null}
@@ -229,6 +256,9 @@ export function QRLoginDialog({
                       onQrLabelChange(e.target.value);
                       if (labelError && e.target.value.trim()) setLabelError(null);
                     }}
+                    onBlur={() => {
+                      if (!qrLabel.trim()) setLabelError(t.connections.accountLabelRequired);
+                    }}
                   />
                   {labelError ? <FieldError id="qr-label-error">{labelError}</FieldError> : null}
                 </Field>
@@ -248,6 +278,7 @@ export function QRLoginDialog({
                         type="button"
                         variant="ghost"
                         size="sm"
+                        disabled={qrStarting}
                         className="w-full justify-between px-2"
                       />
                     }
@@ -263,21 +294,23 @@ export function QRLoginDialog({
                     />
                   </CollapsibleTrigger>
                   <CollapsibleContent className="pt-2">
-                    <Field data-disabled={qrStarting || undefined}>
-                      <FieldLabel htmlFor="qr-proxy">{t.connections.proxyUrlField}</FieldLabel>
-                      <Input
-                        id="qr-proxy"
-                        disabled={qrStarting}
-                        autoCorrect="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                        placeholder={t.connections.proxyPlaceholder}
-                        value={qrProxy}
-                        onCompositionEnd={onCompositionEnd}
-                        onKeyDown={blockImeEnter}
-                        onChange={(e) => onQrProxyChange(e.target.value)}
-                      />
-                    </Field>
+                    <FieldGroup>
+                      <Field data-disabled={qrStarting || undefined}>
+                        <FieldLabel htmlFor="qr-proxy">{t.connections.proxyUrlField}</FieldLabel>
+                        <Input
+                          id="qr-proxy"
+                          disabled={qrStarting}
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          placeholder={t.connections.proxyPlaceholder}
+                          value={qrProxy}
+                          onCompositionEnd={onCompositionEnd}
+                          onKeyDown={blockImeEnter}
+                          onChange={(e) => onQrProxyChange(e.target.value)}
+                        />
+                      </Field>
+                    </FieldGroup>
                   </CollapsibleContent>
                 </Collapsible>
               </FieldGroup>

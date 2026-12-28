@@ -352,6 +352,10 @@ func (h *WSHub) ServeSSE(
 		}
 	} else if len(sub.replay) > 0 {
 		for _, rec := range sub.replay {
+			if ctx.Err() != nil {
+				disconnectReason = reasonContextCanceled
+				return
+			}
 			if writeChunk(formatSSEDataFrame(rec)) != nil {
 				disconnectReason = reasonInitialWriteFail
 				return

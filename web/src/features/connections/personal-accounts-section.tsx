@@ -25,9 +25,11 @@ import {
   isAttentionAccountStatus,
 } from "@/components/account-badge";
 import { ListPagination } from "@/components/list-pagination";
+import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { SearchInput } from "@/components/search-input";
 import { matchesSearchQuery } from "@/lib/search-normalize";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -40,6 +42,15 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -69,9 +80,10 @@ import {
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatRelativeTime } from "@/i18n/formatters";
+import { formatNumber, formatRelativeTime } from "@/i18n/formatters";
 import type { ZaloAccountDTO } from "@/lib/api";
 import { initialsFromName } from "@/lib/initials";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { sanitizeImageSrc } from "@/lib/media-url";
 
 type AccountFilter = "all" | "connected" | "disconnected" | "attention";
@@ -105,26 +117,34 @@ function AccountRowActionsMenu({
   onDelete: (account: ZaloAccountDTO) => void;
 }) {
   const { t } = useI18n();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
   const hasSession = accountHasSession(acc);
   const isConnected = acc.status === "connected";
   const isConnecting = acc.status === "connecting";
 
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger
-        render={
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            disabled={isBusy}
-            aria-label={interpolate(t.connections.accountActionsAria, { name: acc.label })}
-          />
-        }
-      >
-        {isBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="min-w-52">
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={isBusy}
+                  aria-label={interpolate(t.connections.accountActionsAria, { name: acc.label })}
+                />
+              }
+            />
+          }
+        >
+          {isBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
+        </TooltipTrigger>
+        <TooltipContent>{t.common.actions}</TooltipContent>
+      </Tooltip>
+      <DropdownMenuContent align="end" className="min-w-52" finalFocus={menuFinalFocus}>
         <DropdownMenuGroup>
           <DropdownMenuItem
             onClick={() => onSelectWorkspaceAccount(isActiveWorkspace ? null : acc.id)}
@@ -136,13 +156,13 @@ function AccountRowActionsMenu({
                 : t.connections.filterWorkspaceAction}
             </span>
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={() => onEdit(acc)}>
+          <DropdownMenuItem onClick={() => runDialogAction(() => onEdit(acc))}>
             <PencilIcon aria-hidden="true" />
             <span>{t.connections.editAccountAction}</span>
           </DropdownMenuItem>
           <DropdownMenuItem
             disabled={!hasSession && !isConnected}
-            onClick={() => onManageSettings(acc)}
+            onClick={() => runDialogAction(() => onManageSettings(acc))}
           >
             <SlidersHorizontalIcon aria-hidden="true" />
             <span>{t.connections.zaloSettings.openSettingsAction}</span>
@@ -171,13 +191,19 @@ function AccountRowActionsMenu({
             </DropdownMenuItem>
           ) : null}
 
-          <DropdownMenuItem disabled={qrStarting} onClick={() => onRestartQR(acc.id)}>
+          <DropdownMenuItem
+            disabled={qrStarting}
+            onClick={() => runDialogAction(() => onRestartQR(acc.id))}
+          >
             <QrCodeIcon aria-hidden="true" />
             <span>{t.connections.relinkQrAction}</span>
           </DropdownMenuItem>
 
           {hasSession || isConnected ? (
-            <DropdownMenuItem variant="destructive" onClick={() => onLogout(acc)}>
+            <DropdownMenuItem
+              variant="destructive"
+              onClick={() => runDialogAction(() => onLogout(acc))}
+            >
               <LogOutIcon aria-hidden="true" />
               <span>{t.connections.logoutAction}</span>
             </DropdownMenuItem>
@@ -187,7 +213,10 @@ function AccountRowActionsMenu({
         <DropdownMenuSeparator />
 
         <DropdownMenuGroup>
-          <DropdownMenuItem variant="destructive" onClick={() => onDelete(acc)}>
+          <DropdownMenuItem
+            variant="destructive"
+            onClick={() => runDialogAction(() => onDelete(acc))}
+          >
             <TrashIcon aria-hidden="true" />
             <span>{t.common.delete}</span>
           </DropdownMenuItem>
@@ -197,8 +226,142 @@ function AccountRowActionsMenu({
   );
 }
 
+function AccountContextMenuContent({
+  acc,
+  isActiveWorkspace,
+  isBusy,
+  qrStarting,
+  onSelectWorkspaceAccount,
+  onEdit,
+  onManageSettings,
+  onAccountAction,
+  onRestartQR,
+  onLogout,
+  onDelete,
+}: {
+  acc: ZaloAccountDTO;
+  isActiveWorkspace: boolean;
+  isBusy: boolean;
+  qrStarting: boolean;
+  onSelectWorkspaceAccount: (accountId: string | null) => void;
+  onEdit: (account: ZaloAccountDTO) => void;
+  onManageSettings: (account: ZaloAccountDTO) => void;
+  onAccountAction: (account: ZaloAccountDTO, action: "reconnect" | "disconnect" | "sync") => void;
+  onRestartQR: (accountId: string) => void;
+  onLogout: (account: ZaloAccountDTO) => void;
+  onDelete: (account: ZaloAccountDTO) => void;
+}) {
+  const { t } = useI18n();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
+  const hasSession = accountHasSession(acc);
+  const isConnected = acc.status === "connected";
+  const isConnecting = acc.status === "connecting";
+
+  return (
+    <ContextMenuContent className="min-w-52" finalFocus={menuFinalFocus}>
+      <ContextMenuGroup>
+        <ContextMenuLabel className="truncate">{acc.label}</ContextMenuLabel>
+      </ContextMenuGroup>
+
+      <ContextMenuSeparator />
+
+      <ContextMenuGroup>
+        <ContextMenuItem
+          disabled={isBusy}
+          onClick={() => onSelectWorkspaceAccount(isActiveWorkspace ? null : acc.id)}
+        >
+          <LayersIcon aria-hidden="true" />
+          <span>
+            {isActiveWorkspace
+              ? t.connections.clearWorkspaceFilterAction
+              : t.connections.filterWorkspaceAction}
+          </span>
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={isBusy}
+          onClick={() => runDialogAction(() => onEdit(acc))}
+        >
+          <PencilIcon aria-hidden="true" />
+          <span>{t.connections.editAccountAction}</span>
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={isBusy || (!hasSession && !isConnected)}
+          onClick={() => runDialogAction(() => onManageSettings(acc))}
+        >
+          <SlidersHorizontalIcon aria-hidden="true" />
+          <span>{t.connections.zaloSettings.openSettingsAction}</span>
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={isBusy || !isConnected}
+          onClick={() => onAccountAction(acc, "sync")}
+        >
+          <RefreshCwIcon aria-hidden="true" />
+          <span>{t.connections.syncNow}</span>
+        </ContextMenuItem>
+      </ContextMenuGroup>
+
+      <ContextMenuSeparator />
+
+      <ContextMenuGroup>
+        {isConnected || isConnecting ? (
+          <ContextMenuItem
+            disabled={isBusy}
+            onClick={() => onAccountAction(acc, "disconnect")}
+          >
+            <UnplugIcon aria-hidden="true" />
+            <span>{t.connections.disconnect}</span>
+          </ContextMenuItem>
+        ) : hasSession ? (
+          <ContextMenuItem
+            disabled={isBusy}
+            onClick={() => onAccountAction(acc, "reconnect")}
+          >
+            <RefreshCwIcon aria-hidden="true" />
+            <span>{t.connections.reconnect}</span>
+          </ContextMenuItem>
+        ) : null}
+
+        <ContextMenuItem
+          disabled={isBusy || qrStarting}
+          onClick={() => runDialogAction(() => onRestartQR(acc.id))}
+        >
+          <QrCodeIcon aria-hidden="true" />
+          <span>{t.connections.relinkQrAction}</span>
+        </ContextMenuItem>
+
+        {hasSession || isConnected ? (
+          <ContextMenuItem
+            variant="destructive"
+            disabled={isBusy}
+            onClick={() => runDialogAction(() => onLogout(acc))}
+          >
+            <LogOutIcon aria-hidden="true" />
+            <span>{t.connections.logoutAction}</span>
+          </ContextMenuItem>
+        ) : null}
+      </ContextMenuGroup>
+
+      <ContextMenuSeparator />
+
+      <ContextMenuGroup>
+        <ContextMenuItem
+          variant="destructive"
+          disabled={isBusy}
+          onClick={() => runDialogAction(() => onDelete(acc))}
+        >
+          <TrashIcon aria-hidden="true" />
+          <span>{t.common.delete}</span>
+        </ContextMenuItem>
+      </ContextMenuGroup>
+    </ContextMenuContent>
+  );
+}
+
 export function PersonalAccountsSection({
   accounts,
+  loading = false,
+  loadError = null,
+  onRetryLoad,
   activeAccountId,
   busyIds,
   qrStarting,
@@ -213,6 +376,9 @@ export function PersonalAccountsSection({
   onDelete,
 }: {
   accounts: ZaloAccountDTO[];
+  loading?: boolean;
+  loadError?: string | null;
+  onRetryLoad?: () => void;
   activeAccountId: string | null;
   busyIds: ReadonlySet<string>;
   qrStarting: boolean;
@@ -249,6 +415,12 @@ export function PersonalAccountsSection({
     return { all: accounts.length, connected, disconnected, attention };
   }, [accounts]);
 
+  React.useEffect(() => {
+    if (filter === "attention" && counts.attention === 0) {
+      setFilter("all");
+    }
+  }, [filter, counts.attention]);
+
   const deferredQuery = React.useDeferredValue(query);
   const filtered = React.useMemo(() => {
     return accounts.filter((acc) => {
@@ -278,6 +450,19 @@ export function PersonalAccountsSection({
     return filtered.slice(start, start + ACCOUNTS_PAGE_SIZE);
   }, [filtered, safePage]);
 
+  if (loading && accounts.length === 0) {
+    return <SectionLoadingSkeleton variant={viewMode === "cards" ? "cards" : "table"} rows={4} />;
+  }
+
+  if (loadError && accounts.length === 0) {
+    return (
+      <LoadErrorAlert
+        message={loadError}
+        {...(onRetryLoad ? { onRetry: onRetryLoad } : {})}
+      />
+    );
+  }
+
   if (accounts.length === 0) {
     return (
       <Empty>
@@ -306,6 +491,12 @@ export function PersonalAccountsSection({
 
   return (
     <div className="flex flex-col gap-4">
+      {loadError ? (
+        <LoadErrorAlert
+          message={loadError}
+          {...(onRetryLoad ? { onRetry: onRetryLoad } : {})}
+        />
+      ) : null}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <ToggleGroup
           size="sm"
@@ -326,17 +517,23 @@ export function PersonalAccountsSection({
           }}
         >
           <ToggleGroupItem value="all" className="tabular-nums">
-            {interpolate(t.connections.filterAll, { count: counts.all })}
+            {interpolate(t.connections.filterAll, { count: formatNumber(counts.all, locale) })}
           </ToggleGroupItem>
           <ToggleGroupItem value="connected" className="tabular-nums">
-            {interpolate(t.connections.filterConnected, { count: counts.connected })}
+            {interpolate(t.connections.filterConnected, {
+              count: formatNumber(counts.connected, locale),
+            })}
           </ToggleGroupItem>
           <ToggleGroupItem value="disconnected" className="tabular-nums">
-            {interpolate(t.connections.filterDisconnected, { count: counts.disconnected })}
+            {interpolate(t.connections.filterDisconnected, {
+              count: formatNumber(counts.disconnected, locale),
+            })}
           </ToggleGroupItem>
           {counts.attention > 0 ? (
             <ToggleGroupItem value="attention" className="tabular-nums">
-              {interpolate(t.connections.filterAttention, { count: counts.attention })}
+              {interpolate(t.connections.filterAttention, {
+                count: formatNumber(counts.attention, locale),
+              })}
             </ToggleGroupItem>
           ) : null}
         </ToggleGroup>
@@ -346,7 +543,7 @@ export function PersonalAccountsSection({
             value={query}
             onValueChange={setQuery}
             placeholder={t.connections.searchPlaceholder}
-            className="flex-1 sm:w-64 sm:flex-none"
+            className="flex-1 sm:w-72 sm:flex-none"
           />
 
           <ToggleGroup
@@ -377,6 +574,7 @@ export function PersonalAccountsSection({
       {hasDuplicateSession && viewMode === "table" ? (
         <Alert variant="destructive">
           <TriangleAlertIcon aria-hidden="true" />
+          <AlertTitle>{t.connections.statusLabels.paused_duplicate_session}</AlertTitle>
           <AlertDescription>{t.connections.duplicateSessionAlert}</AlertDescription>
         </Alert>
       ) : null}
@@ -406,7 +604,7 @@ export function PersonalAccountsSection({
         </Empty>
       ) : viewMode === "table" ? (
         <div className="flex flex-col gap-4">
-          <Card className="py-0">
+          <Card padding="none">
             <Table aria-label={t.connections.personalTab} className="density-compact">
               <TableHeader>
                 <TableRow>
@@ -425,7 +623,8 @@ export function PersonalAccountsSection({
                   const avatarSrc = sanitizeImageSrc(acc.avatar_url);
 
                   return (
-                    <TableRow key={acc.id}>
+                    <ContextMenu key={acc.id}>
+                      <ContextMenuTrigger className="select-text" render={<TableRow />}>
                       <TableCell>
                         <div className="flex min-w-0 items-center gap-3">
                           <Avatar className="size-9 shrink-0">
@@ -593,7 +792,21 @@ export function PersonalAccountsSection({
                           />
                         </div>
                       </TableCell>
-                    </TableRow>
+                      </ContextMenuTrigger>
+                      <AccountContextMenuContent
+                        acc={acc}
+                        isActiveWorkspace={isActiveWorkspace}
+                        isBusy={isBusy}
+                        qrStarting={qrStarting}
+                        onSelectWorkspaceAccount={onSelectWorkspaceAccount}
+                        onEdit={onEdit}
+                        onManageSettings={onManageSettings}
+                        onAccountAction={onAccountAction}
+                        onRestartQR={onRestartQR}
+                        onLogout={onLogout}
+                        onDelete={onDelete}
+                      />
+                    </ContextMenu>
                   );
                 })}
               </TableBody>
@@ -616,10 +829,11 @@ export function PersonalAccountsSection({
               const avatarSrc = sanitizeImageSrc(acc.avatar_url);
 
               return (
-                <Card key={acc.id}>
+                <ContextMenu key={acc.id}>
+                  <ContextMenuTrigger className="select-text" render={<Card />}>
                   <CardHeader>
                     <div className="flex min-w-0 items-center gap-3">
-                      <Avatar className="size-10 shrink-0">
+                      <Avatar size="lg" className="shrink-0">
                         {avatarSrc ? (
                           <AvatarImage
                             src={avatarSrc}
@@ -650,6 +864,7 @@ export function PersonalAccountsSection({
                     {acc.status === "paused_duplicate_session" ? (
                       <Alert variant="destructive">
                         <TriangleAlertIcon aria-hidden="true" />
+                        <AlertTitle>{t.connections.statusLabels.paused_duplicate_session}</AlertTitle>
                         <AlertDescription>{t.connections.duplicateSessionAlert}</AlertDescription>
                       </Alert>
                     ) : null}
@@ -657,6 +872,7 @@ export function PersonalAccountsSection({
                     {acc.last_error && acc.status !== "paused_duplicate_session" ? (
                       <Alert variant="destructive">
                         <TriangleAlertIcon aria-hidden="true" />
+                        <AlertTitle>{t.connections.statusLabels[acc.status]}</AlertTitle>
                         <AlertDescription className="line-clamp-3">{acc.last_error}</AlertDescription>
                       </Alert>
                     ) : null}
@@ -770,7 +986,21 @@ export function PersonalAccountsSection({
                       />
                     </div>
                   </CardFooter>
-                </Card>
+                  </ContextMenuTrigger>
+                  <AccountContextMenuContent
+                    acc={acc}
+                    isActiveWorkspace={isActiveWorkspace}
+                    isBusy={isBusy}
+                    qrStarting={qrStarting}
+                    onSelectWorkspaceAccount={onSelectWorkspaceAccount}
+                    onEdit={onEdit}
+                    onManageSettings={onManageSettings}
+                    onAccountAction={onAccountAction}
+                    onRestartQR={onRestartQR}
+                    onLogout={onLogout}
+                    onDelete={onDelete}
+                  />
+                </ContextMenu>
               );
             })}
           </div>

@@ -2004,3 +2004,179 @@ func TestBulkApprovalsAndTasksHTTPHandlers(t *testing.T) {
 		t.Fatalf("bulk task delete = (%d, %+v)", respTaskDel.StatusCode, taskDelRes)
 	}
 }
+
+func TestJSONGzipMultiWriteAndQZeroRespect(t *testing.T) {
+	t.Parallel()
+
+	// 1. Multi-write JSON response > 1024 bytes must keep gzip stream open across writes until Close().
+	rec := httptest.NewRecorder()
+	gzw := &jsonGzipResponseWriter{ResponseWriter: rec}
+	gzw.Header().Set("Content-Type", "application/json; charset=utf-8")
+	part1 := []byte(`{"chunk1":"` + strings.Repeat("a", 1200) + `",`)
+	part2 := []byte(`"chunk2":"` + strings.Repeat("b", 600) + `"}`)
+	if _, err := gzw.Write(part1); err != nil {
+		t.Fatalf("Write part1: %v", err)
+	}
+	if _, err := gzw.Write(part2); err != nil {
+		t.Fatalf("Write part2: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", rec.Header().Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	decoded, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil {
+		t.Fatalf("read gzip stream: %v", err)
+	}
+	want := append(append([]byte(nil), part1...), part2...)
+	if !bytes.Equal(decoded, want) {
+		t.Fatalf("multi-write gzip decoded len=%d, want %d", len(decoded), len(want))
+	}
+
+	// 2. Accept-Encoding: gzip;q=0 must NOT enable gzip compression.
+	if acceptsEncoding("gzip;q=0, deflate;q=0.5", "gzip") {
+		t.Fatal("acceptsEncoding must return false for gzip;q=0")
+	}
+	if !acceptsEncoding("br, gzip;q=0.8", "gzip") {
+		t.Fatal("acceptsEncoding must return true for gzip;q=0.8")
+	}
+}
+
+type patchPartialZaloMgr struct {
+	zalo.AccountManager
+	mu              sync.Mutex
+	lastBankReq     zalo.BankAccountRequest
+	lastAutoReply   zalo.AutoReplyRequest
+	lastProductReq  zalo.ProductRequest
+	bankAccounts    []zalo.BankAccount
+	autoReplies     []zalo.AutoReplyRule
+	catalogs        []zalo.CatalogItem
+	productsByCatID map[string][]zalo.ProductCatalogItem
+}
+
+func (m *patchPartialZaloMgr) GetListBankAccount(_ context.Context, _ string) ([]zalo.BankAccount, error) {
+	return m.bankAccounts, nil
+}
+func (m *patchPartialZaloMgr) UpdateBankAccount(_ context.Context, _, _ string, req zalo.BankAccountRequest) error {
+	m.mu.Lock()
+	m.lastBankReq = req
+	m.mu.Unlock()
+	return nil
+}
+func (m *patchPartialZaloMgr) GetAutoReplyList(_ context.Context, _ string) ([]zalo.AutoReplyRule, error) {
+	return m.autoReplies, nil
+}
+func (m *patchPartialZaloMgr) UpdateAutoReply(_ context.Context, _, _ string, req zalo.AutoReplyRequest) error {
+	m.mu.Lock()
+	m.lastAutoReply = req
+	m.mu.Unlock()
+	return nil
+}
+func (m *patchPartialZaloMgr) GetCatalogList(_ context.Context, _ string, _, _ int) ([]zalo.CatalogItem, error) {
+	return m.catalogs, nil
+}
+func (m *patchPartialZaloMgr) GetProductCatalogList(_ context.Context, _, catalogID string, _, _ int) ([]zalo.ProductCatalogItem, error) {
+	return m.productsByCatID[catalogID], nil
+}
+func (m *patchPartialZaloMgr) UpdateProductCatalog(_ context.Context, _, _ string, req zalo.ProductRequest) error {
+	m.mu.Lock()
+	m.lastProductReq = req
+	m.mu.Unlock()
+	return nil
+}
+
+func TestPatchPartialUpdateBankAutoReplyAndProduct(t *testing.T) {
+	t.Parallel()
+
+	stubMgr := &patchPartialZaloMgr{
+		bankAccounts: []zalo.BankAccount{{
+			ID:         "ba-1",
+			BIN:        "970436",
+			BankName:   "Vietcombank",
+			BankNumber: "0011223344",
+			HolderName: "NGUYEN VAN A",
+			IsDefault:  false,
+		}},
+		autoReplies: []zalo.AutoReplyRule{{
+			ID:        "ar-1",
+			Content:   "Em đang bận, sẽ phản hồi sớm ạ",
+			StartTime: 1000,
+			EndTime:   2000,
+			Scope:     1,
+			Enable:    true,
+			UIDs:      []string{"u1"},
+		}},
+		catalogs: []zalo.CatalogItem{{ID: "cat-1", Name: "Menu"}},
+		productsByCatID: map[string][]zalo.ProductCatalogItem{
+			"cat-1": {{
+				ID:          "prod-1",
+				CatalogID:   "cat-1",
+				Name:        "Cà phê sữa",
+				Price:       "35000",
+				Description: "Ngon tuyệt",
+				Photos:      []string{"https://cdn.zadn.vn/coffee.jpg"},
+			}},
+		},
+	}
+
+	db, ts := setupTestServerCustom(t, nil, false, false, stubMgr)
+	setupReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/setup/admin",
+		strings.NewReader(`{"username":"admin","password":"StrongPassword123!","display_name":"Owner","preferred_locale":"en"}`))
+	setupReq.Header.Set("Content-Type", "application/json")
+	setupResp, err := ts.Client().Do(setupReq)
+	if err != nil {
+		t.Fatalf("setup admin: %v", err)
+	}
+	cookie := setupResp.Cookies()[0]
+	_ = setupResp.Body.Close()
+
+	acctID := uuid.NewV7().String()
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
+		VALUES (?, 'Shop', 'imei-s', 'ua-s', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+
+	// 1. PATCH bank account with ONLY is_default=true preserves BIN, BankName, BankNumber, HolderName.
+	bankResp := doAuthedJSON(t, http.MethodPatch, ts.URL+"/api/v1/zalo/accounts/"+acctID+"/banks/accounts/ba-1", cookie, `{"is_default":true}`)
+	_ = bankResp.Body.Close()
+	if bankResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH bank status=%d, want 200", bankResp.StatusCode)
+	}
+	if stubMgr.lastBankReq.BIN != "970436" || stubMgr.lastBankReq.BankNumber != "0011223344" ||
+		stubMgr.lastBankReq.HolderName != "NGUYEN VAN A" || !stubMgr.lastBankReq.IsDefault {
+		t.Fatalf("PATCH bank zeroed omitted fields: %+v", stubMgr.lastBankReq)
+	}
+
+	// 2. PATCH auto-reply with ONLY enabled=false preserves content, start_time, end_time, scope, uids.
+	arResp := doAuthedJSON(t, http.MethodPatch, ts.URL+"/api/v1/zalo/accounts/"+acctID+"/business/auto-replies/ar-1", cookie, `{"enabled":false}`)
+	_ = arResp.Body.Close()
+	if arResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH auto-reply toggle status=%d, want 200", arResp.StatusCode)
+	}
+	if stubMgr.lastAutoReply.Content != "Em đang bận, sẽ phản hồi sớm ạ" || stubMgr.lastAutoReply.Enable ||
+		stubMgr.lastAutoReply.StartTime != 1000 || stubMgr.lastAutoReply.EndTime != 2000 || len(stubMgr.lastAutoReply.UIDs) != 1 {
+		t.Fatalf("PATCH auto-reply lost omitted fields: %+v", stubMgr.lastAutoReply)
+	}
+
+	// 3. PATCH product with ONLY price preserves catalog_id, name, description, photos.
+	prodResp := doAuthedJSON(t, http.MethodPatch, ts.URL+"/api/v1/zalo/accounts/"+acctID+"/business/products/prod-1", cookie, `{"price":"40000"}`)
+	_ = prodResp.Body.Close()
+	if prodResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH product price-only status=%d, want 200", prodResp.StatusCode)
+	}
+	if stubMgr.lastProductReq.CatalogID != "cat-1" || stubMgr.lastProductReq.Name != "Cà phê sữa" ||
+		stubMgr.lastProductReq.Price != "40000" || stubMgr.lastProductReq.Description != "Ngon tuyệt" ||
+		len(stubMgr.lastProductReq.Photos) != 1 || stubMgr.lastProductReq.Photos[0] != "https://cdn.zadn.vn/coffee.jpg" {
+		t.Fatalf("PATCH product zeroed omitted fields: %+v", stubMgr.lastProductReq)
+	}
+}

@@ -18,10 +18,9 @@ import {
   PlusIcon,
   ShieldBanIcon,
   ShieldCheckIcon,
-  SparklesIcon,
   StickyNoteIcon,
   TimerIcon,
-  Trash2Icon,
+  TrashIcon,
   Undo2Icon,
   UserMinusIcon,
   UserPlusIcon,
@@ -29,8 +28,10 @@ import {
   VoteIcon,
   XIcon,
 } from "lucide-react";
+import { AccountBadge } from "@/components/account-badge";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { CopyButton } from "@/components/copy-button";
+import { FileInput } from "@/components/file-input";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { OnlineStatusIndicator } from "@/components/online-status";
@@ -46,6 +47,7 @@ import {
   AttachmentDescription,
   AttachmentMedia,
   AttachmentTitle,
+  AttachmentTrigger,
 } from "@/components/ui/attachment";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -77,6 +79,7 @@ import {
 import {
   Item,
   ItemActions,
+  ItemButton,
   ItemContent,
   ItemDescription,
   ItemFooter,
@@ -101,7 +104,8 @@ import { toast } from "@/components/ui/toast";
 import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
-import { matchesSearchQuery } from "@/lib/search-normalize";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
+import { createSearchMatcher } from "@/lib/search-normalize";
 import { isPreviewableDocument } from "@/lib/doc-preview";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatDateTime, formatFileSize, formatNumber } from "@/i18n/formatters";
@@ -111,6 +115,7 @@ import {
   type MessageAttachmentDTO,
   type MessageDTO,
   type ScopeDTO,
+  type ZaloAccountDTO,
 } from "@/lib/api";
 import {
   ScopeReplyForm,
@@ -127,7 +132,11 @@ import {
   type ZaloReminderResponseDTO,
 } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
-import { isSafeExternalUrl, sanitizeImageSrc } from "@/lib/media-url";
+import {
+  isSafeExternalUrl,
+  sanitizeImageSrc,
+  sanitizeSameOriginMediaUrl,
+} from "@/lib/media-url";
 import {
   AUTO_DELETE_TTL_OPTIONS,
   buildScopeDefaults,
@@ -142,6 +151,7 @@ import {
 
 interface InfoDrawerProps {
   thread: InboxThreadDTO;
+  account?: ZaloAccountDTO | undefined;
   messages: MessageDTO[];
   boards: ZaloBoardItemDTO[];
   contactDetail: ZaloContactDTO | null;
@@ -174,7 +184,7 @@ interface InfoDrawerProps {
   onOpenComposerModal: (modal: ComposerModalKind) => void;
   onScopeUpdated: (next: ScopeDTO) => void;
   onGroupUpdated: (next: ZaloGroupDTO) => void;
-  onContactUpdated: (next: ZaloContactDTO) => void;
+  onContactUpdated: (accountId: string, next: ZaloContactDTO) => void;
 }
 
 const GROUP_SETTING_KEYS: Array<{
@@ -255,30 +265,30 @@ function SharedMediaTile({
   msgId,
   att,
   isRecalled,
+  resignedUrls,
+  onResignMediaUrl,
   onOpenLightbox,
 }: {
   accountId: string;
   msgId: string;
   att: MessageAttachmentDTO;
   isRecalled: boolean;
+  resignedUrls: Record<string, string>;
+  onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
   onOpenLightbox: (item: MediaLightboxItem) => void;
 }) {
   const { t } = useI18n();
   const rawThumb = att.thumb_url || att.url || "";
-  const [resignedThumb, setResignedThumb] = React.useState<string | null>(null);
-  const [resignedOpenUrl, setResignedOpenUrl] = React.useState<string | null>(null);
   const [failed, setFailed] = React.useState(false);
   const triedResignRef = React.useRef(false);
 
   React.useEffect(() => {
-    setResignedThumb(null);
-    setResignedOpenUrl(null);
     setFailed(false);
     triedResignRef.current = false;
   }, [rawThumb, att.url]);
 
-  const displayThumb = resignedThumb ?? rawThumb;
-  const openUrl = resignedOpenUrl ?? att.url ?? displayThumb;
+  const displayThumb = rawThumb ? (resignedUrls[rawThumb] ?? rawThumb) : "";
+  const openUrl = att.url ? (resignedUrls[att.url] ?? att.url) : displayThumb;
 
   const handleError = async () => {
     if (!rawThumb || triedResignRef.current) {
@@ -287,16 +297,11 @@ function SharedMediaTile({
     }
     triedResignRef.current = true;
     try {
-      const urls = att.url && att.url !== rawThumb ? [rawThumb, att.url] : [rawThumb];
-      const res = await zaloApi.inbox.resignMedia(accountId, {
-        urls,
-        ...(msgId ? { msg_id: msgId } : {}),
-      });
-      const nextThumb = res.urls[rawThumb];
-      const nextOpen = att.url ? (res.urls[att.url] ?? nextThumb) : nextThumb;
+      const nextThumb = await onResignMediaUrl(accountId, rawThumb, msgId);
+      if (att.url && att.url !== rawThumb) {
+        void onResignMediaUrl(accountId, att.url, msgId);
+      }
       if (nextThumb) {
-        setResignedThumb(nextThumb);
-        if (nextOpen) setResignedOpenUrl(nextOpen);
         return;
       }
     } catch {
@@ -322,17 +327,21 @@ function SharedMediaTile({
     <Button
       type="button"
       variant="outline"
+      disabled={unavailableRecalled || !openUrl}
+      focusableWhenDisabled={unavailableRecalled}
       aria-label={label}
       onClick={() => {
         if (openUrl && !unavailableRecalled) {
           onOpenLightbox({
             accountId,
+            msgId,
+            rawUrl: att.url || rawThumb,
             url: openUrl,
             title: att.file_name || t.inbox.imageAlt,
           });
         }
       }}
-      className="h-auto w-full overflow-hidden rounded-xl p-0"
+      className="h-auto w-full overflow-clip rounded-xl p-0"
     >
       <AspectRatio
         ratio="square"
@@ -353,9 +362,9 @@ function SharedMediaTile({
         {isRecalled ? (
           <Badge
             variant="secondary"
-            className="pointer-events-none absolute end-1 bottom-1"
+            className="pointer-events-none absolute end-1 bottom-1 px-1.5"
           >
-            <Undo2Icon data-icon="inline-start" aria-hidden="true" />
+            <Undo2Icon aria-hidden="true" />
             <span className="sr-only">{t.inbox.recalledBadge}</span>
           </Badge>
         ) : null}
@@ -428,12 +437,13 @@ function SharedFileAttachment({
     setDownloading(true);
     try {
       const freshUrl = (await onResignMediaUrl(accountId, rawUrl, msgId)) ?? effectiveUrl;
-      if (!freshUrl) {
+      const safeDownloadUrl = sanitizeSameOriginMediaUrl(freshUrl);
+      if (!safeDownloadUrl) {
         toast.add({ title: t.common.errorGeneric, type: "error" });
         return;
       }
       const link = document.createElement("a");
-      link.href = freshUrl;
+      link.href = safeDownloadUrl;
       link.download = att.file_name || "";
       link.rel = "noopener noreferrer";
       link.click();
@@ -453,6 +463,13 @@ function SharedFileAttachment({
       state={recalledUnavailable ? "error" : "done"}
       className="w-full"
     >
+      {canPreview ? (
+        <AttachmentTrigger
+          aria-label={`${t.inbox.previewAction}: ${displayName}`}
+          onClick={openPreview}
+          className="cursor-pointer rounded-3xl"
+        />
+      ) : null}
       <AttachmentMedia variant="icon">
         <FileIcon aria-hidden="true" />
       </AttachmentMedia>
@@ -503,8 +520,9 @@ function SharedFileAttachment({
   );
 }
 
-export function InfoDrawer({
+export const InfoDrawer = React.memo(function InfoDrawer({
   thread,
+  account,
   messages,
   boards,
   contactDetail,
@@ -541,6 +559,7 @@ export function InfoDrawer({
 }: InfoDrawerProps) {
   const { locale, t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
   const groupAvatarInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [aliasDraft, setAliasDraft] = React.useState("");
@@ -561,18 +580,31 @@ export function InfoDrawer({
   const [rsvpByReminderId, setRsvpByReminderId] = React.useState<
     Record<string, ZaloReminderResponseDTO[]>
   >({});
+  const [loadingRsvpId, setLoadingRsvpId] = React.useState<string | null>(null);
+
+  const activeContactDetail =
+    contactDetail && contactDetail.user_id === thread.thread_id ? contactDetail : null;
+  const activeGroupDetail =
+    groupDetail && groupDetail.group_id === thread.thread_id ? groupDetail : null;
 
   React.useEffect(() => {
-    setAliasDraft(contactDetail?.alias ?? "");
-  }, [contactDetail?.alias, thread.thread_id]);
+    setAliasDraft(activeContactDetail?.alias ?? "");
+  }, [activeContactDetail?.alias, thread.thread_id]);
 
   React.useEffect(() => {
-    setGroupNameDraft(groupDetail?.name ?? thread.display_name);
-  }, [groupDetail?.name, thread.display_name, thread.thread_id]);
+    setGroupNameDraft(activeGroupDetail?.name ?? thread.display_name);
+  }, [activeGroupDetail?.name, thread.display_name, thread.thread_id]);
 
   React.useEffect(() => {
     setSectionTab("overview");
     setMemberSearch("");
+    setAddMemberUid(null);
+    setBusyAction(null);
+    setSavingAlias(false);
+    setSavingGroupName(false);
+    setSavingScope(false);
+    setRsvpByReminderId({});
+    setLoadingRsvpId(null);
   }, [thread.account_id, thread.thread_id]);
 
   const muted = isThreadMuted(thread.mute_until, nowMs);
@@ -603,7 +635,9 @@ export function InfoDrawer({
 
   const loadedThreadKeyRef = React.useRef<string>(threadKey);
   const currentThreadKeyRef = React.useRef<string>(threadKey);
-  currentThreadKeyRef.current = threadKey;
+  React.useLayoutEffect(() => {
+    currentThreadKeyRef.current = threadKey;
+  });
   const prevBaselineRef = React.useRef<ScopeDTO>(baselineScope);
 
   React.useEffect(() => {
@@ -662,8 +696,6 @@ export function InfoDrawer({
   const autoDeleteDirty = autoDeleteDraft !== baselineAutoDelete;
 
   // Group Settings Draft — explicit Save/Cancel, never auto-saved
-  const activeGroupDetail =
-    groupDetail && groupDetail.group_id === thread.thread_id ? groupDetail : null;
   const baselineGroupSettings = React.useMemo(
     () => (activeGroupDetail ? normalizeGroupSettings(activeGroupDetail.settings) : null),
     [activeGroupDetail],
@@ -742,88 +774,131 @@ export function InfoDrawer({
 
   const handleSaveAlias = async () => {
     if (savingAlias) return;
+    const targetThreadKey = threadKey;
+    const targetAccountId = thread.account_id;
+    const targetThreadId = thread.thread_id;
+    const snapshotContact = activeContactDetail;
+    const trimmed = aliasDraft.trim();
     setSavingAlias(true);
     try {
-      const trimmed = aliasDraft.trim();
       if (trimmed) {
-        await zaloApi.contacts.setAlias(thread.account_id, thread.thread_id, trimmed);
+        await zaloApi.contacts.setAlias(targetAccountId, targetThreadId, trimmed);
       } else {
-        await zaloApi.contacts.removeAlias(thread.account_id, thread.thread_id);
+        await zaloApi.contacts.removeAlias(targetAccountId, targetThreadId);
       }
-      if (contactDetail) {
-        onContactUpdated({ ...contactDetail, alias: trimmed });
+      if (snapshotContact) {
+        onContactUpdated(targetAccountId, { ...snapshotContact, alias: trimmed });
       }
-      toast.add({ title: t.common.save, type: "success" });
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        toast.add({ title: t.common.savedToast, type: "success" });
+      }
     } catch (err) {
-      toast.add({
-        title: err instanceof Error ? err.message : t.common.errorGeneric,
-        type: "error",
-      });
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
     } finally {
-      setSavingAlias(false);
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        setSavingAlias(false);
+      }
     }
   };
 
   const handleClearAlias = async () => {
+    if (savingAlias) return;
+    const targetThreadKey = threadKey;
+    const targetAccountId = thread.account_id;
+    const targetThreadId = thread.thread_id;
+    const snapshotContact = activeContactDetail;
     setSavingAlias(true);
     try {
-      await zaloApi.contacts.removeAlias(thread.account_id, thread.thread_id);
-      setAliasDraft("");
-      if (contactDetail) {
-        onContactUpdated({ ...contactDetail, alias: "" });
+      await zaloApi.contacts.removeAlias(targetAccountId, targetThreadId);
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        setAliasDraft("");
       }
-      toast.add({ title: t.common.save, type: "success" });
+      if (snapshotContact) {
+        onContactUpdated(targetAccountId, { ...snapshotContact, alias: "" });
+      }
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        toast.add({ title: t.common.savedToast, type: "success" });
+      }
     } catch (err) {
-      toast.add({
-        title: err instanceof Error ? err.message : t.common.errorGeneric,
-        type: "error",
-      });
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
     } finally {
-      setSavingAlias(false);
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        setSavingAlias(false);
+      }
     }
   };
 
   const handleSaveGroupName = async () => {
     const trimmed = groupNameDraft.trim();
     if (!trimmed || savingGroupName) return;
+    const targetThreadKey = threadKey;
+    const targetAccountId = thread.account_id;
+    const targetThreadId = thread.thread_id;
+    const snapshotGroup = activeGroupDetail;
     setSavingGroupName(true);
     try {
-      const res = await zaloApi.groups.update(thread.account_id, thread.thread_id, {
+      const res = await zaloApi.groups.update(targetAccountId, targetThreadId, {
         name: trimmed,
       });
-      const merged = mergeUpdatedGroup(activeGroupDetail, {
+      const merged = mergeUpdatedGroup(snapshotGroup, {
         ...res.group,
-        account_id: res.group.account_id || thread.account_id,
+        account_id: res.group.account_id || targetAccountId,
       });
       onGroupUpdated(merged);
-      toast.add({ title: t.common.save, type: "success" });
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        toast.add({ title: t.common.savedToast, type: "success" });
+      }
     } catch (err) {
-      toast.add({
-        title: err instanceof Error ? err.message : t.common.errorGeneric,
-        type: "error",
-      });
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
     } finally {
-      setSavingGroupName(false);
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        setSavingGroupName(false);
+      }
     }
   };
 
   const handleGroupAvatarUpload = async (file: File) => {
+    const targetThreadKey = threadKey;
+    const targetAccountId = thread.account_id;
+    const targetThreadId = thread.thread_id;
+    const snapshotGroup = activeGroupDetail;
     setBusyAction("avatar");
     try {
       const form = new FormData();
       form.append("file", file);
-      const res = await zaloApi.groups.changeAvatar(thread.account_id, thread.thread_id, form);
-      if (groupDetail) {
-        onGroupUpdated({ ...groupDetail, avatar_url: res.avatar_url });
+      const res = await zaloApi.groups.changeAvatar(targetAccountId, targetThreadId, form);
+      if (snapshotGroup) {
+        onGroupUpdated({ ...snapshotGroup, avatar_url: res.avatar_url });
       }
-      toast.add({ title: t.common.save, type: "success" });
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        toast.add({ title: t.common.savedToast, type: "success" });
+      }
     } catch (err) {
-      toast.add({
-        title: err instanceof Error ? err.message : t.common.errorGeneric,
-        type: "error",
-      });
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
     } finally {
-      setBusyAction(null);
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        setBusyAction((cur) => (cur === "avatar" ? null : cur));
+      }
     }
   };
 
@@ -926,37 +1001,52 @@ export function InfoDrawer({
         setScopeDraft(normalized);
       }
       onScopeUpdated(normalized);
-      toast.add({ title: t.common.save, type: "success" });
+      toast.add({ title: t.common.savedToast, type: "success" });
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setSavingScope(false);
+      if (currentThreadKeyRef.current === savedThreadKey) {
+        setSavingScope(false);
+      }
     }
   };
 
   const handleLoadReminderResponses = async (reminderId: string) => {
+    if (loadingRsvpId === reminderId) return;
+    const targetThreadKey = threadKey;
+    const targetAccountId = thread.account_id;
+    setLoadingRsvpId(reminderId);
     try {
-      const resps = await zaloApi.boards.listReminderResponses(thread.account_id, reminderId);
-      setRsvpByReminderId((prev) => ({ ...prev, [reminderId]: resps }));
+      const resps = await zaloApi.boards.listReminderResponses(targetAccountId, reminderId);
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        setRsvpByReminderId((prev) => ({ ...prev, [reminderId]: resps }));
+      }
     } catch (err) {
-      toast.add({
-        title: err instanceof Error ? err.message : t.common.errorGeneric,
-        type: "error",
-      });
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      }
+    } finally {
+      if (currentThreadKeyRef.current === targetThreadKey) {
+        setLoadingRsvpId((cur) => (cur === reminderId ? null : cur));
+      }
     }
   };
 
-  const members = groupDetail?.members ?? [];
-  const filteredMembers = React.useMemo(
-    () =>
-      members.filter((m) =>
-        matchesSearchQuery(memberSearch, m.display_name, m.alias, m.original_name, m.user_id),
-      ),
-    [members, memberSearch],
-  );
+  const deferredMemberSearch = React.useDeferredValue(memberSearch);
+  const members = activeGroupDetail?.members ?? [];
+  const filteredMembers = React.useMemo(() => {
+    if (!deferredMemberSearch.trim()) return members;
+    const match = createSearchMatcher(deferredMemberSearch);
+    return members.filter((m) =>
+      match(m.display_name, m.alias, m.original_name, m.user_id),
+    );
+  }, [members, deferredMemberSearch]);
 
   const addableFriends = React.useMemo(() => {
     const memberIds = new Set(members.map((m) => m.user_id));
@@ -985,11 +1075,15 @@ export function InfoDrawer({
 
   const displayTitle = thread.is_my_cloud
     ? t.inbox.myCloudTitle
-    : groupDetail?.name || contactDetail?.alias || contactDetail?.display_name || thread.display_name || thread.thread_id;
+    : activeGroupDetail?.name ||
+      activeContactDetail?.alias ||
+      activeContactDetail?.display_name ||
+      thread.display_name ||
+      thread.thread_id;
 
-  const avatarSrc = sanitizeImageSrc(
-    groupDetail?.avatar_url || contactDetail?.avatar_url || thread.avatar_url,
-  );
+  const rawAvatarUrl =
+    activeGroupDetail?.avatar_url || activeContactDetail?.avatar_url || thread.avatar_url;
+  const avatarSrc = sanitizeImageSrc(rawAvatarUrl);
 
   return (
     <ScrollArea className="min-h-0 flex-1">
@@ -997,42 +1091,43 @@ export function InfoDrawer({
         {/* Header Profile Summary */}
         <div className="flex flex-col items-center gap-2 text-center">
           <div className="relative">
-            <Button
-              type="button"
-              variant="ghost"
-              disabled={!avatarSrc}
-              onClick={() => {
-                if (avatarSrc) {
+            {avatarSrc ? (
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() =>
                   onOpenLightbox({
                     accountId: thread.account_id,
+                    rawUrl: rawAvatarUrl || avatarSrc,
                     url: avatarSrc,
                     title: displayTitle,
-                  });
+                  })
                 }
-              }}
-              className="h-auto rounded-full p-0"
-              aria-label={displayTitle}
-            >
+                className="h-auto rounded-full p-0"
+                aria-label={displayTitle}
+              >
+                <Avatar className="size-16">
+                  <AvatarImage src={avatarSrc} alt="" />
+                  <AvatarFallback className="text-base">
+                    {initialsFromName(displayTitle)}
+                  </AvatarFallback>
+                </Avatar>
+              </Button>
+            ) : (
               <Avatar className="size-16">
-                {avatarSrc ? <AvatarImage src={avatarSrc} alt="" /> : null}
                 <AvatarFallback className="text-base">
                   {initialsFromName(displayTitle)}
                 </AvatarFallback>
               </Avatar>
-            </Button>
+            )}
             {thread.thread_type === "group" ? (
               <>
-                <input
+                <FileInput
                   ref={groupAvatarInputRef}
-                  type="file"
                   accept="image/jpeg,image/png,image/webp"
-                  tabIndex={-1}
-                  aria-hidden="true"
-                  className="sr-only"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
+                  onFilesChange={(files) => {
+                    const f = files[0];
                     if (f) void handleGroupAvatarUpload(f);
-                    e.target.value = "";
                   }}
                 />
                 <Tooltip>
@@ -1040,12 +1135,12 @@ export function InfoDrawer({
                     render={
                       <Button
                         type="button"
-                        variant="secondary"
+                        variant="outline"
                         size="icon-xs"
                         aria-label={t.connections.zaloSettings.uploadAvatarAction}
                         disabled={busyAction === "avatar"}
                         onClick={() => groupAvatarInputRef.current?.click()}
-                        className="absolute -end-1 -bottom-1 rounded-full border border-border shadow-sm"
+                        className="absolute -end-1 -bottom-1 rounded-full shadow-sm"
                       />
                     }
                   >
@@ -1063,11 +1158,11 @@ export function InfoDrawer({
                 displayTitle
               ) : (
                 <ContactName
-                  displayName={contactDetail?.display_name || thread.display_name}
-                  alias={contactDetail?.alias || thread.alias}
+                  displayName={activeContactDetail?.display_name || thread.display_name}
+                  alias={activeContactDetail?.alias || thread.alias}
                   originalName={
-                    contactDetail?.original_name ||
-                    contactDetail?.zalo_name ||
+                    activeContactDetail?.original_name ||
+                    activeContactDetail?.zalo_name ||
                     thread.original_name
                   }
                   fallback={thread.thread_id}
@@ -1077,15 +1172,21 @@ export function InfoDrawer({
             {thread.thread_type === "group" ? (
               <p className="text-xs text-muted-foreground tabular-nums">
                 {interpolate(t.inbox.membersCount, {
-                  count: formatNumber(groupDetail?.total_members ?? members.length, locale),
+                  count: formatNumber(activeGroupDetail?.total_members ?? members.length, locale),
                 })}
               </p>
             ) : thread.is_my_cloud ? (
-              <p className="text-xs text-muted-foreground">{thread.account_label}</p>
+              <div className="pt-0.5">
+                <AccountBadge
+                  label={thread.account_label}
+                  colorTag={account?.color_tag}
+                  account={account}
+                />
+              </div>
             ) : (
               <OnlineStatusIndicator
-                online={isOnline || Boolean(contactDetail?.is_online)}
-                lastOnlineAt={contactDetail?.last_online_at}
+                online={isOnline || Boolean(activeContactDetail?.is_online)}
+                lastOnlineAt={activeContactDetail?.last_online_at}
                 className="justify-center"
               />
             )}
@@ -1195,81 +1296,104 @@ export function InfoDrawer({
           <TabsContent value="overview" className="flex flex-col gap-4 pt-3">
             {/* 1-1 Alias Editor */}
             {thread.thread_type === "user" && !thread.is_my_cloud ? (
-              <FieldGroup>
-                <Field>
-                  <FieldLabel htmlFor="inbox-alias-input">{t.inbox.aliasLabel}</FieldLabel>
-                  <InputGroup>
-                    <InputGroupInput
-                      id="inbox-alias-input"
-                      value={aliasDraft}
-                      placeholder={t.inbox.aliasPlaceholder}
-                      onChange={(e) => setAliasDraft(e.target.value)}
-                      onCompositionEnd={onCompositionEnd}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !isImeComposing(e)) {
-                          e.preventDefault();
-                          void handleSaveAlias();
-                        }
-                      }}
-                    />
-                    <InputGroupAddon align="inline-end" className="gap-1">
-                      {contactDetail?.alias ? (
-                        <InputGroupButton
-                          size="icon-xs"
-                          aria-label={t.inbox.clearAliasAction}
-                          disabled={savingAlias}
-                          onClick={() => void handleClearAlias()}
-                        >
-                          <XIcon aria-hidden="true" />
-                        </InputGroupButton>
-                      ) : null}
-                      <InputGroupButton
-                        variant="outline"
-                        size="xs"
+              <form
+                noValidate
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSaveAlias();
+                }}
+              >
+                <FieldGroup>
+                  <Field data-disabled={savingAlias || undefined}>
+                    <FieldLabel htmlFor="inbox-alias-input">{t.inbox.aliasLabel}</FieldLabel>
+                    <InputGroup>
+                      <InputGroupInput
+                        id="inbox-alias-input"
                         disabled={savingAlias}
-                        onClick={() => void handleSaveAlias()}
-                      >
-                        {savingAlias ? <Spinner data-icon="inline-start" /> : null}
-                        <span>{t.inbox.saveAliasAction}</span>
-                      </InputGroupButton>
-                    </InputGroupAddon>
-                  </InputGroup>
-                </Field>
-              </FieldGroup>
+                        value={aliasDraft}
+                        placeholder={t.inbox.aliasPlaceholder}
+                        onChange={(e) => setAliasDraft(e.target.value)}
+                        onCompositionEnd={onCompositionEnd}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && isImeComposing(e)) {
+                            e.preventDefault();
+                          }
+                        }}
+                      />
+                      <InputGroupAddon align="inline-end" className="gap-1">
+                        {activeContactDetail?.alias ? (
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <InputGroupButton
+                                  size="icon-xs"
+                                  aria-label={t.inbox.clearAliasAction}
+                                  disabled={savingAlias}
+                                  onClick={() => void handleClearAlias()}
+                                />
+                              }
+                            >
+                              <XIcon aria-hidden="true" />
+                            </TooltipTrigger>
+                            <TooltipContent>{t.inbox.clearAliasAction}</TooltipContent>
+                          </Tooltip>
+                        ) : null}
+                        <InputGroupButton
+                          type="submit"
+                          variant="outline"
+                          size="xs"
+                          disabled={savingAlias}
+                        >
+                          {savingAlias ? <Spinner data-icon="inline-start" /> : null}
+                          <span>{t.inbox.saveAliasAction}</span>
+                        </InputGroupButton>
+                      </InputGroupAddon>
+                    </InputGroup>
+                  </Field>
+                </FieldGroup>
+              </form>
             ) : null}
 
             {/* Group Name Editor */}
             {thread.thread_type === "group" ? (
-              <FieldGroup>
-                <Field>
-                  <FieldLabel htmlFor="inbox-group-name-input">{t.inbox.groupNameLabel}</FieldLabel>
-                  <InputGroup>
-                    <InputGroupInput
-                      id="inbox-group-name-input"
-                      value={groupNameDraft}
-                      onChange={(e) => setGroupNameDraft(e.target.value)}
-                      onCompositionEnd={onCompositionEnd}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !isImeComposing(e)) {
-                          e.preventDefault();
-                          void handleSaveGroupName();
-                        }
-                      }}
-                    />
-                    <InputGroupAddon align="inline-end">
-                      <InputGroupButton
-                        variant="outline"
-                        size="xs"
-                        disabled={savingGroupName || !groupNameDraft.trim()}
-                        onClick={() => void handleSaveGroupName()}
-                      >
-                        {savingGroupName ? <Spinner data-icon="inline-start" /> : null}
-                        <span>{t.common.save}</span>
-                      </InputGroupButton>
-                    </InputGroupAddon>
-                  </InputGroup>
-                </Field>
-              </FieldGroup>
+              <form
+                noValidate
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSaveGroupName();
+                }}
+              >
+                <FieldGroup>
+                  <Field data-disabled={savingGroupName || undefined}>
+                    <FieldLabel htmlFor="inbox-group-name-input">{t.inbox.groupNameLabel}</FieldLabel>
+                    <InputGroup>
+                      <InputGroupInput
+                        id="inbox-group-name-input"
+                        disabled={savingGroupName}
+                        value={groupNameDraft}
+                        onChange={(e) => setGroupNameDraft(e.target.value)}
+                        onCompositionEnd={onCompositionEnd}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && isImeComposing(e)) {
+                            e.preventDefault();
+                          }
+                        }}
+                      />
+                      <InputGroupAddon align="inline-end">
+                        <InputGroupButton
+                          type="submit"
+                          variant="outline"
+                          size="xs"
+                          disabled={savingGroupName || !groupNameDraft.trim()}
+                        >
+                          {savingGroupName ? <Spinner data-icon="inline-start" /> : null}
+                          <span>{t.common.save}</span>
+                        </InputGroupButton>
+                      </InputGroupAddon>
+                    </InputGroup>
+                  </Field>
+                </FieldGroup>
+              </form>
             ) : null}
 
             {/* Disappearing Messages Auto-Delete TTL */}
@@ -1362,18 +1486,12 @@ export function InfoDrawer({
                     {mutualGroups.map((g) => {
                       const safeGroupAvatar = sanitizeImageSrc(g.avatar_url);
                       return (
-                        <Item
+                        <ItemButton
                           key={g.group_id}
                           role="listitem"
                           size="xs"
                           variant="outline"
-                          render={
-                            <button
-                              type="button"
-                              onClick={() => onSelectThread(thread.account_id, g.group_id)}
-                              className="w-full text-start hover:bg-muted/60"
-                            />
-                          }
+                          onClick={() => onSelectThread(thread.account_id, g.group_id)}
                         >
                           <ItemMedia>
                             <Avatar size="sm">
@@ -1389,7 +1507,7 @@ export function InfoDrawer({
                               })}
                             </ItemDescription>
                           </ItemContent>
-                        </Item>
+                        </ItemButton>
                       );
                     })}
                   </ItemGroup>
@@ -1434,6 +1552,8 @@ export function InfoDrawer({
                         msgId={msgId}
                         att={att}
                         isRecalled={isRecalled}
+                        resignedUrls={resignedUrls}
+                        onResignMediaUrl={onResignMediaUrl}
                         onOpenLightbox={onOpenLightbox}
                       />
                     ))}
@@ -1535,25 +1655,43 @@ export function InfoDrawer({
               <>
                 <Separator />
                 <div className="flex flex-col gap-1.5">
-                  {contactDetail?.is_blocked ? (
+                  {activeContactDetail?.is_blocked ? (
                     <Button
                       type="button"
                       variant="outline"
                       size="sm"
+                      disabled={busyAction !== null}
                       onClick={async () => {
+                        if (busyAction !== null) return;
+                        const targetThreadKey = threadKey;
+                        const targetAccountId = thread.account_id;
+                        const targetThreadId = thread.thread_id;
+                        setBusyAction("unblock");
                         try {
-                          await zaloApi.contacts.unblockUser(thread.account_id, thread.thread_id);
-                          onRefreshDetails();
-                          toast.add({ title: t.common.save, type: "success" });
+                          await zaloApi.contacts.unblockUser(targetAccountId, targetThreadId);
+                          if (currentThreadKeyRef.current === targetThreadKey) {
+                            onRefreshDetails();
+                            toast.add({ title: t.contacts.userUnblockedToast, type: "success" });
+                          }
                         } catch (err) {
-                          toast.add({
-                            title: err instanceof Error ? err.message : t.common.errorGeneric,
-                            type: "error",
-                          });
+                          if (currentThreadKeyRef.current === targetThreadKey) {
+                            toast.add({
+                              title: err instanceof Error ? err.message : t.common.errorGeneric,
+                              type: "error",
+                            });
+                          }
+                        } finally {
+                          if (currentThreadKeyRef.current === targetThreadKey) {
+                            setBusyAction((cur) => (cur === "unblock" ? null : cur));
+                          }
                         }
                       }}
                     >
-                      <ShieldCheckIcon data-icon="inline-start" aria-hidden="true" />
+                      {busyAction === "unblock" ? (
+                        <Spinner data-icon="inline-start" />
+                      ) : (
+                        <ShieldCheckIcon data-icon="inline-start" aria-hidden="true" />
+                      )}
                       <span>{t.inbox.unblockUserAction}</span>
                     </Button>
                   ) : (
@@ -1561,6 +1699,7 @@ export function InfoDrawer({
                       type="button"
                       variant="outline"
                       size="sm"
+                      disabled={busyAction !== null}
                       onClick={() =>
                         onOpenConfirm({
                           kind: "block_user",
@@ -1579,27 +1718,45 @@ export function InfoDrawer({
                     type="button"
                     variant="outline"
                     size="sm"
+                    disabled={busyAction !== null}
                     onClick={async () => {
+                      if (busyAction !== null) return;
+                      const targetThreadKey = threadKey;
+                      const targetAccountId = thread.account_id;
+                      const targetThreadId = thread.thread_id;
+                      const nextBlocked = !activeContactDetail?.is_feed_blocked;
+                      setBusyAction("feed_block");
                       try {
-                        const nextBlocked = !contactDetail?.is_feed_blocked;
                         await zaloApi.contacts.setFeedBlock(
-                          thread.account_id,
-                          thread.thread_id,
+                          targetAccountId,
+                          targetThreadId,
                           nextBlocked,
                         );
-                        onRefreshDetails();
-                        toast.add({ title: t.common.save, type: "success" });
+                        if (currentThreadKeyRef.current === targetThreadKey) {
+                          onRefreshDetails();
+                          toast.add({ title: t.common.savedToast, type: "success" });
+                        }
                       } catch (err) {
-                        toast.add({
-                          title: err instanceof Error ? err.message : t.common.errorGeneric,
-                          type: "error",
-                        });
+                        if (currentThreadKeyRef.current === targetThreadKey) {
+                          toast.add({
+                            title: err instanceof Error ? err.message : t.common.errorGeneric,
+                            type: "error",
+                          });
+                        }
+                      } finally {
+                        if (currentThreadKeyRef.current === targetThreadKey) {
+                          setBusyAction((cur) => (cur === "feed_block" ? null : cur));
+                        }
                       }
                     }}
                   >
-                    <EyeOffIcon data-icon="inline-start" aria-hidden="true" />
+                    {busyAction === "feed_block" ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <EyeOffIcon data-icon="inline-start" aria-hidden="true" />
+                    )}
                     <span>
-                      {contactDetail?.is_feed_blocked
+                      {activeContactDetail?.is_feed_blocked
                         ? t.inbox.unblockFeedAction
                         : t.inbox.blockFeedAction}
                     </span>
@@ -1609,6 +1766,7 @@ export function InfoDrawer({
                     type="button"
                     variant="outline"
                     size="sm"
+                    disabled={busyAction !== null}
                     onClick={() =>
                       onOpenComposerModal({
                         kind: "report",
@@ -1622,11 +1780,12 @@ export function InfoDrawer({
                     <span>{t.inbox.reportUserAction}</span>
                   </Button>
 
-                  {contactDetail?.is_friend ? (
+                  {activeContactDetail?.is_friend ? (
                     <Button
                       type="button"
                       variant="destructive"
                       size="sm"
+                      disabled={busyAction !== null}
                       onClick={() =>
                         onOpenConfirm({
                           kind: "remove_friend",
@@ -1679,7 +1838,7 @@ export function InfoDrawer({
                         })
                       }
                     >
-                      <Trash2Icon data-icon="inline-start" aria-hidden="true" />
+                      <TrashIcon data-icon="inline-start" aria-hidden="true" />
                       <span>{t.inbox.disperseGroupAction}</span>
                     </Button>
                   ) : null}
@@ -1691,7 +1850,7 @@ export function InfoDrawer({
           {/* GROUP MEMBERS TAB */}
           {thread.thread_type === "group" ? (
             <TabsContent value="members" className="flex flex-col gap-3 pt-3">
-              {!groupDetail && groupError ? (
+              {!activeGroupDetail && groupError ? (
                 <LoadErrorAlert message={groupError} onRetry={onRefreshDetails} />
               ) : null}
 
@@ -1702,59 +1861,67 @@ export function InfoDrawer({
                   <CardAction>
                     <Switch
                       id="info-invite-link-switch"
-                      checked={Boolean(groupDetail?.invite_link_enabled)}
-                      disabled={!isGroupAdmin || busyAction === "invite_link"}
+                      checked={Boolean(activeGroupDetail?.invite_link_enabled)}
+                      disabled={!isGroupAdmin || busyAction !== null}
                       aria-label={
-                        groupDetail?.invite_link_enabled
+                        activeGroupDetail?.invite_link_enabled
                           ? t.inbox.disableLinkAction
                           : t.inbox.enableLinkAction
                       }
                       onCheckedChange={async (checked) => {
-                        if (busyAction === "invite_link") return;
+                        if (busyAction !== null) return;
+                        const targetThreadKey = threadKey;
+                        const targetAccountId = thread.account_id;
+                        const targetThreadId = thread.thread_id;
+                        const snapshotGroup = activeGroupDetail;
                         setBusyAction("invite_link");
                         try {
                           if (checked) {
                             const res = await zaloApi.groups.enableLink(
-                              thread.account_id,
-                              thread.thread_id,
+                              targetAccountId,
+                              targetThreadId,
                             );
-                            if (groupDetail) {
+                            if (snapshotGroup) {
                               onGroupUpdated({
-                                ...groupDetail,
+                                ...snapshotGroup,
                                 invite_link: res.link,
                                 invite_link_enabled: res.enabled,
                               });
                             }
                           } else {
-                            await zaloApi.groups.disableLink(thread.account_id, thread.thread_id);
-                            if (groupDetail) {
-                              onGroupUpdated({ ...groupDetail, invite_link_enabled: false });
+                            await zaloApi.groups.disableLink(targetAccountId, targetThreadId);
+                            if (snapshotGroup) {
+                              onGroupUpdated({ ...snapshotGroup, invite_link_enabled: false });
                             }
                           }
                         } catch (err) {
-                          toast.add({
-                            title: err instanceof Error ? err.message : t.common.errorGeneric,
-                            type: "error",
-                          });
+                          if (currentThreadKeyRef.current === targetThreadKey) {
+                            toast.add({
+                              title: err instanceof Error ? err.message : t.common.errorGeneric,
+                              type: "error",
+                            });
+                          }
                         } finally {
-                          setBusyAction((cur) => (cur === "invite_link" ? null : cur));
+                          if (currentThreadKeyRef.current === targetThreadKey) {
+                            setBusyAction((cur) => (cur === "invite_link" ? null : cur));
+                          }
                         }
                       }}
                     />
                   </CardAction>
                 </CardHeader>
-                {groupDetail?.invite_link_enabled && groupDetail.invite_link ? (
+                {activeGroupDetail?.invite_link_enabled && activeGroupDetail.invite_link ? (
                   <CardContent>
                     <InputGroup>
                       <InputGroupInput
-                        value={groupDetail.invite_link}
+                        value={activeGroupDetail.invite_link}
                         readOnly
                         className="text-xs"
                         aria-label={t.inbox.inviteLinkTitle}
                       />
                       <InputGroupAddon align="inline-end">
                         <CopyButton
-                          value={groupDetail.invite_link}
+                          value={activeGroupDetail.invite_link}
                           label={t.inbox.copyLinkAction}
                         />
                       </InputGroupAddon>
@@ -1765,57 +1932,77 @@ export function InfoDrawer({
 
               {/* Add Member Picker */}
               {addableFriends.length > 0 ? (
-                <Field>
-                  <FieldLabel htmlFor="info-add-member-select" className="sr-only">
-                    {t.inbox.addMemberAction}
-                  </FieldLabel>
-                  <div className="flex items-center gap-1.5">
-                    <SearchableCombobox
-                      id="info-add-member-select"
-                      ariaLabel={t.inbox.addMemberAction}
-                      items={addableFriends}
-                      value={addMemberUid}
-                      placeholder={t.inbox.addMemberAction}
-                      onValueChange={(val) => setAddMemberUid(val)}
-                      className="min-w-0 flex-1"
-                    />
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="icon-sm"
-                            disabled={!addMemberUid}
-                            aria-label={t.inbox.addMemberAction}
-                            onClick={async () => {
-                              if (!addMemberUid) return;
-                              try {
-                                await zaloApi.groups.addMembers(
-                                  thread.account_id,
-                                  thread.thread_id,
-                                  [addMemberUid],
-                                );
-                                setAddMemberUid(null);
-                                onRefreshDetails();
-                                toast.add({ title: t.common.save, type: "success" });
-                              } catch (err) {
-                                toast.add({
-                                  title:
-                                    err instanceof Error ? err.message : t.common.errorGeneric,
-                                  type: "error",
-                                });
-                              }
-                            }}
-                          />
-                        }
-                      >
-                        <UserPlusIcon aria-hidden="true" />
-                      </TooltipTrigger>
-                      <TooltipContent>{t.inbox.addMemberAction}</TooltipContent>
-                    </Tooltip>
-                  </div>
-                </Field>
+                <FieldGroup>
+                  <Field data-disabled={busyAction === "add_member" || undefined}>
+                    <FieldLabel htmlFor="info-add-member-select" className="sr-only">
+                      {t.inbox.addMemberAction}
+                    </FieldLabel>
+                    <div className="flex items-center gap-1.5">
+                      <SearchableCombobox
+                        id="info-add-member-select"
+                        ariaLabel={t.inbox.addMemberAction}
+                        items={addableFriends}
+                        value={addMemberUid}
+                        disabled={busyAction !== null}
+                        placeholder={t.inbox.addMemberAction}
+                        onValueChange={(val) => setAddMemberUid(val)}
+                        className="min-w-0 flex-1"
+                      />
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="icon-sm"
+                              disabled={!addMemberUid || busyAction !== null}
+                              aria-label={t.inbox.addMemberAction}
+                              onClick={async () => {
+                                if (!addMemberUid || busyAction !== null) return;
+                                const targetThreadKey = threadKey;
+                                const targetAccountId = thread.account_id;
+                                const targetThreadId = thread.thread_id;
+                                const targetMemberUid = addMemberUid;
+                                setBusyAction("add_member");
+                                try {
+                                  await zaloApi.groups.addMembers(
+                                    targetAccountId,
+                                    targetThreadId,
+                                    [targetMemberUid],
+                                  );
+                                  if (currentThreadKeyRef.current === targetThreadKey) {
+                                    setAddMemberUid(null);
+                                    onRefreshDetails();
+                                    toast.add({ title: t.common.savedToast, type: "success" });
+                                  }
+                                } catch (err) {
+                                  if (currentThreadKeyRef.current === targetThreadKey) {
+                                    toast.add({
+                                      title:
+                                        err instanceof Error ? err.message : t.common.errorGeneric,
+                                      type: "error",
+                                    });
+                                  }
+                                } finally {
+                                  if (currentThreadKeyRef.current === targetThreadKey) {
+                                    setBusyAction((cur) => (cur === "add_member" ? null : cur));
+                                  }
+                                }
+                              }}
+                            />
+                          }
+                        >
+                          {busyAction === "add_member" ? (
+                            <Spinner />
+                          ) : (
+                            <UserPlusIcon aria-hidden="true" />
+                          )}
+                        </TooltipTrigger>
+                        <TooltipContent>{t.inbox.addMemberAction}</TooltipContent>
+                      </Tooltip>
+                    </div>
+                  </Field>
+                </FieldGroup>
               ) : null}
 
               {/* Search Members */}
@@ -1864,40 +2051,63 @@ export function InfoDrawer({
                       {isGroupAdmin && m.role !== "owner" ? (
                         <ItemActions>
                           <DropdownMenu>
-                            <DropdownMenuTrigger
-                              render={
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  aria-label={interpolate(t.common.actionsForAria, {
-                                    name: memberName,
-                                  })}
-                                />
-                              }
-                            >
-                              <MoreHorizontalIcon aria-hidden="true" />
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <DropdownMenuTrigger
+                                    render={
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon-xs"
+                                        disabled={busyAction !== null}
+                                        aria-label={interpolate(t.common.actionsForAria, {
+                                          name: memberName,
+                                        })}
+                                      />
+                                    }
+                                  />
+                                }
+                              >
+                                <MoreHorizontalIcon aria-hidden="true" />
+                              </TooltipTrigger>
+                              <TooltipContent>{t.common.actions}</TooltipContent>
+                            </Tooltip>
+                            <DropdownMenuContent align="end" finalFocus={menuFinalFocus}>
                               <DropdownMenuGroup>
                                 {m.role === "deputy" ? (
                                   <DropdownMenuItem
+                                    disabled={busyAction !== null}
                                     onClick={async () => {
+                                      if (busyAction !== null) return;
+                                      const targetThreadKey = threadKey;
+                                      const targetAccountId = thread.account_id;
+                                      const targetThreadId = thread.thread_id;
+                                      const actionKey = `demote:${m.user_id}`;
+                                      setBusyAction(actionKey);
                                       try {
                                         await zaloApi.groups.removeDeputy(
-                                          thread.account_id,
-                                          thread.thread_id,
+                                          targetAccountId,
+                                          targetThreadId,
                                           m.user_id,
                                         );
-                                        onRefreshDetails();
+                                        if (currentThreadKeyRef.current === targetThreadKey) {
+                                          onRefreshDetails();
+                                        }
                                       } catch (err) {
-                                        toast.add({
-                                          title:
-                                            err instanceof Error
-                                              ? err.message
-                                              : t.common.errorGeneric,
-                                          type: "error",
-                                        });
+                                        if (currentThreadKeyRef.current === targetThreadKey) {
+                                          toast.add({
+                                            title:
+                                              err instanceof Error
+                                                ? err.message
+                                                : t.common.errorGeneric,
+                                            type: "error",
+                                          });
+                                        }
+                                      } finally {
+                                        if (currentThreadKeyRef.current === targetThreadKey) {
+                                          setBusyAction((cur) => (cur === actionKey ? null : cur));
+                                        }
                                       }
                                     }}
                                   >
@@ -1905,22 +2115,37 @@ export function InfoDrawer({
                                   </DropdownMenuItem>
                                 ) : (
                                   <DropdownMenuItem
+                                    disabled={busyAction !== null}
                                     onClick={async () => {
+                                      if (busyAction !== null) return;
+                                      const targetThreadKey = threadKey;
+                                      const targetAccountId = thread.account_id;
+                                      const targetThreadId = thread.thread_id;
+                                      const actionKey = `promote:${m.user_id}`;
+                                      setBusyAction(actionKey);
                                       try {
                                         await zaloApi.groups.addDeputy(
-                                          thread.account_id,
-                                          thread.thread_id,
+                                          targetAccountId,
+                                          targetThreadId,
                                           m.user_id,
                                         );
-                                        onRefreshDetails();
+                                        if (currentThreadKeyRef.current === targetThreadKey) {
+                                          onRefreshDetails();
+                                        }
                                       } catch (err) {
-                                        toast.add({
-                                          title:
-                                            err instanceof Error
-                                              ? err.message
-                                              : t.common.errorGeneric,
-                                          type: "error",
-                                        });
+                                        if (currentThreadKeyRef.current === targetThreadKey) {
+                                          toast.add({
+                                            title:
+                                              err instanceof Error
+                                                ? err.message
+                                                : t.common.errorGeneric,
+                                            type: "error",
+                                          });
+                                        }
+                                      } finally {
+                                        if (currentThreadKeyRef.current === targetThreadKey) {
+                                          setBusyAction((cur) => (cur === actionKey ? null : cur));
+                                        }
                                       }
                                     }}
                                   >
@@ -1929,13 +2154,15 @@ export function InfoDrawer({
                                 )}
                                 <DropdownMenuItem
                                   onClick={() =>
-                                    onOpenConfirm({
-                                      kind: "transfer_owner",
-                                      accountId: thread.account_id,
-                                      groupId: thread.thread_id,
-                                      userId: m.user_id,
-                                      name: memberName,
-                                    })
+                                    runDialogAction(() =>
+                                      onOpenConfirm({
+                                        kind: "transfer_owner",
+                                        accountId: thread.account_id,
+                                        groupId: thread.thread_id,
+                                        userId: m.user_id,
+                                        name: memberName,
+                                      }),
+                                    )
                                   }
                                 >
                                   {t.inbox.transferOwnerAction}
@@ -1943,13 +2170,15 @@ export function InfoDrawer({
                                 <DropdownMenuItem
                                   variant="destructive"
                                   onClick={() =>
-                                    onOpenConfirm({
-                                      kind: "remove_member",
-                                      accountId: thread.account_id,
-                                      groupId: thread.thread_id,
-                                      userId: m.user_id,
-                                      name: memberName,
-                                    })
+                                    runDialogAction(() =>
+                                      onOpenConfirm({
+                                        kind: "remove_member",
+                                        accountId: thread.account_id,
+                                        groupId: thread.thread_id,
+                                        userId: m.user_id,
+                                        name: memberName,
+                                      }),
+                                    )
                                   }
                                 >
                                   {t.inbox.removeMemberAction}
@@ -1988,45 +2217,81 @@ export function InfoDrawer({
                             type="button"
                             variant="outline"
                             size="xs"
+                            disabled={busyAction !== null}
                             onClick={async () => {
+                              if (busyAction !== null) return;
+                              const targetThreadKey = threadKey;
+                              const targetAccountId = thread.account_id;
+                              const targetThreadId = thread.thread_id;
+                              const actionKey = `approve:${pm.user_id}`;
+                              setBusyAction(actionKey);
                               try {
                                 await zaloApi.groups.reviewPending(
-                                  thread.account_id,
-                                  thread.thread_id,
+                                  targetAccountId,
+                                  targetThreadId,
                                   { members: [pm.user_id], approve: true },
                                 );
-                                onRefreshDetails();
+                                if (currentThreadKeyRef.current === targetThreadKey) {
+                                  onRefreshDetails();
+                                }
                               } catch (err) {
-                                toast.add({
-                                  title: err instanceof Error ? err.message : t.common.errorGeneric,
-                                  type: "error",
-                                });
+                                if (currentThreadKeyRef.current === targetThreadKey) {
+                                  toast.add({
+                                    title: err instanceof Error ? err.message : t.common.errorGeneric,
+                                    type: "error",
+                                  });
+                                }
+                              } finally {
+                                if (currentThreadKeyRef.current === targetThreadKey) {
+                                  setBusyAction((cur) => (cur === actionKey ? null : cur));
+                                }
                               }
                             }}
                           >
-                            {t.inbox.approveMemberAction}
+                            {busyAction === `approve:${pm.user_id}` ? (
+                              <Spinner data-icon="inline-start" />
+                            ) : null}
+                            <span>{t.inbox.approveMemberAction}</span>
                           </Button>
                           <Button
                             type="button"
                             variant="ghost"
                             size="xs"
+                            disabled={busyAction !== null}
                             onClick={async () => {
+                              if (busyAction !== null) return;
+                              const targetThreadKey = threadKey;
+                              const targetAccountId = thread.account_id;
+                              const targetThreadId = thread.thread_id;
+                              const actionKey = `reject:${pm.user_id}`;
+                              setBusyAction(actionKey);
                               try {
                                 await zaloApi.groups.reviewPending(
-                                  thread.account_id,
-                                  thread.thread_id,
+                                  targetAccountId,
+                                  targetThreadId,
                                   { members: [pm.user_id], approve: false },
                                 );
-                                onRefreshDetails();
+                                if (currentThreadKeyRef.current === targetThreadKey) {
+                                  onRefreshDetails();
+                                }
                               } catch (err) {
-                                toast.add({
-                                  title: err instanceof Error ? err.message : t.common.errorGeneric,
-                                  type: "error",
-                                });
+                                if (currentThreadKeyRef.current === targetThreadKey) {
+                                  toast.add({
+                                    title: err instanceof Error ? err.message : t.common.errorGeneric,
+                                    type: "error",
+                                  });
+                                }
+                              } finally {
+                                if (currentThreadKeyRef.current === targetThreadKey) {
+                                  setBusyAction((cur) => (cur === actionKey ? null : cur));
+                                }
                               }
                             }}
                           >
-                            {t.inbox.rejectMemberAction}
+                            {busyAction === `reject:${pm.user_id}` ? (
+                              <Spinner data-icon="inline-start" />
+                            ) : null}
+                            <span>{t.inbox.rejectMemberAction}</span>
                           </Button>
                         </ItemActions>
                       </Item>
@@ -2059,23 +2324,41 @@ export function InfoDrawer({
                             type="button"
                             variant="outline"
                             size="xs"
+                            disabled={busyAction !== null}
                             onClick={async () => {
+                              if (busyAction !== null) return;
+                              const targetThreadKey = threadKey;
+                              const targetAccountId = thread.account_id;
+                              const targetThreadId = thread.thread_id;
+                              const actionKey = `unblock_member:${bm.user_id}`;
+                              setBusyAction(actionKey);
                               try {
                                 await zaloApi.groups.removeBlocked(
-                                  thread.account_id,
-                                  thread.thread_id,
+                                  targetAccountId,
+                                  targetThreadId,
                                   bm.user_id,
                                 );
-                                onRefreshDetails();
+                                if (currentThreadKeyRef.current === targetThreadKey) {
+                                  onRefreshDetails();
+                                }
                               } catch (err) {
-                                toast.add({
-                                  title: err instanceof Error ? err.message : t.common.errorGeneric,
-                                  type: "error",
-                                });
+                                if (currentThreadKeyRef.current === targetThreadKey) {
+                                  toast.add({
+                                    title: err instanceof Error ? err.message : t.common.errorGeneric,
+                                    type: "error",
+                                  });
+                                }
+                              } finally {
+                                if (currentThreadKeyRef.current === targetThreadKey) {
+                                  setBusyAction((cur) => (cur === actionKey ? null : cur));
+                                }
                               }
                             }}
                           >
-                            {t.inbox.unblockMemberAction}
+                            {busyAction === `unblock_member:${bm.user_id}` ? (
+                              <Spinner data-icon="inline-start" />
+                            ) : null}
+                            <span>{t.inbox.unblockMemberAction}</span>
                           </Button>
                         </ItemActions>
                       </Item>
@@ -2240,28 +2523,19 @@ export function InfoDrawer({
                                     variant="ghost"
                                     size="icon-xs"
                                     aria-label={t.common.delete}
-                                    onClick={async () => {
-                                      try {
-                                        await zaloApi.boards.removeReminder(
-                                          thread.account_id,
-                                          thread.thread_id,
-                                          rem.board_id,
-                                        );
-                                        onRefreshDetails();
-                                      } catch (err) {
-                                        toast.add({
-                                          title:
-                                            err instanceof Error
-                                              ? err.message
-                                              : t.common.errorGeneric,
-                                          type: "error",
-                                        });
-                                      }
-                                    }}
+                                    onClick={() =>
+                                      onOpenConfirm({
+                                        kind: "delete_reminder",
+                                        accountId: thread.account_id,
+                                        threadId: thread.thread_id,
+                                        reminderId: rem.board_id,
+                                        title: rem.title,
+                                      })
+                                    }
                                   />
                                 }
                               >
-                                <Trash2Icon aria-hidden="true" />
+                                <TrashIcon aria-hidden="true" />
                               </TooltipTrigger>
                               <TooltipContent>{t.common.delete}</TooltipContent>
                             </Tooltip>
@@ -2271,23 +2545,35 @@ export function InfoDrawer({
                               type="button"
                               variant="outline"
                               size="xs"
+                              disabled={loadingRsvpId === rem.board_id}
                               onClick={() => void handleLoadReminderResponses(rem.board_id)}
                             >
-                              {t.inbox.rsvpAccepted} / {t.inbox.rsvpDeclined}
+                              {loadingRsvpId === rem.board_id ? (
+                                <Spinner data-icon="inline-start" />
+                              ) : null}
+                              <span>
+                                {t.inbox.rsvpAccepted} / {t.inbox.rsvpDeclined}
+                              </span>
                             </Button>
                             {responses ? (
-                              <div className="flex flex-wrap gap-1">
-                                {responses.map((r) => (
-                                  <Badge key={r.user_id} variant="secondary">
-                                    {r.display_name || r.user_id}:{" "}
-                                    {r.status === "accepted"
-                                      ? t.inbox.rsvpAccepted
-                                      : r.status === "rejected"
-                                        ? t.inbox.rsvpDeclined
-                                        : t.inbox.rsvpPending}
-                                  </Badge>
-                                ))}
-                              </div>
+                              responses.length === 0 ? (
+                                <p className="text-xs text-muted-foreground">
+                                  {t.inbox.rsvpPending}
+                                </p>
+                              ) : (
+                                <div className="flex flex-wrap gap-1">
+                                  {responses.map((r) => (
+                                    <Badge key={r.user_id} variant="secondary">
+                                      {r.display_name || r.user_id}:{" "}
+                                      {r.status === "accepted"
+                                        ? t.inbox.rsvpAccepted
+                                        : r.status === "rejected"
+                                          ? t.inbox.rsvpDeclined
+                                          : t.inbox.rsvpPending}
+                                    </Badge>
+                                  ))}
+                                </div>
+                              )
                             ) : null}
                           </ItemFooter>
                         </Item>
@@ -2418,21 +2704,15 @@ export function InfoDrawer({
                         type="button"
                         variant="outline"
                         size="sm"
-                        onClick={async () => {
-                          try {
-                            await zaloApi.groups.upgradeToCommunity(
-                              thread.account_id,
-                              thread.thread_id,
-                            );
-                            onRefreshDetails();
-                            toast.add({ title: t.common.save, type: "success" });
-                          } catch (err) {
-                            toast.add({
-                              title: err instanceof Error ? err.message : t.common.errorGeneric,
-                              type: "error",
-                            });
-                          }
-                        }}
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          onOpenConfirm({
+                            kind: "upgrade_community",
+                            accountId: thread.account_id,
+                            groupId: thread.thread_id,
+                            name: displayTitle,
+                          })
+                        }
                       >
                         <UsersIcon data-icon="inline-start" aria-hidden="true" />
                         <span>{t.inbox.upgradeCommunityAction}</span>
@@ -2456,7 +2736,7 @@ export function InfoDrawer({
           {/* AI SCOPE & PERSONA TAB */}
           <TabsContent value="ai" className="flex flex-col gap-3 pt-3">
             <Alert>
-              <SparklesIcon aria-hidden="true" />
+              <ShieldCheckIcon aria-hidden="true" />
               <AlertDescription>{t.scopes.optInNotice}</AlertDescription>
             </Alert>
 
@@ -2524,4 +2804,4 @@ export function InfoDrawer({
       </div>
     </ScrollArea>
   );
-}
+});

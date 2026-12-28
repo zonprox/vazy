@@ -53,6 +53,8 @@ export interface Messages {
     next: string;
     skip: string;
     stepProgress: string;
+    wizardProgressLabel: string;
+    keyboardNavHint: string;
     selectRequiredError: string;
     previousPage: string;
     nextPage: string;
@@ -157,6 +159,7 @@ export interface Messages {
     relinkQrAction: string;
     cookieDialogTitle: string;
     cookieDialogDescription: string;
+    invalidJsonError: string;
     accountLabelField: string;
     colorTagField: string;
     proxyUrlField: string;
@@ -245,6 +248,7 @@ export interface Messages {
     accountDisconnectedToast: string;
     botCreatedToast: string;
     botDeletedToast: string;
+    deleteBotConfirmTitle: string;
     advancedOptionsLabel: string;
     logoutAction: string;
     confirmLogoutTitle: string;
@@ -304,6 +308,7 @@ export interface Messages {
       noDevicesTitle: string;
       noDevicesDescription: string;
       newLabelAction: string;
+      labelNameLabel: string;
       labelNamePlaceholder: string;
       labelColorLabel: string;
       labelDialogDescription: string;
@@ -332,6 +337,7 @@ export interface Messages {
       bankNumberLabel: string;
       bankHolderLabel: string;
       bankDefaultBadge: string;
+      bankBinLabel: string;
       noBanksTitle: string;
       noBanksDescription: string;
       businessHeading: string;
@@ -365,6 +371,9 @@ export interface Messages {
       productPriceLabel: string;
       productDescLabel: string;
       uploadProductPhotoAction: string;
+      productPhotosLabel: string;
+      createCatalogFirstHint: string;
+      deleteItemConfirmTitle: string;
     };
   };
   contacts: {
@@ -400,13 +409,17 @@ export interface Messages {
     removeFriendAction: string;
     noFriendsTitle: string;
     noFriendsDescription: string;
+    noFriendMatchesDescription: string;
     receivedHeading: string;
     sentHeading: string;
+    blockedBadge: string;
+    requestSentBadge: string;
     recommendationsHeading: string;
     acceptAction: string;
     rejectAction: string;
     undoRequestAction: string;
     sendRequestAction: string;
+    requestMessageLabel: string;
     requestMessagePlaceholder: string;
     noRequestsTitle: string;
     noRequestsDescription: string;
@@ -422,7 +435,9 @@ export interface Messages {
     noSearchResultsTitle: string;
     noSearchResultsDescription: string;
     createGroupAction: string;
+    createGroupDialogDescription: string;
     joinByLinkAction: string;
+    joinGroupDialogDescription: string;
     joinLinkPlaceholder: string;
     previewLinkAction: string;
     joinGroupAction: string;
@@ -436,6 +451,7 @@ export interface Messages {
     communityBadge: string;
     noGroupsTitle: string;
     noGroupsDescription: string;
+    noGroupMatchesDescription: string;
     invitedToGroupsToast: string;
     groupCreatedToast: string;
     groupJoinedToast: string;
@@ -545,6 +561,8 @@ export interface Messages {
     quietHoursHint: string;
     quietHoursStart: string;
     quietHoursEnd: string;
+    quietHoursSameTimeError: string;
+    quietHoursTimezoneHint: string;
     saveReplySettingsAction: string;
     unsavedChangesHint: string;
     allowAutoTask: string;
@@ -618,6 +636,9 @@ export interface Messages {
     title: string;
     subtitle: string;
     threadsHeading: string;
+    bucketSwitchAria: string;
+    threadFiltersAria: string;
+    threadListAria: string;
     searchPlaceholder: string;
     conversationsAction: string;
     noMatchesTitle: string;
@@ -885,6 +906,16 @@ export interface Messages {
     styleBig: string;
     styleSmall: string;
     styleColor: string;
+    styleColors: {
+      red: string;
+      orange: string;
+      yellow: string;
+      green: string;
+      blue: string;
+      violet: string;
+      pink: string;
+      gray: string;
+    };
     urgencyLabel: string;
     urgencyNormal: string;
     urgencyImportant: string;
@@ -945,6 +976,14 @@ export interface Messages {
     disableLinkAction: string;
     copyLinkAction: string;
     upgradeCommunityAction: string;
+    upgradeCommunityConfirmTitle: string;
+    upgradeCommunityConfirmDescription: string;
+    upgradedCommunityToast: string;
+    deleteReminderConfirmTitle: string;
+    forwardedToast: string;
+    deletedToast: string;
+    createdToast: string;
+    messageNotLoadedToast: string;
     leaveGroupAction: string;
     disperseGroupAction: string;
     confirmLeaveGroupTitle: string;
@@ -1031,8 +1070,6 @@ export interface Messages {
       rose: string;
       wilted: string;
       cake: string;
-      gift: string;
-      coffee: string;
       cheers: string;
       clap: string;
       ok: string;
@@ -1040,15 +1077,21 @@ export interface Messages {
       thanks: string;
       handshake: string;
       fistBump: string;
-      fire: string;
       star: string;
       hundred: string;
       sun: string;
-      moon: string;
       rain: string;
       bomb: string;
       hug: string;
       party: string;
+      brokenHeart: string;
+      sleepy: string;
+      wave: string;
+      moneyMouth: string;
+      poop: string;
+      nope: string;
+      sweatSmile: string;
+      thinking: string;
     };
   };
   approvals: {
@@ -1145,6 +1188,7 @@ export interface Messages {
     linkedReminderBadge: string;
     openThreadAction: string;
     syncReminderHint: string;
+    sourceThreadHeading: string;
     dueDateField: string;
     visibilityLabels: {
       private: string;
@@ -1210,6 +1254,8 @@ export interface Messages {
     title: string;
     subtitle: string;
     chatTab: string;
+    chatEmptyTitle: string;
+    contextSwitchedMarker: string;
     kbTab: string;
     promptPlaceholder: string;
     composerHint: string;
@@ -1436,6 +1482,8 @@ export interface Messages {
     toggleProviderAria: string;
     createProviderDialogTitle: string;
     createProviderDialogDescription: string;
+    noProvidersTitle: string;
+    noProvidersDescription: string;
     editProviderDialogTitle: string;
     editProviderDialogDescription: string;
     providerPresetLabel: string;

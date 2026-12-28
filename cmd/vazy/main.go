@@ -320,6 +320,11 @@ func runServe() error {
 		if root, rootErr := os.OpenRoot(cleanDir); rootErr == nil {
 			defer func() { _ = root.Close() }()
 			staticFS = root.FS()
+		} else {
+			logger.Warn("failed to open VAZY_WEBDIST_DIR; falling back to embedded webdist",
+				slog.String("dir", cleanDir),
+				slog.Any("error", rootErr),
+			)
 		}
 	}
 
@@ -376,6 +381,7 @@ func runServe() error {
 		BaseContext:       func(net.Listener) context.Context { return runCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 	httpSrv.RegisterOnShutdown(srv.Close)
 

@@ -3,11 +3,11 @@ module vazy
 go 1.27.5
 
 require (
-	github.com/anthropics/anthropic-sdk-go v1.84.0
+	github.com/anthropics/anthropic-sdk-go/v2 v2.27.0
 	github.com/coder/websocket v1.8.17
 	github.com/klauspost/compress v1.21.0
-	github.com/ncruces/go-sqlite3 v0.39.0
-	github.com/openai/openai-go/v3 v3.111.0
+	github.com/ncruces/go-sqlite3 v0.39.1
+	github.com/openai/openai-go/v4 v4.16.1
 	github.com/tetratelabs/wazero v1.12.0
 	golang.org/x/crypto v0.62.0
 	golang.org/x/image v0.49.0
@@ -22,7 +22,7 @@ require (
 	cloud.google.com/go/auth v0.24.8 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
-	github.com/buger/jsonparser v1.7.0 // indirect
+	github.com/buger/jsonparser v1.8.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect

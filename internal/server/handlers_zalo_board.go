@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"vazy/internal/ai"
@@ -21,19 +20,9 @@ const (
 )
 
 type detailRefreshKey struct {
-	srv     *Server
 	account string
 	thread  string
 	section string
-}
-
-var detailRefreshState = struct {
-	mu       sync.Mutex
-	inFlight map[detailRefreshKey]bool
-	lastAt   map[detailRefreshKey]time.Time
-}{
-	inFlight: make(map[detailRefreshKey]bool),
-	lastAt:   make(map[detailRefreshKey]time.Time),
 }
 
 func parseDetailQueryFlags(r *http.Request) (cachedOnly bool, forceRefresh bool) {
@@ -48,43 +37,50 @@ func (s *Server) triggerDetailBgRefresh(parentCtx context.Context, accountID, th
 		return
 	}
 	key := detailRefreshKey{
-		srv:     s,
 		account: strings.TrimSpace(accountID),
 		thread:  strings.TrimSpace(threadID),
 		section: section,
 	}
 	now := time.Now()
 
-	detailRefreshState.mu.Lock()
-	if detailRefreshState.inFlight[key] {
-		detailRefreshState.mu.Unlock()
+	s.detailRefreshMu.Lock()
+	if s.detailRefreshInFlight == nil {
+		s.detailRefreshInFlight = make(map[detailRefreshKey]bool)
+	}
+	if s.detailRefreshLastAt == nil {
+		s.detailRefreshLastAt = make(map[detailRefreshKey]time.Time)
+	}
+	if s.detailRefreshInFlight[key] {
+		s.detailRefreshMu.Unlock()
 		return
 	}
-	if last, ok := detailRefreshState.lastAt[key]; ok && now.Sub(last) < detailBgRefreshCooldown {
-		detailRefreshState.mu.Unlock()
+	if last, ok := s.detailRefreshLastAt[key]; ok && now.Sub(last) < detailBgRefreshCooldown {
+		s.detailRefreshMu.Unlock()
 		return
 	}
-	if len(detailRefreshState.lastAt) > 512 {
-		for k, ts := range detailRefreshState.lastAt {
-			if now.Sub(ts) > 5*time.Minute && !detailRefreshState.inFlight[k] {
-				delete(detailRefreshState.lastAt, k)
+	if len(s.detailRefreshLastAt) > 512 {
+		for k, ts := range s.detailRefreshLastAt {
+			if now.Sub(ts) > 5*time.Minute && !s.detailRefreshInFlight[k] {
+				delete(s.detailRefreshLastAt, k)
 			}
 		}
 	}
-	detailRefreshState.inFlight[key] = true
-	detailRefreshState.lastAt[key] = now
-	detailRefreshState.mu.Unlock()
+	s.detailRefreshInFlight[key] = true
+	s.detailRefreshLastAt[key] = now
+	s.detailRefreshMu.Unlock()
 
 	detached := context.WithoutCancel(parentCtx)
 	s.bgWG.Go(func() {
 		defer func() {
-			detailRefreshState.mu.Lock()
-			delete(detailRefreshState.inFlight, key)
-			detailRefreshState.mu.Unlock()
+			s.detailRefreshMu.Lock()
+			delete(s.detailRefreshInFlight, key)
+			s.detailRefreshMu.Unlock()
 		}()
 		ctx, cancel := context.WithTimeout(detached, detailBgRefreshTimeout)
 		defer cancel()
-		if s.bgCtx.Err() != nil {
+		stop := s.onShutdown(cancel)
+		defer stop()
+		if ctx.Err() != nil {
 			return
 		}
 		fn(ctx)

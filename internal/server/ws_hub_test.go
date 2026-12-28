@@ -106,12 +106,26 @@ func TestIsHTTPSRequestSupportsWSSProxyHeaders(t *testing.T) {
 func TestHeaderPolicyWSConnectSrcFallback(t *testing.T) {
 	t.Parallel()
 
-	fallbackCSP := NewHeaderPolicy(nil, nil, false).CSP()
-	if !strings.Contains(fallbackCSP, "connect-src 'self' wss: ws: https://challenges.cloudflare.com") {
-		t.Fatalf("expected wss:/ws: fallback in connect-src when allowedOrigins is empty, got: %s", fallbackCSP)
+	fallbackPolicy := NewHeaderPolicy(nil, nil, false)
+	staticFallbackCSP := fallbackPolicy.CSP()
+	if strings.Contains(staticFallbackCSP, " wss: ") || strings.Contains(staticFallbackCSP, " ws: ") {
+		t.Fatalf("static fallback CSP must never emit broad wss:/ws: wildcards, got: %s", staticFallbackCSP)
 	}
 
-	strictCSP := NewHeaderPolicy([]string{"https://vazy.example.com"}, nil, false).CSP()
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/inbox", nil)
+	httpCSP := fallbackPolicy.CSPForRequest(httpReq, false)
+	if !strings.Contains(httpCSP, "connect-src 'self' ws://127.0.0.1:8080 https://challenges.cloudflare.com") {
+		t.Fatalf("expected request-host ws:// origin in connect-src, got: %s", httpCSP)
+	}
+
+	httpsReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://vazy.example.com/inbox", nil)
+	httpsCSP := fallbackPolicy.CSPForRequest(httpsReq, true)
+	if !strings.Contains(httpsCSP, "connect-src 'self' wss://vazy.example.com https://challenges.cloudflare.com") {
+		t.Fatalf("expected request-host wss:// origin in connect-src, got: %s", httpsCSP)
+	}
+
+	strictPolicy := NewHeaderPolicy([]string{"https://vazy.example.com"}, nil, false)
+	strictCSP := strictPolicy.CSPForRequest(httpReq, false)
 	if !strings.Contains(strictCSP, "connect-src 'self' wss://vazy.example.com https://challenges.cloudflare.com") {
 		t.Fatalf("expected exact wss:// origin when allowedOrigins is set, got: %s", strictCSP)
 	}

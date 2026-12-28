@@ -1,13 +1,13 @@
 import * as React from "react";
 import { cn } from "cn";
 import {
-  AlertTriangleIcon,
   BotIcon,
   CalendarClockIcon,
   CheckCheckIcon,
   CheckIcon,
   CircleCheckIcon,
   ClockIcon,
+  ContactRoundIcon,
   CopyIcon,
   CornerUpLeftIcon,
   DownloadIcon,
@@ -38,28 +38,42 @@ import {
   SparklesIcon,
   StickyNoteIcon,
   TimerIcon,
-  Trash2Icon,
+  TrashIcon,
+  TriangleAlertIcon,
   Undo2Icon,
-  UserSquare2Icon,
   VideoIcon,
   VoteIcon,
 } from "lucide-react";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
+import { FormattedMessageContent } from "@/components/formatted-message-content";
+import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
+import { AspectRatio } from "@/components/ui/aspect-ratio";
 import {
   Attachment,
   AttachmentAction,
   AttachmentActions,
   AttachmentContent,
   AttachmentDescription,
+  AttachmentGroup,
   AttachmentMedia,
   AttachmentTitle,
+  AttachmentTrigger,
 } from "@/components/ui/attachment";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
-import { Bubble, BubbleContent, BubbleReactions } from "@/components/ui/bubble";
+import { Bubble, BubbleContent, BubbleGroup, BubbleReactions } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
-import { Card, CardAction, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import { ButtonGroup } from "@/components/ui/button-group";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -83,7 +97,13 @@ import {
   MessageFooter,
   MessageHeader,
 } from "@/components/ui/message";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  Popover,
+  PopoverContent,
+  PopoverHeader,
+  PopoverTitle,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
@@ -101,6 +121,7 @@ import {
 import {
   Item,
   ItemActions,
+  ItemButton,
   ItemContent,
   ItemDescription,
   ItemGroup,
@@ -108,6 +129,7 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import {
   resolveStickerDisplayUrl,
   usePrefersReducedMotion,
@@ -135,7 +157,11 @@ import {
   type ZaloReactionCategory,
 } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
-import { isSafeExternalUrl, sanitizeImageSrc } from "@/lib/media-url";
+import {
+  isSafeExternalUrl,
+  sanitizeImageSrc,
+  sanitizeSameOriginMediaUrl,
+} from "@/lib/media-url";
 import { isPreviewableDocument } from "@/lib/doc-preview";
 import { resolveTextStyleClass } from "@/lib/text-style-colors";
 import {
@@ -154,6 +180,7 @@ interface RichMessageRowProps {
   isPinned?: boolean;
   preserveRecalled?: boolean;
   showLinkPreviews?: boolean;
+  senderAvatarUrl?: string | undefined;
   memberNameById?: Record<string, string>;
   mentionAliasByUid?: Readonly<Record<string, string>>;
   resignedUrls: Record<string, string>;
@@ -193,7 +220,7 @@ function renderStyledSegments(
   const styleList = styles ?? [];
   const mentionList = mentions ?? [];
   if (styleList.length === 0 && mentionList.length === 0) {
-    return text;
+    return <FormattedMessageContent text={text} />;
   }
 
   const boundaries = new Set<number>([0, text.length]);
@@ -333,6 +360,8 @@ function ResignableImage({
   url,
   alt,
   className,
+  width,
+  height,
   preferStatic = false,
   recalledUnavailable = false,
   fileName,
@@ -346,6 +375,8 @@ function ResignableImage({
   url: string;
   alt: string;
   className?: string | undefined;
+  width?: number | undefined;
+  height?: number | undefined;
   preferStatic?: boolean | undefined;
   recalledUnavailable?: boolean | undefined;
   fileName?: string | undefined;
@@ -386,21 +417,30 @@ function ResignableImage({
     return (
       <Attachment state="error" size="sm">
         <AttachmentMedia variant="icon">
-          <AlertTriangleIcon aria-hidden="true" />
+          <TriangleAlertIcon aria-hidden="true" />
         </AttachmentMedia>
         <AttachmentContent>
           <AttachmentTitle>{fileName || alt}</AttachmentTitle>
           <AttachmentDescription>{t.inbox.resignMediaAction}</AttachmentDescription>
         </AttachmentContent>
-        <AttachmentActions>
-          <AttachmentAction
-            aria-label={t.inbox.resignMediaAction}
-            disabled={resigning}
-            onClick={() => void manualResign()}
-          >
-            {resigning ? <Spinner /> : <RefreshCwIcon aria-hidden="true" />}
-          </AttachmentAction>
-        </AttachmentActions>
+        {url ? (
+          <AttachmentActions>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <AttachmentAction
+                    aria-label={t.inbox.resignMediaAction}
+                    disabled={resigning}
+                    onClick={() => void manualResign()}
+                  />
+                }
+              >
+                {resigning ? <Spinner /> : <RefreshCwIcon aria-hidden="true" />}
+              </TooltipTrigger>
+              <TooltipContent>{t.inbox.resignMediaAction}</TooltipContent>
+            </Tooltip>
+          </AttachmentActions>
+        ) : null}
       </Attachment>
     );
   }
@@ -409,6 +449,8 @@ function ResignableImage({
     <img
       src={safeDisplayUrl}
       alt={alt}
+      width={width && width > 0 ? width : undefined}
+      height={height && height > 0 ? height : undefined}
       loading="lazy"
       decoding="async"
       onError={() => void handleMediaError()}
@@ -422,7 +464,7 @@ function ResignableImage({
       type="button"
       variant="ghost"
       onClick={onClick}
-      className="group/img-btn relative block h-auto max-w-full cursor-zoom-in overflow-hidden rounded-2xl p-0"
+      className="group/img-btn relative block h-auto max-w-full cursor-zoom-in overflow-clip rounded-2xl p-0"
       aria-label={alt}
     >
       {img}
@@ -476,38 +518,53 @@ function ResignableVideoPlayer({
     return (
       <Attachment state="error" size="sm">
         <AttachmentMedia variant="icon">
-          <AlertTriangleIcon aria-hidden="true" />
+          <TriangleAlertIcon aria-hidden="true" />
         </AttachmentMedia>
         <AttachmentContent>
           <AttachmentTitle>{att.file_name || t.inbox.videoLabel}</AttachmentTitle>
           <AttachmentDescription>{t.inbox.resignMediaAction}</AttachmentDescription>
         </AttachmentContent>
-        <AttachmentActions>
-          <AttachmentAction
-            aria-label={t.inbox.resignMediaAction}
-            disabled={resigning}
-            onClick={() => void manualResign()}
-          >
-            {resigning ? <Spinner /> : <RefreshCwIcon aria-hidden="true" />}
-          </AttachmentAction>
-        </AttachmentActions>
+        {att.url ? (
+          <AttachmentActions>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <AttachmentAction
+                    aria-label={t.inbox.resignMediaAction}
+                    disabled={resigning}
+                    onClick={() => void manualResign()}
+                  />
+                }
+              >
+                {resigning ? <Spinner /> : <RefreshCwIcon aria-hidden="true" />}
+              </TooltipTrigger>
+              <TooltipContent>{t.inbox.resignMediaAction}</TooltipContent>
+            </Tooltip>
+          </AttachmentActions>
+        ) : null}
       </Attachment>
     );
   }
 
+  const safeVideoSrc = sanitizeSameOriginMediaUrl(effectiveUrl);
+
   return (
-    <Card variant="surface" className="w-full max-w-xs py-0">
-      <video
-        controls
-        preload="none"
-        playsInline
-        width={att.width && att.width > 0 ? att.width : 320}
-        height={att.height && att.height > 0 ? att.height : 180}
-        poster={sanitizeImageSrc(posterUrl)}
-        src={effectiveUrl}
-        onError={() => void handleMediaError()}
-        className="max-h-72 w-full bg-muted object-contain"
-      />
+    <Card variant="surface" padding="none" className="w-full max-w-xs">
+      <CardContent className="p-0">
+        <AspectRatio ratio="video" className="bg-muted">
+          <video
+            controls
+            preload="none"
+            playsInline
+            width={att.width && att.width > 0 ? att.width : 320}
+            height={att.height && att.height > 0 ? att.height : 180}
+            poster={sanitizeImageSrc(posterUrl)}
+            src={safeVideoSrc}
+            onError={() => void handleMediaError()}
+            className="size-full object-contain"
+          />
+        </AspectRatio>
+      </CardContent>
     </Card>
   );
 }
@@ -540,7 +597,7 @@ function ResignableAudioPlayer({
     <Card variant="surface" size="sm" className="w-full max-w-xs">
       <CardHeader>
         <CardTitle className="flex items-center gap-1.5 text-xs">
-          <MicIcon aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
+          <MicIcon aria-hidden="true" className="shrink-0 text-brand" />
           <span className="truncate">{att.file_name || t.inbox.voiceLabel}</span>
         </CardTitle>
         {att.duration_ms ? (
@@ -552,7 +609,7 @@ function ResignableAudioPlayer({
         ) : null}
       </CardHeader>
       <CardContent>
-        {failed || !effectiveUrl ? (
+        {failed || !sanitizeSameOriginMediaUrl(effectiveUrl) ? (
           recalledUnavailable ? (
             <p className="text-xs text-muted-foreground">{t.inbox.recalledMediaUnavailable}</p>
           ) : (
@@ -575,7 +632,7 @@ function ResignableAudioPlayer({
           <audio
             controls
             preload="none"
-            src={effectiveUrl}
+            src={sanitizeSameOriginMediaUrl(effectiveUrl)}
             onError={() => void handleMediaError()}
             className="h-9 w-full min-w-52"
           />
@@ -623,7 +680,7 @@ function LinkPreviewCard({
   return (
     <Card variant="surface" size="sm" className="w-full max-w-xs">
       {att.thumb_url ? (
-        <div data-slot="card-media" className="overflow-hidden">
+        <div data-slot="card-media" className="overflow-clip">
           <ResignableImage
             accountId={accountId}
             msgId={msgId}
@@ -635,16 +692,17 @@ function LinkPreviewCard({
           />
         </div>
       ) : null}
-      <CardHeader>
+      <CardHeader className="select-text">
         <CardTitle className="line-clamp-2 text-sm">
           {att.title || href || t.inbox.linkPreviewLabel}
         </CardTitle>
       </CardHeader>
       {att.description ? (
-        <CardContent className="text-xs text-muted-foreground">
+        <CardContent className="select-text text-xs text-muted-foreground">
           <p className="line-clamp-2">{att.description}</p>
         </CardContent>
       ) : null}
+      <Separator />
       <CardFooter className="flex-wrap justify-between gap-2">
         {scanResult ? (
           <Badge
@@ -747,28 +805,40 @@ function InteractivePollCard({
   onAddPollOption: (pollId: number, optionText: string) => Promise<ZaloPollDetailDTO | null>;
   onLockPoll: (pollId: number) => Promise<ZaloPollDetailDTO | null>;
   onSharePoll: (pollId: number) => Promise<void>;
-  onRetryFailed?: (msg: MessageDTO) => void;
-  onDiscardFailed?: (msg: MessageDTO) => void;
 }) {
   const { locale, t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+
+  const pollSignature = React.useMemo(
+    () => JSON.stringify({ title: att.title ?? "", payload: att.payload ?? null }),
+    [att.title, att.payload],
+  );
+  const attRef = React.useRef(att);
+  React.useLayoutEffect(() => {
+    attRef.current = att;
+  });
 
   const [pollState, setPollState] = React.useState<ZaloPollDetailDTO>(() =>
     parsePollState(att, t.inbox.pollLabel),
   );
 
   React.useEffect(() => {
-    setPollState(parsePollState(att, t.inbox.pollLabel));
-  }, [att.title, att.payload, t.inbox.pollLabel]);
+    setPollState(parsePollState(attRef.current, t.inbox.pollLabel));
+  }, [pollSignature, t.inbox.pollLabel]);
 
   const [newOption, setNewOption] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
+  const [busyAction, setBusyAction] = React.useState<"vote" | "add" | "lock" | "share" | null>(
+    null,
+  );
+  const [votingOptionId, setVotingOptionId] = React.useState<number | null>(null);
+  const busy = busyAction !== null;
 
   const totalVotes = pollState.options.reduce((acc, o) => acc + Math.max(0, o.vote_count), 0);
 
   const handleVote = async (optionId: number) => {
     if (!pollState.poll_id || pollState.is_locked || busy) return;
-    setBusy(true);
+    setBusyAction("vote");
+    setVotingOptionId(optionId);
     try {
       const nextIds = pollState.is_multi_choice
         ? pollState.options
@@ -785,14 +855,15 @@ function InteractivePollCard({
         type: "error",
       });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
+      setVotingOptionId(null);
     }
   };
 
   const handleAddOption = async () => {
     const trimmed = newOption.trim();
     if (!trimmed || !pollState.poll_id || pollState.is_locked || busy) return;
-    setBusy(true);
+    setBusyAction("add");
     try {
       const updated = await onAddPollOption(pollState.poll_id, trimmed);
       if (updated) setPollState(updated);
@@ -803,13 +874,13 @@ function InteractivePollCard({
         type: "error",
       });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleLock = async () => {
     if (!pollState.poll_id || pollState.is_locked || busy) return;
-    setBusy(true);
+    setBusyAction("lock");
     try {
       const updated = await onLockPoll(pollState.poll_id);
       if (updated) setPollState(updated);
@@ -819,13 +890,13 @@ function InteractivePollCard({
         type: "error",
       });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleShare = async () => {
     if (!pollState.poll_id || busy) return;
-    setBusy(true);
+    setBusyAction("share");
     try {
       await onSharePoll(pollState.poll_id);
     } catch (err) {
@@ -834,36 +905,36 @@ function InteractivePollCard({
         type: "error",
       });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   return (
     <Card variant="surface" size="sm" className="w-full max-w-sm">
-      <CardHeader>
-        <div className="flex items-start justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <VoteIcon aria-hidden="true" className="size-4 shrink-0 text-brand" />
-            <CardTitle className="text-sm">{pollState.question}</CardTitle>
-          </div>
-          {pollState.is_locked ? (
-            <Badge variant="outline">
-              <LockIcon data-icon="inline-start" aria-hidden="true" />
-              <span>{t.inbox.pollLockedBadge}</span>
-            </Badge>
-          ) : null}
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+      <CardHeader className="select-text">
+        <CardTitle className="flex items-center gap-2 text-sm">
+          <VoteIcon aria-hidden="true" className="shrink-0 text-brand" />
+          <span className="min-w-0">{pollState.question}</span>
+        </CardTitle>
+        <CardDescription className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
           {pollState.is_multi_choice ? (
             <Badge variant="secondary">{t.inbox.pollMultiBadge}</Badge>
           ) : null}
           {pollState.is_anonymous ? (
             <Badge variant="secondary">{t.inbox.pollAnonymousBadge}</Badge>
           ) : null}
-          <span className="text-xs text-muted-foreground tabular-nums">
+          <span className="tabular-nums">
             {interpolate(t.inbox.votesCount, { count: formatNumber(totalVotes, locale) })}
           </span>
-        </div>
+        </CardDescription>
+        {pollState.is_locked ? (
+          <CardAction>
+            <Badge variant="outline">
+              <LockIcon data-icon="inline-start" aria-hidden="true" />
+              <span>{t.inbox.pollLockedBadge}</span>
+            </Badge>
+          </CardAction>
+        ) : null}
       </CardHeader>
 
       <CardContent className="flex flex-col gap-2">
@@ -873,26 +944,23 @@ function InteractivePollCard({
           const voteCountLabel = interpolate(t.inbox.votesCount, {
             count: formatNumber(opt.vote_count, locale),
           });
+          const isVotingThis = busyAction === "vote" && votingOptionId === opt.option_id;
           return (
-            <Item
+            <ItemButton
               key={opt.option_id}
               role="listitem"
               size="xs"
               variant={opt.voted ? "selected" : "outline"}
-              className="w-full flex-col flex-nowrap items-stretch gap-1.5 text-start"
-              render={
-                <button
-                  type="button"
-                  aria-pressed={opt.voted}
-                  disabled={pollState.is_locked || busy || !pollState.poll_id}
-                  onClick={() => void handleVote(opt.option_id)}
-                  className="cursor-pointer hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-70"
-                />
-              }
+              aria-pressed={opt.voted}
+              disabled={pollState.is_locked || busy || !pollState.poll_id}
+              onClick={() => void handleVote(opt.option_id)}
+              className="flex-col flex-nowrap items-stretch gap-1.5"
             >
               <div className="flex w-full items-center justify-between gap-2 text-xs font-medium">
-                <span className="flex min-w-0 items-center gap-1.5">
-                  {opt.voted ? (
+                <span className="flex min-w-0 items-center gap-1.5 select-text">
+                  {isVotingThis ? (
+                    <Spinner className="shrink-0" />
+                  ) : opt.voted ? (
                     <CircleCheckIcon aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
                   ) : null}
                   <span className="truncate">{opt.content}</span>
@@ -906,7 +974,7 @@ function InteractivePollCard({
                 size="sm"
                 aria-hidden="true"
               />
-            </Item>
+            </ItemButton>
           );
         })}
         </ItemGroup>
@@ -917,6 +985,7 @@ function InteractivePollCard({
               value={newOption}
               placeholder={t.inbox.addOptionPlaceholder}
               aria-label={t.inbox.addOptionAction}
+              disabled={busy}
               onChange={(e) => setNewOption(e.target.value)}
               onCompositionEnd={onCompositionEnd}
               onKeyDown={(e) => {
@@ -927,21 +996,30 @@ function InteractivePollCard({
               }}
             />
             <InputGroupAddon align="inline-end">
-              <InputGroupButton
-                size="icon-xs"
-                aria-label={t.inbox.addOptionAction}
-                disabled={!newOption.trim() || busy}
-                onClick={() => void handleAddOption()}
-              >
-                <PlusIcon aria-hidden="true" />
-              </InputGroupButton>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <InputGroupButton
+                      size="icon-xs"
+                      aria-label={t.inbox.addOptionAction}
+                      disabled={!newOption.trim() || busy}
+                      onClick={() => void handleAddOption()}
+                    />
+                  }
+                >
+                  {busyAction === "add" ? <Spinner /> : <PlusIcon aria-hidden="true" />}
+                </TooltipTrigger>
+                <TooltipContent>{t.inbox.addOptionAction}</TooltipContent>
+              </Tooltip>
             </InputGroupAddon>
           </InputGroup>
         ) : null}
       </CardContent>
 
       {pollState.poll_id > 0 ? (
-        <CardFooter className="flex-wrap justify-end gap-1.5">
+        <>
+          <Separator />
+          <CardFooter className="flex-wrap justify-end gap-1.5">
           <Button
             type="button"
             variant="ghost"
@@ -949,7 +1027,11 @@ function InteractivePollCard({
             disabled={busy}
             onClick={() => void handleShare()}
           >
-            <Share2Icon data-icon="inline-start" aria-hidden="true" />
+            {busyAction === "share" ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <Share2Icon data-icon="inline-start" aria-hidden="true" />
+            )}
             <span>{t.inbox.sharePollAction}</span>
           </Button>
           {!pollState.is_locked ? (
@@ -960,11 +1042,16 @@ function InteractivePollCard({
               disabled={busy}
               onClick={() => void handleLock()}
             >
-              <LockIcon data-icon="inline-start" aria-hidden="true" />
+              {busyAction === "lock" ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <LockIcon data-icon="inline-start" aria-hidden="true" />
+              )}
               <span>{t.inbox.lockPollAction}</span>
             </Button>
           ) : null}
-        </CardFooter>
+          </CardFooter>
+        </>
       ) : null}
     </Card>
   );
@@ -983,6 +1070,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   isPinned = false,
   preserveRecalled = true,
   showLinkPreviews = true,
+  senderAvatarUrl,
   memberNameById,
   mentionAliasByUid,
   resignedUrls,
@@ -1008,6 +1096,8 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 }: RichMessageRowProps) {
   const { locale, t } = useI18n();
   const prefersReducedMotion = usePrefersReducedMotion();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
+  const [contextMenuOpen, setContextMenuOpen] = React.useState(false);
   const [reactionPickerOpen, setReactionPickerOpen] = React.useState(false);
   const [reactionCat, setReactionCat] = React.useState<"all" | ZaloReactionCategory>("all");
 
@@ -1040,6 +1130,16 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
   const images = attachments.filter((a) => a.kind === "image");
   const otherAttachments = attachments.filter((a) => a.kind !== "image" && a.kind !== "call");
+  const fileAttachments = otherAttachments.filter((a) => a.kind === "file");
+  const nonFileOtherAttachments = otherAttachments.filter((a) => a.kind !== "file");
+  const hasBelowMedia = images.length > 0 || otherAttachments.length > 0;
+  const safeSenderAvatar = sanitizeImageSrc(senderAvatarUrl);
+  const senderDisplayName = formatContactNameText({
+    displayName: message.sender_name,
+    alias: message.sender_alias,
+    originalName: message.sender_original_name,
+    fallback: message.sender_uid,
+  });
   const hasPreservedContent =
     !isEncrypted && (message.content_text.trim().length > 0 || attachments.length > 0);
   const showPreservedRecall =
@@ -1074,7 +1174,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
       case "seen":
         return <CheckCheckIcon aria-hidden="true" className="size-3 text-brand" />;
       case "failed":
-        return <AlertTriangleIcon aria-hidden="true" className="size-3 text-destructive-text" />;
+        return <TriangleAlertIcon aria-hidden="true" className="size-3 text-destructive-text" />;
       default:
         return null;
     }
@@ -1148,7 +1248,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           );
         }
         return (
-          <div key={key} className="w-fit overflow-hidden rounded-2xl">
+          <div key={key} className="w-fit overflow-clip rounded-2xl">
             <ResignableImage
               accountId={message.account_id}
               msgId={message.zalo_msg_id || message.id}
@@ -1169,6 +1269,8 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   ? () =>
                       onOpenLightbox({
                         accountId: message.account_id,
+                        msgId: message.zalo_msg_id || message.id,
+                        rawUrl: mediaUrl,
                         url: resolveStickerDisplayUrl(
                           resignedUrls[mediaUrl] ?? mediaUrl,
                           isSticker && prefersReducedMotion,
@@ -1193,13 +1295,13 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               className="max-w-full"
             >
               <BubbleContent className="flex items-center gap-1.5 text-sm">
-                <Link2Icon className="size-4 shrink-0" aria-hidden="true" />
+                <Link2Icon className="shrink-0" aria-hidden="true" />
                 {isSafeExternalUrl(href) ? (
                   <a
                     href={href}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="truncate underline underline-offset-2"
+                    className="truncate rounded-sm underline underline-offset-2 outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
                   >
                     {att.title || href}
                   </a>
@@ -1227,23 +1329,25 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         const cardPhone = String(payload.phone_number ?? att.description ?? "");
         const safeThumb = sanitizeImageSrc(att.thumb_url);
         return (
-          <Card key={key} variant="surface" size="sm" className="w-full max-w-xs">
-            <CardHeader className="flex flex-row items-center gap-2.5">
-              <Avatar className="size-10 shrink-0">
+          <Item key={key} variant="surface" size="sm" className="w-full max-w-xs flex-nowrap">
+            <ItemMedia>
+              <Avatar size="lg" className="shrink-0">
                 {safeThumb ? <AvatarImage src={safeThumb} alt="" /> : null}
                 <AvatarFallback>
-                  <UserSquare2Icon aria-hidden="true" />
+                  <ContactRoundIcon aria-hidden="true" />
                 </AvatarFallback>
               </Avatar>
-              <div className="min-w-0 flex-1">
-                <p className="text-xs text-muted-foreground">{t.inbox.zaloCardLabel}</p>
-                <CardTitle className="truncate text-sm">{cardName}</CardTitle>
-                {cardPhone ? (
-                  <p className="truncate text-xs text-muted-foreground tabular-nums">{cardPhone}</p>
-                ) : null}
-              </div>
-            </CardHeader>
-          </Card>
+            </ItemMedia>
+            <ItemContent className="min-w-0 select-text">
+              <ItemDescription className="text-xs">{t.inbox.zaloCardLabel}</ItemDescription>
+              <ItemTitle className="truncate text-sm">{cardName}</ItemTitle>
+              {cardPhone ? (
+                <ItemDescription className="truncate text-xs tabular-nums">
+                  {cardPhone}
+                </ItemDescription>
+              ) : null}
+            </ItemContent>
+          </Item>
         );
       }
       case "bank_card": {
@@ -1255,14 +1359,14 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         const note = String(payload.note ?? att.description ?? "");
         return (
           <Card key={key} variant="surface" size="sm" className="w-full max-w-xs">
-            <CardHeader className="flex flex-row items-center gap-2">
-              <LandmarkIcon aria-hidden="true" className="size-4 shrink-0 text-brand" />
-              <div className="min-w-0 flex-1">
-                <p className="text-xs text-muted-foreground">{t.inbox.vietQrTitle}</p>
-                <CardTitle className="truncate text-sm">{bankName}</CardTitle>
-              </div>
+            <CardHeader className="select-text">
+              <CardDescription className="text-xs">{t.inbox.vietQrTitle}</CardDescription>
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <LandmarkIcon aria-hidden="true" className="shrink-0 text-brand" />
+                <span className="truncate">{bankName}</span>
+              </CardTitle>
             </CardHeader>
-            <CardContent className="flex flex-col gap-1 text-xs">
+            <CardContent className="flex select-text flex-col gap-1 text-xs">
               {bankNum ? (
                 <Item variant="muted" size="xs" className="py-1.5">
                   <ItemContent>
@@ -1298,11 +1402,13 @@ export const RichMessageRow = React.memo(function RichMessageRow({
       case "note":
         return (
           <Card key={key} variant="surface" size="sm" className="w-full max-w-xs">
-            <CardHeader className="flex flex-row items-center gap-2">
-              <StickyNoteIcon aria-hidden="true" className="size-4 shrink-0 text-chart-3" />
-              <CardTitle className="text-sm">{t.inbox.noteLabel}</CardTitle>
+            <CardHeader className="select-text">
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <StickyNoteIcon aria-hidden="true" className="shrink-0 text-chart-3" />
+                <span>{t.inbox.noteLabel}</span>
+              </CardTitle>
             </CardHeader>
-            <CardContent className="text-xs">
+            <CardContent className="select-text text-xs">
               <p className="whitespace-pre-wrap">{att.title || att.description || message.content_text}</p>
             </CardContent>
           </Card>
@@ -1310,12 +1416,14 @@ export const RichMessageRow = React.memo(function RichMessageRow({
       case "reminder":
         return (
           <Card key={key} variant="surface" size="sm" className="w-full max-w-xs">
-            <CardHeader className="flex flex-row items-center gap-2">
-              <CalendarClockIcon aria-hidden="true" className="size-4 shrink-0 text-brand" />
-              <CardTitle className="text-sm">{att.title || t.inbox.reminderLabel}</CardTitle>
+            <CardHeader className="select-text">
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <CalendarClockIcon aria-hidden="true" className="shrink-0 text-brand" />
+                <span>{att.title || t.inbox.reminderLabel}</span>
+              </CardTitle>
             </CardHeader>
             {typeof att.payload?.start_at === "number" ? (
-              <CardContent className="text-xs text-muted-foreground">
+              <CardContent className="select-text text-xs text-muted-foreground">
                 <time>{formatDateTime(att.payload.start_at, locale)}</time>
               </CardContent>
             ) : null}
@@ -1336,7 +1444,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           if (!canPreview) return;
           onPreviewDocument({
             accountId: message.account_id,
-            msgId: message.id,
+            msgId: message.zalo_msg_id || message.id,
             url: rawUrl,
             fileName: displayName,
             ...(att.mime_type ? { mimeType: att.mime_type } : {}),
@@ -1345,23 +1453,18 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         };
         return (
           <Attachment key={key} state={recalledUnavailable ? "error" : "done"} size="sm">
+            {canPreview ? (
+              <AttachmentTrigger
+                aria-label={`${t.inbox.previewAction}: ${displayName}`}
+                onClick={openPreview}
+                className="cursor-pointer rounded-3xl"
+              />
+            ) : null}
             <AttachmentMedia variant="icon">
               <FileIcon aria-hidden="true" />
             </AttachmentMedia>
             <AttachmentContent>
-              {canPreview ? (
-                <Button
-                  type="button"
-                  variant="link"
-                  size="xs"
-                  onClick={openPreview}
-                  className="h-auto max-w-full justify-start p-0 text-start font-medium text-foreground"
-                >
-                  <AttachmentTitle>{displayName}</AttachmentTitle>
-                </Button>
-              ) : (
-                <AttachmentTitle>{displayName}</AttachmentTitle>
-              )}
+              <AttachmentTitle>{displayName}</AttachmentTitle>
               <AttachmentDescription>
                 {recalledUnavailable
                   ? att.file_size
@@ -1387,26 +1490,28 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                     <TooltipContent>{t.inbox.previewAction}</TooltipContent>
                   </Tooltip>
                 ) : null}
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <AttachmentAction
-                        render={
-                          <a
-                            href={downloadUrl}
-                            download={att.file_name || true}
-                            rel="noopener noreferrer"
-                          />
-                        }
-                        nativeButton={false}
-                        aria-label={t.inbox.downloadAction}
-                      />
-                    }
-                  >
-                    <DownloadIcon aria-hidden="true" />
-                  </TooltipTrigger>
-                  <TooltipContent>{t.inbox.downloadAction}</TooltipContent>
-                </Tooltip>
+                {sanitizeSameOriginMediaUrl(downloadUrl) ? (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <AttachmentAction
+                          render={
+                            <a
+                              href={sanitizeSameOriginMediaUrl(downloadUrl)}
+                              download={att.file_name || true}
+                              rel="noopener noreferrer"
+                            />
+                          }
+                          nativeButton={false}
+                          aria-label={t.inbox.downloadAction}
+                        />
+                      }
+                    >
+                      <DownloadIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent>{t.inbox.downloadAction}</TooltipContent>
+                  </Tooltip>
+                ) : null}
               </AttachmentActions>
             ) : null}
           </Attachment>
@@ -1426,39 +1531,45 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         <>
           {allowReactions ? (
             <>
-              <div className="flex items-center justify-between gap-1 px-2 py-1.5">
+              <ContextMenuGroup
+                aria-label={t.inbox.reactAction}
+                className="flex flex-row items-center justify-between gap-0.5 px-1 py-1"
+              >
                 {ZALO_QUICK_REACTIONS.map((rx) => {
                   const reactionLabel = getReactionLabel(rx, t);
                   return (
                     <Tooltip key={rx.code}>
                       <TooltipTrigger
                         render={
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
+                          <ContextMenuItem
                             aria-label={reactionLabel}
-                            onClick={() => onReact(message, rx.code)}
+                            className="flex size-8 min-h-8 items-center justify-center rounded-xl p-0 md:min-h-8"
+                            onClick={() => {
+                              onReact(message, rx.code);
+                              setContextMenuOpen(false);
+                            }}
                           />
                         }
                       >
-                        <span className="text-base">{rx.glyph}</span>
+                        <span aria-hidden="true" className="text-base">
+                          {rx.glyph}
+                        </span>
                       </TooltipTrigger>
                       <TooltipContent>{reactionLabel}</TooltipContent>
                     </Tooltip>
                   );
                 })}
-              </div>
+              </ContextMenuGroup>
               <ContextMenuSeparator />
             </>
           ) : null}
           <ContextMenuGroup>
-            <ContextMenuItem onClick={() => onReply(message)}>
+            <ContextMenuItem onClick={() => runDialogAction(() => onReply(message))}>
               <ReplyIcon aria-hidden="true" />
               <span>{t.inbox.replyAction}</span>
             </ContextMenuItem>
             {!isEncrypted ? (
-              <ContextMenuItem onClick={() => onForward(message)}>
+              <ContextMenuItem onClick={() => runDialogAction(() => onForward(message))}>
                 <ForwardIcon aria-hidden="true" />
                 <span>{t.inbox.forwardAction}</span>
               </ContextMenuItem>
@@ -1488,11 +1599,11 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                     </span>
                   </ContextMenuItem>
                 ) : null}
-                <ContextMenuItem onClick={() => onCreateReminder(message)}>
+                <ContextMenuItem onClick={() => runDialogAction(() => onCreateReminder(message))}>
                   <CalendarClockIcon aria-hidden="true" />
                   <span>{t.inbox.createReminderTitle}</span>
                 </ContextMenuItem>
-                <ContextMenuItem onClick={() => onCreateTask(message)}>
+                <ContextMenuItem onClick={() => runDialogAction(() => onCreateTask(message))}>
                   <ListChecksIcon aria-hidden="true" />
                   <span>{t.tasks.newTaskAction}</span>
                 </ContextMenuItem>
@@ -1506,18 +1617,24 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           <ContextMenuSeparator />
           <ContextMenuGroup>
             {allowUndo ? (
-              <ContextMenuItem onClick={() => onUndo(message)}>
+              <ContextMenuItem onClick={() => runDialogAction(() => onUndo(message))}>
                 <Undo2Icon aria-hidden="true" />
                 <span>{t.inbox.undoAction}</span>
               </ContextMenuItem>
             ) : null}
-            <ContextMenuItem variant="destructive" onClick={() => onDelete(message, true)}>
-              <Trash2Icon aria-hidden="true" />
+            <ContextMenuItem
+              variant="destructive"
+              onClick={() => runDialogAction(() => onDelete(message, true))}
+            >
+              <TrashIcon aria-hidden="true" />
               <span>{t.inbox.deleteForMeAction}</span>
             </ContextMenuItem>
             {allowDeleteForAll ? (
-              <ContextMenuItem variant="destructive" onClick={() => onDelete(message, false)}>
-                <Trash2Icon aria-hidden="true" />
+              <ContextMenuItem
+                variant="destructive"
+                onClick={() => runDialogAction(() => onDelete(message, false))}
+              >
+                <TrashIcon aria-hidden="true" />
                 <span>{t.inbox.deleteForAllAction}</span>
               </ContextMenuItem>
             ) : null}
@@ -1529,12 +1646,12 @@ export const RichMessageRow = React.memo(function RichMessageRow({
     return (
       <>
         <DropdownMenuGroup>
-          <DropdownMenuItem onClick={() => onReply(message)}>
+          <DropdownMenuItem onClick={() => runDialogAction(() => onReply(message))}>
             <ReplyIcon aria-hidden="true" />
             <span>{t.inbox.replyAction}</span>
           </DropdownMenuItem>
           {!isEncrypted ? (
-            <DropdownMenuItem onClick={() => onForward(message)}>
+            <DropdownMenuItem onClick={() => runDialogAction(() => onForward(message))}>
               <ForwardIcon aria-hidden="true" />
               <span>{t.inbox.forwardAction}</span>
             </DropdownMenuItem>
@@ -1562,11 +1679,11 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   </span>
                 </DropdownMenuItem>
               ) : null}
-              <DropdownMenuItem onClick={() => onCreateReminder(message)}>
+              <DropdownMenuItem onClick={() => runDialogAction(() => onCreateReminder(message))}>
                 <CalendarClockIcon aria-hidden="true" />
                 <span>{t.inbox.createReminderTitle}</span>
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => onCreateTask(message)}>
+              <DropdownMenuItem onClick={() => runDialogAction(() => onCreateTask(message))}>
                 <ListChecksIcon aria-hidden="true" />
                 <span>{t.tasks.newTaskAction}</span>
               </DropdownMenuItem>
@@ -1580,18 +1697,24 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         <DropdownMenuSeparator />
         <DropdownMenuGroup>
           {allowUndo ? (
-            <DropdownMenuItem onClick={() => onUndo(message)}>
+            <DropdownMenuItem onClick={() => runDialogAction(() => onUndo(message))}>
               <Undo2Icon aria-hidden="true" />
               <span>{t.inbox.undoAction}</span>
             </DropdownMenuItem>
           ) : null}
-          <DropdownMenuItem variant="destructive" onClick={() => onDelete(message, true)}>
-            <Trash2Icon aria-hidden="true" />
+          <DropdownMenuItem
+            variant="destructive"
+            onClick={() => runDialogAction(() => onDelete(message, true))}
+          >
+            <TrashIcon aria-hidden="true" />
             <span>{t.inbox.deleteForMeAction}</span>
           </DropdownMenuItem>
           {allowDeleteForAll ? (
-            <DropdownMenuItem variant="destructive" onClick={() => onDelete(message, false)}>
-              <Trash2Icon aria-hidden="true" />
+            <DropdownMenuItem
+              variant="destructive"
+              onClick={() => runDialogAction(() => onDelete(message, false))}
+            >
+              <TrashIcon aria-hidden="true" />
               <span>{t.inbox.deleteForAllAction}</span>
             </DropdownMenuItem>
           ) : null}
@@ -1677,12 +1800,9 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           )}
         >
           <Item
-            variant="surface"
+            variant={effectivePinned ? "selected" : "surface"}
             size="sm"
-            className={cn(
-              "w-fit max-w-sm",
-              effectivePinned && "ring-1 ring-brand/40",
-            )}
+            className="w-fit max-w-sm"
           >
             <ItemMedia
               variant="icon"
@@ -1732,12 +1852,9 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
     return (
       <Item
-        variant="surface"
+        variant={effectivePinned ? "selected" : "surface"}
         size="sm"
-        className={cn(
-          "w-full min-w-56 max-w-xs",
-          effectivePinned && "ring-1 ring-brand/40",
-        )}
+        className="w-full min-w-56 max-w-xs"
       >
         <ItemMedia
           variant="icon"
@@ -1763,15 +1880,25 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
   if (isCenteredCall && !message.is_deleted_local && (!message.is_recalled || preserveRecalled)) {
     return (
-      <ContextMenu>
+      <ContextMenu open={contextMenuOpen} onOpenChange={setContextMenuOpen}>
         <ContextMenuTrigger>{renderCallCard(true)}</ContextMenuTrigger>
-        <ContextMenuContent className="w-56">{renderMenuItems("context")}</ContextMenuContent>
+        <ContextMenuContent className="w-56" finalFocus={menuFinalFocus}>
+        {renderMenuItems("context")}
+      </ContextMenuContent>
       </ContextMenu>
     );
   }
 
+  const showMessageHeader =
+    isFirstInGroup ||
+    effectivePinned ||
+    showPreservedRecall ||
+    message.urgency === 1 ||
+    message.urgency === 2 ||
+    (message.ttl_ms ?? 0) > 0;
+
   return (
-    <ContextMenu>
+    <ContextMenu open={contextMenuOpen} onOpenChange={setContextMenuOpen}>
       <ContextMenuTrigger
         id={`msg-${message.zalo_msg_id || message.id}`}
         className={cn(
@@ -1780,11 +1907,12 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         )}
       >
         <Message align={align}>
-          {!effectiveIsSelf && isFirstInGroup ? (
+          {!effectiveIsSelf && isLastInGroup ? (
             <MessageAvatar>
               <Avatar>
+                {safeSenderAvatar ? <AvatarImage src={safeSenderAvatar} alt="" /> : null}
                 <AvatarFallback>
-                  {initialsFromName(message.sender_name || message.sender_uid)}
+                  {initialsFromName(senderDisplayName)}
                 </AvatarFallback>
               </Avatar>
             </MessageAvatar>
@@ -1793,7 +1921,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           ) : null}
 
           <MessageContent>
-            {isFirstInGroup || effectivePinned || showPreservedRecall ? (
+            {showMessageHeader ? (
               <MessageHeader className="gap-1.5">
                 {isFirstInGroup ? (
                   effectiveIsSelf ? (
@@ -1847,15 +1975,15 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                     <span>{t.inbox.botTag}</span>
                   </Badge>
                 ) : null}
-                {isFirstInGroup && message.urgency === 1 ? (
+                {message.urgency === 1 ? (
                   <Badge variant="warning">
                     {t.inbox.urgencyImportant}
                   </Badge>
                 ) : null}
-                {isFirstInGroup && message.urgency === 2 ? (
+                {message.urgency === 2 ? (
                   <Badge variant="destructive">{t.inbox.urgencyUrgent}</Badge>
                 ) : null}
-                {isFirstInGroup && (message.ttl_ms ?? 0) > 0 ? (
+                {(message.ttl_ms ?? 0) > 0 ? (
                   <Badge variant="outline">
                     <TimerIcon data-icon="inline-start" aria-hidden="true" />
                     <span>{t.inbox.ttlLabel}</span>
@@ -1866,23 +1994,129 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
             {/* Recalled (without preserved content), Locally Deleted, or End-to-End Encrypted state */}
             {message.is_deleted_local || (message.is_recalled && !showPreservedRecall) ? (
-              <Bubble variant="muted" align={align} className="max-w-[min(80%,42rem)]">
-                <BubbleContent className="text-muted-foreground italic">
-                  {message.is_recalled ? t.inbox.recalledNotice : t.inbox.deletedNotice}
-                </BubbleContent>
-              </Bubble>
+              <div
+                className={cn(
+                  "flex w-full min-w-0 items-end gap-1.5",
+                  effectiveIsSelf ? "flex-row-reverse" : "flex-row",
+                )}
+              >
+                <Bubble variant="muted" align={align} className="max-w-[min(80%,42rem)]">
+                  <BubbleContent className="text-muted-foreground italic">
+                    {message.is_recalled ? t.inbox.recalledNotice : t.inbox.deletedNotice}
+                  </BubbleContent>
+                </Bubble>
+                <div className="flex shrink-0 items-center gap-0.5 opacity-90 transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message:opacity-100 sm:group-focus-within/message:opacity-100">
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={t.inbox.replyAction}
+                          onClick={() => onReply(message)}
+                        />
+                      }
+                    >
+                      <ReplyIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent>{t.inbox.replyAction}</TooltipContent>
+                  </Tooltip>
+                  <DropdownMenu>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <DropdownMenuTrigger
+                            render={
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-xs"
+                                aria-label={t.common.moreLabel}
+                              />
+                            }
+                          />
+                        }
+                      >
+                        <MoreHorizontalIcon aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent>{t.common.moreLabel}</TooltipContent>
+                    </Tooltip>
+                    <DropdownMenuContent
+                      align={align}
+                      className="w-52"
+                      finalFocus={menuFinalFocus}
+                    >
+                      {renderMenuItems("dropdown")}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
+              </div>
             ) : isEncrypted ? (
-              <Bubble variant="muted" align={align} className="max-w-[min(80%,42rem)]">
-                <BubbleContent className="flex items-start gap-2.5 text-muted-foreground">
-                  <LockIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                  <div className="flex min-w-0 flex-col gap-0.5">
-                    <span className="font-medium text-foreground">
-                      {t.inbox.encryptedMessageTitle}
-                    </span>
-                    <span className="text-xs">{t.inbox.encryptedMessageHint}</span>
-                  </div>
-                </BubbleContent>
-              </Bubble>
+              <div
+                className={cn(
+                  "flex w-full min-w-0 items-end gap-1.5",
+                  effectiveIsSelf ? "flex-row-reverse" : "flex-row",
+                )}
+              >
+                <Bubble variant="muted" align={align} className="max-w-[min(80%,42rem)]">
+                  <BubbleContent className="flex items-start gap-2.5 text-muted-foreground">
+                    <LockIcon className="mt-0.5 shrink-0" aria-hidden="true" />
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="font-medium text-foreground">
+                        {t.inbox.encryptedMessageTitle}
+                      </span>
+                      <span className="text-xs">{t.inbox.encryptedMessageHint}</span>
+                    </div>
+                  </BubbleContent>
+                </Bubble>
+                <div className="flex shrink-0 items-center gap-0.5 opacity-90 transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message:opacity-100 sm:group-focus-within/message:opacity-100">
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={t.inbox.replyAction}
+                          onClick={() => onReply(message)}
+                        />
+                      }
+                    >
+                      <ReplyIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent>{t.inbox.replyAction}</TooltipContent>
+                  </Tooltip>
+                  <DropdownMenu>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <DropdownMenuTrigger
+                            render={
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-xs"
+                                aria-label={t.common.moreLabel}
+                              />
+                            }
+                          />
+                        }
+                      >
+                        <MoreHorizontalIcon aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent>{t.common.moreLabel}</TooltipContent>
+                    </Tooltip>
+                    <DropdownMenuContent
+                      align={align}
+                      className="w-52"
+                      finalFocus={menuFinalFocus}
+                    >
+                      {renderMenuItems("dropdown")}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
+              </div>
             ) : (
               <div
                 className={cn(
@@ -1890,32 +2124,23 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   effectiveIsSelf ? "flex-row-reverse" : "flex-row",
                 )}
               >
-                <div
+                <BubbleGroup
+                  variant={showPreservedRecall ? "dashed" : "default"}
                   className={cn(
-                    "flex min-w-0 max-w-[min(80%,42rem)] flex-col gap-1.5",
+                    "max-w-[min(80%,42rem)] gap-1.5",
                     effectiveIsSelf ? "items-end" : "items-start",
-                    hasReactions && "mb-4",
-                    showPreservedRecall &&
-                      "rounded-2xl border border-dashed border-border bg-muted/35 p-1.5",
+                    hasReactions && !hasBelowMedia && "mb-4",
                   )}
                 >
                   {/* Call Bubble (Known Direction) */}
                   {isCallMessage ? renderCallCard(false) : null}
                   {/* Reply Quote Preview (clickable jump) */}
                   {message.reply_quote ? (
-                    <Item
+                    <ItemButton
                       size="xs"
                       variant="muted"
-                      render={
-                        <button
-                          type="button"
-                          onClick={() => onJumpToMessage(message.reply_quote!.msg_id)}
-                          className={cn(
-                            "max-w-xs cursor-pointer text-start hover:bg-muted",
-                            effectiveIsSelf && "self-end",
-                          )}
-                        />
-                      }
+                      onClick={() => onJumpToMessage(message.reply_quote!.msg_id)}
+                      className={cn("max-w-xs", effectiveIsSelf && "self-end")}
                     >
                       <ItemMedia variant="icon" className="text-brand">
                         <CornerUpLeftIcon aria-hidden="true" />
@@ -1942,7 +2167,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                           )}
                         </ItemDescription>
                       </ItemContent>
-                    </Item>
+                    </ItemButton>
                   ) : null}
 
                   {/* Text Bubble */}
@@ -1952,11 +2177,12 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                       align={align}
                       className={cn(
                         "max-w-full",
+                        hasReactions && hasBelowMedia && "mb-5",
                         effectivePinned &&
                           "*:data-[slot=bubble-content]:ring-1 *:data-[slot=bubble-content]:ring-brand/40",
                       )}
                     >
-                      <BubbleContent className="select-text whitespace-pre-wrap break-normal">
+                      <BubbleContent className="select-text whitespace-pre-wrap">
                         {renderStyledSegments(
                           message.content_text,
                           message.styles,
@@ -2033,6 +2259,8 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                                 ? () =>
                                     onOpenLightbox({
                                       accountId: message.account_id,
+                                      msgId: message.zalo_msg_id || message.id,
+                                      rawUrl: raw,
                                       url: resignedUrls[raw] ?? raw,
                                       title: img.file_name || t.inbox.imageAlt,
                                     })
@@ -2045,13 +2273,21 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   ) : null}
 
                   {/* Other Attachments (Video, Audio, File, Sticker, GIF, Link, Cards, Boards) */}
-                  {otherAttachments.length > 0 ? (
+                  {nonFileOtherAttachments.length > 0 ? (
                     <div className="flex max-w-full flex-col gap-1.5">
-                      {otherAttachments.map((att, idx) => renderAttachmentItem(att, idx))}
+                      {nonFileOtherAttachments.map((att, idx) => renderAttachmentItem(att, idx))}
                     </div>
                   ) : null}
 
-                  {/* Legacy media_extract fallback when structured attachments absent */}
+                  {fileAttachments.length > 1 ? (
+                    <AttachmentGroup className="max-w-full">
+                      {fileAttachments.map((att, idx) => renderAttachmentItem(att, idx))}
+                    </AttachmentGroup>
+                  ) : fileAttachments.length === 1 && fileAttachments[0] ? (
+                    renderAttachmentItem(fileAttachments[0], 0)
+                  ) : null}
+
+                  {/* Text-only media_extract fallback when structured attachments are absent */}
                   {attachments.length === 0 && message.media_extract ? (
                     <Attachment state="done" size="sm">
                       <AttachmentMedia variant="icon">
@@ -2079,124 +2315,138 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   {(isCallMessage || !message.content_text) && hasReactions
                     ? renderReactionPillsRow()
                     : null}
-                </div>
+                </BubbleGroup>
 
                 {/* Inline Hover/Focus Toolbar: Quick Reply, 56-Reaction Popover, More Menu */}
                 <div className="flex shrink-0 items-center gap-0.5 opacity-90 transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message:opacity-100 sm:group-focus-within/message:opacity-100">
                   {!message.is_recalled && !isEncrypted ? (
                     <Popover open={reactionPickerOpen} onOpenChange={setReactionPickerOpen}>
-                      <PopoverTrigger
-                        render={
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label={t.inbox.reactAction}
-                          />
-                        }
-                      >
-                        <SmilePlusIcon aria-hidden="true" />
-                      </PopoverTrigger>
-                      <PopoverContent align={align} className="w-80 gap-2.5 p-3">
-                        <div className="flex items-center justify-between gap-1">
-                          {ZALO_QUICK_REACTIONS.map((rx) => {
-                            const rxLabel = getReactionLabel(rx, t);
-                            return (
-                              <Tooltip key={rx.code}>
-                                <TooltipTrigger
-                                  render={
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="icon-sm"
-                                      aria-label={rxLabel}
-                                      onClick={() => {
-                                        onReact(message, rx.code);
-                                        setReactionPickerOpen(false);
-                                      }}
-                                    />
-                                  }
-                                >
-                                  <span className="text-base">{rx.glyph}</span>
-                                </TooltipTrigger>
-                                <TooltipContent>{rxLabel}</TooltipContent>
-                              </Tooltip>
-                            );
-                          })}
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => {
-                              onReact(message, "NONE");
-                              setReactionPickerOpen(false);
-                            }}
-                          >
-                            {t.inbox.reactionCategories.removeReaction}
-                          </Button>
-                        </div>
-
-                        <Separator />
-
-                        <ToggleGroup
-                          size="sm"
-                          variant="outline"
-                          spacing={1}
-                          aria-label={t.inbox.reactAction}
-                          className="flex-wrap"
-                          value={[reactionCat]}
-                          onValueChange={(vals) => {
-                            const next = vals[0];
-                            if (
-                              next === "all" ||
-                              next === "love" ||
-                              next === "happy" ||
-                              next === "funny" ||
-                              next === "sad" ||
-                              next === "surprise" ||
-                              next === "other"
-                            ) {
-                              setReactionCat(next);
-                            }
-                          }}
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <PopoverTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  aria-label={t.inbox.reactAction}
+                                />
+                              }
+                            />
+                          }
                         >
-                          {(
-                            ["all", "love", "happy", "funny", "sad", "surprise", "other"] as const
-                          ).map((cat) => (
-                            <ToggleGroupItem key={cat} value={cat}>
-                              {t.inbox.reactionCategories[cat]}
-                            </ToggleGroupItem>
-                          ))}
-                        </ToggleGroup>
+                          <SmilePlusIcon aria-hidden="true" />
+                        </TooltipTrigger>
+                        <TooltipContent>{t.inbox.reactAction}</TooltipContent>
+                      </Tooltip>
+                      <PopoverContent
+                        align={align}
+                        className="w-80 max-w-[calc(100dvw-2rem)] gap-2.5 p-3"
+                      >
+                        {reactionPickerOpen ? (
+                          <>
+                            <div className="flex items-center justify-between gap-1">
+                              {ZALO_QUICK_REACTIONS.map((rx) => {
+                                const rxLabel = getReactionLabel(rx, t);
+                                return (
+                                  <Tooltip key={rx.code}>
+                                    <TooltipTrigger
+                                      render={
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          size="icon-sm"
+                                          aria-label={rxLabel}
+                                          onClick={() => {
+                                            onReact(message, rx.code);
+                                            setReactionPickerOpen(false);
+                                          }}
+                                        />
+                                      }
+                                    >
+                                      <span className="text-base">{rx.glyph}</span>
+                                    </TooltipTrigger>
+                                    <TooltipContent>{rxLabel}</TooltipContent>
+                                  </Tooltip>
+                                );
+                              })}
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                onClick={() => {
+                                  onReact(message, "NONE");
+                                  setReactionPickerOpen(false);
+                                }}
+                              >
+                                {t.inbox.reactionCategories.removeReaction}
+                              </Button>
+                            </div>
 
-                        <ScrollArea className="max-h-48">
-                          <div className="grid grid-cols-7 gap-1 pe-1">
-                            {filteredReactionSpecs.map((rx) => {
-                              const reactionLabel = getReactionLabel(rx, t);
-                              return (
-                                <Tooltip key={rx.code}>
-                                  <TooltipTrigger
-                                    render={
-                                      <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon-sm"
-                                        aria-label={reactionLabel}
-                                        onClick={() => {
-                                          onReact(message, rx.code);
-                                          setReactionPickerOpen(false);
-                                        }}
-                                      />
-                                    }
-                                  >
-                                    <span className="text-base">{rx.glyph}</span>
-                                  </TooltipTrigger>
-                                  <TooltipContent>{reactionLabel}</TooltipContent>
-                                </Tooltip>
-                              );
-                            })}
-                          </div>
-                        </ScrollArea>
+                            <Separator />
+
+                            <ToggleGroup
+                              size="sm"
+                              variant="outline"
+                              spacing={1}
+                              aria-label={t.inbox.reactAction}
+                              className="flex-wrap"
+                              value={[reactionCat]}
+                              onValueChange={(vals) => {
+                                const next = vals[0];
+                                if (
+                                  next === "all" ||
+                                  next === "love" ||
+                                  next === "happy" ||
+                                  next === "funny" ||
+                                  next === "sad" ||
+                                  next === "surprise" ||
+                                  next === "other"
+                                ) {
+                                  setReactionCat(next);
+                                }
+                              }}
+                            >
+                              {(
+                                ["all", "love", "happy", "funny", "sad", "surprise", "other"] as const
+                              ).map((cat) => (
+                                <ToggleGroupItem key={cat} value={cat}>
+                                  {t.inbox.reactionCategories[cat]}
+                                </ToggleGroupItem>
+                              ))}
+                            </ToggleGroup>
+
+                            <ScrollArea className="max-h-48">
+                              <div className="grid grid-cols-7 gap-1 pe-1">
+                                {filteredReactionSpecs.map((rx) => {
+                                  const reactionLabel = getReactionLabel(rx, t);
+                                  return (
+                                    <Tooltip key={rx.code}>
+                                      <TooltipTrigger
+                                        render={
+                                          <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="icon-sm"
+                                            aria-label={reactionLabel}
+                                            onClick={() => {
+                                              onReact(message, rx.code);
+                                              setReactionPickerOpen(false);
+                                            }}
+                                          />
+                                        }
+                                      >
+                                        <span className="text-base">{rx.glyph}</span>
+                                      </TooltipTrigger>
+                                      <TooltipContent>{reactionLabel}</TooltipContent>
+                                    </Tooltip>
+                                  );
+                                })}
+                              </div>
+                            </ScrollArea>
+                          </>
+                        ) : null}
                       </PopoverContent>
                     </Popover>
                   ) : null}
@@ -2258,7 +2508,11 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                       </TooltipTrigger>
                       <TooltipContent>{t.common.moreLabel}</TooltipContent>
                     </Tooltip>
-                    <DropdownMenuContent align={align} className="w-52">
+                    <DropdownMenuContent
+                      align={align}
+                      className="w-52"
+                      finalFocus={menuFinalFocus}
+                    >
                       {renderMenuItems("dropdown")}
                     </DropdownMenuContent>
                   </DropdownMenu>
@@ -2267,37 +2521,40 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             )}
 
             {message.is_self && message.delivery_status === "failed" ? (
-              <div
-                role="status"
-                className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5 text-xs text-destructive-text"
-              >
-                <span className="inline-flex items-center gap-1">
-                  <AlertTriangleIcon aria-hidden="true" className="size-3.5 shrink-0" />
-                  <span>{t.inbox.sendFailedNotice}</span>
-                </span>
-                {onRetryFailed ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    onClick={() => onRetryFailed(message)}
-                  >
-                    <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
-                    <span>{t.inbox.retrySendAction}</span>
-                  </Button>
+              <Alert variant="destructive" className="max-w-sm py-2">
+                <TriangleAlertIcon aria-hidden="true" />
+                <AlertDescription className="text-xs">
+                  {t.inbox.sendFailedNotice}
+                </AlertDescription>
+                {onRetryFailed || onDiscardFailed ? (
+                  <AlertAction>
+                    <ButtonGroup>
+                      {onRetryFailed ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => onRetryFailed(message)}
+                        >
+                          <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                          <span>{t.inbox.retrySendAction}</span>
+                        </Button>
+                      ) : null}
+                      {onDiscardFailed ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => onDiscardFailed(message)}
+                        >
+                          <TrashIcon data-icon="inline-start" aria-hidden="true" />
+                          <span>{t.inbox.discardFailedAction}</span>
+                        </Button>
+                      ) : null}
+                    </ButtonGroup>
+                  </AlertAction>
                 ) : null}
-                {onDiscardFailed ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => onDiscardFailed(message)}
-                  >
-                    <Trash2Icon data-icon="inline-start" aria-hidden="true" />
-                    <span>{t.inbox.discardFailedAction}</span>
-                  </Button>
-                ) : null}
-              </div>
+              </Alert>
             ) : null}
 
             {isLastInGroup ? (
@@ -2319,11 +2576,13 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                       })}
                     </PopoverTrigger>
                     <PopoverContent align={align} className="w-56 gap-2 p-3">
-                      <p className="text-xs font-medium text-muted-foreground">
-                        {interpolate(t.inbox.seenByLabel, {
-                          count: formatNumber(seenBy.length, locale),
-                        })}
-                      </p>
+                      <PopoverHeader>
+                        <PopoverTitle className="text-xs font-medium text-muted-foreground">
+                          {interpolate(t.inbox.seenByLabel, {
+                            count: formatNumber(seenBy.length, locale),
+                          })}
+                        </PopoverTitle>
+                      </PopoverHeader>
                       <ScrollArea className="max-h-40">
                         <ul className="flex flex-col gap-1 pe-1 text-xs">
                           {seenBy.map((uid) => (
@@ -2342,7 +2601,9 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         </Message>
       </ContextMenuTrigger>
 
-      <ContextMenuContent className="w-56">{renderMenuItems("context")}</ContextMenuContent>
+      <ContextMenuContent className="w-56" finalFocus={menuFinalFocus}>
+        {renderMenuItems("context")}
+      </ContextMenuContent>
     </ContextMenu>
   );
 });

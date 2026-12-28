@@ -8,6 +8,7 @@ const LOCALE_STORAGE_KEY = "vazy_locale";
 const loadedDictionaries = new Map<Locale, Messages>();
 const pendingLoads = new Map<Locale, Promise<Messages>>();
 let lastLoadedMessages: Messages | null = null;
+let lastLoadedLocale: Locale = "en";
 const NOOP_SET_LOCALE = () => {};
 
 export function detectInitialLocale(): Locale {
@@ -38,6 +39,7 @@ export async function loadLocaleMessages(locale: Locale): Promise<Messages> {
       .then((dict) => {
         loadedDictionaries.set(locale, dict);
         lastLoadedMessages = dict;
+        lastLoadedLocale = locale;
         return dict;
       })
       .finally(() => {
@@ -72,16 +74,26 @@ export function I18nProvider({
   initialMessages: Messages;
   children: React.ReactNode;
 }) {
-  if (!loadedDictionaries.has(initialLocale)) {
-    loadedDictionaries.set(initialLocale, initialMessages);
-  }
-  lastLoadedMessages = initialMessages;
-
-  const [state, setState] = React.useState<{ locale: Locale; messages: Messages }>(() => ({
-    locale: initialLocale,
-    messages: loadedDictionaries.get(initialLocale) ?? initialMessages,
-  }));
+  const [state, setState] = React.useState<{ locale: Locale; messages: Messages }>(() => {
+    if (!loadedDictionaries.has(initialLocale)) {
+      loadedDictionaries.set(initialLocale, initialMessages);
+    }
+    lastLoadedMessages = initialMessages;
+    lastLoadedLocale = initialLocale;
+    return {
+      locale: initialLocale,
+      messages: loadedDictionaries.get(initialLocale) ?? initialMessages,
+    };
+  });
   const latestLocaleRef = React.useRef<Locale>(initialLocale);
+
+  React.useEffect(() => {
+    if (!loadedDictionaries.has(state.locale)) {
+      loadedDictionaries.set(state.locale, state.messages);
+    }
+    lastLoadedMessages = state.messages;
+    lastLoadedLocale = state.locale;
+  }, [state.locale, state.messages]);
 
   const persistLocale = (loc: Locale) => {
     if (typeof window === "undefined") return;
@@ -138,7 +150,7 @@ export function I18nProvider({
     [state.locale, state.messages, setLocale],
   );
 
-  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
+  return <I18nContext value={value}>{children}</I18nContext>;
 }
 
 export function useI18n(): I18nContextValue {
@@ -152,9 +164,10 @@ export function useI18n(): I18nContextValue {
 export function useOptionalI18n(): I18nContextValue {
   const ctx = React.useContext(I18nContext);
   if (ctx) return ctx;
-  const fallback = loadedDictionaries.get("en") ?? lastLoadedMessages;
+  const fallback = lastLoadedMessages ?? loadedDictionaries.get("en");
   if (!fallback) {
     throw new Error("useOptionalI18n called before any locale dictionary was loaded");
   }
-  return { locale: "en", setLocale: NOOP_SET_LOCALE, t: fallback };
+  const locale: Locale = lastLoadedMessages ? lastLoadedLocale : "en";
+  return { locale, setLocale: NOOP_SET_LOCALE, t: fallback };
 }

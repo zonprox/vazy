@@ -1,19 +1,33 @@
 import * as React from "react";
 import { cn } from "cn";
 import { BellRingIcon, ShieldCheckIcon, UserCheckIcon, ZapIcon } from "lucide-react";
+import { TimeInput } from "@/components/time-input";
+import {
+  Accordion,
+  AccordionContent,
+  AccordionItem,
+  AccordionTrigger,
+} from "@/components/ui/accordion";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import {
   Field,
   FieldContent,
   FieldDescription,
+  FieldError,
   FieldGroup,
   FieldLabel,
   FieldLegend,
   FieldSet,
   FieldTitle,
 } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupText,
+  InputGroupTextarea,
+} from "@/components/ui/input-group";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import {
   Select,
   SelectContent,
@@ -25,9 +39,7 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber, formatPercent } from "@/i18n/formatters";
 import type {
@@ -43,6 +55,18 @@ import type {
 } from "@/lib/api";
 
 export const MAX_CUSTOM_PROMPT_CHARS = 4000;
+
+export const SCOPE_RELATION_ROLES = [
+  "boss",
+  "client",
+  "colleague",
+  "vendor",
+  "partner",
+  "personal",
+  "contact",
+] as const;
+
+export type ScopeRelationRole = (typeof SCOPE_RELATION_ROLES)[number];
 
 const DEFAULT_QUIET_START = "22:00";
 const DEFAULT_QUIET_END = "07:00";
@@ -147,7 +171,6 @@ export function ScopeReplyForm({
   disabled = false,
 }: ScopeReplyFormProps) {
   const { locale, t } = useI18n();
-  const { onCompositionEnd } = useImeEnterGuard();
   const scope = normalizeScopeForEdit(value);
   const isGroup = scope.thread_type === "group";
   const twoColClass = layout === "dialog" ? "grid grid-cols-1 gap-4 sm:grid-cols-2" : "flex flex-col gap-3";
@@ -164,9 +187,7 @@ export function ScopeReplyForm({
 
   const roleItems = React.useMemo(
     () =>
-      (["boss", "client", "colleague", "vendor", "partner", "personal", "contact"] as const).map(
-        (key) => ({ value: key, label: t.scopes.roles[key] }),
-      ),
+      SCOPE_RELATION_ROLES.map((key) => ({ value: key, label: t.scopes.roles[key] })),
     [t.scopes.roles],
   );
 
@@ -237,9 +258,14 @@ export function ScopeReplyForm({
   }, [t.scopes.takeoverCooldownOptions, scope.takeover_cooldown_minutes, locale]);
 
   const quietEnabled = Boolean(scope.quiet_hours?.enabled);
-  const quietStart = scope.quiet_hours?.start || DEFAULT_QUIET_START;
-  const quietEnd = scope.quiet_hours?.end || DEFAULT_QUIET_END;
-  const promptLen = Array.from(scope.custom_prompt).length;
+  const quietStart = scope.quiet_hours?.start ?? DEFAULT_QUIET_START;
+  const quietEnd = scope.quiet_hours?.end ?? DEFAULT_QUIET_END;
+  const normalizedQuietStart = quietStart || DEFAULT_QUIET_START;
+  const normalizedQuietEnd = quietEnd || DEFAULT_QUIET_END;
+  const quietHoursSameTime =
+    quietEnabled && quietStart !== "" && quietEnd !== "" && quietStart === quietEnd;
+  const promptLen = scope.custom_prompt.length;
+  const taskAutoDisabled = disabled || !scope.allow_auto_task;
 
   const update = (patch: Partial<ScopeDTO>) => {
     onChange({ ...scope, ...patch });
@@ -284,45 +310,43 @@ export function ScopeReplyForm({
         <FieldLegend variant="label">{t.scopes.customPromptSection}</FieldLegend>
         <FieldGroup className="gap-3">
           <Field data-disabled={disabled || undefined}>
-            <div className="flex items-center justify-between gap-2">
-              <FieldLabel htmlFor={`${idPrefix}-custom-prompt`}>
-                {t.scopes.customPromptField}
-              </FieldLabel>
-              <div className="flex items-center gap-1.5">
+            <FieldLabel htmlFor={`${idPrefix}-custom-prompt`}>
+              {t.scopes.customPromptField}
+            </FieldLabel>
+            <InputGroup data-disabled={disabled ? "true" : undefined}>
+              <InputGroupTextarea
+                id={`${idPrefix}-custom-prompt`}
+                value={scope.custom_prompt}
+                disabled={disabled}
+                maxLength={MAX_CUSTOM_PROMPT_CHARS}
+                rows={layout === "drawer" ? 4 : 5}
+                className="min-h-24 resize-y"
+                placeholder={
+                  isGroup
+                    ? t.scopes.customPromptGroupPlaceholder
+                    : t.scopes.customPromptUserPlaceholder
+                }
+                onChange={(e) => update({ custom_prompt: e.target.value })}
+              />
+              <InputGroupAddon align="block-end" className="justify-between border-t pt-2">
+                <InputGroupText className="text-xs tabular-nums">
+                  {interpolate(t.scopes.customPromptCounter, {
+                    count: formatNumber(promptLen, locale),
+                    max: formatNumber(MAX_CUSTOM_PROMPT_CHARS, locale),
+                  })}
+                </InputGroupText>
                 {scope.custom_prompt.length > 0 ? (
-                  <Button
+                  <InputGroupButton
                     type="button"
-                    variant="ghost"
                     size="xs"
                     disabled={disabled}
                     onClick={() => update({ custom_prompt: "" })}
                   >
                     {t.common.clear}
-                  </Button>
+                  </InputGroupButton>
                 ) : null}
-                <Badge variant="outline" className="tabular-nums">
-                  {interpolate(t.scopes.customPromptCounter, {
-                    count: formatNumber(promptLen, locale),
-                    max: formatNumber(MAX_CUSTOM_PROMPT_CHARS, locale),
-                  })}
-                </Badge>
-              </div>
-            </div>
-            <Textarea
-              id={`${idPrefix}-custom-prompt`}
-              value={scope.custom_prompt}
-              disabled={disabled}
-              maxLength={MAX_CUSTOM_PROMPT_CHARS}
-              rows={layout === "drawer" ? 4 : 5}
-              className="min-h-24 resize-y"
-              placeholder={
-                isGroup
-                  ? t.scopes.customPromptGroupPlaceholder
-                  : t.scopes.customPromptUserPlaceholder
-              }
-              onCompositionEnd={onCompositionEnd}
-              onChange={(e) => update({ custom_prompt: e.target.value })}
-            />
+              </InputGroupAddon>
+            </InputGroup>
             <FieldDescription>{t.scopes.customPromptHint}</FieldDescription>
           </Field>
         </FieldGroup>
@@ -334,7 +358,7 @@ export function ScopeReplyForm({
       <FieldSet>
         <FieldLegend variant="label">{t.scopes.replyStyleSection}</FieldLegend>
         <FieldGroup className="gap-3">
-          <FieldGroup className={twoColClass}>
+          <div className={twoColClass}>
             <Field data-disabled={disabled || undefined}>
               <FieldLabel htmlFor={`${idPrefix}-role`}>{t.scopes.relationRoleField}</FieldLabel>
               <Select
@@ -382,402 +406,515 @@ export function ScopeReplyForm({
                 </SelectContent>
               </Select>
             </Field>
-          </FieldGroup>
+          </div>
 
-          <FieldGroup className={twoColClass}>
-            <Field data-disabled={disabled || undefined}>
-              <FieldLabel htmlFor={`${idPrefix}-tone`}>{t.scopes.replyToneField}</FieldLabel>
-              <Select
-                items={toneItems}
-                value={scope.reply_tone}
-                disabled={disabled}
-                onValueChange={(v) => v && update({ reply_tone: v as ReplyTone })}
-              >
-                <SelectTrigger id={`${idPrefix}-tone`} className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    {toneItems.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {item.label}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </Field>
+          <Field data-disabled={disabled || undefined}>
+            <FieldLabel htmlFor={`${idPrefix}-tone`}>{t.scopes.replyToneField}</FieldLabel>
+            <Select
+              items={toneItems}
+              value={scope.reply_tone}
+              disabled={disabled}
+              onValueChange={(v) => v && update({ reply_tone: v as ReplyTone })}
+            >
+              <SelectTrigger id={`${idPrefix}-tone`} className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {toneItems.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </Field>
 
+          <div className={twoColClass}>
             <Field data-disabled={disabled || undefined}>
-              <FieldLabel htmlFor={`${idPrefix}-language`}>
+              <FieldTitle id={`${idPrefix}-language-label`}>
                 {t.scopes.replyLanguageField}
-              </FieldLabel>
-              <Select
-                items={languageItems}
-                value={scope.reply_language}
-                disabled={disabled}
-                onValueChange={(v) => v && update({ reply_language: v as ReplyLanguage })}
-              >
-                <SelectTrigger id={`${idPrefix}-language`} className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    {languageItems.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {item.label}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </Field>
-          </FieldGroup>
-
-          <Field data-disabled={disabled || undefined}>
-            <FieldLabel htmlFor={`${idPrefix}-length`}>{t.scopes.replyLengthField}</FieldLabel>
-            <Select
-              items={lengthItems}
-              value={scope.reply_length}
-              disabled={disabled}
-              onValueChange={(v) => v && update({ reply_length: v as ReplyLength })}
-            >
-              <SelectTrigger id={`${idPrefix}-length`} className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectGroup>
-                  {lengthItems.map((item) => (
-                    <SelectItem key={item.value} value={item.value}>
-                      {item.label}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              </SelectContent>
-            </Select>
-          </Field>
-        </FieldGroup>
-      </FieldSet>
-
-      <Separator />
-
-      {/* Auto-Reply Behavior & Guardrails */}
-      <FieldSet>
-        <FieldLegend variant="label">{t.scopes.replyBehaviorSection}</FieldLegend>
-        <FieldGroup className="gap-3">
-          {isGroup ? (
-            <Field data-disabled={disabled || undefined}>
-              <FieldLabel htmlFor={`${idPrefix}-group-policy`}>
-                {t.scopes.groupReplyPolicyField}
-              </FieldLabel>
-              <Select
-                items={groupPolicyItems}
-                value={scope.group_reply_policy}
-                disabled={disabled}
-                onValueChange={(v) => v && update({ group_reply_policy: v as GroupReplyPolicy })}
-              >
-                <SelectTrigger id={`${idPrefix}-group-policy`} className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    {groupPolicyItems.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {item.label}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-              <FieldDescription>{t.scopes.groupReplyPolicyHint}</FieldDescription>
-            </Field>
-          ) : null}
-
-          <Field data-disabled={disabled || undefined}>
-            <div className="flex items-center justify-between gap-2">
-              <FieldTitle id={`${idPrefix}-confidence-label`}>
-                {t.scopes.confidenceThresholdField}
-              </FieldTitle>
-              <Badge variant="secondary" className="tabular-nums">
-                {formatPercent(scope.confidence_threshold, locale)}
-              </Badge>
-            </div>
-            <Slider
-              aria-labelledby={`${idPrefix}-confidence-label`}
-              aria-describedby={`${idPrefix}-confidence-hint`}
-              min={50}
-              max={100}
-              step={5}
-              disabled={disabled}
-              value={Math.round(scope.confidence_threshold * 100)}
-              onValueChange={(val) => {
-                const pct = Array.isArray(val) ? (val[0] ?? 85) : val;
-                update({ confidence_threshold: pct / 100 });
-              }}
-            />
-            <FieldDescription id={`${idPrefix}-confidence-hint`}>
-              {t.scopes.confidenceThresholdHint}
-            </FieldDescription>
-          </Field>
-
-          <Field data-disabled={disabled || undefined}>
-            <FieldLabel htmlFor={`${idPrefix}-cooldown`}>
-              {t.scopes.takeoverCooldownField}
-            </FieldLabel>
-            <Select
-              items={cooldownItems}
-              value={String(scope.takeover_cooldown_minutes)}
-              disabled={disabled}
-              onValueChange={(v) => {
-                if (!v) return;
-                const parsed = Number.parseInt(v, 10);
-                if (Number.isFinite(parsed) && parsed >= 0) {
-                  update({ takeover_cooldown_minutes: parsed });
-                }
-              }}
-            >
-              <SelectTrigger id={`${idPrefix}-cooldown`} className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectGroup>
-                  {cooldownItems.map((item) => (
-                    <SelectItem key={item.value} value={item.value}>
-                      {item.label}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              </SelectContent>
-            </Select>
-            <FieldDescription>{t.scopes.takeoverCooldownHint}</FieldDescription>
-          </Field>
-
-          <Field
-            orientation="horizontal"
-            className="items-start justify-between gap-4"
-            data-disabled={disabled || undefined}
-          >
-            <FieldContent>
-              <FieldLabel htmlFor={`${idPrefix}-quote-reply`}>
-                {t.scopes.quoteReplyField}
-              </FieldLabel>
-              <FieldDescription>{t.scopes.quoteReplyHint}</FieldDescription>
-            </FieldContent>
-            <Switch
-              id={`${idPrefix}-quote-reply`}
-              disabled={disabled}
-              checked={scope.quote_reply}
-              onCheckedChange={(checked) => update({ quote_reply: checked })}
-            />
-          </Field>
-
-          <Field
-            orientation="horizontal"
-            className="items-start justify-between gap-4"
-            data-disabled={disabled || undefined}
-          >
-            <FieldContent>
-              <FieldLabel htmlFor={`${idPrefix}-quiet-hours`}>
-                {t.scopes.quietHoursField}
-              </FieldLabel>
-              <FieldDescription>{t.scopes.quietHoursHint}</FieldDescription>
-            </FieldContent>
-            <Switch
-              id={`${idPrefix}-quiet-hours`}
-              disabled={disabled}
-              checked={quietEnabled}
-              onCheckedChange={(checked) =>
-                update({
-                  quiet_hours: {
-                    enabled: checked,
-                    start: quietStart,
-                    end: quietEnd,
-                    ...(scope.quiet_hours?.timezone
-                      ? { timezone: scope.quiet_hours.timezone }
-                      : {}),
-                  },
-                })
-              }
-            />
-          </Field>
-
-          {quietEnabled ? (
-            <FieldGroup className="grid grid-cols-2 gap-3">
-              <Field data-disabled={disabled || undefined}>
-                <FieldLabel htmlFor={`${idPrefix}-quiet-start`}>
-                  {t.scopes.quietHoursStart}
-                </FieldLabel>
-                <Input
-                  id={`${idPrefix}-quiet-start`}
-                  type="time"
-                  disabled={disabled}
-                  value={quietStart}
-                  onChange={(e) =>
-                    update({
-                      quiet_hours: {
-                        enabled: true,
-                        start: e.target.value || DEFAULT_QUIET_START,
-                        end: quietEnd,
-                        ...(scope.quiet_hours?.timezone
-                          ? { timezone: scope.quiet_hours.timezone }
-                          : {}),
-                      },
-                    })
-                  }
-                />
-              </Field>
-              <Field data-disabled={disabled || undefined}>
-                <FieldLabel htmlFor={`${idPrefix}-quiet-end`}>
-                  {t.scopes.quietHoursEnd}
-                </FieldLabel>
-                <Input
-                  id={`${idPrefix}-quiet-end`}
-                  type="time"
-                  disabled={disabled}
-                  value={quietEnd}
-                  onChange={(e) =>
-                    update({
-                      quiet_hours: {
-                        enabled: true,
-                        start: quietStart,
-                        end: e.target.value || DEFAULT_QUIET_END,
-                        ...(scope.quiet_hours?.timezone
-                          ? { timezone: scope.quiet_hours.timezone }
-                          : {}),
-                      },
-                    })
-                  }
-                />
-              </Field>
-            </FieldGroup>
-          ) : null}
-        </FieldGroup>
-      </FieldSet>
-
-      <Separator />
-
-      {/* Task Permissions */}
-      <FieldSet>
-        <FieldLegend variant="label">{t.scopes.colPermissions}</FieldLegend>
-        <FieldGroup className="gap-3">
-          <Field
-            orientation="horizontal"
-            className="items-center justify-between"
-            data-disabled={disabled || undefined}
-          >
-            <FieldLabel htmlFor={`${idPrefix}-auto-task`}>{t.scopes.allowAutoTask}</FieldLabel>
-            <Switch
-              id={`${idPrefix}-auto-task`}
-              disabled={disabled}
-              checked={scope.allow_auto_task}
-              onCheckedChange={(checked) => update({ allow_auto_task: checked })}
-            />
-          </Field>
-
-          <Field data-disabled={disabled || !scope.allow_auto_task || undefined}>
-            <FieldTitle id={`${idPrefix}-task-creation-mode-label`}>
-              {t.scopes.taskCreationModeField}
-            </FieldTitle>
-            <ToggleGroup
-              size="sm"
-              variant="outline"
-              spacing={1}
-              disabled={disabled || !scope.allow_auto_task}
-              aria-labelledby={`${idPrefix}-task-creation-mode-label`}
-              className="grid w-full grid-cols-2"
-              value={[scope.task_creation_mode]}
-              onValueChange={(vals) => {
-                const next = vals[0];
-                if (next === "auto" || next === "confirm") {
-                  update({ task_creation_mode: next as TaskCreationMode });
-                }
-              }}
-            >
-              <ToggleGroupItem
-                value="auto"
-                className="h-auto min-h-9 px-2.5 py-1.5 text-center text-xs whitespace-normal leading-snug"
-              >
-                <ZapIcon data-icon="inline-start" aria-hidden="true" />
-                <span>{t.scopes.taskCreationAuto}</span>
-              </ToggleGroupItem>
-              <ToggleGroupItem
-                value="confirm"
-                className="h-auto min-h-9 px-2.5 py-1.5 text-center text-xs whitespace-normal leading-snug"
-              >
-                <ShieldCheckIcon data-icon="inline-start" aria-hidden="true" />
-                <span>{t.scopes.taskCreationConfirm}</span>
-              </ToggleGroupItem>
-            </ToggleGroup>
-            <FieldDescription>
-              {scope.allow_auto_task
-                ? t.scopes.taskCreationModeHint
-                : t.scopes.taskCreationDisabledHint}
-            </FieldDescription>
-          </Field>
-
-          {scope.task_creation_mode === "confirm" ? (
-            <Field data-disabled={disabled || !scope.allow_auto_task || undefined}>
-              <FieldTitle id={`${idPrefix}-task-confirm-by-label`}>
-                {t.scopes.taskConfirmByField}
               </FieldTitle>
               <ToggleGroup
                 size="sm"
                 variant="outline"
-                spacing={1}
-                disabled={disabled || !scope.allow_auto_task}
-                aria-labelledby={`${idPrefix}-task-confirm-by-label`}
-                className="grid w-full grid-cols-2"
-                value={[scope.task_confirm_by ?? "assignee"]}
+                spacing={0}
+                disabled={disabled}
+                aria-labelledby={`${idPrefix}-language-label`}
+                className="w-full"
+                value={[scope.reply_language]}
                 onValueChange={(vals) => {
                   const next = vals[0];
-                  if (next === "requester" || next === "assignee") {
-                    update({ task_confirm_by: next as TaskConfirmBy });
+                  if (next === "auto" || next === "vi" || next === "en") {
+                    update({ reply_language: next as ReplyLanguage });
                   }
                 }}
               >
-                <ToggleGroupItem
-                  value="requester"
-                  className="h-auto min-h-9 px-2.5 py-1.5 text-center text-xs whitespace-normal leading-snug"
-                >
-                  <UserCheckIcon data-icon="inline-start" aria-hidden="true" />
-                  <span>{t.scopes.taskConfirmByRequester}</span>
-                </ToggleGroupItem>
-                <ToggleGroupItem
-                  value="assignee"
-                  className="h-auto min-h-9 px-2.5 py-1.5 text-center text-xs whitespace-normal leading-snug"
-                >
-                  <BellRingIcon data-icon="inline-start" aria-hidden="true" />
-                  <span>{t.scopes.taskConfirmByAssignee}</span>
-                </ToggleGroupItem>
+                {languageItems.map((item) => (
+                  <ToggleGroupItem key={item.value} value={item.value} className="flex-1">
+                    {item.label}
+                  </ToggleGroupItem>
+                ))}
               </ToggleGroup>
-              <FieldDescription>
-                {scope.task_confirm_by === "requester"
-                  ? t.scopes.taskConfirmByRequesterHint
-                  : t.scopes.taskConfirmByAssigneeHint}
-              </FieldDescription>
             </Field>
-          ) : null}
 
-          <Field
-            orientation="horizontal"
-            className="items-start justify-between gap-4"
-            data-disabled={disabled || undefined}
-          >
-            <FieldContent>
-              <FieldLabel htmlFor={`${idPrefix}-status-query`}>
-                {t.scopes.allowStatusQuery}
-              </FieldLabel>
-              <FieldDescription>{t.scopes.allowStatusQueryHint}</FieldDescription>
-            </FieldContent>
-            <Switch
-              id={`${idPrefix}-status-query`}
-              disabled={disabled}
-              checked={scope.allow_status_query}
-              onCheckedChange={(checked) => update({ allow_status_query: checked })}
-            />
-          </Field>
+            <Field data-disabled={disabled || undefined}>
+              <FieldTitle id={`${idPrefix}-length-label`}>{t.scopes.replyLengthField}</FieldTitle>
+              <ToggleGroup
+                size="sm"
+                variant="outline"
+                spacing={0}
+                disabled={disabled}
+                aria-labelledby={`${idPrefix}-length-label`}
+                className="w-full"
+                value={[scope.reply_length]}
+                onValueChange={(vals) => {
+                  const next = vals[0];
+                  if (next === "short" || next === "medium" || next === "detailed") {
+                    update({ reply_length: next as ReplyLength });
+                  }
+                }}
+              >
+                {lengthItems.map((item) => (
+                  <ToggleGroupItem key={item.value} value={item.value} className="flex-1">
+                    {item.label}
+                  </ToggleGroupItem>
+                ))}
+              </ToggleGroup>
+            </Field>
+          </div>
         </FieldGroup>
       </FieldSet>
+
+      <Separator />
+
+      <Accordion
+        multiple
+        defaultValue={["behavior", "tasks"]}
+      >
+        {/* Auto-Reply Behavior & Guardrails */}
+        <AccordionItem value="behavior">
+          <AccordionTrigger>{t.scopes.replyBehaviorSection}</AccordionTrigger>
+          <AccordionContent>
+            <FieldSet>
+              <FieldLegend variant="label" className="sr-only">
+                {t.scopes.replyBehaviorSection}
+              </FieldLegend>
+              <FieldGroup className="gap-3">
+                {isGroup ? (
+                  <Field data-disabled={disabled || undefined}>
+                    <FieldLabel htmlFor={`${idPrefix}-group-policy`}>
+                      {t.scopes.groupReplyPolicyField}
+                    </FieldLabel>
+                    <Select
+                      items={groupPolicyItems}
+                      value={scope.group_reply_policy}
+                      disabled={disabled}
+                      onValueChange={(v) =>
+                        v && update({ group_reply_policy: v as GroupReplyPolicy })
+                      }
+                    >
+                      <SelectTrigger id={`${idPrefix}-group-policy`} className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          {groupPolicyItems.map((item) => (
+                            <SelectItem key={item.value} value={item.value}>
+                              {item.label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                    <FieldDescription>{t.scopes.groupReplyPolicyHint}</FieldDescription>
+                  </Field>
+                ) : null}
+
+                <Field data-disabled={disabled || undefined}>
+                  <div className="flex items-center justify-between gap-2">
+                    <FieldTitle id={`${idPrefix}-confidence-label`}>
+                      {t.scopes.confidenceThresholdField}
+                    </FieldTitle>
+                    <Badge variant="secondary" className="tabular-nums">
+                      {formatPercent(scope.confidence_threshold, locale)}
+                    </Badge>
+                  </div>
+                  <Slider
+                    aria-labelledby={`${idPrefix}-confidence-label`}
+                    aria-describedby={`${idPrefix}-confidence-hint`}
+                    min={50}
+                    max={100}
+                    step={5}
+                    disabled={disabled}
+                    value={Math.round(scope.confidence_threshold * 100)}
+                    onValueChange={(val) => {
+                      const pct = Array.isArray(val) ? (val[0] ?? 85) : val;
+                      update({ confidence_threshold: pct / 100 });
+                    }}
+                  />
+                  <FieldDescription id={`${idPrefix}-confidence-hint`}>
+                    {t.scopes.confidenceThresholdHint}
+                  </FieldDescription>
+                </Field>
+
+                <Field data-disabled={disabled || undefined}>
+                  <FieldLabel htmlFor={`${idPrefix}-cooldown`}>
+                    {t.scopes.takeoverCooldownField}
+                  </FieldLabel>
+                  <Select
+                    items={cooldownItems}
+                    value={String(scope.takeover_cooldown_minutes)}
+                    disabled={disabled}
+                    onValueChange={(v) => {
+                      if (!v) return;
+                      const parsed = Number.parseInt(v, 10);
+                      if (Number.isFinite(parsed) && parsed >= 0) {
+                        update({ takeover_cooldown_minutes: parsed });
+                      }
+                    }}
+                  >
+                    <SelectTrigger id={`${idPrefix}-cooldown`} className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        {cooldownItems.map((item) => (
+                          <SelectItem key={item.value} value={item.value}>
+                            {item.label}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                  <FieldDescription>{t.scopes.takeoverCooldownHint}</FieldDescription>
+                </Field>
+
+                <Field
+                  orientation="horizontal"
+                  className="items-start justify-between gap-4"
+                  data-disabled={disabled || undefined}
+                >
+                  <FieldContent>
+                    <FieldLabel htmlFor={`${idPrefix}-quote-reply`}>
+                      {t.scopes.quoteReplyField}
+                    </FieldLabel>
+                    <FieldDescription>{t.scopes.quoteReplyHint}</FieldDescription>
+                  </FieldContent>
+                  <Switch
+                    id={`${idPrefix}-quote-reply`}
+                    disabled={disabled}
+                    checked={scope.quote_reply}
+                    onCheckedChange={(checked) => update({ quote_reply: checked })}
+                  />
+                </Field>
+
+                <Field
+                  orientation="horizontal"
+                  className="items-start justify-between gap-4"
+                  data-disabled={disabled || undefined}
+                >
+                  <FieldContent>
+                    <FieldLabel htmlFor={`${idPrefix}-quiet-hours`}>
+                      {t.scopes.quietHoursField}
+                    </FieldLabel>
+                    <FieldDescription>
+                      {scope.quiet_hours?.timezone
+                        ? `${t.scopes.quietHoursHint} ${interpolate(
+                            t.scopes.quietHoursTimezoneHint,
+                            { timezone: scope.quiet_hours.timezone },
+                          )}`
+                        : t.scopes.quietHoursHint}
+                    </FieldDescription>
+                  </FieldContent>
+                  <Switch
+                    id={`${idPrefix}-quiet-hours`}
+                    disabled={disabled}
+                    checked={quietEnabled}
+                    onCheckedChange={(checked) =>
+                      update({
+                        quiet_hours: {
+                          enabled: checked,
+                          start: normalizedQuietStart,
+                          end: normalizedQuietEnd,
+                          ...(scope.quiet_hours?.timezone
+                            ? { timezone: scope.quiet_hours.timezone }
+                            : {}),
+                        },
+                      })
+                    }
+                  />
+                </Field>
+
+                {quietEnabled ? (
+                  <div className="flex flex-col gap-2">
+                    <div className="grid grid-cols-2 gap-3">
+                      <Field
+                        data-invalid={quietHoursSameTime || undefined}
+                        data-disabled={disabled || undefined}
+                      >
+                        <FieldLabel htmlFor={`${idPrefix}-quiet-start`}>
+                          {t.scopes.quietHoursStart}
+                        </FieldLabel>
+                        <TimeInput
+                          id={`${idPrefix}-quiet-start`}
+                          disabled={disabled}
+                          aria-invalid={quietHoursSameTime}
+                          aria-describedby={
+                            quietHoursSameTime ? `${idPrefix}-quiet-error` : undefined
+                          }
+                          value={quietStart}
+                          onChange={(e) =>
+                            update({
+                              quiet_hours: {
+                                enabled: true,
+                                start: e.target.value,
+                                end: quietEnd,
+                                ...(scope.quiet_hours?.timezone
+                                  ? { timezone: scope.quiet_hours.timezone }
+                                  : {}),
+                              },
+                            })
+                          }
+                          onBlur={(e) => {
+                            if (!e.target.value) {
+                              update({
+                                quiet_hours: {
+                                  enabled: true,
+                                  start: DEFAULT_QUIET_START,
+                                  end: normalizedQuietEnd,
+                                  ...(scope.quiet_hours?.timezone
+                                    ? { timezone: scope.quiet_hours.timezone }
+                                    : {}),
+                                },
+                              });
+                            }
+                          }}
+                        />
+                      </Field>
+                      <Field
+                        data-invalid={quietHoursSameTime || undefined}
+                        data-disabled={disabled || undefined}
+                      >
+                        <FieldLabel htmlFor={`${idPrefix}-quiet-end`}>
+                          {t.scopes.quietHoursEnd}
+                        </FieldLabel>
+                        <TimeInput
+                          id={`${idPrefix}-quiet-end`}
+                          disabled={disabled}
+                          aria-invalid={quietHoursSameTime}
+                          aria-describedby={
+                            quietHoursSameTime ? `${idPrefix}-quiet-error` : undefined
+                          }
+                          value={quietEnd}
+                          onChange={(e) =>
+                            update({
+                              quiet_hours: {
+                                enabled: true,
+                                start: quietStart,
+                                end: e.target.value,
+                                ...(scope.quiet_hours?.timezone
+                                  ? { timezone: scope.quiet_hours.timezone }
+                                  : {}),
+                              },
+                            })
+                          }
+                          onBlur={(e) => {
+                            if (!e.target.value) {
+                              update({
+                                quiet_hours: {
+                                  enabled: true,
+                                  start: normalizedQuietStart,
+                                  end: DEFAULT_QUIET_END,
+                                  ...(scope.quiet_hours?.timezone
+                                    ? { timezone: scope.quiet_hours.timezone }
+                                    : {}),
+                                },
+                              });
+                            }
+                          }}
+                        />
+                      </Field>
+                    </div>
+                    {quietHoursSameTime ? (
+                      <FieldError id={`${idPrefix}-quiet-error`}>
+                        {t.scopes.quietHoursSameTimeError}
+                      </FieldError>
+                    ) : null}
+                  </div>
+                ) : null}
+              </FieldGroup>
+            </FieldSet>
+          </AccordionContent>
+        </AccordionItem>
+
+        {/* Task Permissions */}
+        <AccordionItem value="tasks">
+          <AccordionTrigger>{t.scopes.colPermissions}</AccordionTrigger>
+          <AccordionContent>
+            <FieldSet>
+              <FieldLegend variant="label" className="sr-only">
+                {t.scopes.colPermissions}
+              </FieldLegend>
+              <FieldGroup className="gap-3">
+                <Field
+                  orientation="horizontal"
+                  className="items-center justify-between"
+                  data-disabled={disabled || undefined}
+                >
+                  <FieldLabel htmlFor={`${idPrefix}-auto-task`}>
+                    {t.scopes.allowAutoTask}
+                  </FieldLabel>
+                  <Switch
+                    id={`${idPrefix}-auto-task`}
+                    disabled={disabled}
+                    checked={scope.allow_auto_task}
+                    onCheckedChange={(checked) => update({ allow_auto_task: checked })}
+                  />
+                </Field>
+
+                <FieldSet className="gap-2.5" disabled={taskAutoDisabled}>
+                  <FieldLegend variant="label">{t.scopes.taskCreationModeField}</FieldLegend>
+                  <RadioGroup
+                    value={scope.task_creation_mode}
+                    disabled={taskAutoDisabled}
+                    onValueChange={(val) => {
+                      if (val === "auto" || val === "confirm") {
+                        update({ task_creation_mode: val as TaskCreationMode });
+                      }
+                    }}
+                    className={cn("gap-2", layout === "dialog" && "sm:grid-cols-2")}
+                  >
+                    <FieldLabel
+                      htmlFor={`${idPrefix}-task-creation-auto`}
+                      size="sm"
+                      className="font-normal"
+                    >
+                      <Field
+                        orientation="horizontal"
+                        data-disabled={taskAutoDisabled || undefined}
+                        className="items-center"
+                      >
+                        <RadioGroupItem
+                          id={`${idPrefix}-task-creation-auto`}
+                          value="auto"
+                          disabled={taskAutoDisabled}
+                        />
+                        <ZapIcon aria-hidden="true" className="text-muted-foreground" />
+                        <span className="min-w-0 flex-1">{t.scopes.taskCreationAuto}</span>
+                      </Field>
+                    </FieldLabel>
+                    <FieldLabel
+                      htmlFor={`${idPrefix}-task-creation-confirm`}
+                      size="sm"
+                      className="font-normal"
+                    >
+                      <Field
+                        orientation="horizontal"
+                        data-disabled={taskAutoDisabled || undefined}
+                        className="items-center"
+                      >
+                        <RadioGroupItem
+                          id={`${idPrefix}-task-creation-confirm`}
+                          value="confirm"
+                          disabled={taskAutoDisabled}
+                        />
+                        <ShieldCheckIcon aria-hidden="true" className="text-muted-foreground" />
+                        <span className="min-w-0 flex-1">{t.scopes.taskCreationConfirm}</span>
+                      </Field>
+                    </FieldLabel>
+                  </RadioGroup>
+                  <FieldDescription>
+                    {scope.allow_auto_task
+                      ? t.scopes.taskCreationModeHint
+                      : t.scopes.taskCreationDisabledHint}
+                  </FieldDescription>
+                </FieldSet>
+
+                {scope.task_creation_mode === "confirm" ? (
+                  <FieldSet className="gap-2.5" disabled={taskAutoDisabled}>
+                    <FieldLegend variant="label">{t.scopes.taskConfirmByField}</FieldLegend>
+                    <RadioGroup
+                      value={scope.task_confirm_by ?? "assignee"}
+                      disabled={taskAutoDisabled}
+                      onValueChange={(val) => {
+                        if (val === "requester" || val === "assignee") {
+                          update({ task_confirm_by: val as TaskConfirmBy });
+                        }
+                      }}
+                      className={cn("gap-2", layout === "dialog" && "sm:grid-cols-2")}
+                    >
+                      <FieldLabel
+                        htmlFor={`${idPrefix}-task-confirm-requester`}
+                        size="sm"
+                        className="font-normal"
+                      >
+                        <Field
+                          orientation="horizontal"
+                          data-disabled={taskAutoDisabled || undefined}
+                          className="items-center"
+                        >
+                          <RadioGroupItem
+                            id={`${idPrefix}-task-confirm-requester`}
+                            value="requester"
+                            disabled={taskAutoDisabled}
+                          />
+                          <UserCheckIcon aria-hidden="true" className="text-muted-foreground" />
+                          <span className="min-w-0 flex-1">{t.scopes.taskConfirmByRequester}</span>
+                        </Field>
+                      </FieldLabel>
+                      <FieldLabel
+                        htmlFor={`${idPrefix}-task-confirm-assignee`}
+                        size="sm"
+                        className="font-normal"
+                      >
+                        <Field
+                          orientation="horizontal"
+                          data-disabled={taskAutoDisabled || undefined}
+                          className="items-center"
+                        >
+                          <RadioGroupItem
+                            id={`${idPrefix}-task-confirm-assignee`}
+                            value="assignee"
+                            disabled={taskAutoDisabled}
+                          />
+                          <BellRingIcon aria-hidden="true" className="text-muted-foreground" />
+                          <span className="min-w-0 flex-1">{t.scopes.taskConfirmByAssignee}</span>
+                        </Field>
+                      </FieldLabel>
+                    </RadioGroup>
+                    <FieldDescription>
+                      {scope.task_confirm_by === "requester"
+                        ? t.scopes.taskConfirmByRequesterHint
+                        : t.scopes.taskConfirmByAssigneeHint}
+                    </FieldDescription>
+                  </FieldSet>
+                ) : null}
+
+                <Field
+                  orientation="horizontal"
+                  className="items-start justify-between gap-4"
+                  data-disabled={disabled || undefined}
+                >
+                  <FieldContent>
+                    <FieldLabel htmlFor={`${idPrefix}-status-query`}>
+                      {t.scopes.allowStatusQuery}
+                    </FieldLabel>
+                    <FieldDescription>{t.scopes.allowStatusQueryHint}</FieldDescription>
+                  </FieldContent>
+                  <Switch
+                    id={`${idPrefix}-status-query`}
+                    disabled={disabled}
+                    checked={scope.allow_status_query}
+                    onCheckedChange={(checked) => update({ allow_status_query: checked })}
+                  />
+                </Field>
+              </FieldGroup>
+            </FieldSet>
+          </AccordionContent>
+        </AccordionItem>
+      </Accordion>
     </FieldGroup>
   );
 }

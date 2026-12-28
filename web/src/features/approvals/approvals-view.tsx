@@ -3,8 +3,10 @@ import { cn } from "cn";
 import {
   CheckCheckIcon,
   CheckIcon,
+  CopyIcon,
   Link2Icon,
   ListChecksIcon,
+  MoreHorizontalIcon,
   PencilIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -15,7 +17,7 @@ import { AccountBadge } from "@/components/account-badge";
 import { BulkSelectionBar } from "@/components/bulk-selection-bar";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
-import { CopyButton } from "@/components/copy-button";
+import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -39,6 +41,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import {
   Card,
   CardAction,
@@ -56,6 +59,22 @@ import {
   CodeBlockCopyButton,
 } from "@/components/ui/code-block";
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -63,7 +82,13 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupText,
+  InputGroupTextarea,
+} from "@/components/ui/input-group";
 import {
   Item,
   ItemActions,
@@ -73,13 +98,23 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
+import { Progress } from "@/components/ui/progress";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
-import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
   formatDateTime,
@@ -88,7 +123,13 @@ import {
   formatRelativeTime,
   toIsoDateTime,
 } from "@/i18n/formatters";
-import { ApiError, api, type ApprovalDTO, type BulkApprovalAction } from "@/lib/api";
+import {
+  ApiError,
+  api,
+  type ApprovalDTO,
+  type BulkApprovalAction,
+  type BulkFailureDTO,
+} from "@/lib/api";
 import { ZALO_REACTIONS } from "@/lib/api-zalo";
 import {
   extractApprovalDraftText as extractDraftText,
@@ -97,6 +138,7 @@ import {
   isApprovalTextEditableAction as isTextEditableAction,
 } from "@/lib/approval-utils";
 import { matchesSearchQuery } from "@/lib/search-normalize";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useWorkspace } from "@/lib/workspace-context";
 
@@ -104,11 +146,33 @@ type ActionFilter = "all" | ApprovalDTO["action_type"];
 type BusyAction = "approve" | "reject";
 
 const PAGE_SIZE = 12;
+const APPROVAL_BULK_CHUNK_SIZE = 200;
+
+function chunkIds(ids: string[], size: number): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += size) {
+    chunks.push(ids.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function clampProgress(value: number): number {
+  return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
+}
+
+function taskProgressVariant(
+  status: string,
+  progressPct: number,
+): React.ComponentProps<typeof Progress>["variant"] {
+  if (status === "overdue") return "destructive";
+  if (progressPct >= 100) return "success";
+  return "brand";
+}
 
 export default function ApprovalsView() {
   const { accounts, activeAccountId, refreshPendingCount, subscribeEvents } = useWorkspace();
   const { locale, t } = useI18n();
-  const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const { onCompositionEnd, isImeComposing, blockImeEnter } = useImeEnterGuard();
   const accountMap = React.useMemo(
     () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
@@ -121,31 +185,55 @@ export default function ApprovalsView() {
   const [actionFilter, setActionFilter] = React.useState<ActionFilter>("all");
   const [query, setQuery] = React.useState("");
   const [page, setPage] = React.useState(1);
-  const [loading, setLoading] = React.useState(() => getCached<ApprovalDTO[]>(cacheKey) === null);
+  const [initialLoading, setInitialLoading] = React.useState(
+    () => getCached<ApprovalDTO[]>(cacheKey) === null,
+  );
+  const [refreshing, setRefreshing] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [busyActions, setBusyActions] = React.useState<Record<string, BusyAction>>({});
   const [editing, setEditing] = React.useState<ApprovalDTO | null>(null);
   const [editedText, setEditedText] = React.useState("");
+  const [editDraftError, setEditDraftError] = React.useState(false);
+  const [editDraftTouched, setEditDraftTouched] = React.useState(false);
   const [selectMode, setSelectMode] = React.useState(false);
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
   const [bulkConfirmAction, setBulkConfirmAction] = React.useState<BulkApprovalAction | null>(null);
   const [bulkBusy, setBulkBusy] = React.useState(false);
+  const { copy } = useCopyToClipboard();
 
   const reqIdRef = React.useRef(0);
   const busyIdsRef = React.useRef(new Set<string>());
   const lastSelectedIdRef = React.useRef<string | null>(null);
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
+  const editTextareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const errorGenericRef = React.useRef(t.common.errorGeneric);
+
+  React.useLayoutEffect(() => {
+    errorGenericRef.current = t.common.errorGeneric;
+  }, [t.common.errorGeneric]);
+
+  const openEditDraft = React.useCallback((item: ApprovalDTO, draft: string) => {
+    setEditing(item);
+    setEditedText(draft);
+    setEditDraftError(false);
+    setEditDraftTouched(false);
+  }, []);
 
   const loadApprovals = React.useCallback(
-    async (opts?: { silent?: boolean }) => {
+    async (opts?: { silent?: boolean; refresh?: boolean }) => {
       const reqId = ++reqIdRef.current;
       const key = `approvals:${activeAccountId ?? "all"}`;
       const cached = getCached<ApprovalDTO[]>(key);
-      if (cached) {
-        setItems(cached.data);
-        setLoading(false);
+      if (opts?.refresh) {
+        setRefreshing(true);
       } else if (!opts?.silent) {
-        setItems([]);
-        setLoading(true);
+        if (cached) {
+          setItems(cached.data);
+          setInitialLoading(false);
+        } else {
+          setItems([]);
+          setInitialLoading(true);
+        }
       }
       setLoadError(null);
       try {
@@ -155,14 +243,15 @@ export default function ApprovalsView() {
         setItems(list);
       } catch (err) {
         if (reqId !== reqIdRef.current) return;
-        setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
+        setLoadError(err instanceof Error ? err.message : errorGenericRef.current);
       } finally {
         if (reqId === reqIdRef.current) {
-          setLoading(false);
+          setInitialLoading(false);
+          setRefreshing(false);
         }
       }
     },
-    [activeAccountId, t.common.errorGeneric],
+    [activeAccountId],
   );
 
   React.useEffect(() => {
@@ -172,27 +261,6 @@ export default function ApprovalsView() {
     setSelectedIds(new Set());
     lastSelectedIdRef.current = null;
   }, [activeAccountId]);
-
-  React.useEffect(() => {
-    const present = new Set(items.map((item) => item.id));
-    setSelectedIds((prev) => {
-      if (prev.size === 0) return prev;
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (present.has(id)) {
-          next.add(id);
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-    if (!loading && items.length === 0) {
-      setSelectMode(false);
-      lastSelectedIdRef.current = null;
-    }
-  }, [items, loading]);
 
   React.useEffect(() => {
     if (!selectMode) return;
@@ -216,7 +284,6 @@ export default function ApprovalsView() {
 
   React.useEffect(() => {
     return subscribeEvents((event) => {
-      const key = `approvals:${activeAccountId ?? "all"}`;
       if (event.type === "approval.created") {
         const rawApproval = event.payload.approval;
         if (
@@ -227,23 +294,22 @@ export default function ApprovalsView() {
           rawApproval.id
         ) {
           const appObj = rawApproval as ApprovalDTO;
+          invalidateCache("approvals:");
           if (activeAccountId && appObj.account_id && appObj.account_id !== activeAccountId) {
             return;
           }
           React.startTransition(() => {
             setItems((prev) => {
               const exists = prev.some((item) => item.id === appObj.id);
-              const next = exists
+              return exists
                 ? prev.map((item) => (item.id === appObj.id ? appObj : item))
                 : [appObj, ...prev];
-              setCached(key, next, 30_000);
-              return next;
             });
           });
           return;
         }
         invalidateCache("approvals:");
-        void loadApprovals();
+        void loadApprovals({ silent: true });
         return;
       }
       if (event.type === "approval.resolved") {
@@ -256,23 +322,20 @@ export default function ApprovalsView() {
               ? (event.payload.approval as { id: string }).id
               : "";
         if (resolvedId) {
+          invalidateCache("approvals:");
           setEditing((prev) => (prev?.id === resolvedId ? null : prev));
           React.startTransition(() => {
-            setItems((prev) => {
-              const next = prev.filter((item) => item.id !== resolvedId);
-              setCached(key, next, 30_000);
-              return next;
-            });
+            setItems((prev) => prev.filter((item) => item.id !== resolvedId));
           });
           return;
         }
         invalidateCache("approvals:");
-        void loadApprovals();
+        void loadApprovals({ silent: true });
         return;
       }
       if (event.type === "system.resync_required") {
         invalidateCache("approvals:");
-        void loadApprovals();
+        void loadApprovals({ silent: true });
       }
     });
   }, [subscribeEvents, activeAccountId, loadApprovals]);
@@ -284,6 +347,22 @@ export default function ApprovalsView() {
     }
     return [...counts.entries()];
   }, [items]);
+
+  const actionFilterItems = React.useMemo(
+    () => [
+      {
+        value: "all" as const,
+        label: interpolate(t.approvals.filterAll, {
+          count: formatNumber(items.length, locale),
+        }),
+      },
+      ...presentTypes.map(([actionType, count]) => ({
+        value: actionType,
+        label: `${t.approvals.actionTypes[actionType]} (${formatNumber(count, locale)})`,
+      })),
+    ],
+    [items.length, locale, presentTypes, t.approvals.actionTypes, t.approvals.filterAll],
+  );
 
   const presentTypeSet = React.useMemo(
     () => new Set(presentTypes.map(([actionType]) => actionType)),
@@ -322,11 +401,46 @@ export default function ApprovalsView() {
   }, [items, effectiveFilter, deferredQuery]);
 
   React.useEffect(() => {
+    const present = new Set(filteredItems.map((item) => item.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (present.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    if (lastSelectedIdRef.current && !present.has(lastSelectedIdRef.current)) {
+      lastSelectedIdRef.current = null;
+    }
+    if (!initialLoading && items.length === 0) {
+      setSelectMode(false);
+      lastSelectedIdRef.current = null;
+    }
+  }, [filteredItems, items.length, initialLoading]);
+
+  React.useEffect(() => {
+    if (selectedIds.size === 0 && !bulkBusy) {
+      setBulkConfirmAction(null);
+    }
+  }, [selectedIds.size, bulkBusy]);
+
+  React.useEffect(() => {
     setPage(1);
   }, [effectiveFilter, deferredQuery, activeAccountId]);
 
   const totalPages = Math.max(1, Math.ceil(filteredItems.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
+
+  React.useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+
   const pagedItems = React.useMemo(
     () => filteredItems.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
     [filteredItems, safePage],
@@ -404,11 +518,23 @@ export default function ApprovalsView() {
     const action = bulkConfirmAction;
     const ids = [...selectedIds];
     setBulkBusy(true);
+    const allSucceeded: string[] = [];
+    const allFailed: BulkFailureDTO[] = [];
+    let fatalError: unknown = null;
     try {
-      const res = await api.approvals.bulk(action, ids);
-      const succeededSet = new Set(res.succeeded);
-      invalidateCache("approvals:");
+      for (const chunk of chunkIds(ids, APPROVAL_BULK_CHUNK_SIZE)) {
+        try {
+          const res = await api.approvals.bulk(action, chunk);
+          allSucceeded.push(...res.succeeded);
+          allFailed.push(...res.failed);
+        } catch (err) {
+          fatalError = err;
+          break;
+        }
+      }
+      const succeededSet = new Set(allSucceeded);
       if (succeededSet.size > 0) {
+        invalidateCache("approvals:");
         setItems((prev) => prev.filter((item) => !succeededSet.has(item.id)));
         setSelectedIds((prev) => {
           const next = new Set(prev);
@@ -416,19 +542,26 @@ export default function ApprovalsView() {
           return next;
         });
         setEditing((prev) => (prev && succeededSet.has(prev.id) ? null : prev));
+        await refreshPendingCount();
       }
-      await refreshPendingCount();
+      if (fatalError !== null) {
+        handleResolveError(fatalError);
+        if (succeededSet.size > 0) {
+          void loadApprovals({ silent: true });
+        }
+        return;
+      }
       setBulkConfirmAction(null);
-      if (res.failed.length > 0) {
+      if (allFailed.length > 0) {
         toast.add({
           title: interpolate(t.approvals.bulkPartialToast, {
-            succeeded: formatNumber(res.succeeded.length, locale),
-            failed: formatNumber(res.failed.length, locale),
+            succeeded: formatNumber(allSucceeded.length, locale),
+            failed: formatNumber(allFailed.length, locale),
           }),
           type: "warning",
         });
         void loadApprovals({ silent: true });
-      } else if (res.succeeded.length > 0) {
+      } else if (allSucceeded.length > 0) {
         const template =
           action === "approve"
             ? t.approvals.bulkApprovedToast
@@ -437,13 +570,11 @@ export default function ApprovalsView() {
               : t.approvals.bulkDeletedToast;
         toast.add({
           title: interpolate(template, {
-            count: formatNumber(res.succeeded.length, locale),
+            count: formatNumber(allSucceeded.length, locale),
           }),
           type: action === "reject" ? "info" : "success",
         });
       }
-    } catch (err) {
-      handleResolveError(err);
     } finally {
       setBulkBusy(false);
     }
@@ -453,7 +584,7 @@ export default function ApprovalsView() {
     if (err instanceof ApiError && err.status === 409) {
       invalidateCache("approvals:");
       toast.add({ title: t.approvals.conflictToast, type: "warning" });
-      void loadApprovals();
+      void loadApprovals({ silent: true });
       void refreshPendingCount();
       return;
     }
@@ -512,13 +643,13 @@ export default function ApprovalsView() {
   const isEditBusy = editing !== null && busyActions[editing.id] !== undefined;
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex w-full min-w-0 flex-col gap-6">
       <PageHeader
         eyebrow={t.approvals.eyebrow}
         title={t.approvals.title}
         subtitle={t.approvals.subtitle}
         actions={
-          <>
+          <ButtonGroup>
             {items.length > 0 ? (
               <Toggle
                 variant="outline"
@@ -537,37 +668,27 @@ export default function ApprovalsView() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={loading || bulkBusy}
-              onClick={() => void loadApprovals()}
+              disabled={initialLoading || refreshing || bulkBusy}
+              onClick={() => void loadApprovals({ refresh: true })}
             >
-              {loading ? (
+              {refreshing ? (
                 <Spinner data-icon="inline-start" />
               ) : (
                 <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
               )}
               <span>{t.common.refresh}</span>
             </Button>
-          </>
+          </ButtonGroup>
         }
       />
 
       {items.length > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <SearchInput
-            value={query}
-            onValueChange={(next) => {
-              setQuery(next);
-              setPage(1);
-            }}
-            placeholder={t.approvals.searchPlaceholder}
-            className="w-full sm:w-72"
-          />
-          {presentTypes.length > 1 ? (
+          {presentTypes.length > 1 && presentTypes.length <= 5 ? (
             <ToggleGroup
               size="sm"
               variant="outline"
-              spacing={1}
-              className="flex-wrap"
+              spacing={0}
               aria-label={t.approvals.title}
               value={[effectiveFilter]}
               onValueChange={(vals) => {
@@ -590,6 +711,48 @@ export default function ApprovalsView() {
               ))}
             </ToggleGroup>
           ) : null}
+
+          <div
+            className={cn(
+              "flex w-full flex-wrap items-center gap-2 sm:w-auto",
+              !(presentTypes.length > 1 && presentTypes.length <= 5) && "sm:ms-auto",
+            )}
+          >
+            <SearchInput
+              value={query}
+              onValueChange={(next) => {
+                setQuery(next);
+                setPage(1);
+              }}
+              placeholder={t.approvals.searchPlaceholder}
+              className="w-full sm:w-72"
+            />
+            {presentTypes.length > 5 ? (
+              <Select
+                items={actionFilterItems}
+                value={effectiveFilter}
+                onValueChange={(next) => {
+                  if (next) {
+                    setActionFilter(next as ActionFilter);
+                    setPage(1);
+                  }
+                }}
+              >
+                <SelectTrigger aria-label={t.approvals.title} className="w-full sm:w-56">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {actionFilterItems.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
@@ -664,10 +827,13 @@ export default function ApprovalsView() {
       ) : null}
 
       {loadError ? (
-        <LoadErrorAlert message={loadError} onRetry={() => void loadApprovals()} />
+        <LoadErrorAlert
+          message={loadError}
+          onRetry={() => void loadApprovals(items.length > 0 ? { refresh: true } : undefined)}
+        />
       ) : null}
 
-      {loading && items.length === 0 ? (
+      {initialLoading && items.length === 0 ? (
         <SectionLoadingSkeleton variant="cards" rows={4} />
       ) : loadError && items.length === 0 ? null : items.length === 0 ? (
         <Empty>
@@ -741,7 +907,7 @@ export default function ApprovalsView() {
               const taskPriorityRaw = isTaskAction ? getStringField(item.payload, "priority") : "";
               const taskProgress =
                 isTaskAction && typeof item.payload.progress_pct === "number"
-                  ? item.payload.progress_pct
+                  ? clampProgress(item.payload.progress_pct)
                   : null;
               const taskStatusLabel =
                 taskStatusRaw && taskStatusRaw in t.tasks.statuses
@@ -772,27 +938,35 @@ export default function ApprovalsView() {
               const startTimeIso = toIsoDateTime(startTime);
               const isSelected = selectMode && selectedIds.has(item.id);
               const cardBusy = isBusy || bulkBusy;
+              const rawPayloadJson =
+                (isTaskAction && !hasStructuredTask) || showRawPayloadFallback
+                  ? JSON.stringify(item.payload, null, 2)
+                  : "";
 
               return (
-                <Card
-                  key={item.id}
-                  className={cn(
-                    selectMode && "cursor-pointer",
-                    isSelected && "border-primary ring-2 ring-primary/40",
-                  )}
-                  onClick={(e) => {
-                    if (!selectMode || bulkBusy) return;
-                    const target = e.target as HTMLElement | null;
-                    if (
-                      target?.closest(
-                        "button, a, input, textarea, [role='checkbox'], [role='menuitem']",
-                      )
-                    ) {
-                      return;
+                <ContextMenu key={item.id}>
+                  <ContextMenuTrigger
+                    className="select-text"
+                    render={
+                      <Card
+                        selected={isSelected}
+                        className={cn(selectMode && "cursor-pointer")}
+                        onClick={(e) => {
+                          if (!selectMode || bulkBusy) return;
+                          if (window.getSelection()?.toString()) return;
+                          const target = e.target as HTMLElement | null;
+                          if (
+                            target?.closest(
+                              "button, a, input, textarea, [role='checkbox'], [role='menuitem']",
+                            )
+                          ) {
+                            return;
+                          }
+                          toggleItemSelection(item.id, e.shiftKey);
+                        }}
+                      />
                     }
-                    toggleItemSelection(item.id, e.shiftKey);
-                  }}
-                >
+                  >
                   <CardHeader>
                     <CardTitle render={<h2 />} className="flex min-w-0 items-center gap-2.5">
                       {selectMode ? (
@@ -804,6 +978,7 @@ export default function ApprovalsView() {
                           })}
                           onClick={(e) => {
                             if (e.shiftKey) {
+                              e.preventBaseUIHandler();
                               e.preventDefault();
                               toggleItemSelection(item.id, true);
                             }
@@ -828,18 +1003,40 @@ export default function ApprovalsView() {
                         <>
                           {" "}
                           ·{" "}
-                          <time dateTime={createdIso}>
-                            {formatRelativeTime(item.created_at, locale)}
-                          </time>
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <time
+                                  dateTime={createdIso}
+                                  tabIndex={0}
+                                  className="rounded-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
+                                />
+                              }
+                            >
+                              {formatRelativeTime(item.created_at, locale)}
+                            </TooltipTrigger>
+                            <TooltipContent>{formatDateTime(item.created_at, locale)}</TooltipContent>
+                          </Tooltip>
                         </>
                       ) : null}{" "}
                       ·{" "}
                       {expiresIso ? (
-                        <time dateTime={expiresIso}>
-                          {interpolate(t.approvals.expiresInLabel, {
-                            time: formatRelativeTime(item.expires_at, locale),
-                          })}
-                        </time>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <time
+                                dateTime={expiresIso}
+                                tabIndex={0}
+                                className="rounded-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
+                              />
+                            }
+                          >
+                            {interpolate(t.approvals.expiresInLabel, {
+                              time: formatRelativeTime(item.expires_at, locale),
+                            })}
+                          </TooltipTrigger>
+                          <TooltipContent>{formatDateTime(item.expires_at, locale)}</TooltipContent>
+                        </Tooltip>
                       ) : (
                         interpolate(t.approvals.expiresInLabel, {
                           time: formatRelativeTime(item.expires_at, locale),
@@ -847,13 +1044,79 @@ export default function ApprovalsView() {
                       )}
                     </CardDescription>
                     <CardAction className="flex items-center gap-0.5">
-                      <Badge variant="outline" className="font-mono">
-                        #{item.short_code}
+                      <Badge variant="outline" className="gap-0 font-mono">
+                        <span aria-hidden="true">#</span>
+                        <span>{item.short_code}</span>
                       </Badge>
                       <CopyButton
                         value={`#${item.short_code}`}
                         label={t.approvals.copyCodeAction}
                       />
+                      <DropdownMenu>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <DropdownMenuTrigger
+                                render={
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    disabled={cardBusy}
+                                    aria-label={interpolate(t.common.actionsForAria, {
+                                      name: `#${item.short_code}`,
+                                    })}
+                                  />
+                                }
+                              />
+                            }
+                          >
+                            <MoreHorizontalIcon aria-hidden="true" />
+                          </TooltipTrigger>
+                          <TooltipContent>{t.common.actions}</TooltipContent>
+                        </Tooltip>
+                        <DropdownMenuContent align="end" finalFocus={menuFinalFocus}>
+                          <DropdownMenuGroup>
+                            <DropdownMenuItem
+                              disabled={cardBusy}
+                              onClick={() => void handleApprove(item)}
+                            >
+                              <CheckIcon aria-hidden="true" />
+                              <span>{t.approvals.approveSend}</span>
+                            </DropdownMenuItem>
+                            {editable ? (
+                              <DropdownMenuItem
+                                disabled={cardBusy}
+                                onClick={() => runDialogAction(() => openEditDraft(item, draft))}
+                              >
+                                <PencilIcon aria-hidden="true" />
+                                <span>{t.approvals.editSend}</span>
+                              </DropdownMenuItem>
+                            ) : null}
+                            <DropdownMenuItem onClick={() => void copy(`#${item.short_code}`)}>
+                              <CopyIcon aria-hidden="true" />
+                              <span>{t.approvals.copyCodeAction}</span>
+                            </DropdownMenuItem>
+                            {draft.trim() ? (
+                              <DropdownMenuItem onClick={() => void copy(draft)}>
+                                <CopyIcon aria-hidden="true" />
+                                <span>{t.common.copy}</span>
+                              </DropdownMenuItem>
+                            ) : null}
+                          </DropdownMenuGroup>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuGroup>
+                            <DropdownMenuItem
+                              variant="destructive"
+                              disabled={cardBusy}
+                              onClick={() => void handleReject(item)}
+                            >
+                              <XIcon aria-hidden="true" />
+                              <span>{t.approvals.reject}</span>
+                            </DropdownMenuItem>
+                          </DropdownMenuGroup>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </CardAction>
                     <div className="col-span-full flex flex-wrap items-center gap-1.5 pt-1">
                       <AccountBadge
@@ -933,15 +1196,23 @@ export default function ApprovalsView() {
                                 ) : null}
                               </div>
                             ) : null}
+                            {taskProgress !== null ? (
+                              <Progress
+                                value={taskProgress}
+                                size="sm"
+                                variant={taskProgressVariant(taskStatusRaw, taskProgress)}
+                                aria-label={t.tasks.progressField}
+                              />
+                            ) : null}
                           </ItemContent>
                         </Item>
                       ) : (
                         <CodeBlock size="sm">
                           <CodeBlockActions>
-                            <CodeBlockCopyButton value={JSON.stringify(item.payload, null, 2)} />
+                            <CodeBlockCopyButton value={rawPayloadJson} />
                           </CodeBlockActions>
                           <CodeBlockContent wrap className="max-h-48">
-                            {JSON.stringify(item.payload, null, 2)}
+                            {rawPayloadJson}
                           </CodeBlockContent>
                         </CodeBlock>
                       )
@@ -952,27 +1223,27 @@ export default function ApprovalsView() {
                     ) : showRawPayloadFallback ? (
                       <CodeBlock size="sm">
                         <CodeBlockActions>
-                          <CodeBlockCopyButton value={JSON.stringify(item.payload, null, 2)} />
+                          <CodeBlockCopyButton value={rawPayloadJson} />
                         </CodeBlockActions>
                         <CodeBlockContent wrap className="max-h-48">
-                          {JSON.stringify(item.payload, null, 2)}
+                          {rawPayloadJson}
                         </CodeBlockContent>
                       </CodeBlock>
                     ) : null}
 
                     {pollOptions.length > 0 ? (
-                      <div className="flex flex-col gap-1.5">
-                        <p className="text-xs font-medium text-muted-foreground">
-                          {t.approvals.pollOptionsLabel}
-                        </p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {pollOptions.map((opt, idx) => (
-                            <Badge key={`${item.id}-opt-${idx}`} variant="secondary">
-                              {opt}
-                            </Badge>
-                          ))}
-                        </div>
-                      </div>
+                      <Item variant="outline" size="xs">
+                        <ItemContent className="gap-1.5">
+                          <ItemTitle>{t.approvals.pollOptionsLabel}</ItemTitle>
+                          <div className="flex flex-wrap gap-1.5">
+                            {pollOptions.map((opt, idx) => (
+                              <Badge key={`${item.id}-opt-${idx}`} variant="secondary">
+                                {opt}
+                              </Badge>
+                            ))}
+                          </div>
+                        </ItemContent>
+                      </Item>
                     ) : null}
 
                     {linkHref ? (
@@ -1011,7 +1282,7 @@ export default function ApprovalsView() {
                   <CardFooter className="flex flex-wrap gap-2">
                     <Button
                       type="button"
-                      variant="brand"
+                      variant="default"
                       size="sm"
                       disabled={cardBusy}
                       onClick={() => void handleApprove(item)}
@@ -1030,10 +1301,7 @@ export default function ApprovalsView() {
                         variant="outline"
                         size="sm"
                         disabled={cardBusy}
-                        onClick={() => {
-                          setEditing(item);
-                          setEditedText(draft);
-                        }}
+                        onClick={() => openEditDraft(item, draft)}
                       >
                         <PencilIcon data-icon="inline-start" aria-hidden="true" />
                         <span>{t.approvals.editSend}</span>
@@ -1056,7 +1324,51 @@ export default function ApprovalsView() {
                       <span>{t.approvals.reject}</span>
                     </Button>
                   </CardFooter>
-                </Card>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        disabled={cardBusy}
+                        onClick={() => void handleApprove(item)}
+                      >
+                        <CheckIcon aria-hidden="true" />
+                        <span>{t.approvals.approveSend}</span>
+                      </ContextMenuItem>
+                      {editable ? (
+                        <ContextMenuItem
+                          disabled={cardBusy}
+                          onClick={() => runDialogAction(() => openEditDraft(item, draft))}
+                        >
+                          <PencilIcon aria-hidden="true" />
+                          <span>{t.approvals.editSend}</span>
+                        </ContextMenuItem>
+                      ) : null}
+                      <ContextMenuItem
+                        onClick={() => void copy(`#${item.short_code}`)}
+                      >
+                        <CopyIcon aria-hidden="true" />
+                        <span>{t.approvals.copyCodeAction}</span>
+                      </ContextMenuItem>
+                      {draft.trim() ? (
+                        <ContextMenuItem onClick={() => void copy(draft)}>
+                          <CopyIcon aria-hidden="true" />
+                          <span>{t.common.copy}</span>
+                        </ContextMenuItem>
+                      ) : null}
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        variant="destructive"
+                        disabled={cardBusy}
+                        onClick={() => void handleReject(item)}
+                      >
+                        <XIcon aria-hidden="true" />
+                        <span>{t.approvals.reject}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })}
           </div>
@@ -1076,6 +1388,8 @@ export default function ApprovalsView() {
         onOpenChange={(open) => {
           if (!open) {
             setEditing(null);
+            setEditDraftError(false);
+            setEditDraftTouched(false);
           }
         }}
       >
@@ -1090,59 +1404,88 @@ export default function ApprovalsView() {
             <form
               id="edit-approval-form"
               noValidate
+              onCompositionEnd={onCompositionEnd}
+              onKeyDown={(e) => {
+                blockImeEnter(e);
+                if (
+                  e.key === "Enter" &&
+                  (e.metaKey || e.ctrlKey) &&
+                  !isImeComposing(e) &&
+                  !isEditBusy
+                ) {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
               onSubmit={(e) => {
                 e.preventDefault();
-                if (editing && !isEditBusy && editedText.trim()) {
-                  void handleApprove(editing, editedText.trim());
+                if (!editing || isEditBusy) return;
+                if (!editedText.trim()) {
+                  setEditDraftTouched(true);
+                  setEditDraftError(true);
+                  editTextareaRef.current?.focus();
+                  return;
                 }
+                setEditDraftError(false);
+                void handleApprove(editing, editedText.trim());
               }}
             >
               <FieldGroup>
-                <Field data-disabled={isEditBusy || undefined}>
+                <Field
+                  data-invalid={editDraftError || undefined}
+                  data-disabled={isEditBusy || undefined}
+                >
                   <FieldLabel htmlFor="approval-edit-text">{t.approvals.editDraftLabel}</FieldLabel>
-                  <Textarea
-                    id="approval-edit-text"
-                    required
-                    rows={5}
-                    disabled={isEditBusy}
-                    value={editedText}
-                    onCompositionEnd={onCompositionEnd}
-                    onKeyDown={(e) => {
-                      if (
-                        e.key === "Enter" &&
-                        (e.metaKey || e.ctrlKey) &&
-                        !isImeComposing(e) &&
-                        !isEditBusy &&
-                        editing &&
-                        editedText.trim()
-                      ) {
-                        e.preventDefault();
-                        void handleApprove(editing, editedText.trim());
-                      }
-                    }}
-                    onChange={(e) => setEditedText(e.target.value)}
-                  />
-                  <FieldDescription className="flex items-center justify-between gap-2 tabular-nums">
-                    <span>
-                      {interpolate(t.approvals.draftCharsCount, {
-                        count: formatNumber(editedText.trim().length, locale),
-                      })}
-                    </span>
-                    <KbdGroup className="hidden sm:inline-flex">
-                      <Kbd>Ctrl/⌘</Kbd>
-                      <Kbd>↵</Kbd>
-                    </KbdGroup>
-                  </FieldDescription>
+                  <InputGroup data-disabled={isEditBusy ? "true" : undefined}>
+                    <InputGroupTextarea
+                      ref={editTextareaRef}
+                      id="approval-edit-text"
+                      required
+                      rows={5}
+                      disabled={isEditBusy}
+                      value={editedText}
+                      aria-invalid={editDraftError}
+                      aria-describedby={editDraftError ? "approval-edit-error" : undefined}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setEditedText(next);
+                        setEditDraftTouched(true);
+                        if (editDraftError && next.trim()) {
+                          setEditDraftError(false);
+                        }
+                      }}
+                      onBlur={() => {
+                        if (editDraftTouched && !editedText.trim()) {
+                          setEditDraftError(true);
+                        }
+                      }}
+                    />
+                    <InputGroupAddon align="block-end" className="justify-between border-t pt-2">
+                      <InputGroupText className="text-xs tabular-nums">
+                        {interpolate(t.approvals.draftCharsCount, {
+                          count: formatNumber(editedText.trim().length, locale),
+                        })}
+                      </InputGroupText>
+                    </InputGroupAddon>
+                  </InputGroup>
+                  {editDraftError ? (
+                    <FieldError id="approval-edit-error">{t.common.fieldRequired}</FieldError>
+                  ) : null}
                 </Field>
               </FieldGroup>
             </form>
           </ResponsiveDialogBody>
           <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+            <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+              {SUBMIT_SHORTCUT_KEYS.map((key) => (
+                <Kbd key={key}>{key}</Kbd>
+              ))}
+            </KbdGroup>
             <Button
               type="submit"
               form="edit-approval-form"
               variant="brand"
-              disabled={isEditBusy || editedText.trim().length === 0}
+              disabled={isEditBusy}
             >
               {isEditBusy ? (
                 <Spinner data-icon="inline-start" />

@@ -14,7 +14,10 @@ function Spinner({
       role={decorative ? undefined : "status"}
       aria-label={decorative ? undefined : t.common.loading}
       aria-hidden={decorative ? "true" : undefined}
-      className={cn("size-4 animate-spin motion-reduce:animate-none", className)}
+      className={cn(
+        "size-4 animate-spin motion-reduce:animate-none group-data-[size=xs]/button:size-3 group-data-[size=icon-xs]/button:size-3",
+        className
+      )}
       {...props}
     />
   )

@@ -5,29 +5,50 @@ import (
 	"encoding/json/v2"
 	"slices"
 	"strings"
+	"time"
 
 	"vazy/internal/zalo/api"
 )
 
 func (m *Manager) GetAllGroups(ctx context.Context, accountID string) ([]GroupInfo, error) {
+	rt, err := m.getRuntime(accountID)
+	if err != nil {
+		return nil, err
+	}
 	cli, err := m.getAPIClient(accountID)
 	if err != nil {
 		return nil, err
 	}
-	recs, err := cli.GetAllGroups(ctx)
-	if err != nil {
-		return nil, err
-	}
-	now := m.currentTime().Unix()
-	for _, r := range recs {
-		if r.GroupID != "" {
-			m.upsertGroupRecordDB(ctx, accountID, r, now)
+
+	ch := rt.groupsSF.DoChan("groups", func() (any, error) {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		recs, fetchErr := cli.GetAllGroups(fetchCtx)
+		if fetchErr != nil {
+			return nil, fetchErr
 		}
+		now := m.currentTime().Unix()
+		for _, r := range recs {
+			if r.GroupID != "" {
+				m.upsertGroupRecordDB(fetchCtx, accountID, r, now)
+			}
+		}
+		if len(recs) > 0 {
+			m.db.MarkDirty()
+		}
+		return toGroupInfoSlice(recs), nil
+	})
+
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		groups, _ := res.Val.([]GroupInfo)
+		return slices.Clone(groups), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	if len(recs) > 0 {
-		m.db.MarkDirty()
-	}
-	return toGroupInfoSlice(recs), nil
 }
 
 const groupInfoBatchSize = 40

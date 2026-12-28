@@ -1657,8 +1657,17 @@ connected:
 	if _, err := iface.GetHiddenConversations(t.Context(), acctID); err != nil {
 		t.Fatalf("GetHiddenConversations: %v", err)
 	}
-	if err := iface.SetHiddenConversations(t.Context(), acctID, []string{"secret-1"}, true, secretPin); err != nil {
+	if err := iface.SetHiddenConversations(t.Context(), acctID, []HiddenConversation{
+		{ThreadID: "secret-1", ThreadType: "user"},
+		{ThreadID: "secret-group-1", ThreadType: "group"},
+	}, true, secretPin); err != nil {
 		t.Fatalf("SetHiddenConversations: %v", err)
+	}
+	var hiddenGroupType string
+	if err := db.SQL().QueryRowContext(t.Context(), `
+		SELECT thread_type FROM zalo_conversations WHERE account_id = ? AND thread_id = 'secret-group-1' AND is_hidden = 1
+	`, acctID).Scan(&hiddenGroupType); err != nil || hiddenGroupType != "group" {
+		t.Fatalf("expected hidden group thread_type='group', got %q (err=%v)", hiddenGroupType, err)
 	}
 	if err := iface.UpdateHiddenConversPin(t.Context(), acctID, secretPin, "665544"); err != nil {
 		t.Fatalf("UpdateHiddenConversPin: %v", err)
@@ -2448,5 +2457,91 @@ func TestHydrateUnnamedThreadsResolvesUsersGroupsAndCachesUnreachable(t *testing
 	}
 	if apiCalls.Load() != beforeSecond {
 		t.Fatalf("expected 0 API calls on cached dead ID, got %d extra", apiCalls.Load()-beforeSecond)
+	}
+}
+
+func TestDeleteAccountPurgesFTSAndVectorVirtualTables(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db, err := storage.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	vault, err := storage.NewVault(db, testMasterKey())
+	if err != nil {
+		t.Fatalf("storage.NewVault: %v", err)
+	}
+	mgr, err := NewManager(db, vault, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO admin_accounts (id, username, password_hash, display_name, preferred_locale, created_at, updated_at)
+		VALUES (1, 'admin', 'hash', 'Admin', 'en', ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("seed admin: %v", err)
+	}
+
+	acctDel := "acct-del-1"
+	acctKeep := "acct-keep-1"
+	for _, aid := range []string{acctDel, acctKeep} {
+		if _, err := db.SQL().ExecContext(ctx, `
+			INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
+			VALUES (?, 'Acct', 'imei', 'ua', ?, ?)
+		`, aid, now, now); err != nil {
+			t.Fatalf("seed account %s: %v", aid, err)
+		}
+		msgID := "msg-" + aid
+		if _, err := db.SQL().ExecContext(ctx, `
+			INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, content_text, sent_at, created_at)
+			VALUES (?, ?, 't1', ?, 'u1', ?, ?, ?)
+		`, msgID, aid, "zm-"+aid, "unique token "+aid, now*1000, now); err != nil {
+			t.Fatalf("seed msg %s: %v", aid, err)
+		}
+		if err := storage.InsertMessageFTS(ctx, db.SQL(), msgID, aid, "t1", "unique token "+aid, ""); err != nil {
+			t.Fatalf("InsertMessageFTS %s: %v", aid, err)
+		}
+		mvRes, err := db.SQL().ExecContext(ctx, `INSERT INTO message_vector_index (msg_id, account_id, thread_id) VALUES (?, ?, 't1')`, msgID, aid)
+		if err != nil {
+			t.Fatalf("seed message_vector_index %s: %v", aid, err)
+		}
+		mvRowID, _ := mvRes.LastInsertId()
+		if _, err := db.SQL().ExecContext(ctx, `INSERT INTO message_vectors (rowid, vector) VALUES (?, vec1_from_json('[1,0,0,0]'))`, mvRowID); err != nil {
+			t.Fatalf("seed message_vectors %s: %v", aid, err)
+		}
+
+		docID := "doc-" + aid
+		if _, err := db.SQL().ExecContext(ctx, `
+			INSERT INTO kb_documents (id, account_id, title, source_type, content_text, created_by_admin_id, created_at, updated_at)
+			VALUES (?, ?, 'KB', 'note', 'body', 1, ?, ?)
+		`, docID, aid, now, now); err != nil {
+			t.Fatalf("seed kb_documents %s: %v", aid, err)
+		}
+		kbRes, err := db.SQL().ExecContext(ctx, `INSERT INTO kb_vector_index (chunk_id, doc_id, account_id, chunk_text) VALUES (?, ?, ?, 'chunk')`, "chk-"+aid, docID, aid)
+		if err != nil {
+			t.Fatalf("seed kb_vector_index %s: %v", aid, err)
+		}
+		kbRowID, _ := kbRes.LastInsertId()
+		if _, err := db.SQL().ExecContext(ctx, `INSERT INTO kb_vectors (rowid, vector) VALUES (?, vec1_from_json('[0,1,0,0]'))`, kbRowID); err != nil {
+			t.Fatalf("seed kb_vectors %s: %v", aid, err)
+		}
+	}
+
+	if err := mgr.DeleteAccount(ctx, acctDel); err != nil {
+		t.Fatalf("DeleteAccount: %v", err)
+	}
+
+	var ftsDel, ftsKeep, mvTotal, kbTotal int
+	_ = db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM message_fts WHERE account_id = ?`, acctDel).Scan(&ftsDel)
+	_ = db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM message_fts WHERE account_id = ?`, acctKeep).Scan(&ftsKeep)
+	_ = db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM message_vectors`).Scan(&mvTotal)
+	_ = db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM kb_vectors`).Scan(&kbTotal)
+	if ftsDel != 0 || ftsKeep != 1 || mvTotal != 1 || kbTotal != 1 {
+		t.Fatalf("virtual table cleanup mismatch: ftsDel=%d ftsKeep=%d mvTotal=%d kbTotal=%d", ftsDel, ftsKeep, mvTotal, kbTotal)
 	}
 }

@@ -27,6 +27,9 @@ var (
 // HeaderPolicy computes and applies Vazy's strict security, CSP, Trusted Types, and cache headers.
 type HeaderPolicy struct {
 	cspHeaderValue         string
+	cspConnectPrefix       string
+	cspConnectSuffix       string
+	hasExplicitWSOrigins   bool
 	permissionsPolicyValue string
 }
 
@@ -34,20 +37,18 @@ type HeaderPolicy struct {
 // and whether microphone recording is enabled by VAZY_ALLOW_MIC_RECORDING.
 // Zero 'unsafe-inline' is ever emitted; any static inline <script>/<style> in index.html
 // receives an exact SHA-256 hash, and WebSocket connect-src is locked to 'self' plus
-// exact ws:// / wss:// origins derived from allowedOrigins.
+// exact ws:// / wss:// origins derived from allowedOrigins (or scoped to the request Host
+// when allowedOrigins is empty, never emitting broad wss:/ws: wildcards).
 func NewHeaderPolicy(allowedOrigins []string, indexHTML []byte, allowMicRecording bool) *HeaderPolicy {
 	scriptHashes, styleHashes := extractInlineHashes(indexHTML)
 	wsOrigins := deriveWSOrigins(allowedOrigins)
-	if len(wsOrigins) == 0 {
-		wsOrigins = []string{"wss:", "ws:"}
-	}
 
 	scriptSrc := append([]string{cspSelf, "https://challenges.cloudflare.com"}, scriptHashes...)
 	styleSrc := append([]string{cspSelf}, styleHashes...)
 	connectSrc := append([]string{cspSelf}, wsOrigins...)
 	connectSrc = append(connectSrc, "https://challenges.cloudflare.com")
 
-	directives := []string{
+	beforeConnect := []string{
 		"default-src " + cspSelf,
 		"script-src " + strings.Join(scriptSrc, " "),
 		"script-src-elem " + strings.Join(scriptSrc, " "),
@@ -56,7 +57,8 @@ func NewHeaderPolicy(allowedOrigins []string, indexHTML []byte, allowMicRecordin
 		"img-src " + cspSelf + " data: blob:",
 		"media-src " + cspSelf + " blob:",
 		"font-src " + cspSelf,
-		"connect-src " + strings.Join(connectSrc, " "),
+	}
+	afterConnect := []string{
 		"frame-src https://challenges.cloudflare.com",
 		"object-src 'none'",
 		"base-uri 'none'",
@@ -66,6 +68,11 @@ func NewHeaderPolicy(allowedOrigins []string, indexHTML []byte, allowMicRecordin
 		"trusted-types vazy-turnstile",
 	}
 
+	directives := make([]string, 0, len(beforeConnect)+1+len(afterConnect))
+	directives = append(directives, beforeConnect...)
+	directives = append(directives, "connect-src "+strings.Join(connectSrc, " "))
+	directives = append(directives, afterConnect...)
+
 	permPolicy := "camera=(), geolocation=(), microphone=()"
 	if allowMicRecording {
 		permPolicy = "camera=(), geolocation=(), microphone=(self)"
@@ -73,19 +80,47 @@ func NewHeaderPolicy(allowedOrigins []string, indexHTML []byte, allowMicRecordin
 
 	return &HeaderPolicy{
 		cspHeaderValue:         strings.Join(directives, "; "),
+		cspConnectPrefix:       strings.Join(beforeConnect, "; ") + "; connect-src " + cspSelf + " ",
+		cspConnectSuffix:       "https://challenges.cloudflare.com; " + strings.Join(afterConnect, "; "),
+		hasExplicitWSOrigins:   len(wsOrigins) > 0,
 		permissionsPolicyValue: permPolicy,
 	}
 }
 
-// CSP returns the computed Content-Security-Policy header string.
+// CSP returns the static Content-Security-Policy header string.
 func (p *HeaderPolicy) CSP() string {
 	return p.cspHeaderValue
 }
 
+// CSPForRequest returns the Content-Security-Policy header string for r.
+// When allowedOrigins was empty, connect-src scopes the WebSocket origin strictly to the request host.
+func (p *HeaderPolicy) CSPForRequest(r *http.Request, isHTTPS bool) string {
+	if p == nil {
+		return ""
+	}
+	if p.hasExplicitWSOrigins || r == nil {
+		return p.cspHeaderValue
+	}
+	host := strings.TrimSpace(r.Host)
+	if !isSafeCSPHost(host) {
+		return p.cspHeaderValue
+	}
+	wsScheme := "ws"
+	if isHTTPS {
+		wsScheme = "wss"
+	}
+	return p.cspConnectPrefix + wsScheme + "://" + strings.ToLower(host) + " " + p.cspConnectSuffix
+}
+
 // ApplySecurityHeaders attaches strict browser security headers to every HTTP response.
 func (p *HeaderPolicy) ApplySecurityHeaders(w http.ResponseWriter, varyAcceptEncoding bool) {
+	p.ApplySecurityHeadersForRequest(w, nil, false, varyAcceptEncoding)
+}
+
+// ApplySecurityHeadersForRequest attaches strict browser security headers scoped to r.
+func (p *HeaderPolicy) ApplySecurityHeadersForRequest(w http.ResponseWriter, r *http.Request, isHTTPS bool, varyAcceptEncoding bool) {
 	h := w.Header()
-	h.Set("Content-Security-Policy", p.cspHeaderValue)
+	h.Set("Content-Security-Policy", p.CSPForRequest(r, isHTTPS))
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Cross-Origin-Opener-Policy", "same-origin")
@@ -97,6 +132,19 @@ func (p *HeaderPolicy) ApplySecurityHeaders(w http.ResponseWriter, varyAcceptEnc
 	} else {
 		h.Set("Vary", "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Origin")
 	}
+}
+
+func isSafeCSPHost(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	for i := range len(host) {
+		c := host[i]
+		if c <= 0x20 || c >= 0x7f || c == ';' || c == ',' || c == '\'' || c == '"' || c == '/' || c == '\\' || c == '?' || c == '#' || c == '@' {
+			return false
+		}
+	}
+	return true
 }
 
 func extractInlineHashes(indexHTML []byte) (scriptHashes, styleHashes []string) {

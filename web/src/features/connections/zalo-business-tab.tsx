@@ -8,7 +8,7 @@ import {
   AccordionItem,
   AccordionTrigger,
 } from "@/components/ui/accordion";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { ZaloAutoRepliesSection } from "@/features/connections/zalo-auto-replies-section";
@@ -224,6 +224,7 @@ export function ZaloBusinessTab({
         ) : !business?.is_business ? (
           <Alert>
             <BriefcaseBusinessIcon aria-hidden="true" />
+            <AlertTitle>{t.connections.zaloSettings.businessHeading}</AlertTitle>
             <AlertDescription>{t.connections.zaloSettings.businessInactiveNotice}</AlertDescription>
           </Alert>
         ) : (
@@ -231,6 +232,7 @@ export function ZaloBusinessTab({
             {hasAutonomousScope ? (
               <Alert variant="destructive">
                 <TriangleAlertIcon aria-hidden="true" />
+                <AlertTitle>{t.connections.zaloSettings.autoRepliesHeading}</AlertTitle>
                 <AlertDescription>
                   {t.connections.zaloSettings.autonomousConflictWarning}
                 </AlertDescription>

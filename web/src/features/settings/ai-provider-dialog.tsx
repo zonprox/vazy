@@ -1,8 +1,8 @@
 import * as React from "react";
 import {
-  AlertCircleIcon,
-  CheckCircle2Icon,
   ChevronsUpDownIcon,
+  CircleAlertIcon,
+  CircleCheckIcon,
   PlugZapIcon,
   RefreshCwIcon,
 } from "lucide-react";
@@ -19,6 +19,7 @@ import {
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Command,
@@ -51,8 +52,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isBuiltinProvider, resolveProviderType } from "@/features/settings/ai-provider-helpers";
 import { interpolate, useI18n } from "@/i18n/context";
+import { formatNumber } from "@/i18n/formatters";
 import { scoreSearchMatch } from "@/lib/search-normalize";
 import {
   api,
@@ -88,8 +91,8 @@ const COMPAT_PRESETS: readonly ProviderPreset[] = [
     label: "OpenRouter",
     displayName: "OpenRouter",
     baseUrl: "https://openrouter.ai/api/v1",
-    triageModel: "openai/gpt-5-mini",
-    reasonerModel: "openai/gpt-5",
+    triageModel: "openai/gpt-5.4-mini",
+    reasonerModel: "openai/gpt-5.5",
     embeddingModel: "openai/text-embedding-3-small",
   },
   {
@@ -178,7 +181,7 @@ function ModelPickerInput({
     });
   }, [models, preferKind]);
 
-  if (models.length === 0 || disabled) {
+  if (models.length === 0) {
     return (
       <Input
         ref={inputRef}
@@ -201,11 +204,12 @@ function ModelPickerInput({
   }
 
   return (
-    <InputGroup>
+    <InputGroup data-disabled={disabled ? "true" : undefined}>
       <InputGroupInput
         ref={inputRef}
         id={id}
         required={required}
+        disabled={disabled}
         autoCorrect="off"
         autoCapitalize="none"
         spellCheck={false}
@@ -219,19 +223,27 @@ function ModelPickerInput({
         onBlur={onBlur}
       />
       <InputGroupAddon align="inline-end">
-        <Popover open={open} onOpenChange={setOpen}>
-          <PopoverTrigger
-            render={
-              <InputGroupButton
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={t.settings.pickModelAria}
-              />
-            }
-          >
-            <ChevronsUpDownIcon aria-hidden="true" />
-          </PopoverTrigger>
+        <Popover open={open && !disabled} onOpenChange={setOpen}>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <PopoverTrigger
+                  render={
+                    <InputGroupButton
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      disabled={disabled}
+                      aria-label={t.settings.pickModelAria}
+                    />
+                  }
+                />
+              }
+            >
+              <ChevronsUpDownIcon aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipContent>{t.settings.pickModelAria}</TooltipContent>
+          </Tooltip>
           <PopoverContent align="end" className="w-[min(20rem,calc(100dvw-2rem))] gap-0 p-0">
             <Command filter={scoreSearchMatch}>
               <CommandInput
@@ -300,7 +312,7 @@ export function AIProviderDialog({
   onCompositionEnd: React.CompositionEventHandler<HTMLElement>;
   blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const nameRef = React.useRef<HTMLInputElement | null>(null);
   const baseUrlRef = React.useRef<HTMLInputElement | null>(null);
   const apiKeyRef = React.useRef<HTMLInputElement | null>(null);
@@ -338,7 +350,16 @@ export function AIProviderDialog({
 
   React.useEffect(() => {
     probeSeqRef.current += 1;
-    if (!open) return;
+    if (!open) {
+      setApiKey("");
+      setClearApiKey(false);
+      setErrors({});
+      setTestResult(null);
+      setModelsError(null);
+      setFetchingModels(false);
+      setTestingConnection(false);
+      return;
+    }
     setErrors({});
     setApiKey("");
     setClearApiKey(false);
@@ -759,7 +780,7 @@ export function AIProviderDialog({
                   autoComplete="off"
                   disabled={clearApiKey || submitting}
                   aria-describedby={apiKeyHint ? "ai-provider-key-hint" : undefined}
-                  className="font-mono text-xs"
+                  inputClassName="font-mono text-xs"
                   value={apiKey}
                   onCompositionEnd={onCompositionEnd}
                   onKeyDown={blockImeEnter}
@@ -795,52 +816,56 @@ export function AIProviderDialog({
               ) : null}
 
               <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={fetchingModels || testingConnection || submitting}
-                  onClick={() => void handleFetchModels()}
-                >
-                  {fetchingModels ? (
-                    <Spinner data-icon="inline-start" />
-                  ) : (
-                    <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
-                  )}
-                  <span>
-                    {fetchingModels ? t.settings.fetchingModels : t.settings.fetchModelsAction}
-                  </span>
-                </Button>
+                <ButtonGroup>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={fetchingModels || testingConnection || submitting}
+                    onClick={() => void handleFetchModels()}
+                  >
+                    {fetchingModels ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                    )}
+                    <span>
+                      {fetchingModels ? t.settings.fetchingModels : t.settings.fetchModelsAction}
+                    </span>
+                  </Button>
 
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={testingConnection || fetchingModels || submitting}
-                  onClick={() => void handleTestConnection()}
-                >
-                  {testingConnection ? (
-                    <Spinner data-icon="inline-start" />
-                  ) : (
-                    <PlugZapIcon data-icon="inline-start" aria-hidden="true" />
-                  )}
-                  <span>
-                    {testingConnection
-                      ? t.settings.testingConnection
-                      : t.settings.testConnectionAction}
-                  </span>
-                </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={testingConnection || fetchingModels || submitting}
+                    onClick={() => void handleTestConnection()}
+                  >
+                    {testingConnection ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <PlugZapIcon data-icon="inline-start" aria-hidden="true" />
+                    )}
+                    <span>
+                      {testingConnection
+                        ? t.settings.testingConnection
+                        : t.settings.testConnectionAction}
+                    </span>
+                  </Button>
+                </ButtonGroup>
 
                 {fetchedModels.length > 0 ? (
                   <Badge variant="secondary" className="tabular-nums">
-                    {interpolate(t.settings.modelsLoadedBadge, { count: fetchedModels.length })}
+                    {interpolate(t.settings.modelsLoadedBadge, {
+                      count: formatNumber(fetchedModels.length, locale),
+                    })}
                   </Badge>
                 ) : null}
               </div>
 
               {modelsError ? (
                 <Alert variant="destructive">
-                  <AlertCircleIcon aria-hidden="true" />
+                  <CircleAlertIcon aria-hidden="true" />
                   <AlertTitle>{t.settings.fetchModelsFailedTitle}</AlertTitle>
                   <AlertDescription>{modelsError}</AlertDescription>
                 </Alert>
@@ -849,14 +874,14 @@ export function AIProviderDialog({
               {testResult ? (
                 <Alert variant={testResult.ok ? "default" : "destructive"}>
                   {testResult.ok ? (
-                    <CheckCircle2Icon aria-hidden="true" />
+                    <CircleCheckIcon aria-hidden="true" />
                   ) : (
-                    <AlertCircleIcon aria-hidden="true" />
+                    <CircleAlertIcon aria-hidden="true" />
                   )}
                   <AlertTitle className="tabular-nums">
                     {testResult.ok
                       ? interpolate(t.settings.connectionVerifiedTitle, {
-                          ms: testResult.latency_ms,
+                          ms: formatNumber(testResult.latency_ms, locale),
                         })
                       : t.settings.connectionFailedTitle}
                   </AlertTitle>
@@ -867,7 +892,7 @@ export function AIProviderDialog({
                             model: testResult.model,
                           })
                         : interpolate(t.settings.connectionVerifiedCountDetail, {
-                            count: testResult.models_count,
+                            count: formatNumber(testResult.models_count, locale),
                           })
                       : testResult.message}
                   </AlertDescription>

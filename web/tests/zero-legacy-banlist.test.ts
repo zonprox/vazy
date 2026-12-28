@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
 
 const WEB_ROOT = resolve(import.meta.dirname, "..");
 const REPO_ROOT = resolve(WEB_ROOT, "..");
@@ -97,6 +98,40 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
         name: "Non-standard focus ring opacity ring-ring/50 (use Muoi ring-ring/30)",
         pattern: /\bring-ring\/50\b/,
       },
+      {
+        name: "Non-compositor layout transition (avoid animating width/height/left/right/top/bottom/margin/padding)",
+        pattern:
+          /\btransition-\[[^\]]*\b(?:width|height|left|right|top|bottom|margin|padding)\b[^\]]*\]/,
+      },
+      {
+        name: "Non-canonical Lucide icon alias (use TrashIcon, TriangleAlertIcon, CircleAlertIcon, CircleCheckIcon, ContactRoundIcon, UsersIcon, SlidersHorizontalIcon)",
+        pattern:
+          /\b(?:Trash2Icon|AlertTriangleIcon|AlertCircleIcon|CheckCircle2Icon|UserSquare2Icon|UsersRoundIcon|Settings2Icon)\b/,
+      },
+      {
+        name: "Deprecated navigator.platform API (use navigator.userAgentData?.platform || navigator.userAgent)",
+        pattern: /\bnavigator\.platform\b/,
+      },
+      {
+        name: "React.cloneElement (prefer Base UI render prop or typed JSX)",
+        pattern: /\bcloneElement\s*\(/,
+      },
+      {
+        name: "Legacy React <Context.Provider> (React 19 uses <Context value={...}> directly)",
+        pattern: /Context\.Provider\b/,
+      },
+      {
+        name: "Legacy Tailwind v3 break-words utility (use Tailwind v4 wrap-break-word)",
+        pattern: /\bbreak-words\b/,
+      },
+      {
+        name: "Ad-hoc py-0 override on <Card> (use canonical <Card padding=\"none\">)",
+        pattern: /<Card\b[^>]*\bpy-0\b/,
+      },
+      {
+        name: "Retired OpenAI model ID (use gpt-5.4-mini / gpt-5.5)",
+        pattern: /["'](?:openai\/)?gpt-5(?:-mini)?["']/,
+      },
     ];
 
     for (const file of sourceFiles) {
@@ -140,12 +175,12 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
     for (const file of sourceFiles) {
       if (!file.endsWith(".tsx") && !file.endsWith(".ts")) continue;
       const content = readFileSync(file, "utf8");
+      const lines = content.split("\n");
       const rel = relative(REPO_ROOT, file);
       const isUiPrimitive = rel.startsWith("web/src/components/ui/");
 
       // 1. No backdrop-blur outside floating functional overlays (ui primitives & [data-floating-chrome])
       if (!isUiPrimitive) {
-        const lines = content.split("\n");
         for (let i = 0; i < lines.length; i += 1) {
           const line = lines[i] ?? "";
           if (/\bbackdrop-blur\b/.test(line)) {
@@ -185,6 +220,67 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
             const line = content.slice(0, m.index).split("\n").length;
             violations.push(
               `${rel}:${line} [<Item> surface override in className — use variant="card" or variant="surface"]`,
+            );
+          }
+        }
+        // 4b. No <Card> Liquid Glass or popover surface overrides (use <FloatingActionBar> for floating docks)
+        for (const m of content.matchAll(/<Card\b([\s\S]{0,300}?)>/g)) {
+          const attrs = m[1] ?? "";
+          if (/\b(?:bg-popover|backdrop-blur)\b/.test(attrs)) {
+            const line = content.slice(0, m.index).split("\n").length;
+            violations.push(
+              `${rel}:${line} [<Card> floating/glass surface override — use <FloatingActionBar> for floating action chrome]`,
+            );
+          }
+        }
+        // 4c. No inline array literals on Base UI <Select items={[...]}> (must memoize for stable identity)
+        for (const m of content.matchAll(/<Select\b[\s\S]{0,200}?\bitems=\{\s*\[/g)) {
+          const line = content.slice(0, m.index).split("\n").length;
+          violations.push(
+            `${rel}:${line} [Inline array literal in <Select items={[...]}> — memoize items with React.useMemo]`,
+          );
+        }
+        // 4d. No raw <Input type="time"> outside canonical TimeInput component
+        if (rel !== "web/src/components/time-input.tsx") {
+          for (const m of content.matchAll(/<Input\b[\s\S]{0,200}?\btype=["']time["']/g)) {
+            const line = content.slice(0, m.index).split("\n").length;
+            violations.push(
+              `${rel}:${line} [Raw <Input type="time"> — use canonical <TimeInput /> from @/components/time-input]`,
+            );
+          }
+        }
+        // 4e. Every <form> must specify noValidate so shadcn <FieldError> replaces native browser validation tooltips
+        for (const m of content.matchAll(/<form\b/g)) {
+          let pos = m.index + m[0].length;
+          let depth = 0;
+          while (pos < content.length) {
+            const ch = content[pos];
+            if (ch === "{") depth += 1;
+            else if (ch === "}") depth -= 1;
+            else if (ch === ">" && depth === 0) break;
+            pos += 1;
+          }
+          const formTag = content.slice(m.index, pos + 1);
+          if (!/\bnoValidate\b/.test(formTag)) {
+            const line = content.slice(0, m.index).split("\n").length;
+            violations.push(
+              `${rel}:${line} [<form> missing noValidate — use shadcn <FieldError> validation instead of native browser tooltips]`,
+            );
+          }
+        }
+      }
+
+      // 4f. Zero native HTML title= tooltip attributes inside UI primitives (use shadcn <Tooltip> or aria-label)
+      if (isUiPrimitive) {
+        for (let i = 0; i < lines.length; i += 1) {
+          const line = lines[i] ?? "";
+          if (
+            /\btitle=(?:"[^"]*"|\{[^}]*\})/.test(line) &&
+            !/title\s*[?:,]/.test(line) &&
+            !/resolvedTitle/.test(line)
+          ) {
+            violations.push(
+              `${rel}:${i + 1} [Native HTML title= attribute in UI primitive — use aria-label or shadcn <Tooltip>] ${line.trim()}`,
             );
           }
         }
@@ -238,7 +334,253 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
         if (/\bfrom\s+["']@\/lib\/utils["']/.test(content)) {
           violations.push(`${rel} [Import cn directly from "cn", not "@/lib/utils"]`);
         }
+
+        // 9. No ad-hoc surface/border choice-card overrides on <Field> (use <FieldLabel size="sm"><Field ...>)
+        for (const m of content.matchAll(/<Field\b([\s\S]{0,260}?)>/g)) {
+          const attrs = m[1] ?? "";
+          if (/\brounded-2xl\b/.test(attrs) && /\bbg-surface\b/.test(attrs)) {
+            const line = content.slice(0, m.index).split("\n").length;
+            violations.push(
+              `${rel}:${line} [<Field> ad-hoc choice-card surface override — wrap in canonical <FieldLabel size="sm">]`,
+            );
+          }
+        }
+
+        // 10. Single root <TooltipProvider> in App.tsx (no redundant nested providers)
+        if (rel !== "web/src/App.tsx" && /<TooltipProvider\b/.test(content)) {
+          violations.push(
+            `${rel} [Duplicate <TooltipProvider> — mount once at root in web/src/App.tsx]`,
+          );
+        }
+
+        // 11. Prefer overflow-clip over overflow-hidden in non-UI feature/component code (DESIGN.md)
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i] ?? "";
+          if (/\boverflow-hidden\b/.test(line)) {
+            violations.push(
+              `${rel}:${i + 1} [Use overflow-clip instead of overflow-hidden for non-scroll clipping] ${line.trim()}`,
+            );
+          }
+        }
+
+        // 11b. No hand-rolled bordered surface/card <div> wrappers directly around <Table>
+        for (const m of content.matchAll(
+          /<div\b[^>]*className="[^"]*\brounded-(?:xl|2xl|3xl|4xl)\b[^"]*\bborder\b[^"]*\bbg-(?:surface|card)\b[^"]*"[^>]*>\s*<Table\b/g,
+        )) {
+          const line = content.slice(0, m.index).split("\n").length;
+          violations.push(
+            `${rel}:${line} [Use canonical <Card variant="surface" padding="none"> instead of a hand-rolled surface <div> around <Table>]`,
+          );
+        }
+
+        // 12. Items must live inside their Group (*Group / *RadioGroup) in Select, DropdownMenu, ContextMenu
+        for (const [containerTag, groupTag, radioGroupTag, itemTag] of [
+          ["SelectContent", "SelectGroup", "", "SelectItem"],
+          ["DropdownMenuContent", "DropdownMenuGroup", "DropdownMenuRadioGroup", "DropdownMenuItem"],
+          ["DropdownMenuSubContent", "DropdownMenuGroup", "DropdownMenuRadioGroup", "DropdownMenuItem"],
+          ["ContextMenuContent", "ContextMenuGroup", "ContextMenuRadioGroup", "ContextMenuItem"],
+          ["ContextMenuSubContent", "ContextMenuGroup", "ContextMenuRadioGroup", "ContextMenuItem"],
+        ] as const) {
+          const containerRe = new RegExp(`<${containerTag}\\b[^>]*>([\\s\\S]*?)<\\/${containerTag}>`, "g");
+          for (const m of content.matchAll(containerRe)) {
+            let body = m[1] ?? "";
+            if (containerTag === "DropdownMenuContent") {
+              body = body.replace(/<DropdownMenuSubContent\b[^>]*>[\s\S]*?<\/DropdownMenuSubContent>/g, "");
+            }
+            if (containerTag === "ContextMenuContent") {
+              body = body.replace(/<ContextMenuSubContent\b[^>]*>[\s\S]*?<\/ContextMenuSubContent>/g, "");
+            }
+            body = body.replace(new RegExp(`<${groupTag}\\b[^>]*>[\\s\\S]*?<\\/${groupTag}>`, "g"), "");
+            if (radioGroupTag) {
+              body = body.replace(
+                new RegExp(`<${radioGroupTag}\\b[^>]*>[\\s\\S]*?<\\/${radioGroupTag}>`, "g"),
+                "",
+              );
+            }
+            if (body.includes(`<${itemTag}`)) {
+              const line = content.slice(0, m.index).split("\n").length;
+              violations.push(
+                `${rel}:${line} [<${itemTag}> inside <${containerTag}> must be wrapped in <${groupTag}>]`,
+              );
+            }
+          }
+        }
+
+        // 13. Leaf <Field> blocks containing a disabled control must set data-disabled (forms.md)
+        const fieldOpenRe = /<Field(?=\s|>)/g;
+        for (const fm of content.matchAll(fieldOpenRe)) {
+          const start = fm.index;
+          const gt = content.indexOf(">", start);
+          if (gt === -1 || content[gt - 1] === "/") continue;
+          const openTag = content.slice(start, gt + 1);
+          let depth = 1;
+          let cur = gt + 1;
+          while (depth > 0 && cur < content.length) {
+            const sub = content.slice(cur);
+            const nm = /<(\/?)Field(?=\s|>|\/)/.exec(sub);
+            if (!nm) break;
+            if (nm[1] === "/") {
+              depth -= 1;
+              if (depth === 0) {
+                const body = content.slice(gt + 1, cur + nm.index);
+                if (!/<Field(?=\s|>)/.test(body)) {
+                  const hasDisabledControl =
+                    /<(?:Input|Textarea|Select|Switch|Checkbox|Slider|RadioGroup|InputGroupInput|InputGroupTextarea|PasswordInput|DatePicker|DateTimePicker|SearchableCombobox|ToggleGroup|InputOTP)\b[\s\S]{0,400}?\bdisabled\b/.test(
+                      body,
+                    );
+                  if (hasDisabledControl && !openTag.includes("data-disabled")) {
+                    const line = content.slice(0, start).split("\n").length;
+                    violations.push(
+                      `${rel}:${line} [<Field> wraps a disabled control without data-disabled]`,
+                    );
+                  }
+                }
+                break;
+              }
+            } else {
+              const ngt = content.indexOf(">", cur + nm.index);
+              if (ngt !== -1 && content[ngt - 1] !== "/") {
+                depth += 1;
+              }
+            }
+            cur += nm.index + nm[0].length;
+          }
+        }
+        // 13b. Zero raw native HTML interactive/form/table/callout controls outside ui/ primitives
+        const nativeControlRe =
+          /<(button|input|select|textarea|table|thead|tbody|tfoot|tr|th|td|label|fieldset|legend|dialog|details|summary|progress|meter|pre|kbd)(?=[\s/>])/;
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i] ?? "";
+          const trimmed = line.trim();
+          if (trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")) {
+            continue;
+          }
+          const nm = nativeControlRe.exec(line);
+          if (nm) {
+            violations.push(
+              `${rel}:${i + 1} [Raw native <${nm[1]}> in non-UI code — use canonical shadcn primitive (Button/ItemButton/BreadcrumbButton/FileInput/Input/Select/Textarea/Table/Field/Dialog/Progress/CodeBlock/Kbd)] ${trimmed}`,
+            );
+          }
+        }
+
+        // 13c. Use canonical useMenuDialogFocusHandoff() instead of ad-hoc suppress*FinalFocusRef refs
+        if (/\bsuppress(?:Menu|Context)FinalFocusRef\b/.test(content)) {
+          violations.push(
+            `${rel} [Ad-hoc suppress*FinalFocusRef — use canonical useMenuDialogFocusHandoff() hook]`,
+          );
+        }
       }
+
+      // 14. Prefer dvh over svh and logical directional utilities across all of web/src (including ui/)
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i] ?? "";
+        if (/\b(?:min-h|max-h|h)-(?:svh|\[[^\]]*svh[^\]]*\])/.test(line)) {
+          violations.push(
+            `${rel}:${i + 1} [Use dvh viewport units instead of svh] ${line.trim()}`,
+          );
+        }
+        if (/\b(?:ml-|mr-|pl-|pr-|text-left|text-right)\b/.test(line)) {
+          violations.push(
+            `${rel}:${i + 1} [Use logical directional utilities (ms-/me-/ps-/pe-/text-start/text-end)] ${line.trim()}`,
+          );
+        }
+      }
+    }
+
+    // 15. UI primitive structural invariants (KbdGroup phrasing HTML, title font/SVG parity, button defaults, Base UI 1.10 data-instant, built-in IME guard)
+    const kbdSrc = readFileSync(resolve(WEB_ROOT, "src/components/ui/kbd.tsx"), "utf8");
+    if (!/<kbd\s+data-slot="kbd-group"/.test(kbdSrc)) {
+      violations.push(
+        "web/src/components/ui/kbd.tsx [KbdGroup must render <kbd data-slot=\"kbd-group\"> (valid phrasing HTML inside <Button>)]",
+      );
+    }
+    for (const [uiFile, titleSlot] of [
+      ["src/components/ui/card.tsx", "card-title"],
+      ["src/components/ui/dialog.tsx", "dialog-title"],
+      ["src/components/ui/drawer.tsx", "drawer-title"],
+      ["src/components/ui/sheet.tsx", "sheet-title"],
+      ["src/components/ui/alert-dialog.tsx", "alert-dialog-title"],
+      ["src/components/ui/popover.tsx", "popover-title"],
+    ] as const) {
+      const uiSrc = readFileSync(resolve(WEB_ROOT, uiFile), "utf8");
+      if (!uiSrc.includes("font-heading") || !uiSrc.includes("[&_svg:not([class*='size-'])]:size-4")) {
+        violations.push(
+          `web/${uiFile} [${titleSlot} must standardize font-heading and [&_svg:not([class*='size-'])]:size-4]`,
+        );
+      }
+    }
+    for (const uiFile of [
+      "src/components/ui/attachment.tsx",
+      "src/components/ui/carousel.tsx",
+      "src/components/ui/item.tsx",
+      "src/components/ui/breadcrumb.tsx",
+    ] as const) {
+      const uiSrc = readFileSync(resolve(WEB_ROOT, uiFile), "utf8");
+      if (!uiSrc.includes('type = "button"')) {
+        violations.push(
+          `web/${uiFile} [UI action button helpers must default type = "button" to avoid unintended form submission]`,
+        );
+      }
+    }
+    for (const uiFile of [
+      "src/components/ui/dropdown-menu.tsx",
+      "src/components/ui/context-menu.tsx",
+      "src/components/ui/select.tsx",
+      "src/components/ui/combobox.tsx",
+      "src/components/ui/popover.tsx",
+      "src/components/ui/tooltip.tsx",
+      "src/components/ui/hover-card.tsx",
+      "src/components/ui/dialog.tsx",
+      "src/components/ui/alert-dialog.tsx",
+    ] as const) {
+      const uiSrc = readFileSync(resolve(WEB_ROOT, uiFile), "utf8");
+      if (!uiSrc.includes("data-instant:animate-none")) {
+        violations.push(
+          `web/${uiFile} [Popup primitive must include Base UI 1.10 data-instant:animate-none guard]`,
+        );
+      }
+    }
+    for (const uiFile of [
+      "src/components/ui/sheet.tsx",
+      "src/components/ui/drawer.tsx",
+    ] as const) {
+      const uiSrc = readFileSync(resolve(WEB_ROOT, uiFile), "utf8");
+      if (!uiSrc.includes("data-instant:transition-none")) {
+        violations.push(
+          `web/${uiFile} [Transition overlay primitive must include Base UI 1.10 data-instant:transition-none guard]`,
+        );
+      }
+    }
+    for (const uiFile of [
+      "src/components/ui/input.tsx",
+      "src/components/ui/textarea.tsx",
+    ] as const) {
+      const uiSrc = readFileSync(resolve(WEB_ROOT, uiFile), "utf8");
+      if (!uiSrc.includes("useImeEnterGuard")) {
+        violations.push(
+          `web/${uiFile} [Text input primitive must integrate useImeEnterGuard() for Vietnamese Telex/VNI IME safety]`,
+        );
+      }
+    }
+
+    // 9. Global CommandPalette shortcut (Cmd/Ctrl+K) must stay mounted in AppShell
+    const appShellSrc = readFileSync(
+      resolve(WEB_ROOT, "src/features/layout/app-shell.tsx"),
+      "utf8",
+    );
+    const commandPaletteSrc = readFileSync(
+      resolve(WEB_ROOT, "src/components/command-palette.tsx"),
+      "utf8",
+    );
+    if (!appShellSrc.includes('addEventListener("keydown"') || !appShellSrc.includes('=== "k"')) {
+      violations.push(
+        "web/src/features/layout/app-shell.tsx [Global Cmd/Ctrl+K listener must stay registered in AppShell so lazy CommandPalette opens on shortcut]",
+      );
+    }
+    if (commandPaletteSrc.includes('addEventListener("keydown"')) {
+      violations.push(
+        "web/src/components/command-palette.tsx [Duplicate Cmd/Ctrl+K listener must not live inside lazy CommandPalette]",
+      );
     }
 
     assert.deepEqual(violations, [], `Shadcn & Muoi invariant violations:\n${violations.join("\n")}`);
@@ -307,13 +649,27 @@ describe("Cloudflare & Container Boundary Invariants (SPEC.md §10)", () => {
 
   it("enforces Cloudflare cf config, interceptOutboundHttp host-only, and container security invariants", () => {
     const cfConfig = readFileSync(resolve(REPO_ROOT, "cloudflare.config.ts"), "utf8");
+    const cfSharedConfig = readFileSync(resolve(REPO_ROOT, "cloudflare/shared-config.ts"), "utf8");
     const cfWorker = readFileSync(resolve(REPO_ROOT, "cloudflare/worker.ts"), "utf8");
+    const cfEdgeWorker = readFileSync(resolve(REPO_ROOT, "cloudflare/edge-worker.ts"), "utf8");
+    const cfHeaders = readFileSync(resolve(WEB_ROOT, "public/_headers"), "utf8");
     const dockerfile = readFileSync(resolve(REPO_ROOT, "Dockerfile"), "utf8");
     const compose = readFileSync(resolve(REPO_ROOT, "compose.yaml"), "utf8");
 
     assert.match(cfConfig, /maxInstances:\s*1\b/);
+    assert.match(cfConfig, /workersDev:\s*false/);
+    assert.match(cfConfig, /previewUrls:\s*false/);
+    assert.match(cfConfig, /notFoundHandling:\s*["']none["']/);
+    assert.match(cfConfig, /enable_ctx_exports/);
+    assert.match(cfSharedConfig, /redactQueryString:\s*true/);
+    assert.match(cfSharedConfig, /workersDev:\s*false/);
+    assert.match(cfSharedConfig, /previewUrls:\s*false/);
+    assert.match(cfSharedConfig, /notFoundHandling:\s*["']none["']/);
     assert.match(cfWorker, /interceptOutboundHttp\(\s*["']r2\.vazy\.internal["']/);
     assert.equal(/interceptOutboundHttp\(\s*["']https?:\/\//.test(cfWorker), false);
+    assert.match(cfWorker, /ctx\.exports\.VazyRuntimeDO\.getByName\(/);
+    assert.match(cfEdgeWorker, /isMissingStaticAssetPath/);
+    assert.equal(/\bwss:\s/.test(cfHeaders), false, "web/public/_headers must not allow wildcard wss:");
 
     assert.match(dockerfile, /CGO_ENABLED=0/);
     assert.match(dockerfile, /gcr\.io\/distroless\/static-debian13:nonroot/);
@@ -325,5 +681,87 @@ describe("Cloudflare & Container Boundary Invariants (SPEC.md §10)", () => {
     assert.match(compose, /cap_drop:\s*\n\s*-\s*ALL/);
     assert.match(compose, /no-new-privileges:true/);
     assert.match(compose, /127\.0\.0\.1:\$\{VAZY_PORT:-8080\}:8080/);
+  });
+
+  it("executes cloudflare/edge-worker.ts runtime routing, 404 asset guard, and strict headers", async () => {
+    const edgeWorkerUrl = pathToFileURL(resolve(REPO_ROOT, "cloudflare/edge-worker.ts")).href;
+    const mod = (await import(edgeWorkerUrl)) as {
+      default: {
+        fetch: (
+          request: Request,
+          env: { ASSETS: { fetch: (req: Request) => Promise<Response> } },
+        ) => Promise<Response>;
+      };
+    };
+    const edgeWorker = mod.default;
+    const mockAssets = {
+      fetch: async (req: Request): Promise<Response> => {
+        const u = new URL(req.url);
+        if (u.pathname === "/index.html") {
+          return new Response("<!doctype html><html><body>Vazy</body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    };
+    const env = { ASSETS: mockAssets };
+
+    // 1. Missing hashed asset must return 404 no-store (never 200 text/html immutable)
+    const missingAsset = await edgeWorker.fetch(
+      new Request("https://vazy.muoi.net/assets/stale-chunk.js"),
+      env,
+    );
+    assert.equal(missingAsset.status, 404);
+    assert.equal(missingAsset.headers.get("Cache-Control"), "no-store");
+    assert.equal(
+      missingAsset.headers.get("Strict-Transport-Security"),
+      "max-age=31536000; includeSubDomains; preload",
+    );
+
+    // 2. Missing static file with long extension (.webmanifest) must also return 404 no-store
+    const missingManifest = await edgeWorker.fetch(
+      new Request("https://vazy.muoi.net/site.webmanifest"),
+      env,
+    );
+    assert.equal(missingManifest.status, 404);
+    assert.equal(missingManifest.headers.get("Cache-Control"), "no-store");
+
+    // 3. SPA client route serves /index.html with strict CSP + exact wss origin + no-cache
+    const spaRes = await edgeWorker.fetch(new Request("https://vazy.muoi.net/inbox"), env);
+    assert.equal(spaRes.status, 200);
+    assert.equal(spaRes.headers.get("Cache-Control"), "no-cache");
+    const csp = spaRes.headers.get("Content-Security-Policy") ?? "";
+    assert.match(csp, /connect-src 'self' wss:\/\/vazy\.muoi\.net https:\/\/challenges\.cloudflare\.com/);
+    assert.match(csp, /require-trusted-types-for 'script'/);
+    assert.match(csp, /trusted-types vazy-turnstile/);
+    assert.equal(spaRes.headers.get("X-Frame-Options"), "DENY");
+
+    // 4. Unconfigured /api/* route fails closed with 502 JSON
+    const apiRes = await edgeWorker.fetch(
+      new Request("https://vazy.muoi.net/api/v1/health"),
+      env,
+    );
+    assert.equal(apiRes.status, 502);
+    assert.equal(apiRes.headers.get("Cache-Control"), "no-store");
+    const apiBody = (await apiRes.json()) as { error: { code: string; message: string } };
+    assert.equal(apiBody.error.code, "origin_route_unconfigured");
+
+    // 5. Non-canonical traversal/double-slash path fails closed with 400
+    const badPath = await edgeWorker.fetch(
+      new Request("https://vazy.muoi.net//api/v1/auth/me"),
+      env,
+    );
+    assert.equal(badPath.status, 400);
+    assert.equal(badPath.headers.get("Cache-Control"), "no-store");
+
+    // 6. Non-GET/HEAD on SPA route fails closed with 405
+    const postSpa = await edgeWorker.fetch(
+      new Request("https://vazy.muoi.net/inbox", { method: "POST" }),
+      env,
+    );
+    assert.equal(postSpa.status, 405);
+    assert.equal(postSpa.headers.get("Allow"), "GET, HEAD");
   });
 });

@@ -728,6 +728,66 @@ CREATE INDEX IF NOT EXISTS idx_pending_task_conf_thread
 			return err
 		},
 	},
+	{
+		version: 5,
+		fn: func(ctx context.Context, tx *sql.Tx) error {
+			hasThreadID, err := tableHasColumn(ctx, tx, "style_memory", "thread_id")
+			if err != nil {
+				return err
+			}
+			if !hasThreadID {
+				if _, err := tx.ExecContext(ctx, `
+ALTER TABLE style_memory
+    ADD COLUMN thread_id TEXT NOT NULL DEFAULT '';
+UPDATE style_memory
+    SET thread_id = '__legacy_unscoped__'
+    WHERE thread_id = '';
+`); err != nil {
+					return err
+				}
+			}
+			_, err = tx.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS message_fts_index (
+    fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+    msg_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE
+);
+INSERT OR IGNORE INTO message_fts_index(fts_rowid, msg_id)
+    SELECT mf.rowid, mf.msg_id
+    FROM message_fts mf
+    JOIN messages m ON m.id = mf.msg_id;
+
+DROP INDEX IF EXISTS idx_messages_zalo_msg_id;
+DROP INDEX IF EXISTS idx_zalo_conversations_inbox;
+
+CREATE INDEX IF NOT EXISTS idx_style_memory_lookup
+    ON style_memory(account_id, thread_id, pronouns_profile, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_recalled_acct
+    ON messages(account_id, recalled_at DESC, sent_at DESC)
+    WHERE is_recalled = 1 AND is_deleted_local = 0;
+CREATE INDEX IF NOT EXISTS idx_messages_recalled_global
+    ON messages(recalled_at DESC, sent_at DESC)
+    WHERE is_recalled = 1 AND is_deleted_local = 0;
+CREATE INDEX IF NOT EXISTS idx_media_blobs_storage_key
+    ON media_blobs(storage_key, status)
+    WHERE storage_key != '';
+CREATE INDEX IF NOT EXISTS idx_zalo_conv_inbox_all
+    ON zalo_conversations(is_hidden, is_my_cloud DESC, is_pinned DESC, pin_order ASC, last_msg_at DESC, updated_at DESC, account_id ASC, thread_id ASC);
+CREATE INDEX IF NOT EXISTS idx_messages_deleted_purge
+    ON messages(created_at)
+    WHERE is_deleted_local = 1;
+CREATE INDEX IF NOT EXISTS idx_messages_sent_at
+    ON messages(sent_at);
+CREATE INDEX IF NOT EXISTS idx_approvals_pending_exp
+    ON approval_queue(expires_at)
+    WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_approvals_status_created
+    ON approval_queue(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_kb_vec_acct_doc
+    ON kb_vector_index(account_id, doc_id);
+`)
+			return err
+		},
+	},
 }
 
 func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {

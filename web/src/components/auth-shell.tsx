@@ -4,7 +4,11 @@ import { ArrowLeftIcon, GlobeIcon, MoonIcon, SunIcon } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 
 export interface AuthShellProps {
   brandIcon: ReactNode;
@@ -85,7 +89,7 @@ export function AuthShell({
         <a
           href="#main-content"
           data-slot="skip-link"
-          className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:start-4 focus:rounded-xl focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-foreground focus:shadow-md focus:ring-2 focus:ring-ring focus:outline-none"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:start-4 focus:z-50 focus:rounded-xl focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-foreground focus:shadow-md focus:ring-3 focus:ring-ring/30 focus:outline-none"
         >
           {trimmedSkipToContentLabel}
         </a>
@@ -107,7 +111,7 @@ export function AuthShell({
                   variant="ghost"
                   size="sm"
                   onClick={localeAction.onClick}
-                  aria-label={`${localeAction.label} ${localeAction.displayCode}`}
+                  aria-label={localeAction.label}
                 />
               }
             >

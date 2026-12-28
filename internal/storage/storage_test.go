@@ -381,8 +381,8 @@ func TestSchemaV1DefaultsConstraintsIndexesAndCascades(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("schema version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("schema version = %d, want 5", version)
 	}
 
 	now := time.Now().Unix()
@@ -471,40 +471,59 @@ func TestSchemaV1DefaultsConstraintsIndexesAndCascades(t *testing.T) {
 		t.Fatal("expected CHECK constraint error for invalid priority_bucket")
 	}
 
-	// Verify hot-path indexes exist.
+	// Verify hot-path indexes exist (Migration v5 drops 2 redundant duplicate indexes
+	// and adds 10 new query-plan verified performance indexes = 31 total).
 	var perfIdxCount int
 	if err := db.SQL().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM sqlite_master
 		WHERE type = 'index' AND name IN (
-			'idx_messages_zalo_msg_id',
 			'idx_messages_cli_msg_id',
 			'idx_messages_thread_visible',
 			'idx_messages_thread_sender',
 			'idx_messages_pinned',
 			'idx_messages_real_msg_id',
 			'idx_messages_recalled',
+			'idx_messages_recalled_acct',
+			'idx_messages_recalled_global',
+			'idx_messages_deleted_purge',
+			'idx_messages_sent_at',
 			'idx_tasks_due_active',
 			'idx_tasks_followup',
 			'idx_tasks_reminder',
 			'idx_tasks_thread',
 			'idx_approvals_pending',
+			'idx_approvals_pending_exp',
 			'idx_approvals_status_thread',
-			'idx_zalo_conversations_inbox',
+			'idx_approvals_status_created',
+			'idx_zalo_conv_inbox_all',
 			'idx_zalo_contacts_friends',
 			'idx_zalo_groups_account',
 			'idx_zalo_friend_requests_dir',
 			'idx_media_blobs_gc',
 			'idx_media_blobs_sha',
 			'idx_media_blobs_kind_access',
+			'idx_media_blobs_storage_key',
 			'idx_message_media_blob',
 			'idx_pending_recalls_created',
-			'idx_storage_cleanup_runs_time'
+			'idx_storage_cleanup_runs_time',
+			'idx_style_memory_lookup',
+			'idx_kb_vec_acct_doc'
 		)
 	`).Scan(&perfIdxCount); err != nil {
 		t.Fatalf("query indexes: %v", err)
 	}
-	if perfIdxCount != 23 {
-		t.Fatalf("performance index count = %d, want 23", perfIdxCount)
+	if perfIdxCount != 31 {
+		t.Fatalf("performance index count = %d, want 31", perfIdxCount)
+	}
+	var redundantIdxCount int
+	if err := db.SQL().QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM sqlite_master
+		WHERE type = 'index' AND name IN ('idx_messages_zalo_msg_id', 'idx_zalo_conversations_inbox')
+	`).Scan(&redundantIdxCount); err != nil {
+		t.Fatalf("query dropped duplicate indexes: %v", err)
+	}
+	if redundantIdxCount != 0 {
+		t.Fatalf("redundant duplicate index count = %d, want 0", redundantIdxCount)
 	}
 
 	// Verify message defaults, media_blobs, message_media, pending_recalls.
@@ -708,8 +727,8 @@ func TestMigrationV2TaskCreationModeAndFollowupColumns(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version < 2 || version != 4 {
-		t.Fatalf("version = %d, want 4 (>= 2)", version)
+	if version < 2 || version != 5 {
+		t.Fatalf("version = %d, want 5 (>= 2)", version)
 	}
 
 	var mode, taskMode string
@@ -851,8 +870,8 @@ func TestMigrationV3LastMsgTypeAndDisplayNameBackfill(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("version = %d, want 5", version)
 	}
 
 	type convState struct {

@@ -1,22 +1,28 @@
 import * as React from "react";
 import { cn } from "cn";
 import {
-  AlertTriangleIcon,
+  CalendarClockIcon,
+  CopyIcon,
+  DatabaseIcon,
   EraserIcon,
   EyeIcon,
   HardDriveIcon,
   HistoryIcon,
   RefreshCwIcon,
   SaveIcon,
-  Trash2Icon,
+  TrashIcon,
+  TriangleAlertIcon,
 } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { useCopyToClipboard } from "@/components/copy-button";
+import { FloatingActionBar } from "@/components/floating-action-bar";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import {
   Card,
   CardAction,
@@ -27,6 +33,15 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   Empty,
   EmptyDescription,
@@ -126,6 +141,19 @@ const OVERVIEW_CATEGORY_DOT_CLASS: Record<(typeof OVERVIEW_CATEGORY_KEYS)[number
   recalled_pinned: "bg-brand",
 };
 
+const OVERVIEW_CATEGORY_PROGRESS_VARIANT: Record<
+  (typeof OVERVIEW_CATEGORY_KEYS)[number],
+  React.ComponentProps<typeof Progress>["variant"]
+> = {
+  images: "chart-1",
+  videos: "chart-4",
+  voices: "chart-2",
+  files: "chart-3",
+  stickers: "chart-5",
+  thumbs: "default",
+  recalled_pinned: "brand",
+};
+
 const RAM_LIMIT_PRESETS = [16, 32, 48, 64, 128, 256];
 const RAM_TTL_PRESETS = [5, 10, 15, 30, 60];
 const QUOTA_MB_PRESETS = [512, 1024, 2048, 5120, 10240, 20480, 51200];
@@ -175,6 +203,7 @@ function isStorageResponseValid(data: unknown): data is {
 
 export function StorageSettingsSection() {
   const { locale, t } = useI18n();
+  const { copy } = useCopyToClipboard();
   const { subscribeEvents } = useWorkspace();
   const stCopy = t.settings.storage;
 
@@ -186,7 +215,10 @@ export function StorageSettingsSection() {
   const [stats, setStats] = React.useState<StorageStatsDTO | null>(null);
   const [dirty, setDirty] = React.useState(false);
   const dirtyRef = React.useRef(false);
-  dirtyRef.current = dirty;
+  React.useLayoutEffect(() => {
+    dirtyRef.current = dirty;
+  });
+  const loadReqIdRef = React.useRef(0);
   const savedSnapshotRef = React.useRef<{
     settings: StorageSettingsDTO;
     antiRecall: AntiRecallSettingsDTO;
@@ -194,6 +226,14 @@ export function StorageSettingsSection() {
   const cleanupDefaultsInitializedRef = React.useRef(false);
   const [saving, setSaving] = React.useState(false);
   const [runsPage, setRunsPage] = React.useState(1);
+
+  const totalRunsCount = stats?.recent_runs?.length ?? 0;
+  const clampedTotalRunsPages = Math.max(1, Math.ceil(totalRunsCount / RUNS_PAGE_SIZE));
+  React.useEffect(() => {
+    if (runsPage > clampedTotalRunsPages) {
+      setRunsPage(clampedTotalRunsPages);
+    }
+  }, [runsPage, clampedTotalRunsPages]);
 
   // Quick cleanup form state
   const [selectedCategories, setSelectedCategories] = React.useState<
@@ -211,6 +251,7 @@ export function StorageSettingsSection() {
 
   const loadStorage = React.useCallback(
     async (mode: "initial" | "refresh" | "silent" = "initial") => {
+      const reqId = ++loadReqIdRef.current;
       if (mode === "initial") {
         setLoading(true);
         setLoadError(null);
@@ -219,6 +260,7 @@ export function StorageSettingsSection() {
       }
       try {
         const res = await api.settings.getStorageSettings();
+        if (loadReqIdRef.current !== reqId) return;
         if (!isStorageResponseValid(res)) {
           throw new Error(t.common.errorGeneric);
         }
@@ -238,17 +280,20 @@ export function StorageSettingsSection() {
           setProtectPinned(res.settings.protect_pinned_media);
         }
       } catch (err) {
+        if (loadReqIdRef.current !== reqId) return;
         const message = err instanceof Error ? err.message : t.common.errorGeneric;
         if (mode === "initial") {
           setLoadError(message);
-        } else {
+        } else if (mode === "refresh") {
           toast.add({ title: message, type: "error" });
         }
       } finally {
-        if (mode === "initial") {
-          setLoading(false);
-        } else if (mode === "refresh") {
-          setRefreshing(false);
+        if (loadReqIdRef.current === reqId) {
+          if (mode === "initial") {
+            setLoading(false);
+          } else if (mode === "refresh") {
+            setRefreshing(false);
+          }
         }
       }
     },
@@ -257,6 +302,9 @@ export function StorageSettingsSection() {
 
   React.useEffect(() => {
     void loadStorage("initial");
+    return () => {
+      loadReqIdRef.current += 1;
+    };
   }, [loadStorage]);
 
   React.useEffect(() => {
@@ -475,7 +523,7 @@ export function StorageSettingsSection() {
 
   if (loadError || !settings || !stats || !antiRecall) {
     return (
-      <div className="max-w-2xl">
+      <div className="max-w-4xl">
         <LoadErrorAlert
           message={loadError ?? t.common.errorGeneric}
           onRetry={() => void loadStorage("initial")}
@@ -602,39 +650,7 @@ export function StorageSettingsSection() {
   const ramDisabled = !settings.ram_cache_enabled || saving;
   const archiveDisabled = !settings.media_archive_enabled || saving;
   const autoCleanupDisabled = !settings.auto_cleanup_enabled || saving;
-
-  const renderSettingsSaveFooter = () => (
-    <CardFooter className="flex flex-wrap items-center justify-end gap-2">
-      {dirty ? (
-        <>
-          <Badge variant="warning" className="me-auto">
-            {stCopy.unsavedChangesBadge}
-          </Badge>
-          <Button
-            type="button"
-            variant="outline"
-            disabled={saving}
-            onClick={handleDiscardChanges}
-          >
-            {t.common.discardChanges}
-          </Button>
-        </>
-      ) : null}
-      <Button
-        type="button"
-        variant={dirty ? "brand" : "default"}
-        disabled={!dirty || saving}
-        onClick={() => void handleSaveSettings()}
-      >
-        {saving ? (
-          <Spinner data-icon="inline-start" />
-        ) : (
-          <SaveIcon data-icon="inline-start" aria-hidden="true" />
-        )}
-        <span>{saving ? stCopy.savingSettings : stCopy.saveSettingsAction}</span>
-      </Button>
-    </CardFooter>
-  );
+  const cleanupBusy = previewingCleanup || runningCleanup;
 
   return (
     <div className="flex max-w-4xl flex-col gap-6">
@@ -642,14 +658,14 @@ export function StorageSettingsSection() {
       <Card>
         <CardHeader>
           <CardTitle id="storage-overview-heading" render={<h2 />} className="flex items-center gap-2">
-            <HardDriveIcon className="size-4 text-muted-foreground" aria-hidden="true" />
+            <HardDriveIcon className="text-muted-foreground" aria-hidden="true" />
             <span>{stCopy.overviewTitle}</span>
           </CardTitle>
           <CardDescription>{stCopy.overviewDescription}</CardDescription>
           <CardAction className="flex items-center gap-2">
             {nearQuota ? (
               <Badge variant="destructive">
-                <AlertTriangleIcon data-icon="inline-start" aria-hidden="true" />
+                <TriangleAlertIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{stCopy.quotaWarningBadge}</span>
               </Badge>
             ) : null}
@@ -688,6 +704,7 @@ export function StorageSettingsSection() {
               <CardContent className="flex flex-col gap-2">
                 <Progress
                   value={mediaPct}
+                  variant={nearQuota ? "destructive" : mediaPct >= 70 ? "warning" : "brand"}
                   aria-labelledby="storage-media-quota-heading"
                   aria-valuetext={`${formatFileSize(stats.total_media_bytes, locale)} / ${formatFileSize(stats.quota_bytes, locale)}`}
                 />
@@ -713,6 +730,7 @@ export function StorageSettingsSection() {
               <CardContent className="flex flex-col gap-2">
                 <Progress
                   value={ramPct}
+                  variant={ramPct >= 90 ? "destructive" : ramPct >= 75 ? "warning" : "brand"}
                   aria-labelledby="storage-memory-cache-heading"
                   aria-valuetext={`${formatFileSize(stats.ram_cache.used_bytes, locale)} / ${formatFileSize(stats.ram_cache.max_bytes, locale)}`}
                 />
@@ -767,7 +785,7 @@ export function StorageSettingsSection() {
             </Item>
           </ItemGroup>
 
-          <Card variant="surface" className="py-0">
+          <Card variant="surface" padding="none">
             <Table aria-labelledby="storage-overview-heading" className="density-compact">
               <TableHeader>
                 <TableRow>
@@ -799,6 +817,7 @@ export function StorageSettingsSection() {
                             <Progress
                               value={sharePct}
                               size="sm"
+                              variant={OVERVIEW_CATEGORY_PROGRESS_VARIANT[cat]}
                               aria-hidden="true"
                               className="ms-auto hidden w-20 sm:flex"
                             />
@@ -824,7 +843,7 @@ export function StorageSettingsSection() {
       <Card>
         <CardHeader>
           <CardTitle render={<h2 />} className="flex items-center gap-2">
-            <EraserIcon className="size-4 text-muted-foreground" aria-hidden="true" />
+            <EraserIcon className="text-muted-foreground" aria-hidden="true" />
             <span>{stCopy.cleanupTitle}</span>
           </CardTitle>
           <CardDescription>{stCopy.cleanupDescription}</CardDescription>
@@ -833,7 +852,7 @@ export function StorageSettingsSection() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={clearingCache}
+              disabled={clearingCache || cleanupBusy}
               onClick={() => void handleClearRamCache()}
             >
               {clearingCache ? (
@@ -849,14 +868,14 @@ export function StorageSettingsSection() {
         </CardHeader>
 
         <CardContent className="flex flex-col gap-5">
-          <FieldSet className="gap-3">
+          <FieldSet className="gap-3" disabled={cleanupBusy}>
             <FieldLegend variant="label">{stCopy.cleanupCategoriesLegend}</FieldLegend>
-            <div className="flex flex-wrap items-center gap-1.5">
+            <ButtonGroup>
               <Button
                 type="button"
                 variant="outline"
                 size="xs"
-                disabled={selectedCategories.length === CLEANUP_CATEGORY_KEYS.length}
+                disabled={cleanupBusy || selectedCategories.length === CLEANUP_CATEGORY_KEYS.length}
                 onClick={() => {
                   setSelectedCategories([...CLEANUP_CATEGORY_KEYS]);
                   setPreviewResult(null);
@@ -866,9 +885,9 @@ export function StorageSettingsSection() {
               </Button>
               <Button
                 type="button"
-                variant="ghost"
+                variant="outline"
                 size="xs"
-                disabled={selectedCategories.length === 0}
+                disabled={cleanupBusy || selectedCategories.length === 0}
                 onClick={() => {
                   setSelectedCategories([]);
                   setPreviewResult(null);
@@ -876,15 +895,21 @@ export function StorageSettingsSection() {
               >
                 {stCopy.clearCategories}
               </Button>
-            </div>
+            </ButtonGroup>
             <FieldGroup className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {CLEANUP_CATEGORY_KEYS.map((cat) => {
                 const checked = selectedCategories.includes(cat);
                 const id = `cleanup-cat-${cat}`;
                 return (
-                  <Field key={cat} orientation="horizontal" className="items-center gap-2.5">
+                  <Field
+                    key={cat}
+                    orientation="horizontal"
+                    data-disabled={cleanupBusy || undefined}
+                    className="items-center gap-2.5"
+                  >
                     <Checkbox
                       id={id}
+                      disabled={cleanupBusy}
                       checked={checked}
                       onCheckedChange={(val) => toggleCategory(cat, Boolean(val))}
                     />
@@ -895,15 +920,19 @@ export function StorageSettingsSection() {
                 );
               })}
             </FieldGroup>
+            {selectedCategories.length === 0 ? (
+              <FieldDescription>{stCopy.selectCategoryHint}</FieldDescription>
+            ) : null}
           </FieldSet>
 
           <Separator />
 
           <FieldGroup className="gap-4">
-            <Field className="max-w-xs">
+            <Field className="max-w-xs" data-disabled={cleanupBusy || undefined}>
               <FieldLabel htmlFor="cleanup-age-filter">{stCopy.cleanupAgeLabel}</FieldLabel>
               <Select
                 items={ageItems}
+                disabled={cleanupBusy}
                 value={String(olderThanDays)}
                 onValueChange={(val) => {
                   if (val !== null) {
@@ -927,10 +956,14 @@ export function StorageSettingsSection() {
               </Select>
             </Field>
 
-            <FieldSet className="gap-4">
+            <FieldSet className="gap-4" disabled={cleanupBusy}>
               <FieldLegend variant="label">{stCopy.cleanupOptionsLegend}</FieldLegend>
               <FieldGroup className="gap-4">
-                <Field orientation="horizontal" className="items-start justify-between gap-4">
+                <Field
+                  orientation="horizontal"
+                  data-disabled={cleanupBusy || undefined}
+                  className="items-start justify-between gap-4"
+                >
                   <FieldContent>
                     <FieldLabel htmlFor="cleanup-protect-recalled">
                       {stCopy.protectRecalledToggle}
@@ -939,6 +972,7 @@ export function StorageSettingsSection() {
                   </FieldContent>
                   <Switch
                     id="cleanup-protect-recalled"
+                    disabled={cleanupBusy}
                     checked={protectRecalled}
                     onCheckedChange={(checked) => {
                       setProtectRecalled(checked);
@@ -947,7 +981,11 @@ export function StorageSettingsSection() {
                   />
                 </Field>
 
-                <Field orientation="horizontal" className="items-start justify-between gap-4">
+                <Field
+                  orientation="horizontal"
+                  data-disabled={cleanupBusy || undefined}
+                  className="items-start justify-between gap-4"
+                >
                   <FieldContent>
                     <FieldLabel htmlFor="cleanup-protect-pinned">
                       {stCopy.protectPinnedToggle}
@@ -956,6 +994,7 @@ export function StorageSettingsSection() {
                   </FieldContent>
                   <Switch
                     id="cleanup-protect-pinned"
+                    disabled={cleanupBusy}
                     checked={protectPinned}
                     onCheckedChange={(checked) => {
                       setProtectPinned(checked);
@@ -964,13 +1003,18 @@ export function StorageSettingsSection() {
                   />
                 </Field>
 
-                <Field orientation="horizontal" className="items-start justify-between gap-4">
+                <Field
+                  orientation="horizontal"
+                  data-disabled={cleanupBusy || undefined}
+                  className="items-start justify-between gap-4"
+                >
                   <FieldContent>
                     <FieldLabel htmlFor="cleanup-compact-db">{stCopy.compactDbToggle}</FieldLabel>
                     <FieldDescription>{stCopy.compactDbHint}</FieldDescription>
                   </FieldContent>
                   <Switch
                     id="cleanup-compact-db"
+                    disabled={cleanupBusy}
                     checked={compactDb}
                     onCheckedChange={(checked) => {
                       setCompactDb(checked);
@@ -1015,10 +1059,6 @@ export function StorageSettingsSection() {
               </AlertDescription>
             </Alert>
           ) : null}
-
-          {selectedCategories.length === 0 ? (
-            <p className="text-xs text-muted-foreground">{stCopy.selectCategoryHint}</p>
-          ) : null}
         </CardContent>
 
         <Separator />
@@ -1045,18 +1085,22 @@ export function StorageSettingsSection() {
             disabled={selectedCategories.length === 0 || runningCleanup || previewingCleanup}
             onClick={() => setConfirmCleanupOpen(true)}
           >
-            <Trash2Icon data-icon="inline-start" aria-hidden="true" />
+            <TrashIcon data-icon="inline-start" aria-hidden="true" />
             <span>{stCopy.runCleanupAction}</span>
           </Button>
         </CardFooter>
       </Card>
 
-      {/* 3. Cache & Capacity Card */}
-      <Card>
-        <CardHeader>
-          <CardTitle render={<h2 />}>{stCopy.cacheCapacityTitle}</CardTitle>
-          <CardDescription>{stCopy.cacheCapacityDescription}</CardDescription>
-        </CardHeader>
+      <div className="flex flex-col gap-6">
+        {/* 3. Cache & Capacity Card */}
+        <Card>
+          <CardHeader>
+            <CardTitle render={<h2 />} className="flex items-center gap-2">
+              <DatabaseIcon className="text-muted-foreground" aria-hidden="true" />
+              <span>{stCopy.cacheCapacityTitle}</span>
+            </CardTitle>
+            <CardDescription>{stCopy.cacheCapacityDescription}</CardDescription>
+          </CardHeader>
         <CardContent>
           <FieldGroup className="gap-5">
             <Field
@@ -1329,14 +1373,15 @@ export function StorageSettingsSection() {
             </Field>
           </FieldGroup>
         </CardContent>
-        <Separator />
-        {renderSettingsSaveFooter()}
       </Card>
 
       {/* 4. Retention & Auto-Cleanup Card */}
       <Card>
         <CardHeader>
-          <CardTitle render={<h2 />}>{stCopy.retentionTitle}</CardTitle>
+          <CardTitle render={<h2 />} className="flex items-center gap-2">
+            <CalendarClockIcon className="text-muted-foreground" aria-hidden="true" />
+            <span>{stCopy.retentionTitle}</span>
+          </CardTitle>
           <CardDescription>{stCopy.retentionDescription}</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-6">
@@ -1691,15 +1736,45 @@ export function StorageSettingsSection() {
             </FieldGroup>
           </FieldSet>
         </CardContent>
-        <Separator />
-        {renderSettingsSaveFooter()}
       </Card>
+
+      <FloatingActionBar ariaLabel={stCopy.saveSettingsAction}>
+        {dirty ? (
+          <>
+            <Badge variant="warning" className="me-auto">
+              {stCopy.unsavedChangesBadge}
+            </Badge>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={saving}
+              onClick={handleDiscardChanges}
+            >
+              {t.common.discardChanges}
+            </Button>
+          </>
+        ) : null}
+        <Button
+          type="button"
+          variant="brand"
+          disabled={!dirty || saving}
+          onClick={() => void handleSaveSettings()}
+        >
+          {saving ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <SaveIcon data-icon="inline-start" aria-hidden="true" />
+          )}
+          <span>{saving ? stCopy.savingSettings : stCopy.saveSettingsAction}</span>
+        </Button>
+      </FloatingActionBar>
+      </div>
 
       {/* 5. Recent Cleanup Runs Card */}
       <Card>
         <CardHeader>
           <CardTitle id="storage-recent-runs-heading" render={<h2 />} className="flex items-center gap-2">
-            <HistoryIcon className="size-4 text-muted-foreground" aria-hidden="true" />
+            <HistoryIcon className="text-muted-foreground" aria-hidden="true" />
             <span>{stCopy.recentRunsTitle}</span>
           </CardTitle>
         </CardHeader>
@@ -1716,7 +1791,7 @@ export function StorageSettingsSection() {
             </Empty>
           ) : (
             <>
-              <Card variant="surface" className="py-0">
+              <Card variant="surface" padding="none">
                 <Table aria-labelledby="storage-recent-runs-heading" className="density-compact">
                   <TableHeader>
                     <TableRow>
@@ -1733,50 +1808,67 @@ export function StorageSettingsSection() {
                       const categoriesText = (run.categories ?? [])
                         .map((c) => categoryLabel(c))
                         .join(", ");
+                      const summaryText = `${formatDateTime(run.created_at, locale)} · ${triggerLabel(run.trigger)} · ${formatFileSize(run.bytes_freed, locale)}${categoriesText ? ` (${categoriesText})` : ""}`;
                       return (
-                        <TableRow key={run.id}>
-                          <TableCell className="whitespace-nowrap tabular-nums">
-                            {formatDateTime(run.created_at, locale)}
-                          </TableCell>
-                          <TableCell>
-                            <Badge variant="outline">{triggerLabel(run.trigger)}</Badge>
-                          </TableCell>
-                          <TableCell>
-                            {categoriesText ? (
-                              <Tooltip>
-                                <TooltipTrigger
-                                  render={
-                                    <span
-                                      tabIndex={0}
-                                      className="block max-w-52 truncate rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
-                                    />
-                                  }
-                                >
-                                  {categoriesText}
-                                </TooltipTrigger>
-                                <TooltipContent side="bottom" className="max-w-sm">
-                                  {categoriesText}
-                                </TooltipContent>
-                              </Tooltip>
-                            ) : (
-                              <span className="text-muted-foreground">—</span>
-                            )}
-                          </TableCell>
-                          <TableCell className="text-end tabular-nums">
-                            {interpolate(stCopy.removedSummary, {
-                              files: formatNumber(run.files_removed, locale),
-                              rows: formatNumber(run.rows_removed, locale),
-                            })}
-                          </TableCell>
-                          <TableCell className="text-end tabular-nums">
-                            {formatFileSize(run.bytes_freed, locale)}
-                          </TableCell>
-                          <TableCell className="text-end tabular-nums">
-                            {interpolate(stCopy.unitMs, {
-                              ms: formatNumber(run.duration_ms, locale),
-                            })}
-                          </TableCell>
-                        </TableRow>
+                        <ContextMenu key={run.id}>
+                          <ContextMenuTrigger className="select-text" render={<TableRow />}>
+                            <TableCell className="whitespace-nowrap tabular-nums">
+                              {formatDateTime(run.created_at, locale)}
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant="outline">{triggerLabel(run.trigger)}</Badge>
+                            </TableCell>
+                            <TableCell>
+                              {categoriesText ? (
+                                <Tooltip>
+                                  <TooltipTrigger
+                                    render={
+                                      <span
+                                        tabIndex={0}
+                                        className="block max-w-52 truncate rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                                      />
+                                    }
+                                  >
+                                    {categoriesText}
+                                  </TooltipTrigger>
+                                  <TooltipContent side="bottom" className="max-w-sm">
+                                    {categoriesText}
+                                  </TooltipContent>
+                                </Tooltip>
+                              ) : (
+                                <span className="text-muted-foreground">—</span>
+                              )}
+                            </TableCell>
+                            <TableCell className="text-end tabular-nums">
+                              {interpolate(stCopy.removedSummary, {
+                                files: formatNumber(run.files_removed, locale),
+                                rows: formatNumber(run.rows_removed, locale),
+                              })}
+                            </TableCell>
+                            <TableCell className="text-end tabular-nums">
+                              {formatFileSize(run.bytes_freed, locale)}
+                            </TableCell>
+                            <TableCell className="text-end tabular-nums">
+                              {interpolate(stCopy.unitMs, {
+                                ms: formatNumber(run.duration_ms, locale),
+                              })}
+                            </TableCell>
+                          </ContextMenuTrigger>
+                          <ContextMenuContent className="w-52">
+                            <ContextMenuGroup>
+                              <ContextMenuLabel className="truncate tabular-nums">
+                                {formatDateTime(run.created_at, locale)}
+                              </ContextMenuLabel>
+                            </ContextMenuGroup>
+                            <ContextMenuSeparator />
+                            <ContextMenuGroup>
+                              <ContextMenuItem onClick={() => void copy(summaryText)}>
+                                <CopyIcon aria-hidden="true" />
+                                <span>{t.common.copy}</span>
+                              </ContextMenuItem>
+                            </ContextMenuGroup>
+                          </ContextMenuContent>
+                        </ContextMenu>
                       );
                     })}
                   </TableBody>
@@ -1800,7 +1892,7 @@ export function StorageSettingsSection() {
         title={stCopy.confirmCleanupTitle}
         description={stCopy.confirmCleanupDescription}
         confirmLabel={runningCleanup ? stCopy.runningCleanup : stCopy.runCleanupAction}
-        confirmIcon={<Trash2Icon data-icon="inline-start" aria-hidden="true" />}
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={runningCleanup}
         onConfirm={handleExecuteCleanup}
       >

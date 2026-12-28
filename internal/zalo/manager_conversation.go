@@ -3,7 +3,9 @@ package zalo
 import (
 	"context"
 	"encoding/json/v2"
+	"slices"
 	"strings"
+	"time"
 
 	"vazy/internal/zalo/api"
 )
@@ -280,32 +282,63 @@ func (m *Manager) GetHiddenConversations(ctx context.Context, accountID string) 
 }
 
 // SetHiddenConversations hides or unhides threads. The PIN is NEVER persisted anywhere.
-func (m *Manager) SetHiddenConversations(ctx context.Context, accountID string, threadIDs []string, hidden bool, pin string) error {
+func (m *Manager) SetHiddenConversations(ctx context.Context, accountID string, threads []HiddenConversation, hidden bool, pin string) error {
 	cli, err := m.getAPIClient(accountID)
 	if err != nil {
 		return err
 	}
-	if err := cli.SetHiddenConversations(ctx, threadIDs, hidden, pin); err != nil {
+	resolved := make([]api.HiddenConversation, 0, len(threads))
+	for _, t := range threads {
+		tid := strings.TrimSpace(t.ThreadID)
+		if tid == "" {
+			continue
+		}
+		tt := strings.TrimSpace(t.ThreadType)
+		if tt == "" {
+			tt = m.resolveConversationThreadType(ctx, accountID, tid)
+		}
+		resolved = append(resolved, api.HiddenConversation{
+			ThreadID:   tid,
+			ThreadType: normalizeThreadType(tt),
+		})
+	}
+	if err := cli.SetHiddenConversations(ctx, resolved, hidden, pin); err != nil {
 		return err
 	}
 	now := m.currentTime().Unix()
 	hidInt := boolToInt(hidden)
-	if len(threadIDs) > 0 {
+	if len(resolved) > 0 {
 		m.withImmediateTx(ctx, func(exec sqlExecer) {
-			for _, tid := range threadIDs {
-				if strings.TrimSpace(tid) == "" {
-					continue
-				}
+			for _, t := range resolved {
 				_, _ = exec.ExecContext(ctx, `
 					INSERT INTO zalo_conversations (account_id, thread_id, thread_type, is_hidden, updated_at)
-					VALUES (?, ?, 'user', ?, ?)
-					ON CONFLICT(account_id, thread_id) DO UPDATE SET is_hidden = excluded.is_hidden, updated_at = excluded.updated_at
-				`, accountID, tid, hidInt, now)
+					VALUES (?, ?, ?, ?, ?)
+					ON CONFLICT(account_id, thread_id) DO UPDATE SET
+						thread_type = CASE WHEN excluded.thread_type = 'group' THEN 'group' ELSE zalo_conversations.thread_type END,
+						is_hidden = excluded.is_hidden,
+						updated_at = excluded.updated_at
+				`, accountID, t.ThreadID, t.ThreadType, hidInt, now)
 			}
 		})
 	}
 	m.db.MarkDirty()
 	return nil
+}
+
+func (m *Manager) resolveConversationThreadType(ctx context.Context, accountID, threadID string) string {
+	var tt string
+	if err := m.db.SQL().QueryRowContext(ctx, `
+		SELECT thread_type FROM zalo_conversations WHERE account_id = ? AND thread_id = ? LIMIT 1
+	`, accountID, threadID).Scan(&tt); err == nil && strings.TrimSpace(tt) != "" {
+		return normalizeThreadType(tt)
+	}
+	var isGroup int
+	if err := m.db.SQL().QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM zalo_groups WHERE account_id = ? AND group_id = ?)
+	`, accountID, threadID).Scan(&isGroup); err == nil && isGroup == 1 {
+		return defaultThreadGroup
+	}
+	return defaultThreadUser
 }
 
 // UpdateHiddenConversPin updates the hidden conversation PIN on Zalo without persisting either PIN.
@@ -400,29 +433,57 @@ func (m *Manager) GetLabels(ctx context.Context, accountID string) ([]LabelInfo,
 }
 
 func (m *Manager) GetLabelState(ctx context.Context, accountID string) (LabelState, error) {
+	rt, err := m.getRuntime(accountID)
+	if err != nil {
+		return LabelState{}, err
+	}
 	cli, err := m.getAPIClient(accountID)
 	if err != nil {
 		return LabelState{}, err
 	}
-	st, err := cli.GetLabelState(ctx)
-	if err != nil {
-		return LabelState{}, err
-	}
-	out := make([]LabelInfo, len(st.Labels))
-	for i, l := range st.Labels {
-		out[i] = LabelInfo{
-			ID:            l.ID,
-			Text:          l.Text,
-			TextKey:       l.TextKey,
-			Color:         l.Color,
-			Emoji:         l.Emoji,
-			Offset:        l.Offset,
-			Conversations: l.Conversations,
+
+	ch := rt.labelsSF.DoChan("labels", func() (any, error) {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		st, fetchErr := cli.GetLabelState(fetchCtx)
+		if fetchErr != nil {
+			return nil, fetchErr
 		}
+		out := make([]LabelInfo, len(st.Labels))
+		for i, l := range st.Labels {
+			out[i] = LabelInfo{
+				ID:            l.ID,
+				Text:          l.Text,
+				TextKey:       l.TextKey,
+				Color:         l.Color,
+				Emoji:         l.Emoji,
+				Offset:        l.Offset,
+				Conversations: slices.Clone(l.Conversations),
+			}
+		}
+		state := LabelState{Labels: out, Version: st.Version}
+		m.persistLabelStateDB(fetchCtx, accountID, state)
+		return state, nil
+	})
+
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return LabelState{}, res.Err
+		}
+		state, _ := res.Val.(LabelState)
+		cloned := LabelState{
+			Version: state.Version,
+			Labels:  make([]LabelInfo, len(state.Labels)),
+		}
+		for i, l := range state.Labels {
+			l.Conversations = slices.Clone(l.Conversations)
+			cloned.Labels[i] = l
+		}
+		return cloned, nil
+	case <-ctx.Done():
+		return LabelState{}, ctx.Err()
 	}
-	state := LabelState{Labels: out, Version: st.Version}
-	m.persistLabelStateDB(ctx, accountID, state)
-	return state, nil
 }
 
 func (m *Manager) UpdateLabels(ctx context.Context, accountID string, labels []LabelInfo) error {

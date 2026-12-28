@@ -28,6 +28,7 @@ import {
   CommandShortcut,
 } from "@/components/ui/command";
 import { useI18n } from "@/i18n/context";
+import { formatNumber } from "@/i18n/formatters";
 import type { Locale, ZaloAccountDTO } from "@/lib/api";
 import { scoreSearchMatch } from "@/lib/search-normalize";
 import type { ThemePreference } from "@/lib/theme";
@@ -61,18 +62,6 @@ export function CommandPalette({
   onToggleLocale,
 }: CommandPaletteProps) {
   const { locale, t } = useI18n();
-
-  React.useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        onOpenChange(!open);
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onOpenChange]);
 
   const runAndClose = (fn: () => void) => {
     onOpenChange(false);
@@ -129,7 +118,7 @@ export function CommandPalette({
                   {item.badge !== undefined ? (
                     <CommandShortcut>
                       <Badge variant="secondary" className="tabular-nums">
-                        {item.badge}
+                        {formatNumber(item.badge, locale)}
                       </Badge>
                     </CommandShortcut>
                   ) : null}
@@ -153,7 +142,7 @@ export function CommandPalette({
                 {accounts.map((acc) => (
                   <CommandItem
                     key={acc.id}
-                    value={`${acc.label} ${acc.display_name} ${acc.zalo_uid}`}
+                    value={`${acc.label} ${acc.display_name} ${acc.zalo_uid} ${acc.id}`}
                     data-checked={activeAccountId === acc.id ? "true" : undefined}
                     onSelect={() => runAndClose(() => onSelectAccount(acc.id))}
                   >

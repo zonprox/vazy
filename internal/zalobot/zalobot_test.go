@@ -525,3 +525,84 @@ func TestCallRawSanitizesTokenInTransportErrors(t *testing.T) {
 		t.Fatalf("expected /bot[REDACTED]/ in sanitized error, got %q", err.Error())
 	}
 }
+
+func TestUpdateBotPreValidatesWebhookBaseBeforeStopping(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db, err := storage.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	vault, err := storage.NewVault(db, testMasterKey())
+	if err != nil {
+		t.Fatalf("storage.NewVault: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"id":"100","account_name":"VazyBot"}}`))
+		case strings.HasSuffix(r.URL.Path, "/deleteWebhook"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":408,"description":"idle"}`))
+		}
+	}))
+	defer srv.Close()
+
+	mgr, err := NewManager(db, vault, NewClient(srv.URL, srv.Client()), "", nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Stop(context.Background()) })
+
+	bot, err := mgr.CreateBot(ctx, CreateBotRequest{
+		Label:    "Primary",
+		BotToken: "100:tok",
+		Mode:     ModePolling,
+		OwnerIDs: []string{"owner-1"},
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	// Attempt invalid switch to webhook mode when publicWebhookBase is empty.
+	newLabel := "MutatedLabel"
+	whMode := ModeWebhook
+	if _, err := mgr.UpdateBot(ctx, bot.ID, UpdateBotRequest{
+		Label: &newLabel,
+		Mode:  &whMode,
+	}); err == nil {
+		t.Fatal("expected error switching to webhook mode without publicWebhookBase")
+	}
+
+	// Bot must remain completely unmutated in polling mode with original label.
+	after, err := mgr.GetBot(ctx, bot.ID)
+	if err != nil {
+		t.Fatalf("GetBot: %v", err)
+	}
+	if after.Label != "Primary" || after.Mode != ModePolling || !after.Enabled {
+		t.Fatalf("failed UpdateBot mutated bot state: %+v", after)
+	}
+}
+
+func TestSanitizeBotDescriptionUTF8SafeTruncation(t *testing.T) {
+	t.Parallel()
+
+	// 200 copies of "ề" (3 bytes each = 600 bytes > 512) must truncate cleanly on UTF-8 rune boundary.
+	raw := strings.Repeat("ề", 200)
+	got := sanitizeBotDescription(raw, "")
+	if !strings.HasSuffix(got, "...") {
+		t.Fatalf("expected '...' suffix, got %q", got)
+	}
+	trimmed := strings.TrimSuffix(got, "...")
+	if len(trimmed) > 512 || len(trimmed)%3 != 0 {
+		t.Fatalf("UTF-8 rune boundary broken: len=%d", len(trimmed))
+	}
+}

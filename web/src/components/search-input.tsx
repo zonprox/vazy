@@ -7,6 +7,7 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "@/components/ui/input-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useOptionalI18n } from "@/i18n/context";
 
@@ -20,6 +21,7 @@ export interface SearchInputProps {
   id?: string;
   disabled?: boolean;
   onSubmitEnter?: () => void;
+  allowFormSubmit?: boolean;
   trailingAddon?: React.ReactNode;
 }
 
@@ -33,22 +35,26 @@ export function SearchInput({
   id,
   disabled,
   onSubmitEnter,
+  allowFormSubmit = false,
   trailingAddon,
 }: SearchInputProps) {
   const { t } = useOptionalI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const inputRef = React.useRef<HTMLInputElement>(null);
+  const resolvedLabel = ariaLabel ?? placeholder;
 
   return (
-    <search className={cn("min-w-0", className)}>
+    <search aria-label={resolvedLabel} className={cn("min-w-0", className)}>
       <InputGroup data-disabled={disabled ? "true" : undefined}>
         <InputGroupAddon align="inline-start">
           <SearchIcon aria-hidden="true" />
         </InputGroupAddon>
         <InputGroupInput
+          ref={inputRef}
           id={id}
           type="search"
           disabled={disabled}
-          aria-label={ariaLabel ?? placeholder}
+          aria-label={resolvedLabel}
           placeholder={placeholder}
           autoCorrect="off"
           autoCapitalize="none"
@@ -65,20 +71,34 @@ export function SearchInput({
             if (onSubmitEnter) {
               e.preventDefault();
               onSubmitEnter();
+              return;
+            }
+            if (!allowFormSubmit) {
+              e.preventDefault();
             }
           }}
           onChange={(e) => onValueChange(e.target.value)}
         />
         {value ? (
-          <InputGroupAddon align="inline-end">
-            <InputGroupButton
-              size="icon-xs"
-              disabled={disabled}
-              aria-label={t.common.clear}
-              onClick={() => onValueChange("")}
-            >
-              <XIcon aria-hidden="true" />
-            </InputGroupButton>
+          <InputGroupAddon align="inline-end" className={trailingAddon ? "pe-1" : undefined}>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <InputGroupButton
+                    size="icon-xs"
+                    disabled={disabled}
+                    aria-label={t.common.clear}
+                    onClick={() => {
+                      onValueChange("");
+                      inputRef.current?.focus();
+                    }}
+                  />
+                }
+              >
+                <XIcon aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent>{t.common.clear}</TooltipContent>
+            </Tooltip>
           </InputGroupAddon>
         ) : null}
         {trailingAddon}

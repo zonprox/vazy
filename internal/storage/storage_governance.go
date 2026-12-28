@@ -1054,6 +1054,7 @@ func (s *StorageService) handleRAMCacheCleanup(dryRun bool, res *CleanupResult) 
 
 type blobCandidate struct {
 	ID         string
+	AccountID  string
 	Kind       string
 	StorageKey string
 	ByteSize   int64
@@ -1105,6 +1106,10 @@ func (s *StorageService) cleanupMediaCategory(
 	ageCutoffMs := int64(0)
 	if useAgeCutoff {
 		ageCutoffMs = ageCutoffSec * 1000
+	}
+	if useExpiryOnly && olderThanDays == 0 {
+		rollingCutoffMs := (nowSec - int64(st.RollingWindowHours)*3600) * 1000
+		ageCutoffMs = max(ageCutoffMs, rollingCutoffMs)
 	}
 	manualCutoffMs := int64(0)
 	if olderThanDays > 0 {
@@ -1307,7 +1312,7 @@ func (s *StorageService) countEvictableBlobs(ctx context.Context, p blobFilterPa
 func (s *StorageService) fetchEvictableBlobBatch(ctx context.Context, p blobFilterParams, limit int) ([]blobCandidate, error) {
 	where, args := buildBlobPredicate("b", p)
 	args = append(args, limit)
-	query := "SELECT b.id, b.kind, b.storage_key, b.byte_size FROM media_blobs b WHERE " + where + " ORDER BY b.created_at ASC LIMIT ?"
+	query := "SELECT b.id, b.account_id, b.kind, b.storage_key, b.byte_size FROM media_blobs b WHERE " + where + " ORDER BY b.created_at ASC LIMIT ?"
 
 	rows, err := s.db.SQL().QueryContext(ctx, query, args...)
 	if err != nil {
@@ -1318,7 +1323,7 @@ func (s *StorageService) fetchEvictableBlobBatch(ctx context.Context, p blobFilt
 	out := make([]blobCandidate, 0, limit)
 	for rows.Next() {
 		var c blobCandidate
-		if err := rows.Scan(&c.ID, &c.Kind, &c.StorageKey, &c.ByteSize); err != nil {
+		if err := rows.Scan(&c.ID, &c.AccountID, &c.Kind, &c.StorageKey, &c.ByteSize); err != nil {
 			return nil, fmt.Errorf("scan evictable blob: %w", err)
 		}
 		out = append(out, c)
@@ -1332,7 +1337,7 @@ func (s *StorageService) fetchEvictableBlobBatch(ctx context.Context, p blobFilt
 func (s *StorageService) fetchExpiredWatermarkBatch(ctx context.Context, nowSec int64, protectRecalled, protectPinned bool, recallCutoffSec, recallCutoffMs int64, limit int) ([]blobCandidate, error) {
 	recallRetentionActive := protectRecalled && recallCutoffSec > 0
 	rows, err := s.db.SQL().QueryContext(ctx, `
-		SELECT b.id, b.kind, b.storage_key, b.byte_size
+		SELECT b.id, b.account_id, b.kind, b.storage_key, b.byte_size
 		FROM media_blobs b
 		WHERE b.status = 'stored'
 		  AND (
@@ -1372,7 +1377,7 @@ func (s *StorageService) fetchExpiredWatermarkBatch(ctx context.Context, nowSec 
 	out := make([]blobCandidate, 0, limit)
 	for rows.Next() {
 		var c blobCandidate
-		if err := rows.Scan(&c.ID, &c.Kind, &c.StorageKey, &c.ByteSize); err != nil {
+		if err := rows.Scan(&c.ID, &c.AccountID, &c.Kind, &c.StorageKey, &c.ByteSize); err != nil {
 			return nil, fmt.Errorf("scan expired watermark blob: %w", err)
 		}
 		out = append(out, c)
@@ -1383,7 +1388,7 @@ func (s *StorageService) fetchExpiredWatermarkBatch(ctx context.Context, nowSec 
 func (s *StorageService) fetchPriorityWatermarkBatch(ctx context.Context, protectRecalled, protectPinned bool, recallCutoffSec, recallCutoffMs int64, limit int) ([]blobCandidate, error) {
 	recallRetentionActive := protectRecalled && recallCutoffSec > 0
 	rows, err := s.db.SQL().QueryContext(ctx, `
-		SELECT b.id, b.kind, b.storage_key, b.byte_size
+		SELECT b.id, b.account_id, b.kind, b.storage_key, b.byte_size
 		FROM media_blobs b
 		WHERE b.status = 'stored'
 		  AND (? = 0 OR b.pinned_recall = 0 OR (? = 1 AND b.created_at <= ?))
@@ -1427,7 +1432,7 @@ func (s *StorageService) fetchPriorityWatermarkBatch(ctx context.Context, protec
 	out := make([]blobCandidate, 0, limit)
 	for rows.Next() {
 		var c blobCandidate
-		if err := rows.Scan(&c.ID, &c.Kind, &c.StorageKey, &c.ByteSize); err != nil {
+		if err := rows.Scan(&c.ID, &c.AccountID, &c.Kind, &c.StorageKey, &c.ByteSize); err != nil {
 			return nil, fmt.Errorf("scan priority watermark blob: %w", err)
 		}
 		out = append(out, c)
@@ -1442,25 +1447,103 @@ func (s *StorageService) evictBlobBatch(
 	lowBytes int64,
 	breakdown map[string]CategoryUsage,
 ) (int64, int64, int64, error) {
-	var evictedRows, evictedFiles, freed int64
+	if len(batch) == 0 || *totalBytes <= lowBytes {
+		return 0, 0, 0, nil
+	}
+
+	// Select candidates up to lowBytes watermark (and cap tx batch size to 200 rows).
+	selected := make([]blobCandidate, 0, min(len(batch), 200))
+	projected := *totalBytes
 	for _, item := range batch {
-		if *totalBytes <= lowBytes {
+		if projected <= lowBytes || len(selected) >= 200 {
 			break
 		}
-		deletedFile, err := s.evictBlobRecord(ctx, item)
-		if err != nil {
-			return evictedRows, evictedFiles, freed, err
-		}
-		*totalBytes = max(0, *totalBytes-item.ByteSize)
-		evictedRows++
+		selected = append(selected, item)
+		projected = max(0, projected-item.ByteSize)
+	}
+	if len(selected) == 0 {
+		return 0, 0, 0, nil
+	}
 
-		if deletedFile {
+	tx, err := s.db.BeginImmediate(ctx)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("begin evict blob batch: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type pendingDelete struct {
+		item       blobCandidate
+		deleteFile bool
+	}
+	marked := make([]pendingDelete, 0, len(selected))
+	seenDeleteKey := make(map[string]struct{}, len(selected))
+
+	for _, item := range selected {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE media_blobs
+			SET status = 'evicted', storage_backend = 'none'
+			WHERE id = ? AND status = 'stored'
+		`, item.ID)
+		if err != nil {
+			return 0, 0, 0, fmt.Errorf("mark blob evicted %s: %w", item.ID, err)
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			continue
+		}
+		marked = append(marked, pendingDelete{item: item})
+	}
+
+	// After marking all selected rows evicted inside the single transaction, check whether
+	// any surviving stored sibling still references each storage_key.
+	for i := range marked {
+		key := strings.TrimSpace(marked[i].item.StorageKey)
+		if key == "" {
+			marked[i].deleteFile = true
+			continue
+		}
+		if _, already := seenDeleteKey[key]; already {
+			continue
+		}
+		var hasSibling int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM media_blobs
+				WHERE storage_key = ? AND status = 'stored'
+			)
+		`, key).Scan(&hasSibling); err != nil {
+			return 0, 0, 0, fmt.Errorf("check sibling storage_key %s: %w", key, err)
+		}
+		if hasSibling == 0 {
+			seenDeleteKey[key] = struct{}{}
+			marked[i].deleteFile = true
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, 0, fmt.Errorf("commit evict blob batch: %w", err)
+	}
+
+	var evictedRows, evictedFiles, freed int64
+	for _, m := range marked {
+		if s.caches != nil {
+			s.caches.InvalidateBlob(m.item.AccountID, m.item.ID)
+		}
+		*totalBytes = max(0, *totalBytes-m.item.ByteSize)
+		evictedRows++
+		if m.deleteFile {
+			key := strings.TrimSpace(m.item.StorageKey)
+			if key != "" {
+				if err := s.deleteBlobFromBackend(ctx, key); err != nil {
+					return evictedRows, evictedFiles, freed, err
+				}
+			}
 			evictedFiles++
-			freed += item.ByteSize
-			cat := categoryForKind(item.Kind)
+			freed += m.item.ByteSize
+			cat := categoryForKind(m.item.Kind)
 			cur := breakdown[cat]
 			cur.Count++
-			cur.Bytes += item.ByteSize
+			cur.Bytes += m.item.ByteSize
 			breakdown[cat] = cur
 		}
 	}
@@ -1504,6 +1587,9 @@ func (s *StorageService) evictBlobRecord(ctx context.Context, item blobCandidate
 
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit evict blob %s: %w", item.ID, err)
+	}
+	if s.caches != nil {
+		s.caches.InvalidateBlob(item.AccountID, item.ID)
 	}
 
 	if strings.TrimSpace(item.StorageKey) != "" {
@@ -1796,9 +1882,7 @@ func (s *StorageService) purgeMessageBatch(ctx context.Context, ids []string) (i
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM message_fts WHERE msg_id IN (SELECT value FROM json_each(?))
-	`, idsArg); err != nil {
+	if err := DeleteMessageFTSBatch(ctx, tx, ids); err != nil {
 		return 0, fmt.Errorf("delete message_fts: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `

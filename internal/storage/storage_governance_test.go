@@ -24,13 +24,18 @@ import (
 )
 
 type stubCache struct {
-	name      string
-	entries   int
-	usedBytes int64
-	maxBytes  int64
-	hits      uint64
-	misses    uint64
-	flushes   int
+	name             string
+	entries          int
+	usedBytes        int64
+	maxBytes         int64
+	hits             uint64
+	misses           uint64
+	flushes          int
+	invalidatedBlobs []string
+}
+
+func (c *stubCache) DeleteBlob(accountID, blobID string) {
+	c.invalidatedBlobs = append(c.invalidatedBlobs, accountID+":"+blobID)
 }
 
 func (c *stubCache) Stats() CacheStats {
@@ -305,10 +310,7 @@ func TestStorageCleanupDryRunMultiRefProtectionAndOrphanSweep(t *testing.T) {
 		t.Fatalf("seed pending_recalls: %v", err)
 	}
 	seedStorageTestMessage(ctx, t, db, "m-deleted", acctID, "t-1", veryOldSec*1000, veryOldSec, false, false, true)
-	if _, err := db.SQL().ExecContext(ctx, `
-		INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
-		VALUES ('m-deleted', ?, 't-1', 'secret deleted phrase', '')
-	`, acctID); err != nil {
+	if err := InsertMessageFTS(ctx, db.SQL(), "m-deleted", acctID, "t-1", "secret deleted phrase", ""); err != nil {
 		t.Fatalf("seed fts: %v", err)
 	}
 	vecRes, err := db.SQL().ExecContext(ctx, `INSERT INTO message_vector_index (msg_id, account_id, thread_id) VALUES ('m-deleted', ?, 't-1')`, acctID)
@@ -1028,5 +1030,109 @@ func TestRecalledMediaRetentionDaysEnforcement(t *testing.T) {
 	}
 	if _, err := backend.Head(ctx, pinRecKey); err != nil {
 		t.Fatalf("expected pinRecKey still protected under watermark, got %v", err)
+	}
+}
+
+func TestRecallWindow48hScheduledCleanupNotBlockedByRetentionDays(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	db, err := Open(ctx, filepath.Join(dataDir, "vazy.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	backend, err := mediavault.NewLocalBackend(dataDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	vault, err := mediavault.NewVault(testMasterKey(), backend, "")
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	reg := NewCacheRegistry()
+	ramCache := &stubCache{name: "media_proxy_ram", entries: 3, usedBytes: 1024, maxBytes: 4096}
+	reg.Register("media_proxy_ram", ramCache)
+
+	now := time.Unix(1750000000, 0).UTC()
+	nowSec := now.Unix()
+	h50Ago := nowSec - 50*3600
+	h10Ago := nowSec - 10*3600
+	acctID := uuid.NewV7().String()
+	seedStorageTestAccount(ctx, t, db, acctID, h50Ago)
+
+	// Default settings: recall_window (48h), image_retention_days=30, sticker_retention_days=90.
+	// 1. Non-recalled image 50h old (expired 2h ago) -> MUST be evicted on scheduled cleanup despite 30d image_retention_days.
+	seedStorageTestMessage(ctx, t, db, "m-50h-img", acctID, "t-1", h50Ago*1000, h50Ago, false, false, false)
+	expImgKey := seedVaultBlob(ctx, t, db, vault, "b-50h-img", acctID, "image", bytes.Repeat([]byte("I"), 128), false, h50Ago, h50Ago, h50Ago+48*3600)
+	if _, err := db.SQL().ExecContext(ctx, `INSERT INTO message_media (message_id, account_id, attachment_index, role, blob_id) VALUES ('m-50h-img', ?, 0, 'primary', 'b-50h-img')`, acctID); err != nil {
+		t.Fatalf("link b-50h-img: %v", err)
+	}
+
+	// 2. Non-recalled sticker 50h old (expired 2h ago) -> MUST be evicted despite 90d sticker_retention_days.
+	seedStorageTestMessage(ctx, t, db, "m-50h-stk", acctID, "t-1", h50Ago*1000, h50Ago, false, false, false)
+	expStkKey := seedVaultBlob(ctx, t, db, vault, "b-50h-stk", "", "sticker", bytes.Repeat([]byte("S"), 144), false, h50Ago, h50Ago, h50Ago+48*3600)
+	if _, err := db.SQL().ExecContext(ctx, `INSERT INTO message_media (message_id, account_id, attachment_index, role, blob_id) VALUES ('m-50h-stk', ?, 0, 'primary', 'b-50h-stk')`, acctID); err != nil {
+		t.Fatalf("link b-50h-stk: %v", err)
+	}
+
+	// 3. Expired image also shared by a fresh 10h-old message -> MUST remain protected within 48h recall window.
+	seedStorageTestMessage(ctx, t, db, "m-10h-fresh", acctID, "t-1", h10Ago*1000, h10Ago, false, false, false)
+	sharedFreshKey := seedVaultBlob(ctx, t, db, vault, "b-shared-fresh", acctID, "image", bytes.Repeat([]byte("F"), 160), false, h50Ago, h10Ago, h50Ago+48*3600)
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO message_media (message_id, account_id, attachment_index, role, blob_id)
+		VALUES ('m-50h-img', ?, 1, 'primary', 'b-shared-fresh'), ('m-10h-fresh', ?, 0, 'primary', 'b-shared-fresh')
+	`, acctID, acctID); err != nil {
+		t.Fatalf("link b-shared-fresh: %v", err)
+	}
+
+	// 4. Recalled image 50h old -> MUST remain protected indefinitely.
+	seedStorageTestMessage(ctx, t, db, "m-50h-rec", acctID, "t-1", h50Ago*1000, h50Ago, false, true, false)
+	recKey := seedVaultBlob(ctx, t, db, vault, "b-50h-rec", acctID, "image", bytes.Repeat([]byte("R"), 176), true, h50Ago, h50Ago, 0)
+	if _, err := db.SQL().ExecContext(ctx, `INSERT INTO message_media (message_id, account_id, attachment_index, role, blob_id) VALUES ('m-50h-rec', ?, 0, 'primary', 'b-50h-rec')`, acctID); err != nil {
+		t.Fatalf("link b-50h-rec: %v", err)
+	}
+
+	svc, err := NewStorageService(db, StorageServiceOptions{
+		Backend: backend,
+		Caches:  reg,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewStorageService: %v", err)
+	}
+
+	dry, err := svc.RunCleanup(ctx, CleanupRequest{Trigger: TriggerScheduled, DryRun: true})
+	if err != nil {
+		t.Fatalf("dry RunCleanup: %v", err)
+	}
+	if dry.FilesToRemove != 2 || dry.BytesToFree != 128+144 {
+		t.Fatalf("dry RunCleanup = %+v, want files=2 bytes=%d", dry, 128+144)
+	}
+
+	live, err := svc.RunCleanup(ctx, CleanupRequest{Trigger: TriggerScheduled})
+	if err != nil {
+		t.Fatalf("live RunCleanup: %v", err)
+	}
+	if live.FilesRemoved != 2 || live.BytesFreed != 128+144 {
+		t.Fatalf("live RunCleanup = %+v, want files=2 bytes=%d", live, 128+144)
+	}
+	for _, deletedKey := range []string{expImgKey, expStkKey} {
+		if _, err := backend.Head(ctx, deletedKey); !errors.Is(err, mediavault.ErrBlobNotFound) {
+			t.Fatalf("expected expired blob %s removed after 48h, got %v", deletedKey, err)
+		}
+	}
+	for _, keptKey := range []string{sharedFreshKey, recKey} {
+		if _, err := backend.Head(ctx, keptKey); err != nil {
+			t.Fatalf("expected protected blob %s retained, got %v", keptKey, err)
+		}
+	}
+	if len(ramCache.invalidatedBlobs) != 2 {
+		t.Fatalf("expected 2 RAM cache blob invalidations, got %v", ramCache.invalidatedBlobs)
 	}
 }

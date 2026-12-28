@@ -1,5 +1,6 @@
 import {
   BotIcon,
+  CopyIcon,
   PlusIcon,
   TrashIcon,
   TriangleAlertIcon,
@@ -7,7 +8,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { AccountBadge } from "@/components/account-badge";
-import { CopyButton } from "@/components/copy-button";
+import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { BotStatusBadge } from "@/components/status-badges";
@@ -32,6 +33,15 @@ import {
   CodeBlockTitle,
 } from "@/components/ui/code-block";
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -44,6 +54,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import type { ZaloAccountDTO, ZaloBotDTO } from "@/lib/api";
 
 export interface WebhookDiagnostic {
@@ -79,6 +90,8 @@ export function ZaloBotsSection({
   onDelete: (botId: string) => void;
 }) {
   const { locale, t } = useI18n();
+  const { copy } = useCopyToClipboard();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
 
   return (
     <div className="flex flex-col gap-4">
@@ -141,7 +154,7 @@ export function ZaloBotsSection({
           </EmptyContent>
         </Empty>
       ) : (
-        <div className="grid gap-4 md:grid-cols-2">
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           {bots.map((bot) => {
             const isBusy = busyIds.has(bot.id);
             const boundAcc = accounts.find((a) => a.id === bot.bound_account_id);
@@ -151,7 +164,8 @@ export function ZaloBotsSection({
               ] ?? bot.status;
             const handleValue = bot.username ? `@${bot.username}` : bot.bot_zalo_id;
             return (
-              <Card key={bot.id}>
+              <ContextMenu key={bot.id}>
+                <ContextMenuTrigger className="select-text" render={<Card />}>
                 <CardHeader>
                   <CardTitle render={<h2 />} className="truncate">{bot.label}</CardTitle>
                   <CardDescription className="flex items-center gap-1.5 font-mono text-xs">
@@ -180,13 +194,23 @@ export function ZaloBotsSection({
                       <Badge variant="secondary">{t.connections.botUnifiedAccount}</Badge>
                     )}
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {bot.owner_ids.map((ownerId) => (
-                      <Badge key={ownerId} variant="outline" className="font-mono">
-                        {ownerId}
-                      </Badge>
-                    ))}
-                  </div>
+                  {bot.owner_ids.length > 0 ? (
+                    <div className="flex flex-col gap-1.5">
+                      <span className="text-xs text-muted-foreground">
+                        {t.connections.botOwnerIdsField}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {bot.owner_ids.map((ownerId) => (
+                          <span key={ownerId} className="inline-flex items-center gap-0.5">
+                            <Badge variant="outline" className="font-mono">
+                              {ownerId}
+                            </Badge>
+                            <CopyButton value={ownerId} />
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
                   <p className="text-xs text-muted-foreground tabular-nums">
                     {interpolate(t.connections.monthlyQuota, {
                       count: formatNumber(bot.monthly_sent_count, locale),
@@ -226,7 +250,7 @@ export function ZaloBotsSection({
                       render={
                         <Button
                           type="button"
-                          variant="destructive"
+                          variant="ghost"
                           size="icon-sm"
                           className="ms-auto"
                           disabled={isBusy}
@@ -240,7 +264,46 @@ export function ZaloBotsSection({
                     <TooltipContent>{t.common.delete}</TooltipContent>
                   </Tooltip>
                 </CardFooter>
-              </Card>
+                </ContextMenuTrigger>
+                <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                  <ContextMenuGroup>
+                    <ContextMenuLabel className="truncate">{bot.label}</ContextMenuLabel>
+                  </ContextMenuGroup>
+                  <ContextMenuSeparator />
+                  {bot.mode === "webhook" || handleValue ? (
+                    <>
+                      <ContextMenuGroup>
+                        {bot.mode === "webhook" ? (
+                          <ContextMenuItem
+                            disabled={isBusy}
+                            onClick={() => onTestWebhook(bot)}
+                          >
+                            <WebhookIcon aria-hidden="true" />
+                            <span>{t.connections.testWebhook}</span>
+                          </ContextMenuItem>
+                        ) : null}
+                        {handleValue ? (
+                          <ContextMenuItem onClick={() => void copy(handleValue)}>
+                            <CopyIcon aria-hidden="true" />
+                            <span>{t.common.copy}</span>
+                          </ContextMenuItem>
+                        ) : null}
+                      </ContextMenuGroup>
+                      <ContextMenuSeparator />
+                    </>
+                  ) : null}
+                  <ContextMenuGroup>
+                    <ContextMenuItem
+                      variant="destructive"
+                      disabled={isBusy}
+                      onClick={() => runDialogAction(() => onDelete(bot.id))}
+                    >
+                      <TrashIcon aria-hidden="true" />
+                      <span>{t.common.delete}</span>
+                    </ContextMenuItem>
+                  </ContextMenuGroup>
+                </ContextMenuContent>
+              </ContextMenu>
             );
           })}
         </div>

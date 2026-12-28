@@ -56,7 +56,7 @@ func TestFetchProviderModelsAndTestConnectionOpenAICompatible(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/models":
-			_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5","owned_by":"openai"},{"id":"text-embedding-3-small","owned_by":"openai"},{"id":"gpt-5","owned_by":"openai"}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5.5","owned_by":"openai"},{"id":"text-embedding-3-small","owned_by":"openai"},{"id":"gpt-5.5","owned_by":"openai"}]}`))
 		case "/v1/chat/completions":
 			body, _ := io.ReadAll(r.Body)
 			completionCalls.Add(1)
@@ -72,7 +72,7 @@ func TestFetchProviderModelsAndTestConnectionOpenAICompatible(t *testing.T) {
 				"id":      "cmpl-1",
 				"object":  "chat.completion",
 				"created": 1700000000,
-				"model":   "gpt-5",
+				"model":   "gpt-5.5",
 				"choices": []map[string]any{{
 					"index":         0,
 					"finish_reason": "stop",
@@ -100,7 +100,7 @@ func TestFetchProviderModelsAndTestConnectionOpenAICompatible(t *testing.T) {
 	if !modelsRes.OK || len(modelsRes.Models) != 2 {
 		t.Fatalf("expected 2 deduplicated models, got %+v", modelsRes)
 	}
-	if modelsRes.Models[0].ID != "gpt-5" || modelsRes.Models[0].Kind != modelKindChat {
+	if modelsRes.Models[0].ID != "gpt-5.5" || modelsRes.Models[0].Kind != modelKindChat {
 		t.Fatalf("unexpected model[0]: %+v", modelsRes.Models[0])
 	}
 	if modelsRes.Models[1].ID != "text-embedding-3-small" || modelsRes.Models[1].Kind != modelKindEmbedding {
@@ -112,7 +112,7 @@ func TestFetchProviderModelsAndTestConnectionOpenAICompatible(t *testing.T) {
 		ProviderType:  providerOpenAICompatible,
 		BaseURL:       srv.URL + "/v1",
 		APIKey:        testToken,
-		ReasonerModel: "gpt-5",
+		ReasonerModel: "gpt-5.5",
 	})
 	if err != nil {
 		t.Fatalf("TestProviderConnection: %v", err)
@@ -130,7 +130,7 @@ func TestFetchProviderModelsAndTestConnectionOpenAICompatible(t *testing.T) {
 		ProviderType:  providerOpenAICompatible,
 		BaseURL:       srv.URL + "/v1",
 		APIKey:        wrongToken,
-		ReasonerModel: "gpt-5",
+		ReasonerModel: "gpt-5.5",
 	})
 	if err != nil {
 		t.Fatalf("TestProviderConnection(bad key): %v", err)
@@ -146,8 +146,8 @@ func TestFetchProviderModelsAndTestConnectionOpenAICompatible(t *testing.T) {
 	created, err := reg.CreateOpenAICompatibleProvider(t.Context(), ProviderCreateInput{
 		DisplayName:   "Test Gateway",
 		BaseURL:       srv.URL + "/v1",
-		TriageModel:   "gpt-5",
-		ReasonerModel: "gpt-5",
+		TriageModel:   "gpt-5.5",
+		ReasonerModel: "gpt-5.5",
 		APIKey:        testToken,
 		Enabled:       true,
 	})

@@ -277,6 +277,17 @@ func TranscodeZaloSpriteToAPNG(spriteData []byte, frameDelayMs int, staticOnly b
 	return encodeAPNG(frames, delays)
 }
 
+const (
+	stickerAPNGMaxZIPEntries = 256
+)
+
+var stickerTranscodeSem = make(chan struct{}, 2)
+
+func acquireStickerTranscodeSlot() func() {
+	stickerTranscodeSem <- struct{}{}
+	return func() { <-stickerTranscodeSem }
+}
+
 // ExtractStaticPNGFromAPNG extracts the default (first) frame from an animated PNG
 // (or horizontal sprite PNG) as a single-frame static PNG without acTL/fcTL/fdAT chunks.
 func ExtractStaticPNGFromAPNG(data []byte) ([]byte, error) {
@@ -289,16 +300,23 @@ func ExtractStaticPNGFromAPNG(data []byte) ([]byte, error) {
 	if !IsAnimatedPNG(data) {
 		return data, nil
 	}
+	// Validate IHDR dimensions BEFORE png.Decode to prevent pixel-flood OOM bombs.
+	w, h, ok := InspectPNGDimensions(data)
+	if !ok || w <= 0 || h <= 0 || w > StickerAPNGMaxFrameDim || h > StickerAPNGMaxFrameDim {
+		return nil, fmt.Errorf("%w: invalid APNG frame dimensions %dx%d", ErrInvalidSticker, w, h)
+	}
+	release := acquireStickerTranscodeSlot()
+	defer release()
 	img, err := png.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode APNG default frame: %w", ErrInvalidSticker, err)
 	}
 	bounds := img.Bounds()
-	w, h := bounds.Dx(), bounds.Dy()
-	if w <= 0 || h <= 0 || w > StickerAPNGMaxFrameDim || h > StickerAPNGMaxFrameDim {
-		return nil, fmt.Errorf("%w: invalid APNG frame dimensions %dx%d", ErrInvalidSticker, w, h)
+	bw, bh := bounds.Dx(), bounds.Dy()
+	if bw <= 0 || bh <= 0 || bw > StickerAPNGMaxFrameDim || bh > StickerAPNGMaxFrameDim {
+		return nil, fmt.Errorf("%w: invalid APNG frame dimensions %dx%d", ErrInvalidSticker, bw, bh)
 	}
-	return encodeSinglePNG(extractNRGBAFrame(img, bounds, w, h))
+	return encodeSinglePNG(extractNRGBAFrame(img, bounds, bw, bh))
 }
 
 type stickerZIPFrame struct {
@@ -317,6 +335,9 @@ func TranscodeZaloStickerZIPToAPNG(zipBytes []byte, staticOnly bool) ([]byte, er
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
 		return nil, fmt.Errorf("%w: open zip: %w", ErrInvalidSticker, err)
+	}
+	if len(zr.File) > stickerAPNGMaxZIPEntries {
+		return nil, fmt.Errorf("%w: zip archive has too many entries (%d)", ErrInvalidSticker, len(zr.File))
 	}
 
 	var (
@@ -396,16 +417,13 @@ func TranscodeZaloStickerZIPToAPNG(zipBytes []byte, staticOnly bool) ([]byte, er
 		return rawFrames[0].data, nil
 	}
 
-	decoded := make([]image.Image, 0, len(rawFrames))
+	// Pre-scan IHDR dimensions first so we can normalize directly into 8-bit NRGBA frames
+	// one by one without retaining raw 16-bit image.Image frames in RAM simultaneously.
 	var maxW, maxH int
 	for _, rf := range rawFrames {
 		w, h, ok := InspectPNGDimensions(rf.data)
-		if !ok || w > StickerAPNGMaxFrameDim || h > StickerAPNGMaxFrameDim {
+		if !ok || w <= 0 || h <= 0 || w > StickerAPNGMaxFrameDim || h > StickerAPNGMaxFrameDim {
 			return nil, fmt.Errorf("%w: frame %q dimensions out of bounds (%dx%d)", ErrInvalidSticker, rf.name, w, h)
-		}
-		img, decErr := png.Decode(bytes.NewReader(rf.data))
-		if decErr != nil {
-			return nil, fmt.Errorf("%w: decode frame %q: %w", ErrInvalidSticker, rf.name, decErr)
 		}
 		if w > maxW {
 			maxW = w
@@ -413,11 +431,17 @@ func TranscodeZaloStickerZIPToAPNG(zipBytes []byte, staticOnly bool) ([]byte, er
 		if h > maxH {
 			maxH = h
 		}
-		decoded = append(decoded, img)
 	}
 
-	frames := make([]*image.NRGBA, 0, len(decoded))
-	for _, img := range decoded {
+	release := acquireStickerTranscodeSlot()
+	defer release()
+
+	frames := make([]*image.NRGBA, 0, len(rawFrames))
+	for _, rf := range rawFrames {
+		img, decErr := png.Decode(bytes.NewReader(rf.data))
+		if decErr != nil {
+			return nil, fmt.Errorf("%w: decode frame %q: %w", ErrInvalidSticker, rf.name, decErr)
+		}
 		frames = append(frames, extractNRGBAFrame(img, img.Bounds(), maxW, maxH))
 	}
 	delays := parseStickerZIPDelays(metaRaw, len(frames))

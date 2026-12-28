@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -35,6 +36,7 @@ const (
 	sessionCookieSecureName = "__Host-vazy_session"
 	sessionCookieLocalName  = "vazy_session"
 	maxJSONBodyBytes        = 2 << 20  // 2 MiB
+	maxAuthJSONBodyBytes    = 16 << 10 // 16 KiB tight pre-auth body cap for /setup & /login
 	maxMultipartBytes       = 10 << 20 // 10 MiB
 )
 
@@ -100,10 +102,18 @@ type Server struct {
 	qrMu       sync.RWMutex
 	qrSessions map[string]qrSessionState
 
-	uploadMu    sync.Mutex
-	uploadSlots map[string]chan struct{}
+	uploadMu        sync.Mutex
+	uploadSlots     map[string]chan struct{}
+	globalUploadSem chan struct{}
 
 	previewSem chan struct{}
+
+	blobTouchMu      sync.Mutex
+	blobTouchPending map[string]int64
+	blobTouchLast    map[string]int64
+
+	acctCacheMu sync.RWMutex
+	acctCache   map[string]time.Time
 
 	hydrateMu       sync.Mutex
 	hydrateInFlight map[string]bool
@@ -111,6 +121,10 @@ type Server struct {
 
 	syncMu       sync.Mutex
 	syncInFlight map[string]string
+
+	detailRefreshMu       sync.Mutex
+	detailRefreshInFlight map[detailRefreshKey]bool
+	detailRefreshLastAt   map[detailRefreshKey]time.Time
 
 	chatSettingsMu     sync.RWMutex
 	chatSettings       ChatSettingsDTO
@@ -167,38 +181,45 @@ func New(deps Dependencies) (*Server, error) {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 
 	s := &Server{
-		cfg:             deps.Config,
-		db:              deps.DB,
-		auth:            deps.Auth,
-		zaloMgr:         deps.ZaloMgr,
-		botMgr:          deps.BotMgr,
-		policyEng:       deps.PolicyEng,
-		approvals:       deps.Approvals,
-		tasks:           deps.Tasks,
-		agent:           deps.Agent,
-		registry:        deps.Registry,
-		wsHub:           wsHub,
-		logger:          logger,
-		headers:         headers,
-		spa:             spa,
-		mux:             http.NewServeMux(),
-		preMux:          http.NewServeMux(),
-		fetcher:         fetcher,
-		mediaSigner:     mediaSigner,
-		mediaCache:      newMediaProxyCache(),
-		mediaVault:      deps.MediaVault,
-		mediaArchiver:   deps.MediaArchiver,
-		storageSvc:      deps.StorageService,
-		cacheRegistry:   deps.CacheRegistry,
-		qrSessions:      make(map[string]qrSessionState),
-		uploadSlots:     make(map[string]chan struct{}),
-		previewSem:      make(chan struct{}, 2),
-		hydrateInFlight: make(map[string]bool),
-		hydrateLastAt:   make(map[string]time.Time),
-		syncInFlight:    make(map[string]string),
-		bgCtx:           bgCtx,
-		bgCancel:        bgCancel,
+		cfg:                   deps.Config,
+		db:                    deps.DB,
+		auth:                  deps.Auth,
+		zaloMgr:               deps.ZaloMgr,
+		botMgr:                deps.BotMgr,
+		policyEng:             deps.PolicyEng,
+		approvals:             deps.Approvals,
+		tasks:                 deps.Tasks,
+		agent:                 deps.Agent,
+		registry:              deps.Registry,
+		wsHub:                 wsHub,
+		logger:                logger,
+		headers:               headers,
+		spa:                   spa,
+		mux:                   http.NewServeMux(),
+		preMux:                http.NewServeMux(),
+		fetcher:               fetcher,
+		mediaSigner:           mediaSigner,
+		mediaCache:            newMediaProxyCache(),
+		mediaVault:            deps.MediaVault,
+		mediaArchiver:         deps.MediaArchiver,
+		storageSvc:            deps.StorageService,
+		cacheRegistry:         deps.CacheRegistry,
+		qrSessions:            make(map[string]qrSessionState),
+		uploadSlots:           make(map[string]chan struct{}),
+		globalUploadSem:       make(chan struct{}, maxConcurrentUploadsGlobal),
+		previewSem:            make(chan struct{}, 2),
+		blobTouchPending:      make(map[string]int64),
+		blobTouchLast:         make(map[string]int64),
+		acctCache:             make(map[string]time.Time),
+		hydrateInFlight:       make(map[string]bool),
+		hydrateLastAt:         make(map[string]time.Time),
+		syncInFlight:          make(map[string]string),
+		detailRefreshInFlight: make(map[detailRefreshKey]bool),
+		detailRefreshLastAt:   make(map[detailRefreshKey]time.Time),
+		bgCtx:                 bgCtx,
+		bgCancel:              bgCancel,
 	}
+	spa.SetHTTPSDetector(s.isHTTPSRequest)
 	if deps.Agent != nil && mediaSigner != nil {
 		deps.Agent.SetMediaSigner(s.signMediaURL)
 	}
@@ -232,6 +253,9 @@ func New(deps Dependencies) (*Server, error) {
 	}
 	_ = s.getChatSettings(context.Background())
 	s.registerRoutes()
+	s.bgWG.Go(func() {
+		s.flushPendingBlobTouches(bgCtx)
+	})
 	return s, nil
 }
 
@@ -276,21 +300,68 @@ func (s *Server) Close() {
 	s.bgWG.Wait()
 }
 
+func (s *Server) onShutdown(fn func()) func() {
+	if s.bgCtx == nil {
+		return func() {}
+	}
+	stop := context.AfterFunc(s.bgCtx, fn)
+	return func() { _ = stop() }
+}
+
+type baselineHeadersResponseWriter struct {
+	http.ResponseWriter
+	headers     *HeaderPolicy
+	req         *http.Request
+	isHTTPS     bool
+	wroteHeader bool
+}
+
+func (b *baselineHeadersResponseWriter) ensureBaselineHeaders() {
+	if b.wroteHeader {
+		return
+	}
+	b.wroteHeader = true
+	h := b.Header()
+	if h.Get("Content-Security-Policy") == "" && b.headers != nil {
+		b.headers.ApplySecurityHeadersForRequest(b.ResponseWriter, b.req, b.isHTTPS, false)
+	}
+	if h.Get("Cache-Control") == "" {
+		h.Set("Cache-Control", "no-store")
+	}
+}
+
+func (b *baselineHeadersResponseWriter) WriteHeader(code int) {
+	b.ensureBaselineHeaders()
+	b.ResponseWriter.WriteHeader(code)
+}
+
+func (b *baselineHeadersResponseWriter) Write(p []byte) (int, error) {
+	b.ensureBaselineHeaders()
+	return b.ResponseWriter.Write(p)
+}
+
+func (b *baselineHeadersResponseWriter) Unwrap() http.ResponseWriter {
+	return b.ResponseWriter
+}
+
 // Handler returns the root http.Handler wrapped with global HTTPS HSTS and security routes.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.isHTTPSRequest(r) {
-			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		isHTTPS := s.isHTTPSRequest(r)
+		if isHTTPS {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload")
 		}
+		bw := &baselineHeadersResponseWriter{ResponseWriter: w, headers: s.headers, req: r, isHTTPS: isHTTPS}
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/v1/zalo/accounts/qr/") ||
-			strings.HasSuffix(p, "/groups/invites") ||
-			strings.Contains(p, "/groups/invites/") ||
-			strings.Contains(p, "/groups/link/") {
-			s.preMux.ServeHTTP(w, r)
+		if strings.HasPrefix(p, "/api/v1/zalo/accounts/") &&
+			(strings.HasPrefix(p, "/api/v1/zalo/accounts/qr/") ||
+				strings.HasSuffix(p, "/groups/invites") ||
+				strings.Contains(p, "/groups/invites/") ||
+				strings.Contains(p, "/groups/link/")) {
+			s.preMux.ServeHTTP(bw, r)
 			return
 		}
-		s.mux.ServeHTTP(w, r)
+		s.mux.ServeHTTP(bw, r)
 	})
 }
 
@@ -407,8 +478,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/invite-user", s.authedMutationAPI(s.handleInviteUserToGroups))
 	s.preMux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/link/preview", s.authedMutationAPI(s.handlePreviewGroupLink))
 	s.preMux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/link/join", s.authedMutationAPI(s.handleJoinGroupLink))
-	s.preMux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
-		s.applyAPISecurityHeaders(w)
+	s.preMux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		s.applyAPISecurityHeaders(w, r)
 		writeError(w, http.StatusNotFound, "not_found", "API route not found")
 	})
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/groups/{gid}", s.authedAPI(s.handleGetGroupDetail))
@@ -528,12 +599,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
 
 	// Guard unknown /api/ and /webhooks/ routes from falling through to SPA HTML
-	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
-		s.applyAPISecurityHeaders(w)
+	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		s.applyAPISecurityHeaders(w, r)
 		writeError(w, http.StatusNotFound, "not_found", "API route not found")
 	})
-	s.mux.HandleFunc("/webhooks/", func(w http.ResponseWriter, _ *http.Request) {
-		s.applyAPISecurityHeaders(w)
+	s.mux.HandleFunc("/webhooks/", func(w http.ResponseWriter, r *http.Request) {
+		s.applyAPISecurityHeaders(w, r)
 		writeError(w, http.StatusNotFound, "not_found", "Webhook route not found")
 	})
 
@@ -541,14 +612,14 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("/", s.spa)
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	s.headers.ApplySecurityHeaders(w, false)
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	s.headers.ApplySecurityHeadersForRequest(w, r, s.isHTTPSRequest(r), false)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleZaloBotWebhook(w http.ResponseWriter, r *http.Request) {
-	s.headers.ApplySecurityHeaders(w, false)
+	s.headers.ApplySecurityHeadersForRequest(w, r, s.isHTTPSRequest(r), false)
 	w.Header().Set("Cache-Control", "no-store")
 	if s.botMgr == nil {
 		writeError(w, http.StatusServiceUnavailable, "bot_unavailable", "Zalo Bot manager unavailable")
@@ -558,7 +629,7 @@ func (s *Server) handleZaloBotWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
-	s.headers.ApplySecurityHeaders(w, false)
+	s.headers.ApplySecurityHeadersForRequest(w, r, s.isHTTPSRequest(r), false)
 	w.Header().Set("Cache-Control", "no-store")
 
 	if !s.enforceFetchMetadata(w, r) {
@@ -602,7 +673,7 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
-	s.headers.ApplySecurityHeaders(w, false)
+	s.headers.ApplySecurityHeadersForRequest(w, r, s.isHTTPSRequest(r), false)
 	w.Header().Set("Cache-Control", "no-store")
 
 	if !s.enforceFetchMetadata(w, r) {
@@ -660,16 +731,7 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 
 	streamCtx, streamCancel := context.WithCancel(r.Context())
 	defer streamCancel()
-	if s.bgCtx != nil {
-		bgDone := s.bgCtx.Done()
-		go func() {
-			select {
-			case <-bgDone:
-				streamCancel()
-			case <-streamCtx.Done():
-			}
-		}()
-	}
+	defer s.onShutdown(streamCancel)()
 
 	s.wsHub.ServeSSE(w, r.WithContext(streamCtx), verified.SessionHash, verified.ExpiresAt, afterSeq, hasAfterSeq, clientEpoch)
 }
@@ -678,7 +740,7 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) publicAPI(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		s.applyAPISecurityHeaders(w)
+		s.applyAPISecurityHeaders(w, r)
 		if !s.enforceFetchMetadata(w, r) {
 			return
 		}
@@ -688,22 +750,118 @@ func (s *Server) publicAPI(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) publicMutationAPI(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		s.applyAPISecurityHeaders(w)
+		s.applyAPISecurityHeaders(w, r)
 		if !s.enforceMutationGuards(w, r, false) {
 			return
 		}
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(15 * time.Second))
 		next(w, r)
 	}
 }
 
+var jsonGzipPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+type jsonGzipResponseWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+	gz          *gzip.Writer
+}
+
+func (g *jsonGzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.status = code
+}
+
+func (g *jsonGzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.wroteHeader = true
+		code := g.status
+		if code == 0 {
+			code = http.StatusOK
+		}
+		ct := g.Header().Get("Content-Type")
+		eligibleJSON := code >= 200 && code < 300 && code != http.StatusNoContent && code != http.StatusNotModified &&
+			strings.HasPrefix(ct, "application/json") && g.Header().Get("Content-Encoding") == ""
+		if eligibleJSON {
+			if v := g.Header().Get("Vary"); v != "" {
+				if !strings.Contains(v, "Accept-Encoding") {
+					g.Header().Set("Vary", v+", Accept-Encoding")
+				}
+			} else {
+				g.Header().Set("Vary", "Accept-Encoding")
+			}
+		}
+		if eligibleJSON && len(p) >= 1024 {
+			g.Header().Set("Content-Encoding", "gzip")
+			g.Header().Del("Content-Length")
+			g.ResponseWriter.WriteHeader(code)
+			gz := jsonGzipPool.Get().(*gzip.Writer)
+			gz.Reset(g.ResponseWriter)
+			g.gz = gz
+			return g.gz.Write(p)
+		}
+		g.ResponseWriter.WriteHeader(code)
+	}
+	if g.gz != nil {
+		return g.gz.Write(p)
+	}
+	return g.ResponseWriter.Write(p)
+}
+
+func (g *jsonGzipResponseWriter) Flush() {
+	if g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if flusher, ok := g.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (g *jsonGzipResponseWriter) Close() error {
+	if g.gz == nil {
+		return nil
+	}
+	gz := g.gz
+	g.gz = nil
+	err := gz.Close()
+	gz.Reset(io.Discard)
+	jsonGzipPool.Put(gz)
+	return err
+}
+
+func (g *jsonGzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
 func (s *Server) authedAPI(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		s.applyAPISecurityHeaders(w)
+		s.applyAPISecurityHeaders(w, r)
 		if !s.enforceFetchMetadata(w, r) {
 			return
 		}
 		if !s.authenticateRequest(r) {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
+			return
+		}
+		if acceptsEncoding(r.Header.Get("Accept-Encoding"), "gzip") &&
+			!strings.Contains(r.URL.Path, "/media/proxy") &&
+			!strings.Contains(r.URL.Path, "/media/blob") {
+			gzw := &jsonGzipResponseWriter{ResponseWriter: w}
+			defer func() {
+				_ = gzw.Close()
+				if !gzw.wroteHeader && gzw.status != 0 {
+					w.WriteHeader(gzw.status)
+				}
+			}()
+			next(gzw, r)
 			return
 		}
 		next(w, r)
@@ -712,7 +870,7 @@ func (s *Server) authedAPI(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) authedMutationAPI(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		s.applyAPISecurityHeaders(w)
+		s.applyAPISecurityHeaders(w, r)
 		if !s.enforceMutationGuards(w, r, false) {
 			return
 		}
@@ -720,13 +878,14 @@ func (s *Server) authedMutationAPI(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
 			return
 		}
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(30 * time.Second))
 		next(w, r)
 	}
 }
 
 func (s *Server) authedMultipartOrJSONAPI(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		s.applyAPISecurityHeaders(w)
+		s.applyAPISecurityHeaders(w, r)
 		if !s.enforceMutationGuards(w, r, true) {
 			return
 		}
@@ -738,8 +897,8 @@ func (s *Server) authedMultipartOrJSONAPI(next http.HandlerFunc) http.HandlerFun
 	}
 }
 
-func (s *Server) applyAPISecurityHeaders(w http.ResponseWriter) {
-	s.headers.ApplySecurityHeaders(w, false)
+func (s *Server) applyAPISecurityHeaders(w http.ResponseWriter, r *http.Request) {
+	s.headers.ApplySecurityHeadersForRequest(w, r, s.isHTTPSRequest(r), false)
 	w.Header().Set("Cache-Control", "no-store")
 }
 
@@ -904,6 +1063,28 @@ func (s *Server) authenticateRequest(r *http.Request) bool {
 	return err == nil
 }
 
+func decodeLimitedJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, readTimeout time.Duration, dst any) error {
+	if readTimeout > 0 {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(readTimeout))
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
+			return errors.New("request body too large")
+		}
+		return err
+	}
+	if int64(len(body)) > maxBytes {
+		return errors.New("request body too large")
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return errors.New("empty request body")
+	}
+	return json.Unmarshal(trimmed, dst)
+}
+
 func decodeJSONBody(r *http.Request, dst any) error {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
 	if err != nil {
@@ -950,7 +1131,10 @@ type apiErrorEnvelope struct {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	raw, err := json.Marshal(v)
 	if err != nil {
-		http.Error(w, `{"error":{"code":"encode_failed","message":"failed to encode response"}}`, http.StatusInternalServerError)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"code":"encode_failed","message":"failed to encode response"}}`))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -252,15 +253,25 @@ const approvalSelectFrom = `
 
 // List returns approval items filtered by optional accountID and status (default "pending").
 func (q *Queue) List(ctx context.Context, accountID, status string) ([]Item, error) {
+	return q.ListFiltered(ctx, accountID, "", status)
+}
+
+// ListFiltered returns approval items filtered by optional accountID, threadID, and status in SQL.
+func (q *Queue) ListFiltered(ctx context.Context, accountID, threadID, status string) ([]Item, error) {
 	_, _ = q.ExpireStale(ctx)
 
 	accountID = strings.TrimSpace(accountID)
+	threadID = strings.TrimSpace(threadID)
 	status = strings.TrimSpace(status)
 	query := approvalSelectFrom + ` WHERE 1=1`
 	var args []any
 	if accountID != "" {
 		query += ` AND aq.account_id = ?`
 		args = append(args, accountID)
+	}
+	if threadID != "" {
+		query += ` AND aq.thread_id = ?`
+		args = append(args, threadID)
 	}
 	if status != "" && status != "all" {
 		query += ` AND aq.status = ?`
@@ -443,8 +454,17 @@ func (q *Queue) approveInternal(ctx context.Context, id, expectedAccountID, reso
 
 	// Execute side-effect ONLY AFTER atomic DB claim committed.
 	if err := q.dispatchAction(ctx, accountID, threadID, actionType, payload); err != nil {
-		_, _ = q.db.SQL().ExecContext(ctx, `UPDATE approval_queue SET status = 'failed' WHERE id = ?`, id)
+		failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if _, upErr := q.db.SQL().ExecContext(failCtx, `UPDATE approval_queue SET status = 'failed' WHERE id = ?`, id); upErr != nil {
+			slog.Warn("mark failed approval status failed", "approval_id", id, "error", upErr)
+		}
 		q.db.MarkDirty()
+		if q.onEvent != nil {
+			if failedItem, getErr := q.Get(failCtx, id); getErr == nil {
+				q.onEvent(failCtx, "approval.resolved", failedItem)
+			}
+		}
 		return Item{}, fmt.Errorf("execute approved action %s: %w", actionType, err)
 	}
 
@@ -659,8 +679,22 @@ func (q *Queue) RejectByShortCode(ctx context.Context, shortCode, boundAccountID
 }
 
 // ExpireStale marks expired pending approvals as 'expired'.
+// Checks the partial index idx_approvals_pending_exp read-only first so read paths
+// never acquire a SQLite write lock when nothing has expired.
 func (q *Queue) ExpireStale(ctx context.Context) (int64, error) {
 	nowUnix := q.now().UTC().Unix()
+	var hasExpired int
+	if err := q.db.SQL().QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM approval_queue
+			WHERE status = 'pending' AND expires_at <= ?
+		)
+	`, nowUnix).Scan(&hasExpired); err != nil {
+		return 0, err
+	}
+	if hasExpired == 0 {
+		return 0, nil
+	}
 	res, err := q.db.SQL().ExecContext(ctx, `
 		UPDATE approval_queue
 		SET status = 'expired', resolved_at = ?
@@ -871,9 +905,9 @@ func (q *Queue) insertStyleMemoryTx(ctx context.Context, tx *sql.Tx, accountID, 
 	`, accountID, threadID).Scan(&role, &pronouns)
 
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO style_memory (id, account_id, relation_role, pronouns_profile, context_summary, approved_text, created_by_owner, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-	`, uuid.NewV7().String(), accountID, role, pronouns, sourceQuote, approvedText, nowUnix)
+		INSERT INTO style_memory (id, account_id, thread_id, relation_role, pronouns_profile, context_summary, approved_text, created_by_owner, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+	`, uuid.NewV7().String(), accountID, threadID, role, pronouns, sourceQuote, approvedText, nowUnix)
 	return err
 }
 
@@ -884,22 +918,25 @@ func (q *Queue) recordBotMessage(ctx context.Context, accountID, threadID, zaloM
 	msgID := uuid.NewV7().String()
 	now := q.now().UTC().Unix()
 	nowMs := q.now().UTC().UnixMilli()
-	res, err := q.db.SQL().ExecContext(ctx, `
+	var persistedID string
+	err := q.db.SQL().QueryRowContext(ctx, `
 		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name, msg_type, content_text, is_self, is_bot_sent, sent_at, created_at)
 		VALUES (?, ?, ?, ?, ?, 'self', 'Vazy AI', 'text', ?, 1, 1, ?, ?)
 		ON CONFLICT(account_id, zalo_msg_id) DO UPDATE SET
 			is_bot_sent = 1,
 			cli_msg_id = CASE WHEN messages.cli_msg_id = '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END
-	`, msgID, accountID, threadID, zaloMsgID, cliMsgID, text, nowMs, now)
-	if err == nil {
-		if n, _ := res.RowsAffected(); n > 0 {
-			_, _ = q.db.SQL().ExecContext(ctx, `
-				INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
-				VALUES (?, ?, ?, ?, '')
-			`, msgID, accountID, threadID, text)
-			q.db.MarkDirty()
+		RETURNING id
+	`, msgID, accountID, threadID, zaloMsgID, cliMsgID, text, nowMs, now).Scan(&persistedID)
+	if err != nil {
+		slog.Warn("record approved bot message failed", "account_id", accountID, "thread_id", threadID, "error", err)
+		return
+	}
+	if persistedID != "" && strings.TrimSpace(text) != "" {
+		if ftsErr := storage.EnsureMessageFTS(ctx, q.db.SQL(), persistedID, accountID, threadID, text, ""); ftsErr != nil {
+			slog.Warn("ensure approved bot message FTS failed", "account_id", accountID, "msg_id", persistedID, "error", ftsErr)
 		}
 	}
+	q.db.MarkDirty()
 }
 
 func (q *Queue) allocateUniqueShortCode(ctx context.Context) (string, error) {

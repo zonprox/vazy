@@ -140,8 +140,8 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
         provider_type: "openai",
         display_name: "OpenAI",
         base_url: "",
-        triage_model: "gpt-5-mini",
-        reasoner_model: "gpt-5",
+        triage_model: "gpt-5.4-mini",
+        reasoner_model: "gpt-5.5",
         embedding_model: "text-embedding-3-small",
         has_api_key: false,
         is_default: false,
@@ -1881,19 +1881,19 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     // Verify loaded server state
     const promptInput = page.getByLabel("Extra instructions for this conversation");
     await expect(promptInput).toHaveValue("Initial prompt");
-    const autoTaskBtn = page.getByRole("button", { name: "Create task automatically" });
-    const confirmTaskBtn = page.getByRole("button", { name: "Ask my confirmation first" });
-    await expect(autoTaskBtn).toHaveAttribute("aria-pressed", "true");
+    const autoTaskRadio = page.getByRole("radio", { name: /Create task automatically/ });
+    const confirmTaskRadio = page.getByRole("radio", { name: /Ask my confirmation first/ });
+    await expect(autoTaskRadio).toBeChecked();
 
     // 2. Edit personal-chat assistant settings + toggle task_creation_mode -> confirm + task_confirm_by -> requester
     await promptInput.fill("Prefer direct answers without emojis.");
-    await confirmTaskBtn.click();
-    await expect(confirmTaskBtn).toHaveAttribute("aria-pressed", "true");
-    const requesterConfirmBtn = page.getByRole("button", { name: "Task requester" });
-    const assigneeConfirmBtn = page.getByRole("button", { name: "Task assignee (Me)" });
-    await expect(assigneeConfirmBtn).toHaveAttribute("aria-pressed", "true");
-    await requesterConfirmBtn.click();
-    await expect(requesterConfirmBtn).toHaveAttribute("aria-pressed", "true");
+    await confirmTaskRadio.click();
+    await expect(confirmTaskRadio).toBeChecked();
+    const requesterConfirmRadio = page.getByRole("radio", { name: /Task requester/ });
+    const assigneeConfirmRadio = page.getByRole("radio", { name: /Task assignee \(Me\)/ });
+    await expect(assigneeConfirmRadio).toBeChecked();
+    await requesterConfirmRadio.click();
+    await expect(requesterConfirmRadio).toBeChecked();
     await expect(saveBtn).toBeEnabled();
 
     // Toggling the details panel closed and open on desktop preserves unsaved edits & enabled Save button
@@ -1904,7 +1904,7 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
       await toggleBtn.click();
       await expect(promptInput).toBeVisible();
       await expect(promptInput).toHaveValue("Prefer direct answers without emojis.");
-      await expect(confirmTaskBtn).toHaveAttribute("aria-pressed", "true");
+      await expect(confirmTaskRadio).toBeChecked();
       await expect(saveBtn).toBeEnabled();
     }
 
@@ -1926,7 +1926,7 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
       await expect(page.getByText(lastThreadText).first()).toBeVisible();
     }
     await expect(promptInput).toHaveValue("Prefer direct answers without emojis.");
-    await expect(confirmTaskBtn).toHaveAttribute("aria-pressed", "true");
+    await expect(confirmTaskRadio).toBeChecked();
     await expect(saveBtn).toBeEnabled();
 
     // 4. Save settings & verify full merged payload + clean labels + dirty reset
@@ -1948,14 +1948,8 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     await expect(page.getByLabel("Extra instructions for this conversation")).toHaveValue(
       "Prefer direct answers without emojis.",
     );
-    await expect(page.getByRole("button", { name: "Ask my confirmation first" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    await expect(page.getByRole("button", { name: "Task requester" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    await expect(page.getByRole("radio", { name: /Ask my confirmation first/ })).toBeChecked();
+    await expect(page.getByRole("radio", { name: /Task requester/ })).toBeChecked();
 
     const drawerAxe = await new AxeBuilder({ page })
       .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
@@ -1992,7 +1986,10 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
     expect(tasksAxe.violations).toEqual([]);
 
     await page.getByRole("button", { name: "Actions for Send Q2 invoice" }).click();
-    await page.getByRole("menuitem", { name: /Quick progress: 50%/ }).click();
+    const quickProgressTrigger = page.getByRole("menuitem", { name: "Quick progress" });
+    await quickProgressTrigger.hover();
+    await quickProgressTrigger.click();
+    await page.getByRole("menuitem", { name: "50%" }).click();
     await expect(page.getByText("50%").first()).toBeVisible();
 
     expect(consoleErrors).toEqual([]);

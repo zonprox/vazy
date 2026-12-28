@@ -1,5 +1,6 @@
 import * as React from "react";
 import {
+  CopyIcon,
   HardDriveIcon,
   MessageSquareIcon,
   MonitorIcon,
@@ -12,6 +13,7 @@ import {
   SparklesIcon,
   SunIcon,
 } from "lucide-react";
+import { useCopyToClipboard } from "@/components/copy-button";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -28,6 +30,15 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   Empty,
   EmptyContent,
@@ -83,6 +94,7 @@ interface PasswordFieldErrors {
 
 export default function SettingsView() {
   const { locale, setLocale, t } = useI18n();
+  const { copy } = useCopyToClipboard();
   const { preference, systemDark, setPreference } = useColorScheme();
   const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
 
@@ -108,38 +120,53 @@ export default function SettingsView() {
   const [refreshingAudit, setRefreshingAudit] = React.useState(false);
   const [auditError, setAuditError] = React.useState<string | null>(null);
 
+  const providersReqIdRef = React.useRef(0);
+  const chatReqIdRef = React.useRef(0);
+  const auditReqIdRef = React.useRef(0);
+
   const loadProviders = React.useCallback(async () => {
+    const reqId = ++providersReqIdRef.current;
     setLoadingProviders(true);
     setProvidersError(null);
     try {
       const providerList = await api.settings.listProviders();
+      if (providersReqIdRef.current !== reqId) return;
       setProviders(providerList);
     } catch (err) {
+      if (providersReqIdRef.current !== reqId) return;
       setProvidersError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setLoadingProviders(false);
+      if (providersReqIdRef.current === reqId) {
+        setLoadingProviders(false);
+      }
     }
   }, [t.common.errorGeneric]);
 
   const loadChatSettings = React.useCallback(async () => {
+    const reqId = ++chatReqIdRef.current;
     setLoadingChat(true);
     setChatError(null);
     try {
       const chatRes = await api.settings.getChatSettings();
+      if (chatReqIdRef.current !== reqId) return;
       if (chatRes && typeof chatRes === "object" && "settings" in chatRes && chatRes.settings) {
         setChatSettings(chatRes.settings);
       } else {
         throw new Error(t.common.errorGeneric);
       }
     } catch (err) {
+      if (chatReqIdRef.current !== reqId) return;
       setChatError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
-      setLoadingChat(false);
+      if (chatReqIdRef.current === reqId) {
+        setLoadingChat(false);
+      }
     }
   }, [t.common.errorGeneric]);
 
   const loadAuditLogs = React.useCallback(
     async (opts?: { refresh?: boolean }) => {
+      const reqId = ++auditReqIdRef.current;
       if (opts?.refresh) {
         setRefreshingAudit(true);
       } else {
@@ -148,12 +175,16 @@ export default function SettingsView() {
       setAuditError(null);
       try {
         const auditList = await api.settings.listAuditLogs();
+        if (auditReqIdRef.current !== reqId) return;
         setLogs(auditList);
       } catch (err) {
+        if (auditReqIdRef.current !== reqId) return;
         setAuditError(err instanceof Error ? err.message : t.common.errorGeneric);
       } finally {
-        setLoadingAudit(false);
-        setRefreshingAudit(false);
+        if (auditReqIdRef.current === reqId) {
+          setLoadingAudit(false);
+          setRefreshingAudit(false);
+        }
       }
     },
     [t.common.errorGeneric],
@@ -161,6 +192,11 @@ export default function SettingsView() {
 
   React.useEffect(() => {
     void Promise.allSettled([loadProviders(), loadChatSettings(), loadAuditLogs()]);
+    return () => {
+      providersReqIdRef.current += 1;
+      chatReqIdRef.current += 1;
+      auditReqIdRef.current += 1;
+    };
   }, [loadProviders, loadChatSettings, loadAuditLogs]);
 
   const handleLocaleSelect = async (next: Locale) => {
@@ -208,12 +244,13 @@ export default function SettingsView() {
     }
   };
 
+  const deferredAuditQuery = React.useDeferredValue(auditQuery);
   const filteredLogs = React.useMemo(
     () =>
       logs.filter((entry) =>
-        matchesSearchQuery(auditQuery, entry.event_type, entry.actor, entry.summary),
+        matchesSearchQuery(deferredAuditQuery, entry.event_type, entry.actor, entry.summary),
       ),
-    [logs, auditQuery],
+    [logs, deferredAuditQuery],
   );
 
   React.useEffect(() => {
@@ -223,6 +260,12 @@ export default function SettingsView() {
   const totalAuditPages = Math.max(1, Math.ceil(filteredLogs.length / AUDIT_PAGE_SIZE));
   const safeAuditPage = Math.min(auditPage, totalAuditPages);
 
+  React.useEffect(() => {
+    if (auditPage > totalAuditPages) {
+      setAuditPage(totalAuditPages);
+    }
+  }, [auditPage, totalAuditPages]);
+
   const paginatedLogs = React.useMemo(() => {
     const start = (safeAuditPage - 1) * AUDIT_PAGE_SIZE;
     return filteredLogs.slice(start, start + AUDIT_PAGE_SIZE);
@@ -231,7 +274,7 @@ export default function SettingsView() {
   const systemModeLabel = systemDark ? t.nav.themeDark : t.nav.themeLight;
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex w-full min-w-0 flex-col gap-6">
       <PageHeader
         eyebrow={t.settings.eyebrow}
         title={t.settings.title}
@@ -298,7 +341,7 @@ export default function SettingsView() {
           />
         </TabsContent>
 
-        <TabsContent value="storage" className="pt-4">
+        <TabsContent value="storage" keepMounted className="pt-4">
           <StorageSettingsSection />
         </TabsContent>
 
@@ -310,13 +353,17 @@ export default function SettingsView() {
             </CardHeader>
             <CardContent>
               <FieldGroup className="gap-6">
-                <Field>
-                  <FieldTitle id="settings-theme-label">{t.settings.themeFieldLabel}</FieldTitle>
+                <Field
+                  orientation="horizontal"
+                  className="flex-wrap items-start justify-between gap-4"
+                >
+                  <FieldContent>
+                    <FieldTitle id="settings-theme-label">{t.settings.themeFieldLabel}</FieldTitle>
+                  </FieldContent>
                   <ToggleGroup
                     size="sm"
                     variant="outline"
-                    spacing={1}
-                    className="flex-wrap"
+                    spacing={0}
                     aria-labelledby="settings-theme-label"
                     value={[preference]}
                     onValueChange={(vals) => {
@@ -345,7 +392,10 @@ export default function SettingsView() {
 
                 <Separator />
 
-                <Field orientation="horizontal" className="items-start justify-between gap-4">
+                <Field
+                  orientation="horizontal"
+                  className="flex-wrap items-start justify-between gap-4"
+                >
                   <FieldContent>
                     <FieldTitle id="settings-lang-label">{t.settings.languageFieldLabel}</FieldTitle>
                     <FieldDescription>{t.settings.languageFieldHint}</FieldDescription>
@@ -488,7 +538,7 @@ export default function SettingsView() {
 
               <Separator />
 
-              <CardFooter>
+              <CardFooter className="justify-end">
                 <Button type="submit" variant="brand" disabled={updatingPassword}>
                   {updatingPassword ? (
                     <Spinner data-icon="inline-start" />
@@ -562,7 +612,7 @@ export default function SettingsView() {
             </Empty>
           ) : (
             <>
-              <Card className="py-0">
+              <Card padding="none">
                 <Table aria-label={t.settings.auditTab} className="density-compact">
                   <TableHeader>
                     <TableRow>
@@ -574,18 +624,40 @@ export default function SettingsView() {
                   </TableHeader>
                   <TableBody>
                     {paginatedLogs.map((entry) => (
-                      <TableRow key={entry.id}>
-                        <TableCell className="whitespace-nowrap tabular-nums">
-                          {formatDateTime(entry.created_at, locale)}
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant="outline" className="font-mono">
-                            {entry.event_type}
-                          </Badge>
-                        </TableCell>
-                        <TableCell>{entry.actor}</TableCell>
-                        <TableCell>{entry.summary}</TableCell>
-                      </TableRow>
+                      <ContextMenu key={entry.id}>
+                        <ContextMenuTrigger className="select-text" render={<TableRow />}>
+                          <TableCell className="whitespace-nowrap tabular-nums">
+                            {formatDateTime(entry.created_at, locale)}
+                          </TableCell>
+                          <TableCell>
+                            <Badge variant="outline" className="font-mono">
+                              {entry.event_type}
+                            </Badge>
+                          </TableCell>
+                          <TableCell>{entry.actor}</TableCell>
+                          <TableCell>{entry.summary}</TableCell>
+                        </ContextMenuTrigger>
+                        <ContextMenuContent className="w-52">
+                          <ContextMenuGroup>
+                            <ContextMenuLabel className="truncate font-mono">
+                              {entry.event_type}
+                            </ContextMenuLabel>
+                          </ContextMenuGroup>
+                          <ContextMenuSeparator />
+                          <ContextMenuGroup>
+                            <ContextMenuItem
+                              onClick={() =>
+                                void copy(
+                                  `${entry.event_type} · ${entry.actor}: ${entry.summary}`,
+                                )
+                              }
+                            >
+                              <CopyIcon aria-hidden="true" />
+                              <span>{t.common.copy}</span>
+                            </ContextMenuItem>
+                          </ContextMenuGroup>
+                        </ContextMenuContent>
+                      </ContextMenu>
                     ))}
                   </TableBody>
                 </Table>

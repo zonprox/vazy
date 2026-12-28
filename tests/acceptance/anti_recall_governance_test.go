@@ -580,7 +580,7 @@ func TestStorageAndCleanupHTTPAPILifecycle(t *testing.T) {
 		t.Fatalf("unexpected live cleanup result: %+v (recent_runs=%d)", liveOut.Result, len(liveOut.Stats.RecentRuns))
 	}
 
-	if _, err := os.Stat(filepath.Join(h.dataDir, "media", filepath.FromSlash(unprotectedKey))); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(h.dataDir, "media", filepath.FromSlash(unprotectedKey))); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected unprotected blob %s removed from disk, err=%v", unprotectedKey, err)
 	}
 	for _, preserved := range []struct {

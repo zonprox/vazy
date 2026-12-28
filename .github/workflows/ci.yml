@@ -57,14 +57,17 @@ jobs:
           pnpm --dir web check
           pnpm --dir web build
 
-      - name: Sync Embedded WebDist & Zero-Legacy Gate
+      - name: Sync Embedded WebDist & Web Unit / Zero-Legacy Gate
         run: |
           find internal/server/webdist -mindepth 1 ! -name '.gitkeep' -delete
           cp -r web/dist/. internal/server/webdist/
-          node --test web/tests/zero-legacy-banlist.test.ts
+          pnpm --dir web test:unit
 
-      - name: Cloudflare Config Typecheck
-        run: pnpm check:cf
+      - name: Cloudflare Config Typecheck, Edge & Fullstack Worker Bundles
+        run: |
+          pnpm check:cf
+          pnpm exec cf build --mode edge
+          VAZY_CF_SKIP_CONTAINERS=true pnpm exec cf build
 
       - name: Upload Built WebDist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

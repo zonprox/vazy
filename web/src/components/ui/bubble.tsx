@@ -4,11 +4,28 @@ import { useRender } from "@base-ui/react/use-render"
 import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "cn"
 
-function BubbleGroup({ className, ...props }: React.ComponentProps<"div">) {
+const bubbleGroupVariants = cva("flex min-w-0 flex-col gap-2", {
+  variants: {
+    variant: {
+      default: "",
+      dashed: "rounded-2xl border border-dashed border-border bg-muted/35 p-1.5",
+    },
+  },
+  defaultVariants: {
+    variant: "default",
+  },
+})
+
+function BubbleGroup({
+  className,
+  variant = "default",
+  ...props
+}: React.ComponentProps<"div"> & VariantProps<typeof bubbleGroupVariants>) {
   return (
     <div
       data-slot="bubble-group"
-      className={cn("flex min-w-0 flex-col gap-2", className)}
+      data-variant={variant}
+      className={cn(bubbleGroupVariants({ variant }), className)}
       {...props}
     />
   )
@@ -71,7 +88,7 @@ function BubbleContent({
     props: mergeProps<"div">(
       {
         className: cn(
-          "w-fit max-w-full min-w-0 overflow-hidden rounded-3xl border border-transparent px-3.5 py-2.5 text-sm leading-relaxed wrap-break-word group-data-[align=end]/bubble:self-end [button]:text-left [button,a]:transition-colors [button,a]:motion-reduce:transition-none [button,a]:outline-none [button,a]:focus-visible:border-ring [button,a]:focus-visible:ring-3 [button,a]:focus-visible:ring-ring/30",
+          "w-fit max-w-full min-w-0 overflow-clip rounded-3xl border border-transparent px-3.5 py-2.5 text-sm leading-relaxed wrap-break-word group-data-[align=end]/bubble:self-end [button]:text-start [button,a]:transition-colors [button,a]:motion-reduce:transition-none [button,a]:outline-none [button,a]:focus-visible:border-ring [button,a]:focus-visible:ring-3 [button,a]:focus-visible:ring-ring/30 [&_svg:not([class*='size-'])]:size-4",
           className
         ),
       },
@@ -85,7 +102,7 @@ function BubbleContent({
 }
 
 const bubbleReactionsVariants = cva(
-  "absolute z-10 flex w-fit shrink-0 items-center justify-center gap-1 rounded-full bg-muted px-1.5 py-0.5 text-sm ring-3 ring-card has-[button]:p-0",
+  "absolute z-10 flex w-fit shrink-0 items-center justify-center gap-1 rounded-full bg-muted px-1.5 py-0.5 text-sm ring-3 ring-card has-[button]:p-0.5",
   {
     variants: {
       side: {
@@ -93,8 +110,8 @@ const bubbleReactionsVariants = cva(
         bottom: "bottom-0 translate-y-3/4",
       },
       align: {
-        start: "left-3",
-        end: "right-3",
+        start: "start-3",
+        end: "end-3",
       },
     },
     defaultVariants: {

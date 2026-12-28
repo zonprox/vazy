@@ -31,6 +31,14 @@ function applyThemeToDocument(preference: ThemePreference, systemDark: boolean):
   }
 }
 
+/**
+ * Applies the persisted light/dark theme preference synchronously on boot before
+ * React mounts so dark-mode users experience zero light-to-dark flash.
+ */
+export function applyStoredTheme(): void {
+  applyThemeToDocument(readStoredPreference(), getSystemPrefersDark());
+}
+
 function persistPreference(preference: ThemePreference): void {
   if (typeof window === "undefined") return;
   try {

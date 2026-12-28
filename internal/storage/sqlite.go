@@ -57,11 +57,12 @@ func Open(ctx context.Context, dbPath string) (*DB, error) {
 		sqlDB.SetMaxOpenConns(1)
 		sqlDB.SetMaxIdleConns(1)
 	} else {
-		// Bound pure-Go WASM SQLite connection pool to cap linear-memory footprint
-		// while allowing concurrent WAL readers and keeping warm WASM instances alive.
+		// Bound pure-Go WASM SQLite connection pool and recycle idle instances so monotonic
+		// wazero linear-memory allocations cannot pin 64-120+ MiB permanently on a 512 MiB host.
 		sqlDB.SetMaxOpenConns(4)
-		sqlDB.SetMaxIdleConns(4)
-		sqlDB.SetConnMaxLifetime(0)
+		sqlDB.SetMaxIdleConns(2)
+		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
+		sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	}
 
 	// Verify connection and ensure WAL mode is active on the database file.
@@ -82,19 +83,7 @@ func Open(ctx context.Context, dbPath string) (*DB, error) {
 		}
 	}
 
-	if _, err := sqlDB.ExecContext(ctx, `
-		PRAGMA journal_mode = WAL;
-		PRAGMA synchronous = NORMAL;
-		PRAGMA foreign_keys = ON;
-		PRAGMA busy_timeout = 5000;
-		PRAGMA temp_store = MEMORY;
-		PRAGMA cache_size = -16384;
-		PRAGMA wal_autocheckpoint = 1000;
-	`); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("apply sqlite pragmas: %w", err)
-	}
-
+	// All per-connection PRAGMAs (WAL, foreign_keys, busy_timeout, cache_size) are applied via buildDSN.
 	db := &DB{
 		sqlDB: sqlDB,
 		path:  cleanPath,
@@ -120,7 +109,7 @@ func buildDSN(cleanPath string) string {
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "temp_store(MEMORY)")
-	q.Add("_pragma", "cache_size(-16384)")
+	q.Add("_pragma", "cache_size(-4096)")
 	q.Add("_pragma", "wal_autocheckpoint(1000)")
 	if cleanPath == sqliteMemoryPath {
 		return "file::memory:?" + q.Encode()

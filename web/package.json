@@ -3,6 +3,11 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "packageManager": "pnpm@12.31.0",
+  "engines": {
+    "node": ">=26.15.0",
+    "pnpm": ">=12.31.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -10,12 +15,13 @@
     "check": "tsc --noEmit",
     "test:tokens": "node --test tests/contrast-tokens.test.ts",
     "test:i18n": "node --test tests/i18n-parity.test.ts",
+    "test:unit": "node --test tests/*.test.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {
     "@base-ui/react": "^1.10.0",
-    "@fontsource-variable/geist-mono": "^6.0.0",
-    "@fontsource-variable/inter": "^6.0.0",
+    "@fontsource-variable/geist-mono": "^6.0.1",
+    "@fontsource-variable/inter": "^6.0.1",
     "@shadcn/react": "^0.3.1",
     "class-variance-authority": "^0.7.1",
     "cmdk": "^1.1.1",

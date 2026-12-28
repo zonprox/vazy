@@ -99,7 +99,7 @@ export default defineConfig({
     target: "esnext",
     rolldownOptions: {
       output: {
-        // Modern Vite 8 / Rolldown 1.5 codeSplitting (replaces deprecated manualChunks).
+        // Modern Vite 8 / Rolldown 1.6 codeSplitting (replaces deprecated manualChunks).
         // Keeps initial auth/boot chunks lean while collapsing sub-2 KB shared Base UI and UI
         // primitive micro-chunks into stable, long-term cached workspace chunks.
         codeSplitting: {
@@ -108,7 +108,17 @@ export default defineConfig({
             {
               name: "vendor-react",
               test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
-              priority: 40,
+              priority: 45,
+            },
+            {
+              name: "vendor-calendar",
+              test: /node_modules[\\/](?:react-day-picker|date-fns)[\\/]/,
+              priority: 42,
+            },
+            {
+              name: "vendor-cmdk",
+              test: /node_modules[\\/]cmdk[\\/]/,
+              priority: 41,
             },
             {
               name: "vendor-baseui-core",
@@ -131,6 +141,11 @@ export default defineConfig({
               name: "app-core",
               test: /src[\\/](?:lib[\\/](?:api|workspace-context|route-loaders|theme)\.tsx?$|i18n[\\/](?:context|formatters)\.tsx?$|components[\\/](?:load-error-alert|ui[\\/](?:alert|button|spinner|toast))\.tsx?$)/,
               priority: 15,
+            },
+            {
+              name: "vendor-chat",
+              test: /src[\\/]components[\\/]ui[\\/](?:attachment|bubble|calendar|code-block|command|marker|message|message-scroller|trace)\.tsx$/,
+              priority: 14,
             },
             {
               name: "app-ui-workspace",

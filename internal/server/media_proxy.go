@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/hkdf"
 	"crypto/hmac"
@@ -51,9 +52,11 @@ const (
 )
 
 type cachedMediaObject struct {
+	key       string
 	data      []byte
 	mime      string
 	expiresAt time.Time
+	elem      *list.Element
 }
 
 type mediaProxyCache struct {
@@ -62,7 +65,8 @@ type mediaProxyCache struct {
 	maxBytes       int64
 	maxObjectBytes int64
 	ttl            time.Duration
-	entries        map[string]cachedMediaObject
+	entries        map[string]*cachedMediaObject
+	order          *list.List // front = newest, back = oldest (FIFO O(1) eviction)
 	totalBytes     int64
 	hits           atomic.Uint64
 	misses         atomic.Uint64
@@ -75,7 +79,8 @@ func newMediaProxyCache() *mediaProxyCache {
 		maxBytes:       mediaCacheMaxTotalBytes,
 		maxObjectBytes: mediaCacheMaxObjectBytes,
 		ttl:            mediaCacheTTL,
-		entries:        make(map[string]cachedMediaObject),
+		entries:        make(map[string]*cachedMediaObject),
+		order:          list.New(),
 	}
 }
 
@@ -104,11 +109,13 @@ func (c *mediaProxyCache) Configure(enabled bool, maxBytes, maxObjectBytes int64
 
 	if !enabled {
 		clear(c.entries)
+		c.order.Init()
 		c.totalBytes = 0
 		return
 	}
 
-	c.evictLocked(time.Now(), 0)
+	c.purgeExpiredLocked(time.Now())
+	c.evictLocked(0)
 }
 
 // Stats returns live RAM cache telemetry for storage.CacheRegistry.
@@ -141,6 +148,7 @@ func (c *mediaProxyCache) Flush() (int, int64) {
 	removed := len(c.entries)
 	freed := c.totalBytes
 	clear(c.entries)
+	c.order.Init()
 	c.totalBytes = 0
 	c.mu.Unlock()
 	return removed, freed
@@ -170,16 +178,32 @@ func (c *mediaProxyCache) get(key string, now time.Time) (cachedMediaObject, boo
 		return cachedMediaObject{}, false
 	}
 	entry, ok := c.entries[key]
-	c.mu.RUnlock()
 	if !ok || !now.Before(entry.expiresAt) {
+		c.mu.RUnlock()
 		c.misses.Add(1)
 		return cachedMediaObject{}, false
 	}
+	res := cachedMediaObject{
+		key:       entry.key,
+		data:      entry.data,
+		mime:      entry.mime,
+		expiresAt: entry.expiresAt,
+	}
+	c.mu.RUnlock()
 	c.hits.Add(1)
-	return entry, true
+	return res, true
 }
 
 func (c *mediaProxyCache) set(key string, data []byte, mimeType string, now time.Time) {
+	if c == nil || len(data) == 0 {
+		return
+	}
+	copied := make([]byte, len(data))
+	copy(copied, data)
+	c.setOwned(key, copied, mimeType, now)
+}
+
+func (c *mediaProxyCache) setOwned(key string, data []byte, mimeType string, now time.Time) {
 	if c == nil || len(data) == 0 {
 		return
 	}
@@ -189,45 +213,117 @@ func (c *mediaProxyCache) set(key string, data []byte, mimeType string, now time
 		return
 	}
 	if existing, ok := c.entries[key]; ok {
-		c.totalBytes -= int64(len(existing.data))
-		delete(c.entries, key)
+		c.removeEntryLocked(existing)
 	}
-	c.evictLocked(now, int64(len(data)))
-	copied := make([]byte, len(data))
-	copy(copied, data)
-	c.entries[key] = cachedMediaObject{
-		data:      copied,
+	c.evictExpiredTailLocked(now, 8)
+	c.evictLocked(int64(len(data)))
+	entry := &cachedMediaObject{
+		key:       key,
+		data:      data,
 		mime:      mimeType,
 		expiresAt: now.Add(c.ttl),
 	}
-	c.totalBytes += int64(len(copied))
+	entry.elem = c.order.PushFront(entry)
+	c.entries[key] = entry
+	c.totalBytes += int64(len(data))
 }
 
-func (c *mediaProxyCache) evictLocked(now time.Time, incomingBytes int64) {
-	for k, v := range c.entries {
-		if !now.Before(v.expiresAt) {
-			c.totalBytes -= int64(len(v.data))
-			delete(c.entries, k)
+func (c *mediaProxyCache) deleteKey(key string) {
+	if c == nil || key == "" {
+		return
+	}
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok {
+		c.removeEntryLocked(entry)
+	}
+	c.mu.Unlock()
+}
+
+// DeleteBlob implements storage.BlobCacheInvalidator, removing cached RAM entries for blobID
+// (both primary and static sticker variants) when a blob is evicted by StorageService.
+func (c *mediaProxyCache) DeleteBlob(accountID, blobID string) {
+	if c == nil || strings.TrimSpace(blobID) == "" {
+		return
+	}
+	bid := strings.TrimSpace(blobID)
+	acct := strings.TrimSpace(accountID)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if acct != "" {
+		baseKey := acct + "\x00blob\x00" + bid
+		if entry, ok := c.entries[baseKey]; ok {
+			c.removeEntryLocked(entry)
+		}
+		if entry, ok := c.entries[baseKey+"\x00static"]; ok {
+			c.removeEntryLocked(entry)
+		}
+		return
+	}
+	primarySuffix := "\x00blob\x00" + bid
+	staticSuffix := primarySuffix + "\x00static"
+	for k, entry := range c.entries {
+		if strings.HasSuffix(k, primarySuffix) || strings.HasSuffix(k, staticSuffix) {
+			c.removeEntryLocked(entry)
 		}
 	}
+}
+
+func (c *mediaProxyCache) removeEntryLocked(entry *cachedMediaObject) {
+	if entry == nil {
+		return
+	}
+	if entry.elem != nil {
+		c.order.Remove(entry.elem)
+		entry.elem = nil
+	}
+	delete(c.entries, entry.key)
+	c.totalBytes -= int64(len(entry.data))
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
+	}
+}
+
+func (c *mediaProxyCache) purgeExpiredLocked(now time.Time) {
+	for el := c.order.Back(); el != nil; {
+		prev := el.Prev()
+		if entry, ok := el.Value.(*cachedMediaObject); ok && !now.Before(entry.expiresAt) {
+			c.removeEntryLocked(entry)
+		}
+		el = prev
+	}
+}
+
+func (c *mediaProxyCache) evictExpiredTailLocked(now time.Time, maxChecks int) {
+	for range maxChecks {
+		back := c.order.Back()
+		if back == nil {
+			return
+		}
+		entry, ok := back.Value.(*cachedMediaObject)
+		if !ok || now.Before(entry.expiresAt) {
+			return
+		}
+		c.removeEntryLocked(entry)
+	}
+}
+
+func (c *mediaProxyCache) evictLocked(incomingBytes int64) {
 	maxEntries := mediaCacheMaxEntries
 	if incomingBytes > 0 {
 		maxEntries--
 	}
 	for len(c.entries) > maxEntries || (len(c.entries) > 0 && c.totalBytes+incomingBytes > c.maxBytes) {
-		var oldestKey string
-		var oldestExp time.Time
-		for k, v := range c.entries {
-			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
-				oldestKey = k
-				oldestExp = v.expiresAt
-			}
-		}
-		if oldestKey == "" {
+		back := c.order.Back()
+		if back == nil {
 			break
 		}
-		c.totalBytes -= int64(len(c.entries[oldestKey].data))
-		delete(c.entries, oldestKey)
+		entry, ok := back.Value.(*cachedMediaObject)
+		if !ok {
+			c.order.Remove(back)
+			continue
+		}
+		c.removeEntryLocked(entry)
 	}
 }
 
@@ -304,7 +400,10 @@ func (s *MediaProxySigner) SignURLWithOptions(accountID, rawURL, blobID, staticB
 		return ""
 	}
 	if strings.HasPrefix(trimmed, "/api/v1/zalo/accounts/") && strings.Contains(trimmed, "/media/proxy?token=") {
-		return trimmed
+		if _, ok := s.UnwrapProxyPayload(trimmed, accountID, false); ok {
+			return trimmed
+		}
+		return ""
 	}
 	if !isSafeProxyTargetURL(trimmed) {
 		return ""
@@ -497,6 +596,18 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 		return false
 	}
 
+	archiveCacheKey := accountID + "\x00blob\x00" + effectiveBlobID
+	if staticOnly {
+		archiveCacheKey += "\x00static"
+	}
+	if rangeHeader == "" && !payload.DL && s.mediaCache != nil && s.mediaCache.maxObjectBytesLimit() > 0 {
+		if hit, ok := s.mediaCache.get(archiveCacheKey, time.Now()); ok {
+			s.touchBlobAccessAsync(r.Context(), effectiveBlobID)
+			writeInlineMediaResponse(w, hit.mime, hit.data)
+			return true
+		}
+	}
+
 	var (
 		blobAcct   string
 		shaHex     string
@@ -539,9 +650,12 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 	// extract frame 0 from the stored APNG blob on the fly.
 	if staticOnly && strings.TrimSpace(payload.StaticBlobID) == "" && !hasRange && strings.EqualFold(mimeType, mimeImagePNG) && byteSize <= mediacodec.StickerAPNGMaxZIPBytes {
 		var buf bytes.Buffer
+		if byteSize > 0 {
+			buf.Grow(int(byteSize))
+		}
 		if readErr := s.mediaVault.ReadRange(r.Context(), storageKey, blobAcct, shaHex, byteSize, 0, -1, &buf); readErr != nil {
 			if errors.Is(readErr, mediavault.ErrBlobNotFound) {
-				s.markBlobEvicted(r.Context(), effectiveBlobID)
+				s.markBlobEvicted(r.Context(), effectiveBlobID, accountID)
 				return false
 			}
 			s.logger.Warn("mediaarchive read static fallback failed", "blob_id", effectiveBlobID, "error", readErr)
@@ -554,8 +668,32 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 				outBytes = extracted
 			}
 		}
+		if maxObj := s.mediaCache.maxObjectBytesLimit(); maxObj > 0 && int64(len(outBytes)) <= maxObj {
+			s.mediaCache.setOwned(archiveCacheKey, outBytes, mimeImagePNG, time.Now())
+		}
 		s.touchBlobAccessAsync(r.Context(), effectiveBlobID)
 		writeInlineMediaResponse(w, mimeImagePNG, outBytes)
+		return true
+	}
+
+	// Serve small safe inline archived blobs through RAM cache so repeated chat scrolls
+	// avoid repeated SQLite lookups + AES-GCM decryptions.
+	if !hasRange && !forceAttachment && s.mediaCache != nil && byteSize > 0 && byteSize <= s.mediaCache.maxObjectBytesLimit() {
+		var buf bytes.Buffer
+		buf.Grow(int(byteSize))
+		if readErr := s.mediaVault.ReadRange(r.Context(), storageKey, blobAcct, shaHex, byteSize, 0, -1, &buf); readErr != nil {
+			if errors.Is(readErr, mediavault.ErrBlobNotFound) {
+				s.markBlobEvicted(r.Context(), effectiveBlobID, accountID)
+				return false
+			}
+			s.logger.Warn("mediaarchive read cached failed", "blob_id", effectiveBlobID, "error", readErr)
+			writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived media")
+			return true
+		}
+		outBytes := buf.Bytes()
+		s.mediaCache.setOwned(archiveCacheKey, outBytes, mimeType, time.Now())
+		s.touchBlobAccessAsync(r.Context(), effectiveBlobID)
+		writeInlineMediaResponse(w, mimeType, outBytes)
 		return true
 	}
 
@@ -584,9 +722,9 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 			}
 			if forceAttachment {
 				h.Set("Content-Disposition", buildSafeAttachmentDisposition(payload.URL))
-				h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+				h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox")
 			} else {
-				h.Set("Content-Security-Policy", "default-src 'none'")
+				h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 				h.Del("Content-Disposition")
 			}
 		},
@@ -595,7 +733,7 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 	readErr := s.mediaVault.ReadRange(r.Context(), storageKey, blobAcct, shaHex, byteSize, start, end, lw)
 	if readErr != nil {
 		if !lw.wroteHeader && errors.Is(readErr, mediavault.ErrBlobNotFound) {
-			s.markBlobEvicted(r.Context(), effectiveBlobID)
+			s.markBlobEvicted(r.Context(), effectiveBlobID, accountID)
 			return false
 		}
 		if !lw.wroteHeader {
@@ -609,7 +747,12 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 	return true
 }
 
-func (s *Server) markBlobEvicted(ctx context.Context, blobID string) {
+func (s *Server) markBlobEvicted(ctx context.Context, blobID, accountID string) {
+	if s.mediaCache != nil && accountID != "" && blobID != "" {
+		baseKey := accountID + "\x00blob\x00" + blobID
+		s.mediaCache.deleteKey(baseKey)
+		s.mediaCache.deleteKey(baseKey + "\x00static")
+	}
 	if s.db == nil || blobID == "" {
 		return
 	}
@@ -623,20 +766,87 @@ func (s *Server) markBlobEvicted(ctx context.Context, blobID string) {
 	s.db.MarkDirty()
 }
 
-func (s *Server) touchBlobAccessAsync(ctx context.Context, blobID string) {
-	if s.db == nil || blobID == "" || s.bgCtx == nil || s.bgCtx.Err() != nil {
+const (
+	blobTouchThrottleSeconds = 300 // at most once every 5 min per blob
+	blobTouchFlushInterval   = 60 * time.Second
+	blobTouchMaxPending      = 2048
+)
+
+func (s *Server) touchBlobAccessAsync(_ context.Context, blobID string) {
+	if s.db == nil || blobID == "" {
 		return
 	}
-	detached := context.WithoutCancel(ctx)
-	s.bgWG.Go(func() {
-		wCtx, cancel := context.WithTimeout(detached, 3*time.Second)
+	now := time.Now().UTC().Unix()
+	s.blobTouchMu.Lock()
+	if s.blobTouchPending == nil {
+		s.blobTouchPending = make(map[string]int64)
+	}
+	if s.blobTouchLast == nil {
+		s.blobTouchLast = make(map[string]int64)
+	}
+	if last, ok := s.blobTouchLast[blobID]; ok && now-last < blobTouchThrottleSeconds {
+		s.blobTouchMu.Unlock()
+		return
+	}
+	if len(s.blobTouchPending) < blobTouchMaxPending {
+		s.blobTouchPending[blobID] = now
+		s.blobTouchLast[blobID] = now
+	}
+	if len(s.blobTouchLast) > blobTouchMaxPending*2 {
+		cutoff := now - blobTouchThrottleSeconds
+		for id, ts := range s.blobTouchLast {
+			if ts < cutoff {
+				delete(s.blobTouchLast, id)
+			}
+		}
+	}
+	s.blobTouchMu.Unlock()
+}
+
+func (s *Server) flushPendingBlobTouches(ctx context.Context) {
+	ticker := time.NewTicker(blobTouchFlushInterval)
+	defer ticker.Stop()
+
+	flush := func(parentCtx context.Context) {
+		if s.db == nil {
+			return
+		}
+		s.blobTouchMu.Lock()
+		if len(s.blobTouchPending) == 0 {
+			s.blobTouchMu.Unlock()
+			return
+		}
+		batch := s.blobTouchPending
+		s.blobTouchPending = make(map[string]int64)
+		s.blobTouchMu.Unlock()
+
+		wCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Second)
 		defer cancel()
-		_, _ = s.db.SQL().ExecContext(wCtx, `
-			UPDATE media_blobs
-			SET last_accessed_at = ?
-			WHERE id = ?
-		`, time.Now().UTC().Unix(), blobID)
-	})
+		tx, err := s.db.SQL().BeginTx(wCtx, nil)
+		if err != nil {
+			return
+		}
+		stmt, err := tx.PrepareContext(wCtx, `UPDATE media_blobs SET last_accessed_at = ? WHERE id = ?`)
+		if err != nil {
+			_ = tx.Rollback()
+			return
+		}
+		defer func() { _ = stmt.Close() }()
+		for id, ts := range batch {
+			_, _ = stmt.ExecContext(wCtx, ts, id)
+		}
+		_ = tx.Commit()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			flush(ctx)
+			return
+		case <-ticker.C:
+			flush(ctx)
+		}
+	}
 }
 
 func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
@@ -719,8 +929,8 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Deduplicate concurrent cold fetches for identical account-scoped avatars/stickers/thumbnails.
 	// Only small safe inline images (<= maxObjectBytes) are buffered and shared via singleflight;
-	// larger media, risky MIMEs (SVG/PDF), and range requests bypass and stream independently per request.
-	if cacheable && !isZaloSticker {
+	// larger media, risky MIMEs (SVG/PDF), non-image extensions, and range requests bypass and stream independently per request.
+	if cacheable && !isZaloSticker && !isUnlikelySmallInlineImageURL(fetchURL) {
 		cached, canceled, sfErr := s.fetchAndCacheSmallImage(r.Context(), cacheKey, fetchURL)
 		if canceled {
 			return
@@ -886,7 +1096,7 @@ func (s *Server) loadZaloStickerForCache(baseCtx context.Context, cacheKey, targ
 	}
 
 	if maxObj := s.mediaCache.maxObjectBytesLimit(); maxObj > 0 && len(outData) > 0 && int64(len(outData)) <= maxObj {
-		s.mediaCache.set(cacheKey, outData, outMIME, time.Now())
+		s.mediaCache.setOwned(cacheKey, outData, outMIME, time.Now())
 	}
 	return &cachedMediaObject{data: outData, mime: outMIME}, nil
 }
@@ -939,7 +1149,7 @@ func (s *Server) loadSmallImageForCache(baseCtx context.Context, cacheKey, targe
 		return nil, errBypassMediaCache
 	}
 	if len(bodyBytes) > 0 {
-		s.mediaCache.set(cacheKey, bodyBytes, detectedMIME, time.Now())
+		s.mediaCache.setOwned(cacheKey, bodyBytes, detectedMIME, time.Now())
 	}
 	return &cachedMediaObject{data: bodyBytes, mime: detectedMIME}, nil
 }
@@ -951,7 +1161,7 @@ func writeInlineMediaResponse(w http.ResponseWriter, detectedMIME string, body [
 	h.Set("Cache-Control", "private, max-age=3600, immutable")
 	h.Set("Accept-Ranges", "bytes")
 	h.Set("Content-Length", strconv.Itoa(len(body)))
-	h.Set("Content-Security-Policy", "default-src 'none'")
+	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 	h.Del("Content-Disposition")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
@@ -1046,21 +1256,36 @@ func (s *Server) handleMediaBlob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if staticOnly && rangeHeader == "" && strings.EqualFold(mimeType, mimeImagePNG) && byteSize <= mediacodec.StickerAPNGMaxZIPBytes {
-		var buf bytes.Buffer
-		if readErr := s.mediaVault.ReadRange(r.Context(), storageKey, blobAcct, shaHex, byteSize, 0, -1, &buf); readErr != nil {
-			if errors.Is(readErr, mediavault.ErrBlobNotFound) {
-				s.markBlobEvicted(r.Context(), blobID)
-				writeError(w, http.StatusNotFound, "blob_not_found", "Archived media blob not found")
+		blobCacheKey := accountID + "\x00blob\x00" + blobID + "\x00static"
+		var outBytes []byte
+		if s.mediaCache != nil {
+			if hit, ok := s.mediaCache.get(blobCacheKey, time.Now()); ok {
+				outBytes = hit.data
+			}
+		}
+		if len(outBytes) == 0 {
+			var buf bytes.Buffer
+			if byteSize > 0 {
+				buf.Grow(int(byteSize))
+			}
+			if readErr := s.mediaVault.ReadRange(r.Context(), storageKey, blobAcct, shaHex, byteSize, 0, -1, &buf); readErr != nil {
+				if errors.Is(readErr, mediavault.ErrBlobNotFound) {
+					s.markBlobEvicted(r.Context(), blobID, accountID)
+					writeError(w, http.StatusNotFound, "blob_not_found", "Archived media blob not found")
+					return
+				}
+				s.logger.Warn("media blob static read failed", "blob_id", blobID, "error", readErr)
+				writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived media")
 				return
 			}
-			s.logger.Warn("media blob static read failed", "blob_id", blobID, "error", readErr)
-			writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived media")
-			return
-		}
-		outBytes := buf.Bytes()
-		if mediacodec.IsAnimatedPNG(outBytes) || mediacodec.IsHorizontalSpritePNG(outBytes) {
-			if extracted, exErr := mediacodec.ExtractStaticPNGFromAPNG(outBytes); exErr == nil {
-				outBytes = extracted
+			outBytes = buf.Bytes()
+			if mediacodec.IsAnimatedPNG(outBytes) || mediacodec.IsHorizontalSpritePNG(outBytes) {
+				if extracted, exErr := mediacodec.ExtractStaticPNGFromAPNG(outBytes); exErr == nil {
+					outBytes = extracted
+				}
+			}
+			if maxObj := s.mediaCache.maxObjectBytesLimit(); maxObj > 0 && int64(len(outBytes)) <= maxObj {
+				s.mediaCache.setOwned(blobCacheKey, outBytes, mimeImagePNG, time.Now())
 			}
 		}
 		s.touchBlobAccessAsync(r.Context(), blobID)
@@ -1073,7 +1298,45 @@ func (s *Server) handleMediaBlob(w http.ResponseWriter, r *http.Request) {
 		}
 		h.Set("Accept-Ranges", "bytes")
 		h.Set("Content-Length", strconv.Itoa(len(outBytes)))
-		h.Set("Content-Security-Policy", "default-src 'none'")
+		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		h.Del("Content-Disposition")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(outBytes)
+		return
+	}
+
+	if !forceAttachment && rangeHeader == "" && s.mediaCache != nil && byteSize > 0 && byteSize <= s.mediaCache.maxObjectBytesLimit() {
+		blobCacheKey := accountID + "\x00blob\x00" + blobID
+		var outBytes []byte
+		if hit, ok := s.mediaCache.get(blobCacheKey, time.Now()); ok {
+			outBytes = hit.data
+		} else {
+			var buf bytes.Buffer
+			buf.Grow(int(byteSize))
+			if readErr := s.mediaVault.ReadRange(r.Context(), storageKey, blobAcct, shaHex, byteSize, 0, -1, &buf); readErr != nil {
+				if errors.Is(readErr, mediavault.ErrBlobNotFound) {
+					s.markBlobEvicted(r.Context(), blobID, accountID)
+					writeError(w, http.StatusNotFound, "blob_not_found", "Archived media blob not found")
+					return
+				}
+				s.logger.Warn("media blob cached read failed", "blob_id", blobID, "error", readErr)
+				writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived media")
+				return
+			}
+			outBytes = buf.Bytes()
+			s.mediaCache.setOwned(blobCacheKey, outBytes, mimeType, time.Now())
+		}
+		s.touchBlobAccessAsync(r.Context(), blobID)
+		h := w.Header()
+		h.Set("Content-Type", mimeType)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Cache-Control", "private, max-age=86400, immutable")
+		if etag != "" {
+			h.Set("ETag", etag)
+		}
+		h.Set("Accept-Ranges", "bytes")
+		h.Set("Content-Length", strconv.Itoa(len(outBytes)))
+		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 		h.Del("Content-Disposition")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(outBytes)
@@ -1115,9 +1378,9 @@ func (s *Server) handleMediaBlob(w http.ResponseWriter, r *http.Request) {
 			}
 			if forceAttachment {
 				h.Set("Content-Disposition", buildSafeAttachmentDisposition(originURL))
-				h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+				h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox")
 			} else {
-				h.Set("Content-Security-Policy", "default-src 'none'")
+				h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 				h.Del("Content-Disposition")
 			}
 		},
@@ -1126,7 +1389,7 @@ func (s *Server) handleMediaBlob(w http.ResponseWriter, r *http.Request) {
 	readErr := s.mediaVault.ReadRange(r.Context(), storageKey, blobAcct, shaHex, byteSize, start, end, lw)
 	if readErr != nil {
 		if !lw.wroteHeader && errors.Is(readErr, mediavault.ErrBlobNotFound) {
-			s.markBlobEvicted(r.Context(), blobID)
+			s.markBlobEvicted(r.Context(), blobID, accountID)
 			writeError(w, http.StatusNotFound, "blob_not_found", "Archived media blob not found")
 			return
 		}
@@ -1170,7 +1433,7 @@ func (s *Server) readArchivedBlobBytes(ctx context.Context, accountID, blobID st
 	var buf bytes.Buffer
 	if readErr := s.mediaVault.ReadRange(ctx, storageKey, blobAcct, shaHex, byteSize, 0, -1, &buf); readErr != nil {
 		if errors.Is(readErr, mediavault.ErrBlobNotFound) {
-			s.markBlobEvicted(ctx, blobID)
+			s.markBlobEvicted(ctx, blobID, accountID)
 		}
 		return nil, "", "", readErr
 	}
@@ -1289,9 +1552,11 @@ func (s *Server) handleMediaPreview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Fallback to SSRF-hardened bounded fetch from Zalo CDN.
+		// Fallback to SSRF-hardened bounded fetch from Zalo CDN with a strict 20s deadline.
 		if len(data) == 0 {
-			fetched, m, fetchErr := s.fetchBoundedBytes(r.Context(), payload.URL, docpreview.MaxInputBytes)
+			fetchCtx, fetchCancel := context.WithTimeout(r.Context(), 20*time.Second)
+			fetched, m, fetchErr := s.fetchBoundedBytes(fetchCtx, payload.URL, docpreview.MaxInputBytes)
+			fetchCancel()
 			if fetchErr != nil {
 				targetHost := ""
 				if parsed, parseErr := url.Parse(payload.URL); parseErr == nil {
@@ -1429,9 +1694,9 @@ func (s *Server) writeMediaProxyStream(w http.ResponseWriter, accountID, targetH
 	}
 	if forceAttachment {
 		h.Set("Content-Disposition", buildSafeAttachmentDisposition(payload.URL))
-		h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox")
 	} else {
-		h.Set("Content-Security-Policy", "default-src 'none'")
+		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 		h.Del("Content-Disposition")
 	}
 
@@ -1533,26 +1798,12 @@ func (s *Server) handleMediaResign(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resigned := make(map[string]string, len(req.URLs))
-	unwrappedInputs := make(map[string]MediaProxyPayload, len(req.URLs))
-	for _, raw := range req.URLs {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		if p, ok := s.mediaSigner.UnwrapProxyPayload(trimmed, accountID, false); ok {
-			unwrappedInputs[raw] = p
-			if next := s.mediaSigner.SignURLWithOptions(accountID, p.URL, p.BlobID, p.StaticBlobID, p.DL, p.FrameMs); next != "" {
-				resigned[raw] = next
-			}
-			continue
-		}
-		if isSafeProxyTargetURL(trimmed) {
-			unwrappedInputs[raw] = MediaProxyPayload{AID: accountID, URL: trimmed}
-			if next := s.mediaSigner.SignURL(accountID, trimmed, false); next != "" {
-				resigned[raw] = next
-			}
-		}
+	type resolvedBlobPair struct {
+		primaryBid string
+		staticBid  string
+		dl         bool
 	}
+	resolvedByURL := make(map[string]resolvedBlobPair)
 
 	if msgID := strings.TrimSpace(req.MsgID); msgID != "" {
 		var resolvedID, attsJSON, rawMetaJSON, msgType, contentText string
@@ -1563,12 +1814,6 @@ func (s *Server) handleMediaResign(w http.ResponseWriter, r *http.Request) {
 			LIMIT 1
 		`, accountID, msgID, msgID).Scan(&resolvedID, &attsJSON, &rawMetaJSON, &msgType, &contentText); err == nil {
 			blobLookup := s.batchLoadMessageBlobs(r.Context(), accountID, []string{resolvedID})[resolvedID]
-			type resolvedBlobPair struct {
-				primaryBid string
-				staticBid  string
-				dl         bool
-			}
-			resolvedByURL := make(map[string]resolvedBlobPair)
 			recordResolved := func(targetURL, primaryBid, staticBid string, dl bool) {
 				if !isSafeProxyTargetURL(targetURL) {
 					return
@@ -1640,31 +1885,141 @@ func (s *Server) handleMediaResign(w http.ResponseWriter, r *http.Request) {
 					recordResolved(pa.ThumbURL, thumbBid, tStatic, false)
 				}
 			}
+		}
+	}
 
-			// Upgrade any matching req.URLs proxy entries whose underlying target URL now has stored archive IDs.
-			for raw, p := range unwrappedInputs {
-				resolved, ok := resolvedByURL[p.URL]
-				if !ok {
-					continue
-				}
-				bid := p.BlobID
+	for _, raw := range req.URLs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		// (a) Existing server-signed media proxy URL whose HMAC verifies for accountID (expired allowed).
+		if p, ok := s.mediaSigner.UnwrapProxyPayload(trimmed, accountID, false); ok {
+			bid := p.BlobID
+			sbid := p.StaticBlobID
+			if resolved, hasResolved := resolvedByURL[p.URL]; hasResolved {
 				if resolved.primaryBid != "" {
 					bid = resolved.primaryBid
 				}
-				sbid := p.StaticBlobID
 				if resolved.staticBid != "" {
 					sbid = resolved.staticBid
 				}
-				if bid != p.BlobID || sbid != p.StaticBlobID {
-					if next := s.mediaSigner.SignURLWithOptions(accountID, p.URL, bid, sbid, p.DL, p.FrameMs); next != "" {
-						resigned[raw] = next
-					}
+			}
+			if next := s.mediaSigner.SignURLWithOptions(accountID, p.URL, bid, sbid, p.DL, p.FrameMs); next != "" {
+				resigned[raw] = next
+			}
+			continue
+		}
+		// (b) Raw HTTPS URL verified to belong to a persisted SQLite record for accountID.
+		if isSafeProxyTargetURL(trimmed) {
+			if resolved, ok := resolvedByURL[trimmed]; ok {
+				if next := s.mediaSigner.SignURLWithOptions(accountID, trimmed, resolved.primaryBid, resolved.staticBid, resolved.dl, 0); next != "" {
+					resigned[raw] = next
+				}
+				continue
+			}
+			if s.isKnownAccountMediaURL(r.Context(), accountID, trimmed) {
+				if next := s.mediaSigner.SignURL(accountID, trimmed, false); next != "" {
+					resigned[raw] = next
+				}
+				continue
+			}
+		}
+		writeError(w, http.StatusForbidden, "unverified_media_url", "URL is not an authorized media asset for this account")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"urls": resigned})
+}
+
+func (s *Server) isKnownAccountMediaURL(ctx context.Context, accountID, targetURL string) bool {
+	if s.db == nil || accountID == "" || targetURL == "" {
+		return false
+	}
+
+	exactChecks := []struct {
+		query string
+		args  []any
+	}{
+		{
+			query: `SELECT 1 FROM media_blobs WHERE (account_id = ? OR account_id = '') AND origin_url = ? LIMIT 1`,
+			args:  []any{accountID, targetURL},
+		},
+		{
+			query: `SELECT 1 FROM zalo_accounts WHERE id = ? AND avatar_url = ? LIMIT 1`,
+			args:  []any{accountID, targetURL},
+		},
+		{
+			query: `SELECT 1 FROM zalo_contacts WHERE account_id = ? AND (avatar_url = ? OR cover_url = ?) LIMIT 1`,
+			args:  []any{accountID, targetURL, targetURL},
+		},
+		{
+			query: `SELECT 1 FROM zalo_groups WHERE account_id = ? AND avatar_url = ? LIMIT 1`,
+			args:  []any{accountID, targetURL},
+		},
+		{
+			query: `SELECT 1 FROM zalo_group_members WHERE account_id = ? AND avatar_url = ? LIMIT 1`,
+			args:  []any{accountID, targetURL},
+		},
+		{
+			query: `SELECT 1 FROM zalo_group_invites WHERE account_id = ? AND avatar_url = ? LIMIT 1`,
+			args:  []any{accountID, targetURL},
+		},
+		{
+			query: `SELECT 1 FROM zalo_conversations WHERE account_id = ? AND avatar_url = ? LIMIT 1`,
+			args:  []any{accountID, targetURL},
+		},
+	}
+
+	for _, chk := range exactChecks {
+		var found int
+		if err := s.db.SQL().QueryRowContext(ctx, chk.query, chk.args...).Scan(&found); err == nil && found == 1 {
+			return true
+		}
+	}
+
+	// Verify exact attachment/media URL match inside messages for this account (never raw text substring match).
+	rows, err := s.db.SQL().QueryContext(ctx, `
+		SELECT attachments_json, raw_meta_json, msg_type, content_text
+		FROM messages
+		WHERE account_id = ?
+		  AND (instr(attachments_json, ?) > 0 OR instr(raw_meta_json, ?) > 0 OR instr(content_text, ?) > 0)
+		LIMIT 20
+	`, accountID, targetURL, targetURL, targetURL)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var attsJSON, rawMetaJSON, msgType, contentText string
+		if rows.Scan(&attsJSON, &rawMetaJSON, &msgType, &contentText) != nil {
+			continue
+		}
+		var atts []map[string]any
+		if attsJSON != "" && attsJSON != "[]" {
+			_ = json.Unmarshal([]byte(attsJSON), &atts)
+		} else if rawMetaJSON != "" && rawMetaJSON != "[]" {
+			_ = json.Unmarshal([]byte(rawMetaJSON), &atts)
+		}
+		for _, att := range atts {
+			if u, ok := att[keyURL].(string); ok && strings.TrimSpace(u) == targetURL {
+				return true
+			}
+			if u, ok := att[keyThumbURL].(string); ok && strings.TrimSpace(u) == targetURL {
+				return true
+			}
+		}
+		if len(atts) == 0 && (strings.HasPrefix(strings.TrimSpace(contentText), "{") || strings.HasPrefix(strings.TrimSpace(contentText), "\"{")) {
+			_, parsedAtts := zalo.ParseWireContent(msgType, []byte(contentText))
+			for _, pa := range parsedAtts {
+				if strings.TrimSpace(pa.URL) == targetURL || strings.TrimSpace(pa.ThumbURL) == targetURL {
+					return true
 				}
 			}
 		}
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{"urls": resigned})
+	return false
 }
 
 func isSafeProxyTargetURL(rawURL string) bool {
@@ -1685,6 +2040,23 @@ func isSafeProxyTargetURL(rawURL string) bool {
 		}
 	}
 	return true
+}
+
+func isUnlikelySmallInlineImageURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(path.Ext(u.Path)) {
+	case ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v",
+		".pdf", ".zip", ".rar", ".7z", ".tar", ".gz",
+		".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+		".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac",
+		".apk", ".exe", ".dmg", ".iso":
+		return true
+	default:
+		return false
+	}
 }
 
 func isSafeInlineMediaMIME(m string) bool {

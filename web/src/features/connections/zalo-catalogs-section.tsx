@@ -19,6 +19,15 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -40,6 +49,7 @@ import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { zaloApi, type ZaloCatalogDTO } from "@/lib/api-zalo";
 
 const PAGE_SIZE = 10;
@@ -60,6 +70,7 @@ export function ZaloCatalogsSection({
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
   const { locale, t } = useI18n();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
 
   const [page, setPage] = React.useState(1);
   const [dialogOpen, setDialogOpen] = React.useState(false);
@@ -175,7 +186,11 @@ export function ZaloCatalogsSection({
         <div className="flex flex-col gap-3">
           <ItemGroup className="gap-2">
             {paginatedCatalogs.map((cat) => (
-              <Item key={cat.id} role="listitem" variant="muted" size="sm">
+              <ContextMenu key={cat.id}>
+                <ContextMenuTrigger
+                  className="select-text"
+                  render={<Item role="listitem" variant="muted" size="sm" />}
+                >
                 <ItemContent className="min-w-0">
                   <ItemTitle>
                     <span className="truncate">{cat.name}</span>
@@ -218,7 +233,30 @@ export function ZaloCatalogsSection({
                     <TooltipContent>{t.common.delete}</TooltipContent>
                   </Tooltip>
                 </ItemActions>
-              </Item>
+                </ContextMenuTrigger>
+                <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                  <ContextMenuGroup>
+                    <ContextMenuLabel className="truncate">{cat.name}</ContextMenuLabel>
+                  </ContextMenuGroup>
+                  <ContextMenuSeparator />
+                  <ContextMenuGroup>
+                    <ContextMenuItem onClick={() => runDialogAction(() => openEdit(cat))}>
+                      <PencilIcon aria-hidden="true" />
+                      <span>{t.common.edit}</span>
+                    </ContextMenuItem>
+                  </ContextMenuGroup>
+                  <ContextMenuSeparator />
+                  <ContextMenuGroup>
+                    <ContextMenuItem
+                      variant="destructive"
+                      onClick={() => runDialogAction(() => setDeleteTarget(cat))}
+                    >
+                      <TrashIcon aria-hidden="true" />
+                      <span>{t.common.delete}</span>
+                    </ContextMenuItem>
+                  </ContextMenuGroup>
+                </ContextMenuContent>
+              </ContextMenu>
             ))}
           </ItemGroup>
           <ListPagination
@@ -234,7 +272,7 @@ export function ZaloCatalogsSection({
             <EmptyMedia variant="icon">
               <FolderIcon aria-hidden="true" />
             </EmptyMedia>
-            <EmptyTitle className="text-sm">
+            <EmptyTitle>
               {t.connections.zaloSettings.noCatalogsTitle}
             </EmptyTitle>
             <EmptyDescription>
@@ -284,6 +322,9 @@ export function ZaloCatalogsSection({
                       setCatalogName(e.target.value);
                       if (catalogError && e.target.value.trim()) setCatalogError(null);
                     }}
+                    onBlur={() => {
+                      if (!catalogName.trim()) setCatalogError(t.common.fieldRequired);
+                    }}
                   />
                   {catalogError ? (
                     <FieldError id="zalo-catalog-name-error">{catalogError}</FieldError>
@@ -309,7 +350,13 @@ export function ZaloCatalogsSection({
       <ConfirmAlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
-        title={t.common.confirmDeleteTitle}
+        title={
+          deleteTarget
+            ? interpolate(t.connections.zaloSettings.deleteItemConfirmTitle, {
+                name: deleteTarget.name,
+              })
+            : t.common.confirmDeleteTitle
+        }
         description={t.connections.zaloSettings.deleteCatalogWarning}
         busy={deleting}
         onConfirm={confirmDelete}

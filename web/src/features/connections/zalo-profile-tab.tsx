@@ -5,7 +5,9 @@ import {
   UploadIcon,
 } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { CopyButton } from "@/components/copy-button";
 import { DatePicker } from "@/components/date-picker";
+import { FileInput } from "@/components/file-input";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -70,6 +72,10 @@ export function ZaloProfileTab({
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const nameInputRef = React.useRef<HTMLInputElement | null>(null);
   const reqIdRef = React.useRef(0);
+  const accountIdRef = React.useRef(accountId);
+  React.useLayoutEffect(() => {
+    accountIdRef.current = accountId;
+  });
 
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
@@ -95,14 +101,17 @@ export function ZaloProfileTab({
     setLoadError(null);
     setNameError(null);
     try {
-      const [profileRes, avatarList] = await Promise.all([
+      const [profileResult, avatarsResult] = await Promise.allSettled([
         zaloApi.account.getProfile(accountId),
         zaloApi.account.listAvatars(accountId),
       ]);
       if (reqIdRef.current !== reqId) return;
-      const p = profileRes.profile;
+      if (profileResult.status === "rejected") {
+        throw profileResult.reason;
+      }
+      const p = profileResult.value.profile;
       setProfile(p);
-      setAvatars(avatarList);
+      setAvatars(avatarsResult.status === "fulfilled" ? avatarsResult.value : []);
       setDisplayName(p.display_name || p.zalo_name || "");
       setGender(p.gender ?? 0);
       setDob(normalizeDobForInput(p.dob ?? ""));
@@ -118,6 +127,12 @@ export function ZaloProfileTab({
   }, [accountId, t.common.errorGeneric]);
 
   React.useEffect(() => {
+    setDeleteTarget(null);
+    setReusingPhotoId(null);
+    setSavingProfile(false);
+    setSavingBio(false);
+    setUploadingAvatar(false);
+    setDeletingAvatar(false);
     void load();
     return () => {
       reqIdRef.current += 1;
@@ -126,6 +141,7 @@ export function ZaloProfileTab({
 
   const handleProfileSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    const targetAccountId = accountId;
     const trimmedName = displayName.trim();
     if (!trimmedName) {
       setNameError(t.common.fieldRequired);
@@ -135,109 +151,136 @@ export function ZaloProfileTab({
     setNameError(null);
     setSavingProfile(true);
     try {
-      const res = await zaloApi.account.updateProfile(accountId, {
+      const res = await zaloApi.account.updateProfile(targetAccountId, {
         name: trimmedName,
         gender,
         ...(dob ? { dob } : {}),
       });
+      if (accountIdRef.current !== targetAccountId) return;
       setProfile(res.profile);
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
       await onAccountUpdated();
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setSavingProfile(false);
+      if (accountIdRef.current === targetAccountId) {
+        setSavingProfile(false);
+      }
     }
   };
 
   const handleBioSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    const targetAccountId = accountId;
     setSavingBio(true);
     try {
-      await zaloApi.account.updateBio(accountId, bio.trim());
+      await zaloApi.account.updateBio(targetAccountId, bio.trim());
+      if (accountIdRef.current !== targetAccountId) return;
       setProfile((prev) => (prev ? { ...prev, bio: bio.trim() } : prev));
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setSavingBio(false);
+      if (accountIdRef.current === targetAccountId) {
+        setSavingBio(false);
+      }
     }
   };
 
-  const handleAvatarSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
+  const handleAvatarSelected = async (files: FileList) => {
+    const file = files[0];
     if (!file) return;
     if (!ALLOWED_IMAGE_MIME.has(file.type) || file.size > MAX_IMAGE_BYTES) {
       toast.add({ title: t.common.invalidImageFile, type: "error" });
       return;
     }
 
+    const targetAccountId = accountId;
     setUploadingAvatar(true);
     try {
       const fd = new FormData();
       fd.set("file", file);
-      const res = await zaloApi.account.uploadAvatar(accountId, fd);
+      const res = await zaloApi.account.uploadAvatar(targetAccountId, fd);
+      if (accountIdRef.current !== targetAccountId) return;
       setProfile((prev) => (prev ? { ...prev, avatar_url: res.avatar_url } : prev));
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
       await onAccountUpdated();
+      if (accountIdRef.current !== targetAccountId) return;
       try {
-        const updatedAvatars = await zaloApi.account.listAvatars(accountId);
+        const updatedAvatars = await zaloApi.account.listAvatars(targetAccountId);
+        if (accountIdRef.current !== targetAccountId) return;
         setAvatars(updatedAvatars);
       } catch (refreshErr) {
+        if (accountIdRef.current !== targetAccountId) return;
         toast.add({
           title: refreshErr instanceof Error ? refreshErr.message : t.common.loadFailedTitle,
           type: "error",
         });
       }
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setUploadingAvatar(false);
+      if (accountIdRef.current === targetAccountId) {
+        setUploadingAvatar(false);
+      }
     }
   };
 
   const handleReuseAvatar = async (photoId: string) => {
+    const targetAccountId = accountId;
     setReusingPhotoId(photoId);
     try {
-      const res = await zaloApi.account.reuseAvatar(accountId, photoId);
+      const res = await zaloApi.account.reuseAvatar(targetAccountId, photoId);
+      if (accountIdRef.current !== targetAccountId) return;
       setProfile((prev) => (prev ? { ...prev, avatar_url: res.avatar_url } : prev));
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
       await onAccountUpdated();
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setReusingPhotoId(null);
+      if (accountIdRef.current === targetAccountId) {
+        setReusingPhotoId(null);
+      }
     }
   };
 
   const confirmDeleteAvatar = async () => {
     if (!deleteTarget) return;
+    const targetAccountId = accountId;
+    const targetPhotoId = deleteTarget.photo_id;
     setDeletingAvatar(true);
     try {
-      await zaloApi.account.deleteAvatar(accountId, deleteTarget.photo_id);
-      setAvatars((prev) => prev.filter((item) => item.photo_id !== deleteTarget.photo_id));
+      await zaloApi.account.deleteAvatar(targetAccountId, targetPhotoId);
+      if (accountIdRef.current !== targetAccountId) return;
+      setAvatars((prev) => prev.filter((item) => item.photo_id !== targetPhotoId));
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setDeletingAvatar(false);
-      setDeleteTarget(null);
+      if (accountIdRef.current === targetAccountId) {
+        setDeletingAvatar(false);
+        setDeleteTarget(null);
+      }
     }
   };
 
@@ -250,7 +293,7 @@ export function ZaloProfileTab({
   }
 
   const profileName = displayName || profile?.zalo_name || "";
-  const fallbackText = initialsFromName(profileName, "ZL");
+  const fallbackText = initialsFromName(profileName);
   const profileAvatarSrc = sanitizeImageSrc(profile?.avatar_url);
 
   return (
@@ -268,25 +311,37 @@ export function ZaloProfileTab({
               <AvatarFallback>{fallbackText}</AvatarFallback>
             </Avatar>
             <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <CardTitle render={<h2 />} className="truncate">
+              <CardTitle render={<h3 />} className="truncate">
                 {profile?.display_name || profile?.zalo_name || "—"}
               </CardTitle>
-              <CardDescription className="truncate font-mono text-xs">
-                {[profile?.phone_number, profile?.username, profile?.user_id]
-                  .filter(Boolean)
-                  .join(" · ") || "—"}
+              <CardDescription className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs">
+                {profile?.phone_number ? (
+                  <span className="inline-flex items-center gap-1 tabular-nums">
+                    <span>{profile.phone_number}</span>
+                    <CopyButton value={profile.phone_number} label={t.common.copy} />
+                  </span>
+                ) : null}
+                {profile?.username ? (
+                  <span className="inline-flex items-center gap-1">
+                    <span>@{profile.username}</span>
+                    <CopyButton value={`@${profile.username}`} label={t.common.copy} />
+                  </span>
+                ) : null}
+                {profile?.user_id ? (
+                  <span className="inline-flex items-center gap-1 tabular-nums">
+                    <span>{profile.user_id}</span>
+                    <CopyButton value={profile.user_id} label={t.common.copy} />
+                  </span>
+                ) : null}
+                {!profile?.phone_number && !profile?.username && !profile?.user_id ? "—" : null}
               </CardDescription>
             </div>
           </div>
           <CardAction>
-            <input
+            <FileInput
               ref={fileInputRef}
-              type="file"
               accept="image/jpeg,image/png,image/webp"
-              tabIndex={-1}
-              aria-hidden="true"
-              className="sr-only"
-              onChange={(e) => void handleAvatarSelected(e)}
+              onFilesChange={(files) => void handleAvatarSelected(files)}
             />
             <Button
               type="button"
@@ -329,6 +384,9 @@ export function ZaloProfileTab({
               onChange={(e) => {
                 setDisplayName(e.target.value);
                 if (nameError && e.target.value.trim()) setNameError(null);
+              }}
+              onBlur={() => {
+                if (!displayName.trim()) setNameError(t.common.fieldRequired);
               }}
             />
             {nameError ? <FieldError id="zalo-profile-name-error">{nameError}</FieldError> : null}
@@ -441,7 +499,7 @@ export function ZaloProfileTab({
                         ) : null}
                         <AvatarFallback>{fallbackText}</AvatarFallback>
                       </Avatar>
-                      <CardTitle render={<h3 />} className="sr-only">
+                      <CardTitle render={<h4 />} className="sr-only">
                         {itemLabel}
                       </CardTitle>
                       <CardDescription className="text-xs tabular-nums">
@@ -453,7 +511,7 @@ export function ZaloProfileTab({
                       <Button
                         type="button"
                         variant="outline"
-                        size="xs"
+                        size="sm"
                         disabled={isReusing}
                         onClick={() => void handleReuseAvatar(item.photo_id)}
                       >
@@ -470,7 +528,7 @@ export function ZaloProfileTab({
                             <Button
                               type="button"
                               variant="ghost"
-                              size="icon-xs"
+                              size="icon-sm"
                               aria-label={interpolate(t.common.deleteItemAria, { name: itemLabel })}
                               onClick={() => setDeleteTarget(item)}
                             />
@@ -494,7 +552,15 @@ export function ZaloProfileTab({
       <ConfirmAlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
-        title={t.common.confirmDeleteTitle}
+        title={
+          deleteTarget
+            ? interpolate(t.connections.zaloSettings.deleteItemConfirmTitle, {
+                name:
+                  formatDateTime(deleteTarget.created_at, locale) ||
+                  t.connections.zaloSettings.avatarHistoryTitle,
+              })
+            : t.common.confirmDeleteTitle
+        }
         description={t.common.confirmDeleteDescription}
         busy={deletingAvatar}
         onConfirm={confirmDeleteAvatar}

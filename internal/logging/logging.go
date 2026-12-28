@@ -13,8 +13,13 @@ import (
 )
 
 var (
-	sensitiveKeyPattern = regexp.MustCompile(`(?i)(token|secret|password|key|cookie|auth|credential|proxy_url|enk|cipher)`)
+	sensitiveKeyPattern = regexp.MustCompile(`(?i)(token|secret|password|key|cookie|auth|credential|proxy|enk|cipher|imei|session|zpw_sek|bearer)`)
 	ansiEscapePattern   = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
+	secretURLCredRe     = regexp.MustCompile(`(https?|socks5h?)://[^/\s:@]+:[^/\s@]+@`)
+	secretBearerRe      = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}`)
+	secretBotTokenRe    = regexp.MustCompile(`/bot[0-9A-Za-z:_-]+/`)
+	secretQueryParamRe  = regexp.MustCompile(`(?i)([?&](?:imei|signkey|token|api_key|key|secret|password|zpw_sek)=)[^&\s"'<>]+`)
+	secretAPIKeyRe      = regexp.MustCompile(`\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,})\b`)
 )
 
 // NewLogger creates a JSON slog.Logger writing to w at the specified minimum level,
@@ -30,10 +35,15 @@ func NewLogger(w io.Writer, level slog.Level) *slog.Logger {
 	return slog.New(handler)
 }
 
-// SanitizeString removes ANSI escape sequences and unsafe ASCII/Unicode C1 control characters from s,
-// escaping tabs and newlines so logs remain single-line and free of terminal injection.
+// SanitizeString removes ANSI escape sequences, redacts embedded credential patterns,
+// and strips unsafe ASCII/Unicode C1 control characters so logs remain single-line and secret-free.
 func SanitizeString(s string) string {
 	cleaned := ansiEscapePattern.ReplaceAllString(s, "")
+	cleaned = secretURLCredRe.ReplaceAllString(cleaned, "$1://[REDACTED]@")
+	cleaned = secretBearerRe.ReplaceAllString(cleaned, "Bearer [REDACTED]")
+	cleaned = secretBotTokenRe.ReplaceAllString(cleaned, "/bot[REDACTED]/")
+	cleaned = secretQueryParamRe.ReplaceAllString(cleaned, "${1}[REDACTED]")
+	cleaned = secretAPIKeyRe.ReplaceAllString(cleaned, "[REDACTED]")
 	var b strings.Builder
 	b.Grow(len(cleaned))
 	for _, r := range cleaned {

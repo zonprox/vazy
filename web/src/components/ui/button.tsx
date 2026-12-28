@@ -21,10 +21,10 @@ const buttonVariants = cva(
       },
       size: {
         default:
-          "h-9 gap-1.5 px-3.5 has-data-[icon=inline-end]:pr-2.5 has-data-[icon=inline-start]:pl-2.5",
-        xs: "h-6 gap-1 px-2.5 text-xs has-data-[icon=inline-end]:pr-2 has-data-[icon=inline-start]:pl-2 [&_svg:not([class*='size-'])]:size-3",
-        sm: "h-8 gap-1 px-3 has-data-[icon=inline-end]:pr-2 has-data-[icon=inline-start]:pl-2",
-        lg: "h-11 gap-1.5 px-5 text-[0.9375rem] has-data-[icon=inline-end]:pr-4 has-data-[icon=inline-start]:pl-4",
+          "relative h-9 gap-1.5 px-3.5 after:absolute after:-inset-y-1 after:inset-x-0 sm:after:inset-0 has-data-[icon=inline-end]:pe-2.5 has-data-[icon=inline-start]:ps-2.5",
+        xs: "relative h-6 gap-1 px-2.5 text-xs after:absolute after:-inset-y-2.5 after:inset-x-0 sm:after:inset-0 has-data-[icon=inline-end]:pe-2 has-data-[icon=inline-start]:ps-2 [&_svg:not([class*='size-'])]:size-3",
+        sm: "relative h-8 gap-1 px-3 after:absolute after:-inset-y-1.5 after:inset-x-0 sm:after:inset-0 has-data-[icon=inline-end]:pe-2 has-data-[icon=inline-start]:ps-2",
+        lg: "h-11 gap-1.5 px-5 text-[0.9375rem] has-data-[icon=inline-end]:pe-4 has-data-[icon=inline-start]:ps-4",
         icon: "relative size-9 after:absolute after:-inset-1 sm:after:inset-0",
         "icon-xs": "relative size-6 after:absolute after:-inset-2.5 sm:after:inset-0 [&_svg:not([class*='size-'])]:size-3",
         "icon-sm": "relative size-8 after:absolute after:-inset-1.5 sm:after:inset-0",
@@ -47,6 +47,8 @@ function Button({
   return (
     <ButtonPrimitive
       data-slot="button"
+      data-variant={variant}
+      data-size={size}
       className={cn(buttonVariants({ variant, size, className }))}
       {...props}
     />

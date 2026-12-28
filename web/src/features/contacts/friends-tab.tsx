@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
+import { CopyButton } from "@/components/copy-button";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -34,6 +35,15 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuGroup,
@@ -49,7 +59,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { Field, FieldLabel } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import {
   InputGroup,
   InputGroupAddon,
@@ -60,7 +70,9 @@ import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { matchesSearchQuery } from "@/lib/search-normalize";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
@@ -98,6 +110,7 @@ export function FriendsTab({
 }) {
   const { locale, t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
   const aliasInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [query, setQuery] = React.useState("");
@@ -296,14 +309,7 @@ export function FriendsTab({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <SearchInput
-          value={query}
-          onValueChange={setQuery}
-          placeholder={t.contacts.searchPlaceholder}
-          className="w-full sm:max-w-sm"
-        />
-
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <ToggleGroup
           size="sm"
           variant="outline"
@@ -327,6 +333,13 @@ export function FriendsTab({
             {interpolate(t.contacts.filterClose, { count: formatNumber(counts.close, locale) })}
           </ToggleGroupItem>
         </ToggleGroup>
+
+        <SearchInput
+          value={query}
+          onValueChange={setQuery}
+          placeholder={t.contacts.searchPlaceholder}
+          className="w-full sm:w-72"
+        />
       </div>
 
       {loadError ? (
@@ -352,7 +365,7 @@ export function FriendsTab({
               <SearchIcon aria-hidden="true" />
             </EmptyMedia>
             <EmptyTitle>{t.contacts.noSearchResultsTitle}</EmptyTitle>
-            <EmptyDescription>{t.contacts.noFriendsDescription}</EmptyDescription>
+            <EmptyDescription>{t.contacts.noFriendMatchesDescription}</EmptyDescription>
           </EmptyHeader>
           <EmptyContent>
             <Button
@@ -382,7 +395,11 @@ export function FriendsTab({
             const aliasInputId = `friend-alias-${contact.user_id}`;
 
             return (
-              <Card key={contact.user_id} size="sm" className="flex flex-col">
+              <ContextMenu key={contact.user_id}>
+                <ContextMenuTrigger
+                  className="select-text"
+                  render={<Card size="sm" />}
+                >
                 <CardHeader>
                   <Button
                     type="button"
@@ -390,13 +407,13 @@ export function FriendsTab({
                     onClick={() => onViewProfile(contact)}
                     className="h-auto min-w-0 justify-start gap-3 p-1 text-start"
                   >
-                    <Avatar className="size-10 shrink-0">
+                    <Avatar size="lg" className="shrink-0">
                       {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
                       <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
                       {online ? <AvatarBadge aria-hidden="true" className="bg-status-live" /> : null}
                     </Avatar>
-                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <CardTitle render={<h3 />} className="min-w-0 truncate text-sm">
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <CardTitle render={<span />} className="min-w-0 truncate text-sm">
                         <ContactName
                           displayName={contact.display_name}
                           alias={contact.alias}
@@ -412,35 +429,52 @@ export function FriendsTab({
                         online={online}
                         lastOnlineAt={contact.last_online_at}
                       />
-                    </div>
+                    </span>
                   </Button>
 
                   <CardAction>
                     <DropdownMenu>
-                      <DropdownMenuTrigger
-                        render={
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
-                            disabled={isBusy}
-                            aria-label={interpolate(t.common.actionsForAria, { name })}
-                          />
-                        }
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <DropdownMenuTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  disabled={isBusy}
+                                  aria-label={interpolate(t.common.actionsForAria, { name })}
+                                />
+                              }
+                            />
+                          }
+                        >
+                          {isBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
+                        </TooltipTrigger>
+                        <TooltipContent>{t.common.actions}</TooltipContent>
+                      </Tooltip>
+                      <DropdownMenuContent
+                        align="end"
+                        className="min-w-48"
+                        finalFocus={menuFinalFocus}
                       >
-                        {isBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end" className="min-w-48">
                         <DropdownMenuGroup>
-                          <DropdownMenuItem onClick={() => onViewProfile(contact)}>
+                          <DropdownMenuItem
+                            onClick={() => runDialogAction(() => onViewProfile(contact))}
+                          >
                             <UserIcon aria-hidden="true" />
                             <span>{t.contacts.viewProfileAction}</span>
                           </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => startAliasEdit(contact)}>
+                          <DropdownMenuItem
+                            onClick={() => runDialogAction(() => startAliasEdit(contact))}
+                          >
                             <PencilIcon aria-hidden="true" />
                             <span>{t.inbox.aliasLabel}</span>
                           </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => onInviteToGroups(contact)}>
+                          <DropdownMenuItem
+                            onClick={() => runDialogAction(() => onInviteToGroups(contact))}
+                          >
                             <UsersIcon aria-hidden="true" />
                             <span>{t.contacts.inviteToGroupsAction}</span>
                           </DropdownMenuItem>
@@ -465,7 +499,11 @@ export function FriendsTab({
                           ) : (
                             <DropdownMenuItem
                               variant="destructive"
-                              onClick={() => setConfirmAction({ kind: "block", contact })}
+                              onClick={() =>
+                                runDialogAction(() =>
+                                  setConfirmAction({ kind: "block", contact }),
+                                )
+                              }
                             >
                               <ShieldBanIcon aria-hidden="true" />
                               <span>{t.inbox.blockUserAction}</span>
@@ -473,7 +511,11 @@ export function FriendsTab({
                           )}
                           <DropdownMenuItem
                             variant="destructive"
-                            onClick={() => setConfirmAction({ kind: "unfriend", contact })}
+                            onClick={() =>
+                              runDialogAction(() =>
+                                setConfirmAction({ kind: "unfriend", contact }),
+                              )
+                            }
                           >
                             <UserMinusIcon aria-hidden="true" />
                             <span>{t.contacts.removeFriendAction}</span>
@@ -495,68 +537,96 @@ export function FriendsTab({
                           <Badge variant="secondary">{t.contacts.aliasBadge}</Badge>
                         ) : null}
                         {contact.is_blocked ? (
-                          <Badge variant="destructive">{t.inbox.blockUserAction}</Badge>
+                          <Badge variant="destructive">{t.contacts.blockedBadge}</Badge>
                         ) : null}
                         {contact.phone_number ? (
-                          <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                            {contact.phone_number}
+                          <span className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground tabular-nums">
+                            <span>{contact.phone_number}</span>
+                            <CopyButton
+                              value={contact.phone_number}
+                              label={t.common.copy}
+                            />
                           </span>
                         ) : null}
                       </div>
                     ) : null}
 
                     {isEditingAlias ? (
-                      <Field>
-                        <FieldLabel htmlFor={aliasInputId} className="sr-only">
-                          {t.inbox.aliasLabel}
-                        </FieldLabel>
-                        <InputGroup>
-                          <InputGroupInput
-                            ref={aliasInputRef}
-                            id={aliasInputId}
-                            placeholder={t.inbox.aliasPlaceholder}
-                            value={aliasDraft}
-                            onCompositionEnd={onCompositionEnd}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" && !isImeComposing(e)) {
-                                e.preventDefault();
-                                void saveAlias(contact);
-                              } else if (e.key === "Escape") {
-                                cancelAliasEdit();
-                              }
-                            }}
-                            onChange={(e) => setAliasDraft(e.target.value)}
-                          />
-                          <InputGroupAddon align="inline-end" className="gap-0.5">
-                            <InputGroupButton
-                              size="icon-xs"
+                      <FieldGroup>
+                        <Field data-disabled={isSavingAlias || undefined}>
+                          <FieldLabel htmlFor={aliasInputId} className="sr-only">
+                            {t.inbox.aliasLabel}
+                          </FieldLabel>
+                          <InputGroup data-disabled={isSavingAlias ? "true" : undefined}>
+                            <InputGroupInput
+                              ref={aliasInputRef}
+                              id={aliasInputId}
                               disabled={isSavingAlias}
-                              aria-label={t.inbox.saveAliasAction}
-                              onClick={() => void saveAlias(contact)}
-                            >
-                              {isSavingAlias ? <Spinner /> : <CheckIcon aria-hidden="true" />}
-                            </InputGroupButton>
-                            {contact.alias ? (
-                              <InputGroupButton
-                                size="icon-xs"
-                                disabled={isSavingAlias}
-                                aria-label={t.inbox.clearAliasAction}
-                                onClick={() => void clearAlias(contact)}
-                              >
-                                <TrashIcon aria-hidden="true" />
-                              </InputGroupButton>
-                            ) : null}
-                            <InputGroupButton
-                              size="icon-xs"
-                              disabled={isSavingAlias}
-                              aria-label={t.common.cancel}
-                              onClick={cancelAliasEdit}
-                            >
-                              <XIcon aria-hidden="true" />
-                            </InputGroupButton>
-                          </InputGroupAddon>
-                        </InputGroup>
-                      </Field>
+                              placeholder={t.inbox.aliasPlaceholder}
+                              value={aliasDraft}
+                              onCompositionEnd={onCompositionEnd}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && !isImeComposing(e)) {
+                                  e.preventDefault();
+                                  void saveAlias(contact);
+                                } else if (e.key === "Escape") {
+                                  cancelAliasEdit();
+                                }
+                              }}
+                              onChange={(e) => setAliasDraft(e.target.value)}
+                            />
+                            <InputGroupAddon align="inline-end" className="gap-0.5">
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={
+                                    <InputGroupButton
+                                      size="icon-xs"
+                                      disabled={isSavingAlias}
+                                      aria-label={t.inbox.saveAliasAction}
+                                      onClick={() => void saveAlias(contact)}
+                                    />
+                                  }
+                                >
+                                  {isSavingAlias ? <Spinner /> : <CheckIcon aria-hidden="true" />}
+                                </TooltipTrigger>
+                                <TooltipContent>{t.inbox.saveAliasAction}</TooltipContent>
+                              </Tooltip>
+                              {contact.alias ? (
+                                <Tooltip>
+                                  <TooltipTrigger
+                                    render={
+                                      <InputGroupButton
+                                        size="icon-xs"
+                                        disabled={isSavingAlias}
+                                        aria-label={t.inbox.clearAliasAction}
+                                        onClick={() => void clearAlias(contact)}
+                                      />
+                                    }
+                                  >
+                                    <TrashIcon aria-hidden="true" />
+                                  </TooltipTrigger>
+                                  <TooltipContent>{t.inbox.clearAliasAction}</TooltipContent>
+                                </Tooltip>
+                              ) : null}
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={
+                                    <InputGroupButton
+                                      size="icon-xs"
+                                      disabled={isSavingAlias}
+                                      aria-label={t.common.cancel}
+                                      onClick={cancelAliasEdit}
+                                    />
+                                  }
+                                >
+                                  <XIcon aria-hidden="true" />
+                                </TooltipTrigger>
+                                <TooltipContent>{t.common.cancel}</TooltipContent>
+                              </Tooltip>
+                            </InputGroupAddon>
+                          </InputGroup>
+                        </Field>
+                      </FieldGroup>
                     ) : null}
                   </CardContent>
                 ) : (
@@ -581,13 +651,86 @@ export function FriendsTab({
                     variant="ghost"
                     size="sm"
                     onClick={() => startAliasEdit(contact)}
-                    aria-label={interpolate(t.common.editItemAria, { name })}
+                    aria-label={`${t.inbox.aliasLabel} — ${name}`}
                   >
                     <PencilIcon data-icon="inline-start" aria-hidden="true" />
-                    <span>{t.contacts.aliasBadge}</span>
+                    <span>{t.inbox.aliasLabel}</span>
                   </Button>
                 </CardFooter>
-              </Card>
+                </ContextMenuTrigger>
+                <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                  <ContextMenuGroup>
+                    <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
+                  </ContextMenuGroup>
+                  <ContextMenuSeparator />
+                  <ContextMenuGroup>
+                    <ContextMenuItem onClick={() => onOpenChat(contact)}>
+                      <MessageSquareIcon aria-hidden="true" />
+                      <span>{t.contacts.messageAction}</span>
+                    </ContextMenuItem>
+                    <ContextMenuItem onClick={() => runDialogAction(() => onViewProfile(contact))}>
+                      <UserIcon aria-hidden="true" />
+                      <span>{t.contacts.viewProfileAction}</span>
+                    </ContextMenuItem>
+                    <ContextMenuItem onClick={() => runDialogAction(() => startAliasEdit(contact))}>
+                      <PencilIcon aria-hidden="true" />
+                      <span>{t.inbox.aliasLabel}</span>
+                    </ContextMenuItem>
+                    <ContextMenuItem
+                      onClick={() => runDialogAction(() => onInviteToGroups(contact))}
+                    >
+                      <UsersIcon aria-hidden="true" />
+                      <span>{t.contacts.inviteToGroupsAction}</span>
+                    </ContextMenuItem>
+                  </ContextMenuGroup>
+
+                  <ContextMenuSeparator />
+
+                  <ContextMenuGroup>
+                    <ContextMenuItem
+                      disabled={isBusy}
+                      onClick={() => void handleToggleFeedBlock(contact)}
+                    >
+                      <EyeOffIcon aria-hidden="true" />
+                      <span>
+                        {contact.is_feed_blocked
+                          ? t.inbox.unblockFeedAction
+                          : t.inbox.blockFeedAction}
+                      </span>
+                    </ContextMenuItem>
+                    {contact.is_blocked ? (
+                      <ContextMenuItem
+                        disabled={isBusy}
+                        onClick={() => void handleUnblock(contact)}
+                      >
+                        <UserCheckIcon aria-hidden="true" />
+                        <span>{t.inbox.unblockUserAction}</span>
+                      </ContextMenuItem>
+                    ) : (
+                      <ContextMenuItem
+                        variant="destructive"
+                        disabled={isBusy}
+                        onClick={() =>
+                          runDialogAction(() => setConfirmAction({ kind: "block", contact }))
+                        }
+                      >
+                        <ShieldBanIcon aria-hidden="true" />
+                        <span>{t.inbox.blockUserAction}</span>
+                      </ContextMenuItem>
+                    )}
+                    <ContextMenuItem
+                      variant="destructive"
+                      disabled={isBusy}
+                      onClick={() =>
+                        runDialogAction(() => setConfirmAction({ kind: "unfriend", contact }))
+                      }
+                    >
+                      <UserMinusIcon aria-hidden="true" />
+                      <span>{t.contacts.removeFriendAction}</span>
+                    </ContextMenuItem>
+                  </ContextMenuGroup>
+                </ContextMenuContent>
+              </ContextMenu>
             );
           })}
         </div>

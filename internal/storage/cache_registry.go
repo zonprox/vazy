@@ -31,6 +31,12 @@ type ManagedCache interface {
 	Flush() (entriesRemoved int, bytesFreed int64)
 }
 
+// BlobCacheInvalidator is an optional interface implemented by ManagedCaches
+// that cache archived media blobs by (accountID, blobID) and support targeted eviction.
+type BlobCacheInvalidator interface {
+	DeleteBlob(accountID, blobID string)
+}
+
 // CacheRegistry provides thread-safe registration, inspection, and selective or full flushing
 // of named in-memory caches without touching persisted SQLite or MediaVault data.
 type CacheRegistry interface {
@@ -40,6 +46,7 @@ type CacheRegistry interface {
 	StatsByName(name string) (CacheStats, bool)
 	Flush(names ...string) CacheFlushResult
 	FlushAll() CacheFlushResult
+	InvalidateBlob(accountID, blobID string)
 }
 
 type cacheRegistry struct {
@@ -159,6 +166,24 @@ func (r *cacheRegistry) FlushAll() CacheFlushResult {
 		res.BytesFreed += freed
 	}
 	return res
+}
+
+func (r *cacheRegistry) InvalidateBlob(accountID, blobID string) {
+	if strings.TrimSpace(blobID) == "" {
+		return
+	}
+	r.mu.RLock()
+	targets := make([]BlobCacheInvalidator, 0, len(r.caches))
+	for _, c := range r.caches {
+		if inv, ok := c.(BlobCacheInvalidator); ok {
+			targets = append(targets, inv)
+		}
+	}
+	r.mu.RUnlock()
+
+	for _, inv := range targets {
+		inv.DeleteBlob(accountID, blobID)
+	}
 }
 
 // FuncCache adapts lightweight flush-only subsystem caches (e.g. Zalo metadata or AI provider caches)

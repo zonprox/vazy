@@ -78,8 +78,13 @@ func NewR2Syncer(endpoint string, interval time.Duration, dbPath string, masterK
 		interval: interval,
 		dbPath:   filepath.Clean(dbPath),
 		aead:     aead,
-		client:   &http.Client{Timeout: 30 * time.Second},
-		logger:   logger,
+		client: &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		logger: logger,
 	}, nil
 }
 
@@ -109,12 +114,18 @@ func (s *R2Syncer) RestoreOnBoot(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("build r2 restore request: %w", err)
 	}
+	if gwTok := os.Getenv("VAZY_R2_GATEWAY_TOKEN"); gwTok != "" {
+		req.Header.Set("Authorization", "Bearer "+gwTok)
+	}
 
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("fetch r2 snapshot: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode == http.StatusNotFound {
 		s.logger.Info("no existing R2 snapshot found; starting fresh database")
@@ -175,12 +186,7 @@ func (s *R2Syncer) FlushNow(ctx context.Context) error {
 		return err
 	}
 
-	rawDB, err := os.ReadFile(filepath.Clean(tmpPath))
-	if err != nil {
-		return fmt.Errorf("read temp snapshot: %w", err)
-	}
-
-	envelope, err := s.sealEnvelope(rawDB)
+	envelope, err := s.sealEnvelopeFromFile(filepath.Clean(tmpPath))
 	if err != nil {
 		return err
 	}
@@ -191,12 +197,18 @@ func (s *R2Syncer) FlushNow(ctx context.Context) error {
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Vazy-Snapshot-Epoch", strconv.FormatUint(epoch, 10))
+	if gwTok := os.Getenv("VAZY_R2_GATEWAY_TOKEN"); gwTok != "" {
+		req.Header.Set("Authorization", "Bearer "+gwTok)
+	}
 
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("upload r2 snapshot: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("r2 snapshot upload failed with HTTP %d", resp.StatusCode)
@@ -233,7 +245,24 @@ func (s *R2Syncer) Run(ctx context.Context) {
 	}
 }
 
-func (s *R2Syncer) sealEnvelope(plaintext []byte) ([]byte, error) {
+// sealEnvelopeFromFile reads tmpPath into a single pre-sized buffer and encrypts in-place,
+// halving peak heap allocation during periodic R2 flushes.
+func (s *R2Syncer) sealEnvelopeFromFile(path string) ([]byte, error) {
+	f, err := os.Open(path) // #nosec G304 -- internal caller-created temp snapshot path
+	if err != nil {
+		return nil, fmt.Errorf("open temp snapshot: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat temp snapshot: %w", err)
+	}
+	size := fi.Size()
+	if size < 0 || size > r2MaxSnapshotSize {
+		return nil, fmt.Errorf("temp snapshot size %d out of bounds", size)
+	}
+
 	nonceSize := s.aead.NonceSize()
 	nonce := make([]byte, nonceSize)
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
@@ -241,13 +270,15 @@ func (s *R2Syncer) sealEnvelope(plaintext []byte) ([]byte, error) {
 	}
 
 	headerLen := len(r2SnapshotMagic) + 4 + nonceSize
-	out := make([]byte, headerLen, headerLen+len(plaintext)+s.aead.Overhead())
-	copy(out[0:8], r2SnapshotMagic)
-	binary.BigEndian.PutUint32(out[8:12], r2SnapshotVersion)
-	copy(out[12:12+nonceSize], nonce)
+	buf := make([]byte, headerLen+int(size), headerLen+int(size)+s.aead.Overhead())
+	copy(buf[0:8], r2SnapshotMagic)
+	binary.BigEndian.PutUint32(buf[8:12], r2SnapshotVersion)
+	copy(buf[12:12+nonceSize], nonce)
 
-	out = s.aead.Seal(out, nonce, plaintext, []byte(r2SnapshotAAD))
-	return out, nil
+	if _, err := io.ReadFull(f, buf[headerLen:]); err != nil {
+		return nil, fmt.Errorf("read temp snapshot: %w", err)
+	}
+	return s.aead.Seal(buf[:headerLen], nonce, buf[headerLen:], []byte(r2SnapshotAAD)), nil
 }
 
 func (s *R2Syncer) openEnvelope(envelope []byte) ([]byte, error) {

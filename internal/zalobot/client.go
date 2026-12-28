@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -33,8 +34,24 @@ func RedactToken(s, token string) string {
 	out := botTokenPathPattern.ReplaceAllString(s, "/bot[REDACTED]/")
 	if token != "" {
 		out = strings.ReplaceAll(out, token, "[REDACTED]")
+		if escaped := url.PathEscape(token); escaped != token {
+			out = strings.ReplaceAll(out, escaped, "[REDACTED]")
+		}
 	}
 	return out
+}
+
+func sanitizeBotDescription(raw, token string) string {
+	clean := strings.TrimSpace(RedactToken(raw, token))
+	const maxDescBytes = 512
+	if len(clean) > maxDescBytes {
+		cut := maxDescBytes
+		for cut > 0 && !utf8.RuneStart(clean[cut]) {
+			cut--
+		}
+		clean = clean[:cut] + "..."
+	}
+	return clean
 }
 
 func sanitizeBotError(err error, token string) error {
@@ -340,7 +357,7 @@ func (c *Client) callRaw(ctx context.Context, token, method string, body any) (j
 				default:
 					return nil, &APIError{
 						ErrorCode:   code,
-						Description: env.Description,
+						Description: sanitizeBotDescription(env.Description, token),
 						HTTPStatus:  resp.StatusCode,
 					}
 				}
@@ -352,7 +369,7 @@ func (c *Client) callRaw(ctx context.Context, token, method string, body any) (j
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &APIError{
 			ErrorCode:   resp.StatusCode,
-			Description: string(respBytes),
+			Description: sanitizeBotDescription(string(respBytes), token),
 			HTTPStatus:  resp.StatusCode,
 		}
 	}

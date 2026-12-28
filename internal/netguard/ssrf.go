@@ -63,8 +63,13 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("::/96"),           // RFC 4291 Deprecated IPv4-compatible IPv6
 	netip.MustParsePrefix("100::/64"),        // RFC 6666 Discard-Only
 	netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo tunneling
+	netip.MustParsePrefix("2001:2::/48"),     // RFC 5180 Benchmarking
+	netip.MustParsePrefix("2001:10::/28"),    // RFC 4843 ORCHID
+	netip.MustParsePrefix("2001:20::/28"),    // RFC 7343 ORCHIDv2
 	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 Documentation
 	netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
+	netip.MustParsePrefix("3fff::/20"),       // RFC 9637 Documentation
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 8215 IPv4-translated
 	netip.MustParsePrefix("fec0::/10"),       // RFC 3879 Deprecated site-local
 }
 
@@ -207,7 +212,13 @@ func (s *streamLimitReadCloser) Close() error {
 // FetchStream opens an SSRF-hardened streaming HTTPS GET request (supporting single-range requests)
 // without buffering large payloads in memory. Callers must close result.Body.
 func (f *Fetcher) FetchStream(ctx context.Context, rawURL string, maxBytes int64, rangeHeader string) (*StreamResult, error) {
-	parsed, err := validateTargetURL(rawURL, nil)
+	return f.FetchStreamWithAllowedHosts(ctx, rawURL, maxBytes, rangeHeader, nil)
+}
+
+// FetchStreamWithAllowedHosts opens an SSRF-hardened streaming HTTPS GET request while enforcing
+// allowedHosts on both the initial URL and every HTTP redirect hop.
+func (f *Fetcher) FetchStreamWithAllowedHosts(ctx context.Context, rawURL string, maxBytes int64, rangeHeader string, allowedHosts []string) (*StreamResult, error) {
+	parsed, err := validateTargetURL(rawURL, allowedHosts)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +233,7 @@ func (f *Fetcher) FetchStream(ctx context.Context, rawURL string, maxBytes int64
 		}
 	}
 
-	client := f.newStreamClient(nil, defaultFetchTimeout)
+	client := f.newStreamClient(allowedHosts, defaultFetchTimeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("build stream request: %w", err)
@@ -336,16 +347,10 @@ func (f *Fetcher) newStreamClient(allowedHosts []string, headerTimeout time.Dura
 	return f.buildHTTPClient(allowedHosts, headerTimeout, 0)
 }
 
-func (f *Fetcher) buildHTTPClient(allowedHosts []string, headerTimeout, totalTimeout time.Duration) *http.Client {
+func (f *Fetcher) buildHTTPClient(allowedHosts []string, _ time.Duration, totalTimeout time.Duration) *http.Client {
+	// Always reuse the shared HTTP/2 connection pool; per-call deadlines are enforced via
+	// context.WithTimeout / http.Client.Timeout without disabling keep-alives.
 	transport := f.getSharedTransport()
-	// If a caller requests a non-default ResponseHeaderTimeout, clone the transport settings
-	// with that header timeout; otherwise reuse the shared HTTP/2 connection pool.
-	if headerTimeout > 0 && headerTimeout != defaultFetchTimeout {
-		cloned := transport.Clone()
-		cloned.ResponseHeaderTimeout = headerTimeout
-		cloned.DisableKeepAlives = true
-		transport = cloned
-	}
 
 	return &http.Client{
 		Transport: transport,

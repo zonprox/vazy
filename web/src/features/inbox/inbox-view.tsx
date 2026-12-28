@@ -14,7 +14,7 @@ import {
   PanelRightIcon,
   PinIcon,
   RefreshCwIcon,
-  Settings2Icon,
+  SlidersHorizontalIcon,
   SparklesIcon,
 } from "lucide-react";
 import { AccountBadge } from "@/components/account-badge";
@@ -71,6 +71,7 @@ import {
   MessageScrollerItem,
   MessageScrollerProvider,
   MessageScrollerViewport,
+  useMessageScroller,
 } from "@/components/ui/message-scroller";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
@@ -138,6 +139,27 @@ import { ChatComposer } from "./chat-composer";
 import { CopilotDock } from "./copilot-dock";
 import { RichMessageRow } from "./rich-message";
 import { ThreadRail } from "./thread-rail";
+import {
+  buildMessageStylesForText,
+  buildScopeDefaults,
+  computeMuteUntilEpochMs,
+  DEFAULT_DRAFT_STYLE_STATE,
+  inferAttachmentKind,
+  normalizeEpochMs,
+  resolveMentionPayload,
+  resolveThreadBucket,
+  type ComposerModalKind,
+  type ConfirmActionState,
+  type DocumentPreviewItem,
+  type DraftStyleState,
+  type HiddenPinIntent,
+  type MediaLightboxItem,
+  type MutePreset,
+  type QueuedAttachment,
+  type ThreadBucket,
+  type ThreadFilter,
+  type TypingState,
+} from "./types";
 
 const InfoDrawer = React.lazy(() =>
   import("./info-drawer").then((m) => ({ default: m.InfoDrawer })),
@@ -163,27 +185,30 @@ const DocumentPreviewDialog = React.lazy(() =>
 const ConfirmActionDialog = React.lazy(() =>
   import("./inbox-modals").then((m) => ({ default: m.ConfirmActionDialog })),
 );
-import {
-  buildMessageStylesForText,
-  buildScopeDefaults,
-  computeMuteUntilEpochMs,
-  DEFAULT_DRAFT_STYLE_STATE,
-  inferAttachmentKind,
-  normalizeEpochMs,
-  resolveMentionPayload,
-  resolveThreadBucket,
-  type ComposerModalKind,
-  type ConfirmActionState,
-  type DocumentPreviewItem,
-  type DraftStyleState,
-  type HiddenPinIntent,
-  type MediaLightboxItem,
-  type MutePreset,
-  type QueuedAttachment,
-  type ThreadBucket,
-  type ThreadFilter,
-  type TypingState,
-} from "./types";
+
+function MessageScrollerJumpBridge({
+  scrollToMessageRef,
+}: {
+  scrollToMessageRef: React.RefObject<
+    | ((
+        messageId: string,
+        options?: {
+          align?: "start" | "center" | "end" | "nearest";
+          behavior?: ScrollBehavior;
+        },
+      ) => boolean)
+    | null
+  >;
+}) {
+  const { scrollToMessage } = useMessageScroller();
+  React.useLayoutEffect(() => {
+    scrollToMessageRef.current = scrollToMessage;
+    return () => {
+      scrollToMessageRef.current = null;
+    };
+  }, [scrollToMessage, scrollToMessageRef]);
+  return null;
+}
 
 interface DaySection {
   dayKey: string;
@@ -489,6 +514,7 @@ export default function InboxView() {
   const { locale, t } = useI18n();
   const isDesktopSplit = useBreakpointMatches(1024);
   const isDesktopThreePane = useBreakpointMatches(1280);
+  const userSelectedThreadRef = React.useRef(false);
 
   // Pane 1 State
   const initialThreadsKey = `inbox:threads:${activeAccountId ?? "all"}:all:`;
@@ -522,6 +548,9 @@ export default function InboxView() {
   const lastThreadsServerTimeRef = React.useRef<number>(0);
   const threadsCursorRef = React.useRef<string>("");
   const threadsFilterKeyRef = React.useRef<string>("");
+  const threadsAbortRef = React.useRef<AbortController | null>(null);
+  const loadMoreAbortRef = React.useRef<AbortController | null>(null);
+  const deltaThreadsAbortRef = React.useRef<AbortController | null>(null);
   const [hasMoreThreads, setHasMoreThreads] = React.useState(false);
   const [loadingMoreThreads, setLoadingMoreThreads] = React.useState(false);
   const failedPayloadsRef = React.useRef<
@@ -580,6 +609,7 @@ export default function InboxView() {
         styleState: DraftStyleState;
         urgency: 0 | 1 | 2;
         ttlMs: number;
+        mentionSelections: Array<{ uid: string; label: string }>;
       }
     >
   >(new Map());
@@ -589,8 +619,9 @@ export default function InboxView() {
     styleState,
     urgency,
     ttlMs,
+    mentionSelections,
   });
-  composerStateRef.current = { draft, styleState, urgency, ttlMs };
+  composerStateRef.current = { draft, styleState, urgency, ttlMs, mentionSelections };
 
   // Pane 3 Info & Board State
   const [infoDrawerOpen, setInfoDrawerOpen] = React.useState(false);
@@ -703,34 +734,26 @@ export default function InboxView() {
   threadsRef.current = threads;
   const messagesRef = React.useRef<MessageDTO[]>(messages);
   messagesRef.current = messages;
+  const messagesOwnerKeyRef = React.useRef<string | null>(null);
   const sending = selectedKey !== null && sendingThreadKey === selectedKey;
 
   const upsertMessageInThreadStateAndCache = React.useCallback(
     (aid: string, tid: string, msg: MessageDTO) => {
-      const cacheKey = `inbox:messages:${aid}:${tid}`;
+      const targetKey = `${aid}:${tid}`;
+      const cacheKey = `inbox:messages:${targetKey}`;
       const cached = getCached<MessageDTO[]>(cacheKey);
+      const ownsCurrentMessages =
+        activeThreadKeyRef.current === targetKey && messagesOwnerKeyRef.current === targetKey;
       if (cached) {
         setCached(cacheKey, reconcileMessageIntoList(cached.data, msg), 60_000);
-      } else if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+      } else if (ownsCurrentMessages) {
         setCached(cacheKey, reconcileMessageIntoList(messagesRef.current, msg), 60_000);
       }
-      if (activeThreadKeyRef.current === `${aid}:${tid}`) {
-        setMessages((prev) => reconcileMessageIntoList(prev, msg));
-      }
-    },
-    [],
-  );
-
-  const patchMessagesInThreadStateAndCache = React.useCallback(
-    (aid: string, tid: string, updater: (prev: MessageDTO[]) => MessageDTO[]) => {
-      const cacheKey = `inbox:messages:${aid}:${tid}`;
-      const cached = getCached<MessageDTO[]>(cacheKey);
-      if (cached) {
-        setCached(cacheKey, updater(cached.data), 60_000);
-      }
-      if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+      if (ownsCurrentMessages) {
         setMessages((prev) => {
-          const next = updater(prev);
+          if (messagesOwnerKeyRef.current !== targetKey) return prev;
+          const next = reconcileMessageIntoList(prev, msg);
+          messagesRef.current = next;
           setCached(cacheKey, next, 60_000);
           return next;
         });
@@ -739,27 +762,65 @@ export default function InboxView() {
     [],
   );
 
-  // Only tick periodic clock when an active typing, mute, or takeover expiry timer exists.
-  const hasActiveEphemeralTimer = React.useMemo(() => {
+  const patchMessagesInThreadStateAndCache = React.useCallback(
+    (aid: string, tid: string, updater: (prev: MessageDTO[]) => MessageDTO[]) => {
+      const targetKey = `${aid}:${tid}`;
+      const cacheKey = `inbox:messages:${targetKey}`;
+      const cached = getCached<MessageDTO[]>(cacheKey);
+      if (cached) {
+        setCached(cacheKey, updater(cached.data), 60_000);
+      }
+      if (activeThreadKeyRef.current === targetKey && messagesOwnerKeyRef.current === targetKey) {
+        setMessages((prev) => {
+          if (messagesOwnerKeyRef.current !== targetKey) return prev;
+          const next = updater(prev);
+          messagesRef.current = next;
+          setCached(cacheKey, next, 60_000);
+          return next;
+        });
+      }
+    },
+    [],
+  );
+
+  // Schedule a single timeout for the exact nearest typing/mute/takeover expiry instead of
+  // polling every 5s and re-rendering the entire Inbox workspace while timers are active.
+  const nextEphemeralExpiryMs = React.useMemo(() => {
+    let nearest = Number.POSITIVE_INFINITY;
     for (const entry of Object.values(typingByThreadKey)) {
-      if (entry.expiresAt > nowMs) return true;
-    }
-    for (const th of threads) {
-      if (
-        (th.takeover_until > 0 && normalizeEpochMs(th.takeover_until) > nowMs) ||
-        (th.mute_until && th.mute_until > 0 && normalizeEpochMs(th.mute_until) > nowMs)
-      ) {
-        return true;
+      if (entry.expiresAt > nowMs && entry.expiresAt < nearest) {
+        nearest = entry.expiresAt;
       }
     }
-    return false;
+    for (const th of threads) {
+      if (th.takeover_until > 0) {
+        const exp = normalizeEpochMs(th.takeover_until);
+        if (exp > nowMs && exp < nearest) nearest = exp;
+      }
+      if (th.mute_until && th.mute_until > 0) {
+        const exp = normalizeEpochMs(th.mute_until);
+        if (exp > nowMs && exp < nearest) nearest = exp;
+      }
+    }
+    return Number.isFinite(nearest) ? nearest : null;
   }, [typingByThreadKey, threads, nowMs]);
 
   React.useEffect(() => {
-    if (!hasActiveEphemeralTimer) return;
-    const id = window.setInterval(() => setNowMs(Date.now()), 5_000);
-    return () => window.clearInterval(id);
-  }, [hasActiveEphemeralTimer]);
+    if (nextEphemeralExpiryMs === null) return;
+    const delay = Math.min(Math.max(nextEphemeralExpiryMs - Date.now() + 50, 250), 2_147_483_647);
+    const id = window.setTimeout(() => setNowMs(Date.now()), delay);
+    return () => window.clearTimeout(id);
+  }, [nextEphemeralExpiryMs]);
+
+  const syncBatchMsgTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(() => {
+    return () => {
+      if (syncBatchMsgTimerRef.current !== null) {
+        clearTimeout(syncBatchMsgTimerRef.current);
+        syncBatchMsgTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Load Labels, Friends & Online Presence for active accounts (deduplicated + throttled)
   const metadataInFlightRef = React.useRef<Set<string>>(new Set());
@@ -834,12 +895,21 @@ export default function InboxView() {
       const filterKey = `${activeAccountId ?? "all"}:${effectiveFilter}:${effectiveFilter === "labels" && selectedLabelKey ? selectedLabelKey : ""}`;
       if (threadsFilterKeyRef.current !== filterKey) {
         threadsFilterKeyRef.current = filterKey;
+        loadMoreAbortRef.current?.abort();
+        loadMoreAbortRef.current = null;
+        deltaThreadsAbortRef.current?.abort();
+        deltaThreadsAbortRef.current = null;
+        setLoadingMoreThreads(false);
         threadsEtagRef.current = undefined;
         lastThreadsServerTimeRef.current = 0;
         threadsCursorRef.current = "";
         loadMoreCooldownUntilRef.current = 0;
         setHasMoreThreads(false);
       }
+      threadsAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      threadsAbortRef.current = ctrl;
+
       const cacheKey = `inbox:threads:${filterKey}`;
       const canCache = effectiveFilter !== "hidden";
       const cached = canCache ? getCached<InboxThreadDTO[]>(cacheKey) : null;
@@ -853,6 +923,7 @@ export default function InboxView() {
       try {
         const res = await zaloApi.inbox.listThreadsPage(activeAccountId, {
           limit: 50,
+          signal: ctrl.signal,
           ...(effectiveFilter === "hidden" ? { filter: "hidden" as const } : {}),
           ...(effectiveFilter === "labels" && parsedLabelFilter
             ? { labelId: parsedLabelFilter.labelId }
@@ -860,6 +931,9 @@ export default function InboxView() {
           ...(effectivePin ? { pin: effectivePin } : {}),
           ...(threadsEtagRef.current ? { etag: threadsEtagRef.current } : {}),
         });
+        if (ctrl.signal.aborted || threadsFilterKeyRef.current !== filterKey) {
+          return;
+        }
         if (res.etag) {
           threadsEtagRef.current = res.etag;
         }
@@ -894,9 +968,14 @@ export default function InboxView() {
           }
         });
       } catch (err) {
+        if (ctrl.signal.aborted || threadsFilterKeyRef.current !== filterKey) {
+          return;
+        }
         setThreadsError(err instanceof Error ? err.message : t.common.errorGeneric);
       } finally {
-        setLoadingThreads(false);
+        if (threadsAbortRef.current === ctrl) {
+          setLoadingThreads(false);
+        }
       }
     },
     [
@@ -917,19 +996,30 @@ export default function InboxView() {
     }
     const effectiveFilter = threadFilter;
     const effectivePin = hiddenPinRef.current;
+    const expectedFilterKey = threadsFilterKeyRef.current;
+    loadMoreAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    loadMoreAbortRef.current = ctrl;
     setLoadingMoreThreads(true);
     try {
       const res = await zaloApi.inbox.listThreadsPage(activeAccountId, {
         limit: 50,
         cursor: threadsCursorRef.current,
+        signal: ctrl.signal,
         ...(effectiveFilter === "hidden" ? { filter: "hidden" as const } : {}),
         ...(effectiveFilter === "labels" && parsedLabelFilter
           ? { labelId: parsedLabelFilter.labelId }
           : {}),
         ...(effectivePin ? { pin: effectivePin } : {}),
       });
+      if (ctrl.signal.aborted || threadsFilterKeyRef.current !== expectedFilterKey) {
+        return;
+      }
       if (res.threads.length > 100) {
         await yieldToMain();
+        if (ctrl.signal.aborted || threadsFilterKeyRef.current !== expectedFilterKey) {
+          return;
+        }
       }
       threadsCursorRef.current = res.next_cursor;
       loadMoreCooldownUntilRef.current = 0;
@@ -940,10 +1030,15 @@ export default function InboxView() {
         });
       }
     } catch {
+      if (ctrl.signal.aborted || threadsFilterKeyRef.current !== expectedFilterKey) {
+        return;
+      }
       // Back off automatic bottom-scroll retries after transient errors; manual click retries immediately
       loadMoreCooldownUntilRef.current = Date.now() + 5_000;
     } finally {
-      setLoadingMoreThreads(false);
+      if (loadMoreAbortRef.current === ctrl) {
+        setLoadingMoreThreads(false);
+      }
     }
   }, [
     hasMoreThreads,
@@ -968,22 +1063,33 @@ export default function InboxView() {
     }
     const effectiveFilter = threadFilter;
     const effectivePin = hiddenPinRef.current;
+    const expectedFilterKey = threadsFilterKeyRef.current;
+    deltaThreadsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    deltaThreadsAbortRef.current = ctrl;
     try {
       const res = await zaloApi.inbox.listThreadsPage(activeAccountId, {
         limit: 100,
         updated_after: updatedAfter,
+        signal: ctrl.signal,
         ...(effectiveFilter === "hidden" ? { filter: "hidden" as const } : {}),
         ...(effectiveFilter === "labels" && parsedLabelFilter
           ? { labelId: parsedLabelFilter.labelId }
           : {}),
         ...(effectivePin ? { pin: effectivePin } : {}),
       });
+      if (ctrl.signal.aborted || threadsFilterKeyRef.current !== expectedFilterKey) {
+        return;
+      }
       if (res.server_time_ms > 0) {
         lastThreadsServerTimeRef.current = res.server_time_ms;
       }
       if (res.notModified || res.threads.length === 0) return;
       if (res.threads.length > 100) {
         await yieldToMain();
+        if (ctrl.signal.aborted || threadsFilterKeyRef.current !== expectedFilterKey) {
+          return;
+        }
       }
       threadsEtagRef.current = undefined;
       React.startTransition(() => {
@@ -1034,6 +1140,7 @@ export default function InboxView() {
         setThreadFilter("all");
         setSelectedLabelKey(null);
       }
+      userSelectedThreadRef.current = true;
       setSelectedKey(targetKey);
       consumePendingInboxTarget();
       return;
@@ -1062,10 +1169,19 @@ export default function InboxView() {
       setThreadBucket("priority");
       setThreadFilter("all");
       setSelectedLabelKey(null);
+      userSelectedThreadRef.current = true;
       setSelectedKey(targetKey);
       consumePendingInboxTarget();
+      void fetchSingleThread(accountId, threadId);
     }
-  }, [pendingInboxTarget, threads, loadingThreads, accounts, consumePendingInboxTarget]);
+  }, [
+    pendingInboxTarget,
+    threads,
+    loadingThreads,
+    accounts,
+    consumePendingInboxTarget,
+    fetchSingleThread,
+  ]);
 
   // Load Messages for selected thread (limit 50 page + instant LRU SWR cache)
   const loadMessages = React.useCallback(
@@ -1073,9 +1189,12 @@ export default function InboxView() {
       messagesAbortRef.current?.abort();
       const ctrl = new AbortController();
       messagesAbortRef.current = ctrl;
-      const cacheKey = `inbox:messages:${accountId}:${threadId}`;
+      const targetKey = `${accountId}:${threadId}`;
+      const cacheKey = `inbox:messages:${targetKey}`;
       const cached = getCached<MessageDTO[]>(cacheKey);
       if (cached && !silent) {
+        messagesOwnerKeyRef.current = targetKey;
+        messagesRef.current = cached.data;
         setMessages(cached.data);
         setLoadingMessages(false);
       } else if (!silent) {
@@ -1089,7 +1208,7 @@ export default function InboxView() {
           limit: 50,
           signal: ctrl.signal,
         });
-        if (ctrl.signal.aborted) return;
+        if (ctrl.signal.aborted || activeThreadKeyRef.current !== targetKey) return;
         localHasMoreOlderRef.current = res.has_more;
         const pendingLocal = (getCached<MessageDTO[]>(cacheKey)?.data ?? []).filter(
           (m) => m.delivery_status === "sending" || m.delivery_status === "failed",
@@ -1097,12 +1216,14 @@ export default function InboxView() {
         const list =
           pendingLocal.length > 0 ? mergeMessagesIntoList(res.messages, pendingLocal) : res.messages;
         setCached(cacheKey, list, 60_000);
+        messagesOwnerKeyRef.current = targetKey;
+        messagesRef.current = list;
         setMessages(list);
         const lastMsg = list[list.length - 1];
         const lastMsgId = lastMsg ? lastMsg.zalo_msg_id || lastMsg.id : "";
         if (lastMsg && !lastMsg.is_self && lastMsgId && !chatSettingsRef.current.block_seen) {
           const seenKey = `${accountId}:${threadId}:${lastMsgId}`;
-          if (!seenSentRef.current.has(seenKey)) {
+          if (userSelectedThreadRef.current && !seenSentRef.current.has(seenKey)) {
             if (seenSentRef.current.size >= 500) {
               seenSentRef.current.clear();
             }
@@ -1124,6 +1245,9 @@ export default function InboxView() {
 
   React.useEffect(() => {
     return () => {
+      threadsAbortRef.current?.abort();
+      loadMoreAbortRef.current?.abort();
+      deltaThreadsAbortRef.current?.abort();
       messagesAbortRef.current?.abort();
       for (const ctrl of detailsAbortsRef.current.values()) {
         ctrl.abort();
@@ -1151,8 +1275,17 @@ export default function InboxView() {
         prevState.styleState.strike ||
         prevState.styleState.size !== "normal" ||
         prevState.styleState.colorCode !== null;
-      if (prevState.draft || prevState.urgency !== 0 || prevState.ttlMs !== 0 || hasCustomStyle) {
-        draftsByThreadRef.current.set(prevKey, { ...prevState });
+      if (
+        prevState.draft ||
+        prevState.urgency !== 0 ||
+        prevState.ttlMs !== 0 ||
+        hasCustomStyle ||
+        prevState.mentionSelections.length > 0
+      ) {
+        draftsByThreadRef.current.set(prevKey, {
+          ...prevState,
+          mentionSelections: [...prevState.mentionSelections],
+        });
       } else {
         draftsByThreadRef.current.delete(prevKey);
       }
@@ -1163,18 +1296,39 @@ export default function InboxView() {
     setLoadingHistory(false);
     setReplyTo(null);
     setQueuedAttachments([]);
-    setMentionSelections([]);
     setGroupError(null);
+    if (prevKey !== nextKey) {
+      const nextCacheKey = nextKey ? `inbox:messages:${nextKey}` : null;
+      const hydratedMessages = nextCacheKey
+        ? (getCached<MessageDTO[]>(nextCacheKey)?.data ?? [])
+        : [];
+      messagesOwnerKeyRef.current = nextKey;
+      messagesRef.current = hydratedMessages;
+      setMessages(hydratedMessages);
+      setThreadApprovals([]);
+      setBoards([]);
+      setContactDetail(null);
+      setMutualGroups([]);
+      setGroupDetail(null);
+      setPendingMembers([]);
+      setBlockedMembers([]);
+      setActiveScope(null);
+      setScopeError(null);
+    }
 
     const saved = nextKey ? draftsByThreadRef.current.get(nextKey) : undefined;
     setDraft(saved?.draft ?? "");
     setStyleState(saved?.styleState ?? DEFAULT_DRAFT_STYLE_STATE);
     setUrgency(saved?.urgency ?? 0);
     setTtlMs(saved?.ttlMs ?? 0);
+    setMentionSelections(saved?.mentionSelections ?? []);
 
     if (!selectedAccountId || !selectedThreadId) {
       messagesAbortRef.current?.abort();
+      messagesOwnerKeyRef.current = null;
+      messagesRef.current = [];
       setMessages([]);
+      setThreadApprovals([]);
       return;
     }
     void loadMessages(selectedAccountId, selectedThreadId);
@@ -2079,35 +2233,45 @@ export default function InboxView() {
             const curAid = selectedAccountId;
             const curTid = selectedThreadId;
             const batchMode = typeof event.payload.mode === "string" ? event.payload.mode : "";
-            const currentMessages = messagesRef.current;
-            const oldest = currentMessages[0];
-            const latest = currentMessages[currentMessages.length - 1];
-            const beforeSentAt = oldest ? normalizeEpochMs(oldest.sent_at) : 0;
-            const afterSentAt = latest ? normalizeEpochMs(latest.sent_at) : 0;
-            const messageQuery =
-              batchMode === "history"
-                ? currentMessages.length >= 50 && beforeSentAt > 0
-                  ? { limit: 50, before_sent_at: beforeSentAt }
-                  : { limit: 50 }
-                : {
-                    limit: 50,
-                    ...(afterSentAt > 0 ? { after_sent_at: afterSentAt } : {}),
-                  };
-            void zaloApi.inbox
-              .listMessagesPage(curAid, curTid, messageQuery)
-              .then(async (res) => {
-                if (res.messages.length > 100) {
-                  await yieldToMain();
-                }
-                if (res.messages.length > 0) {
-                  React.startTransition(() => {
-                    patchMessagesInThreadStateAndCache(curAid, curTid, (prev) =>
-                      mergeMessagesIntoList(prev, res.messages),
-                    );
-                  });
-                }
-              })
-              .catch(() => {});
+            if (syncBatchMsgTimerRef.current !== null) {
+              clearTimeout(syncBatchMsgTimerRef.current);
+            }
+            syncBatchMsgTimerRef.current = setTimeout(() => {
+              syncBatchMsgTimerRef.current = null;
+              const targetKey = `${curAid}:${curTid}`;
+              const currentMessages =
+                messagesOwnerKeyRef.current === targetKey
+                  ? messagesRef.current
+                  : (getCached<MessageDTO[]>(`inbox:messages:${targetKey}`)?.data ?? []);
+              const oldest = currentMessages[0];
+              const latest = currentMessages[currentMessages.length - 1];
+              const beforeSentAt = oldest ? normalizeEpochMs(oldest.sent_at) : 0;
+              const afterSentAt = latest ? normalizeEpochMs(latest.sent_at) : 0;
+              const messageQuery =
+                batchMode === "history"
+                  ? currentMessages.length >= 50 && beforeSentAt > 0
+                    ? { limit: 50, before_sent_at: beforeSentAt }
+                    : { limit: 50 }
+                  : {
+                      limit: 50,
+                      ...(afterSentAt > 0 ? { after_sent_at: afterSentAt } : {}),
+                    };
+              void zaloApi.inbox
+                .listMessagesPage(curAid, curTid, messageQuery)
+                .then(async (res) => {
+                  if (res.messages.length > 100) {
+                    await yieldToMain();
+                  }
+                  if (res.messages.length > 0) {
+                    React.startTransition(() => {
+                      patchMessagesInThreadStateAndCache(curAid, curTid, (prev) =>
+                        mergeMessagesIntoList(prev, res.messages),
+                      );
+                    });
+                  }
+                })
+                .catch(() => {});
+            }, 180);
           }
           break;
         }
@@ -2258,24 +2422,21 @@ export default function InboxView() {
           if (approvalObj && approvalObj.id) {
             const appAid = approvalObj.account_id || evAid;
             const appTid = approvalObj.thread_id || evTid;
-            let added = false;
+            const isNewApproval = !seenApprovalIdsRef.current.has(approvalObj.id);
+            seenApprovalIdsRef.current.add(approvalObj.id);
             if (selectedAccountId && selectedThreadId && appAid === selectedAccountId && appTid === selectedThreadId) {
-              setThreadApprovals((prev) => {
-                if (prev.some((it) => it.id === approvalObj.id)) return prev;
-                added = true;
-                return [approvalObj, ...prev];
-              });
+              setThreadApprovals((prev) =>
+                prev.some((it) => it.id === approvalObj.id) ? prev : [approvalObj, ...prev],
+              );
             }
-            if (appAid && appTid) {
+            if (isNewApproval && appAid && appTid) {
               React.startTransition(() => {
                 setThreads((prev) =>
                   prev.map((th) =>
                     th.account_id === appAid && th.thread_id === appTid
                       ? {
                           ...th,
-                          pending_approvals: added
-                            ? th.pending_approvals + 1
-                            : Math.max(1, th.pending_approvals + 1),
+                          pending_approvals: th.pending_approvals + 1,
                         }
                       : th,
                   ),
@@ -2306,6 +2467,7 @@ export default function InboxView() {
           const appAid = appObj?.account_id || evAid;
           const appTid = appObj?.thread_id || evTid;
           if (resolvedId) {
+            seenApprovalIdsRef.current.delete(resolvedId);
             setThreadApprovals((prev) => prev.filter((it) => it.id !== resolvedId));
             setLinkedApproval((prev) => (prev?.id === resolvedId ? null : prev));
             if (appAid && appTid) {
@@ -2339,7 +2501,12 @@ export default function InboxView() {
           if (selectedAccountId && selectedThreadId) {
             const curAid = selectedAccountId;
             const curTid = selectedThreadId;
-            const latest = messagesRef.current[messagesRef.current.length - 1];
+            const targetKey = `${curAid}:${curTid}`;
+            const curMsgs =
+              messagesOwnerKeyRef.current === targetKey
+                ? messagesRef.current
+                : (getCached<MessageDTO[]>(`inbox:messages:${targetKey}`)?.data ?? []);
+            const latest = curMsgs[curMsgs.length - 1];
             const afterSentAt = latest ? normalizeEpochMs(latest.sent_at) : 0;
             void zaloApi.inbox
               .listMessagesPage(curAid, curTid, {
@@ -2385,7 +2552,12 @@ export default function InboxView() {
 
   const loadDeltaMessages = React.useCallback(
     async (aid: string, tid: string) => {
-      const latest = messagesRef.current[messagesRef.current.length - 1];
+      const targetKey = `${aid}:${tid}`;
+      const curMsgs =
+        messagesOwnerKeyRef.current === targetKey
+          ? messagesRef.current
+          : (getCached<MessageDTO[]>(`inbox:messages:${targetKey}`)?.data ?? []);
+      const latest = curMsgs[curMsgs.length - 1];
       const afterSentAt = latest ? normalizeEpochMs(latest.sent_at) : 0;
       if (afterSentAt <= 0) {
         await loadMessages(aid, tid, true);
@@ -2416,7 +2588,7 @@ export default function InboxView() {
   React.useEffect(() => {
     const prev = prevWsConnectedRef.current;
     prevWsConnectedRef.current = wsConnected;
-    if (!wsConnected && prev !== false) {
+    if (prev === true && !wsConnected) {
       wsDisconnectedAtRef.current = Date.now();
     } else if (prev === false && wsConnected) {
       const disconnectedMs =
@@ -2492,7 +2664,7 @@ export default function InboxView() {
     return sections;
   }, [messages, locale, t.inbox.todayMarker, t.inbox.yesterdayMarker]);
 
-  // Media Proxy 15m Resign Helper
+  // Media Proxy 15m Resign Helper (LRU capped at 200 entries)
   const handleResignMediaUrl = React.useCallback(
     async (accountId: string, url: string, msgId: string): Promise<string | null> => {
       try {
@@ -2502,7 +2674,14 @@ export default function InboxView() {
         });
         const nextUrl = res.urls[url];
         if (nextUrl) {
-          setResignedUrls((prev) => ({ ...prev, [url]: nextUrl }));
+          setResignedUrls((prev) => {
+            const entries = Object.entries(prev).filter(([key]) => key !== url);
+            entries.push([url, nextUrl]);
+            if (entries.length > 200) {
+              entries.splice(0, entries.length - 200);
+            }
+            return Object.fromEntries(entries);
+          });
           return nextUrl;
         }
       } catch {
@@ -2524,6 +2703,7 @@ export default function InboxView() {
   }, []);
 
   const handleSelectThreadKey = React.useCallback((key: string) => {
+    userSelectedThreadRef.current = true;
     setSelectedKey(key);
     setMobileThreadsOpen(false);
   }, []);
@@ -2532,8 +2712,14 @@ export default function InboxView() {
     void loadThreads();
   }, [loadThreads]);
 
-  const handleOpenNewChat = React.useCallback(() => setNewChatOpen(true), []);
-  const handleOpenNewGroup = React.useCallback(() => setNewGroupOpen(true), []);
+  const handleOpenNewChat = React.useCallback(() => {
+    setMobileThreadsOpen(false);
+    setNewChatOpen(true);
+  }, []);
+  const handleOpenNewGroup = React.useCallback(() => {
+    setMobileThreadsOpen(false);
+    setNewGroupOpen(true);
+  }, []);
 
   const handleSubmitHiddenPin = async (intent: HiddenPinIntent, pin: string) => {
     setHiddenPinError(null);
@@ -2558,7 +2744,7 @@ export default function InboxView() {
         await zaloApi.conversations.updateHiddenPin(intent.accountId, pin);
         setHiddenPin(pin);
         setHiddenPinIntent(null);
-        toast.add({ title: t.common.save, type: "success" });
+        toast.add({ title: t.common.savedToast, type: "success" });
       }
     } catch {
       setHiddenPinError(t.inbox.hiddenPinWrongError);
@@ -2733,8 +2919,40 @@ export default function InboxView() {
     if (activeThreadKeyRef.current === targetKey) {
       setGroupDetail(nextGroup);
     }
+    setThreads((prev) =>
+      prev.map((th) =>
+        th.account_id === nextGroup.account_id && th.thread_id === nextGroup.group_id
+          ? {
+              ...th,
+              ...(nextGroup.name ? { display_name: nextGroup.name } : {}),
+              ...(nextGroup.avatar_url ? { avatar_url: nextGroup.avatar_url } : {}),
+            }
+          : th,
+      ),
+    );
     invalidateCache(`inbox:details:group:${nextGroup.account_id}:${nextGroup.group_id}`);
     invalidateCache(`inbox:details:group_admin:${nextGroup.account_id}:${nextGroup.group_id}`);
+  }, []);
+
+  const handleContactUpdated = React.useCallback((aid: string, nextContact: ZaloContactDTO) => {
+    if (!aid) return;
+    if (activeThreadKeyRef.current === `${aid}:${nextContact.user_id}`) {
+      setContactDetail(nextContact);
+    }
+    setThreads((prev) =>
+      prev.map((th) =>
+        th.account_id === aid && th.thread_id === nextContact.user_id
+          ? {
+              ...th,
+              alias: nextContact.alias,
+              display_name:
+                nextContact.alias || nextContact.display_name || nextContact.zalo_name || th.display_name,
+              ...(nextContact.avatar_url ? { avatar_url: nextContact.avatar_url } : {}),
+            }
+          : th,
+      ),
+    );
+    invalidateCache(`inbox:details:contact:${aid}:${nextContact.user_id}`);
   }, []);
 
   const handleToggleThreadLabel = React.useCallback(
@@ -2772,6 +2990,7 @@ export default function InboxView() {
   );
 
   const handleDeleteChat = React.useCallback((th: InboxThreadDTO) => {
+    setMobileThreadsOpen(false);
     setConfirmAction({ kind: "delete_chat", thread: th });
   }, []);
 
@@ -2909,6 +3128,13 @@ export default function InboxView() {
               msg_id: replyTo.zalo_msg_id || replyTo.id,
               sender_uid: replyTo.sender_uid,
               sender_name: replyTo.sender_name,
+              ...(replyTo.sender_alias ? { sender_alias: replyTo.sender_alias } : {}),
+              ...(replyTo.sender_original_name
+                ? { sender_original_name: replyTo.sender_original_name }
+                : {}),
+              ...(replyTo.is_encrypted || replyTo.msg_type === "e2ee"
+                ? { is_encrypted: true }
+                : {}),
               text: replyTo.content_text,
             },
           }
@@ -3069,7 +3295,6 @@ export default function InboxView() {
   const handleSendSticker = async (st: StickerItemDTO) => {
     if (!selectedThread) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
-    const expectedKey = `${aid}:${tid}`;
     try {
       const res = await zaloApi.inbox.sendSticker(aid, tid, {
         id: st.id,
@@ -3084,14 +3309,25 @@ export default function InboxView() {
         ...(st.duration ? { duration: st.duration } : {}),
         ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
       });
-      invalidateCache(`inbox:messages:${aid}:${tid}`);
-      if (activeThreadKeyRef.current === expectedKey) {
-        setMessages((prev) => {
-          const next = prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message];
-          setCached(`inbox:messages:${aid}:${tid}`, next, 60_000);
-          return next;
-        });
-      }
+      upsertMessageInThreadStateAndCache(aid, tid, res.message);
+      const sentAt = normalizeEpochMs(res.message.sent_at || Date.now());
+      React.startTransition(() => {
+        setThreads((prev) =>
+          sortThreads(
+            prev.map((th) =>
+              th.account_id === aid && th.thread_id === tid
+                ? {
+                    ...th,
+                    last_message: res.message.content_text || t.inbox.stickerLabel,
+                    last_message_encrypted: false,
+                    last_message_recalled: false,
+                    last_sent_at: Math.max(normalizeEpochMs(th.last_sent_at), sentAt),
+                  }
+                : th,
+            ),
+          ),
+        );
+      });
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     }
@@ -3100,7 +3336,6 @@ export default function InboxView() {
   const handleSendGif = async (gif: GiphyGifDTO) => {
     if (!selectedThread) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
-    const expectedKey = `${aid}:${tid}`;
     try {
       const res = await zaloApi.inbox.sendRichMessage(aid, tid, {
         text: "",
@@ -3116,12 +3351,20 @@ export default function InboxView() {
           },
         ],
       });
-      invalidateCache(`inbox:messages:${aid}:${tid}`);
-      if (activeThreadKeyRef.current === expectedKey) {
-        setMessages((prev) =>
-          prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
-        );
-      }
+      upsertMessageInThreadStateAndCache(aid, tid, res.message);
+      setThreads((prev) =>
+        sortThreads(
+          prev.map((th) =>
+            th.account_id === aid && th.thread_id === tid
+              ? {
+                  ...th,
+                  last_message: res.message.content_text || t.inbox.gifLabel,
+                  last_sent_at: res.message.sent_at || Date.now(),
+                }
+              : th,
+          ),
+        ),
+      );
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     }
@@ -3130,7 +3373,6 @@ export default function InboxView() {
   const handleSendVoiceBlob = async (blob: Blob, fileName: string, durationMs: number) => {
     if (!selectedThread) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
-    const expectedKey = `${aid}:${tid}`;
     try {
       const form = new FormData();
       form.append("file", new File([blob], fileName, { type: blob.type || "audio/webm" }));
@@ -3141,12 +3383,20 @@ export default function InboxView() {
         duration_ms: durationMs,
         ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
       });
-      invalidateCache(`inbox:messages:${aid}:${tid}`);
-      if (activeThreadKeyRef.current === expectedKey) {
-        setMessages((prev) =>
-          prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
-        );
-      }
+      upsertMessageInThreadStateAndCache(aid, tid, res.message);
+      setThreads((prev) =>
+        sortThreads(
+          prev.map((th) =>
+            th.account_id === aid && th.thread_id === tid
+              ? {
+                  ...th,
+                  last_message: res.message.content_text || t.inbox.voiceLabel,
+                  last_sent_at: res.message.sent_at || Date.now(),
+                }
+              : th,
+          ),
+        ),
+      );
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     }
@@ -3266,13 +3516,49 @@ export default function InboxView() {
     [patchMessagesInThreadStateAndCache, t.common.errorGeneric],
   );
 
-  const handleJumpToMessage = React.useCallback((zaloMsgId: string) => {
-    const el = document.getElementById(`msg-${zaloMsgId}`);
-    if (el) {
+  const seenApprovalIdsRef = React.useRef<Set<string>>(new Set());
+  const scrollerJumpRef = React.useRef<
+    | ((
+        messageId: string,
+        options?: {
+          align?: "start" | "center" | "end" | "nearest";
+          behavior?: ScrollBehavior;
+        },
+      ) => boolean)
+    | null
+  >(null);
+  const groupMessageIdByMsgIdRef = React.useRef<Map<string, string>>(new Map());
+
+  const handleJumpToMessage = React.useCallback(
+    (zaloMsgId: string) => {
       const reducedMotion =
         typeof window !== "undefined" &&
         window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      el.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
+      const behavior: ScrollBehavior = reducedMotion ? "auto" : "smooth";
+      const groupMessageId = groupMessageIdByMsgIdRef.current.get(zaloMsgId);
+      const scrolledViaApi = groupMessageId
+        ? Boolean(scrollerJumpRef.current?.(groupMessageId, { align: "center", behavior }))
+        : false;
+      const el = document.getElementById(`msg-${zaloMsgId}`);
+      if (scrolledViaApi) {
+        if (groupMessageId !== zaloMsgId) {
+          if (el) {
+            el.scrollIntoView({ behavior, block: "center" });
+          } else {
+            requestAnimationFrame(() => {
+              document.getElementById(`msg-${zaloMsgId}`)?.scrollIntoView({
+                behavior,
+                block: "center",
+              });
+            });
+          }
+        }
+      } else if (el) {
+        el.scrollIntoView({ behavior, block: "center" });
+      } else {
+        toast.add({ title: t.inbox.messageNotLoadedToast, type: "info" });
+        return;
+      }
       setHighlightedMsgId(zaloMsgId);
       if (highlightTimerRef.current !== undefined) {
         window.clearTimeout(highlightTimerRef.current);
@@ -3281,8 +3567,9 @@ export default function InboxView() {
         highlightTimerRef.current = undefined;
         setHighlightedMsgId((prev) => (prev === zaloMsgId ? null : prev));
       }, 2_000);
-    }
-  }, []);
+    },
+    [t.inbox.messageNotLoadedToast],
+  );
 
   const handleForwardMessage = React.useCallback((m: MessageDTO) => {
     setComposerModal({ kind: "forward", message: m });
@@ -3303,11 +3590,28 @@ export default function InboxView() {
   }, []);
 
   const handleUndoMessage = React.useCallback((m: MessageDTO) => {
-    setConfirmAction({ kind: "undo_message", message: m });
+    const cur = selectedThreadRef.current;
+    if (!cur) return;
+    setConfirmAction({
+      kind: "undo_message",
+      accountId: m.account_id || cur.account_id,
+      threadId: m.thread_id || cur.thread_id,
+      threadType: cur.thread_type,
+      message: m,
+    });
   }, []);
 
   const handleDeleteMessage = React.useCallback((m: MessageDTO, onlyMe: boolean) => {
-    setConfirmAction({ kind: "delete_message", message: m, onlyMe });
+    const cur = selectedThreadRef.current;
+    if (!cur) return;
+    setConfirmAction({
+      kind: "delete_message",
+      accountId: m.account_id || cur.account_id,
+      threadId: m.thread_id || cur.thread_id,
+      threadType: cur.thread_type,
+      message: m,
+      onlyMe,
+    });
   }, []);
 
   const handleTogglePinMessage = React.useCallback(
@@ -3318,13 +3622,10 @@ export default function InboxView() {
       const targetId = msg.zalo_msg_id || msg.id;
       try {
         await zaloApi.boards.setMessagePinned(aid, tid, targetId, nextPinned);
-        if (activeThreadKeyRef.current === `${aid}:${tid}`) {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === msg.id ? { ...m, is_pinned: nextPinned } : m)),
-          );
-        }
+        patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+          prev.map((m) => (m.id === msg.id ? { ...m, is_pinned: nextPinned } : m)),
+        );
         invalidateCache(`inbox:details:boards:${aid}:${tid}`);
-        invalidateCache(`inbox:messages:${aid}:${tid}`);
         void loadThreadDetails({ force: true, section: "boards" });
         toast.add({
           title: nextPinned ? t.inbox.pinnedMessageToast : t.inbox.unpinnedMessageToast,
@@ -3339,6 +3640,7 @@ export default function InboxView() {
     },
     [
       loadThreadDetails,
+      patchMessagesInThreadStateAndCache,
       t.inbox.pinnedMessageToast,
       t.inbox.unpinnedMessageToast,
       t.common.errorGeneric,
@@ -3513,21 +3815,33 @@ export default function InboxView() {
         text: trimmed,
         ...(quoteId ? { quote_msg_id: quoteId } : {}),
       });
-      invalidateCache(`inbox:messages:${aid}:${tid}`);
+      upsertMessageInThreadStateAndCache(aid, tid, res.message);
+      const previewText = buildPreviewFromMessage(res.message) || trimmed;
+      const sentAt = normalizeEpochMs(res.message.sent_at || Date.now());
       if (typeof res.takeover_until === "number") {
         setNowMs(Date.now());
+      }
+      React.startTransition(() => {
         setThreads((prev) =>
-          prev.map((th) =>
-            th.account_id === aid && th.thread_id === tid
-              ? { ...th, takeover_until: res.takeover_until! }
-              : th,
+          sortThreads(
+            prev.map((th) =>
+              th.account_id === aid && th.thread_id === tid
+                ? {
+                    ...th,
+                    last_message: previewText,
+                    last_message_encrypted: false,
+                    last_message_recalled: false,
+                    last_sent_at: Math.max(normalizeEpochMs(th.last_sent_at), sentAt),
+                    ...(typeof res.takeover_until === "number"
+                      ? { takeover_until: res.takeover_until }
+                      : {}),
+                  }
+                : th,
+            ),
           ),
         );
-      }
+      });
       if (activeThreadKeyRef.current === expectedKey) {
-        setMessages((prev) =>
-          prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
-        );
         setAiSuggestions([]);
         setAiDraftTarget(null);
         setAiInstruction("");
@@ -3604,8 +3918,7 @@ export default function InboxView() {
         );
         break;
       case "undo_message": {
-        if (!selectedThread) return;
-        const { account_id: aid, thread_id: tid, thread_type: ttype } = selectedThread;
+        const { accountId: aid, threadId: tid, threadType: ttype } = state;
         await zaloApi.inbox.undoMessage(aid, state.message.zalo_msg_id || state.message.id, {
           thread_id: tid,
           thread_type: ttype,
@@ -3628,8 +3941,7 @@ export default function InboxView() {
         break;
       }
       case "delete_message": {
-        if (!selectedThread) return;
-        const { account_id: aid, thread_id: tid } = selectedThread;
+        const { accountId: aid, threadId: tid } = state;
         await zaloApi.inbox.deleteMessage(aid, state.message.zalo_msg_id || state.message.id, {
           thread_id: tid,
           only_me: state.onlyMe,
@@ -3678,8 +3990,28 @@ export default function InboxView() {
         setThreadFilter("all");
         void loadThreads("all", null);
         break;
+      case "delete_reminder":
+        await zaloApi.boards.removeReminder(state.accountId, state.threadId, state.reminderId);
+        invalidateCache(`inbox:details:boards:${state.accountId}:${state.threadId}`);
+        void loadThreadDetails({ force: true, section: "boards" });
+        break;
+      case "upgrade_community":
+        await zaloApi.groups.upgradeToCommunity(state.accountId, state.groupId);
+        invalidateCache(`inbox:details:group:${state.accountId}:${state.groupId}`);
+        void loadThreadDetails({ force: true, section: "group" });
+        break;
     }
-    toast.add({ title: t.common.save, type: "success" });
+    const successToast =
+      state.kind === "delete_chat" ||
+      state.kind === "delete_message" ||
+      state.kind === "delete_reminder"
+        ? t.inbox.deletedToast
+        : state.kind === "block_user"
+          ? t.contacts.userBlockedToast
+          : state.kind === "upgrade_community"
+            ? t.inbox.upgradedCommunityToast
+            : t.common.savedToast;
+    toast.add({ title: successToast, type: "success" });
   };
 
   // AI Pause State
@@ -3846,6 +4178,21 @@ export default function InboxView() {
     return map;
   }, [selectedFriends, groupDetail?.members, selectedThread, contactDetail?.alias]);
 
+  const memberAvatarById = React.useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const f of selectedFriends) {
+      if (f.avatar_url) map[f.user_id] = f.avatar_url;
+    }
+    for (const m of groupDetail?.members ?? []) {
+      if (m.avatar_url) map[m.user_id] = m.avatar_url;
+    }
+    if (selectedThread && selectedThread.thread_type === "user" && !selectedThread.is_my_cloud) {
+      const directAvatar = contactDetail?.avatar_url || selectedThread.avatar_url;
+      if (directAvatar) map[selectedThread.thread_id] = directAvatar;
+    }
+    return map;
+  }, [selectedFriends, groupDetail?.members, selectedThread, contactDetail?.avatar_url]);
+
   const threadTitle = selectedThread
     ? selectedThread.is_my_cloud
       ? t.inbox.myCloudTitle
@@ -3861,7 +4208,7 @@ export default function InboxView() {
     [accounts],
   );
 
-  const threadRailNode = (
+  const renderThreadRail = (showSyncHistoryAction: boolean) => (
     <ThreadRail
       threads={threads}
       loading={loadingThreads}
@@ -3878,6 +4225,7 @@ export default function InboxView() {
       hiddenUnlocked={Boolean(hiddenPin)}
       syncingHistory={syncingHistory}
       canSyncHistory={syncableAccountIds.length > 0}
+      showSyncHistoryAction={showSyncHistoryAction}
       preserveRecalled={chatSettings.preserve_recalled}
       hasMoreThreads={hasMoreThreads}
       loadingMoreThreads={loadingMoreThreads}
@@ -3918,16 +4266,19 @@ export default function InboxView() {
     const items: MediaLightboxItem[] = [];
     for (const msg of messages) {
       if (msg.is_recalled && !chatSettings.preserve_recalled) continue;
+      const msgId = msg.zalo_msg_id || msg.id;
       for (const att of msg.attachments ?? []) {
         if (att.kind !== "image") continue;
         const raw = att.url || att.thumb_url || "";
         if (!raw) continue;
-        const resolved = resignedUrls[raw] ?? raw;
-        if (seen.has(resolved)) continue;
-        seen.add(resolved);
+        const stableKey = `${msgId}:${raw}`;
+        if (seen.has(stableKey)) continue;
+        seen.add(stableKey);
         items.push({
           accountId: msg.account_id,
-          url: resolved,
+          msgId,
+          rawUrl: raw,
+          url: resignedUrls[raw] ?? raw,
           title: att.file_name || att.title || t.inbox.imageAlt,
         });
       }
@@ -3940,6 +4291,7 @@ export default function InboxView() {
       <React.Suspense fallback={<SectionLoadingSkeleton variant="panel" rows={4} />}>
         <InfoDrawer
           thread={selectedThread}
+          account={accountById[selectedThread.account_id]}
           messages={messages}
           boards={boards}
           contactDetail={contactDetail}
@@ -3968,6 +4320,7 @@ export default function InboxView() {
           nowMs={nowMs}
           onRefreshDetails={handleRefreshDetailsForce}
           onSelectThread={(aid, tid) => {
+            userSelectedThreadRef.current = true;
             setSelectedKey(`${aid}:${tid}`);
             if (!isDesktopThreePane) setInfoDrawerOpen(false);
           }}
@@ -3982,10 +4335,69 @@ export default function InboxView() {
           onOpenComposerModal={setComposerModal}
           onScopeUpdated={handleScopeSynced}
           onGroupUpdated={handleGroupUpdated}
-          onContactUpdated={setContactDetail}
+          onContactUpdated={handleContactUpdated}
         />
       </React.Suspense>
     ) : null;
+
+  const [mountedModals, setMountedModals] = React.useState({
+    hiddenPin: false,
+    newChat: false,
+    newGroup: false,
+    composerTools: false,
+    lightbox: false,
+    docPreview: false,
+    confirmAction: false,
+  });
+
+  React.useEffect(() => {
+    setMountedModals((prev) => {
+      const next = {
+        hiddenPin: prev.hiddenPin || hiddenPinIntent !== null,
+        newChat: prev.newChat || newChatOpen,
+        newGroup: prev.newGroup || newGroupOpen,
+        composerTools: prev.composerTools || composerModal !== null,
+        lightbox: prev.lightbox || lightboxItem !== null,
+        docPreview: prev.docPreview || previewDocItem !== null,
+        confirmAction: prev.confirmAction || confirmAction !== null,
+      };
+      if (
+        next.hiddenPin === prev.hiddenPin &&
+        next.newChat === prev.newChat &&
+        next.newGroup === prev.newGroup &&
+        next.composerTools === prev.composerTools &&
+        next.lightbox === prev.lightbox &&
+        next.docPreview === prev.docPreview &&
+        next.confirmAction === prev.confirmAction
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [
+    hiddenPinIntent,
+    newChatOpen,
+    newGroupOpen,
+    composerModal,
+    lightboxItem,
+    previewDocItem,
+    confirmAction,
+  ]);
+
+  React.useLayoutEffect(() => {
+    const map = new Map<string, string>();
+    for (const section of daySections) {
+      for (const group of section.groups) {
+        const first = group[0];
+        if (!first) continue;
+        for (const msg of group) {
+          if (msg.zalo_msg_id) map.set(msg.zalo_msg_id, first.id);
+          if (msg.id) map.set(msg.id, first.id);
+        }
+      }
+    }
+    groupMessageIdByMsgIdRef.current = map;
+  }, [daySections]);
 
   const threadPaneCard = (
     <Card size="sm" className="flex min-h-0 flex-1">
@@ -3999,26 +4411,28 @@ export default function InboxView() {
           </Badge>
         </CardAction>
       </CardHeader>
-      <CardContent className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {threadRailNode}
+      <CardContent className="flex min-h-0 flex-1 flex-col overflow-clip">
+        {renderThreadRail(false)}
       </CardContent>
     </Card>
   );
 
   const desktopInfoPaneCard = (
-    <Card size="sm" className="flex min-h-0 flex-1 gap-0 py-0">
+    <Card size="sm" padding="none" className="flex min-h-0 flex-1 gap-0">
       <CardHeader className="py-3">
         <CardTitle render={<h2 />} className="text-sm">
           {t.inbox.infoDrawerTitle}
         </CardTitle>
       </CardHeader>
       <Separator />
-      {infoDrawerNode}
+      <CardContent className="flex min-h-0 flex-1 flex-col overflow-clip p-0">
+        {infoDrawerNode}
+      </CardContent>
     </Card>
   );
 
   const chatPaneCard = (
-    <Card size="sm" className="flex min-h-0 flex-1 gap-0 py-0">
+    <Card size="sm" padding="none" className="flex min-h-0 flex-1 gap-0">
             {!selectedThread ? (
               <CardContent className="flex flex-1 items-center justify-center py-10">
                 <Empty>
@@ -4055,7 +4469,7 @@ export default function InboxView() {
                       </Tooltip>
                     ) : null}
 
-                    <Avatar className="size-10 shrink-0">
+                    <Avatar size="lg" className="shrink-0">
                       {sanitizeImageSrc(selectedThread.avatar_url) ? (
                         <AvatarImage src={sanitizeImageSrc(selectedThread.avatar_url)} alt="" />
                       ) : null}
@@ -4105,9 +4519,7 @@ export default function InboxView() {
                             online={selectedOnline}
                             lastOnlineAt={contactDetail?.last_online_at}
                           />
-                        ) : (
-                          <span>{modeLabel(selectedThread.mode)}</span>
-                        )}
+                        ) : null}
                         {takeoverActive ? (
                           <Badge variant="secondary">{t.inbox.aiPausedBadge}</Badge>
                         ) : null}
@@ -4132,7 +4544,7 @@ export default function InboxView() {
                             />
                           }
                         >
-                          <Settings2Icon aria-hidden="true" />
+                          <SlidersHorizontalIcon aria-hidden="true" />
                         </TooltipTrigger>
                         <TooltipContent side="bottom">
                           {stealthActive
@@ -4140,7 +4552,10 @@ export default function InboxView() {
                             : t.inbox.chatPrivacyButton}
                         </TooltipContent>
                       </Tooltip>
-                      <PopoverContent align="end" className="w-80 p-4">
+                      <PopoverContent
+                        align="end"
+                        className="w-80 max-w-[calc(100dvw-2rem)] p-4"
+                      >
                         <div className="flex flex-col gap-3">
                           <div className="flex flex-col gap-0.5">
                             <p className="text-sm font-medium">{t.settings.chatPrivacyTitle}</p>
@@ -4446,7 +4861,7 @@ export default function InboxView() {
                 ) : null}
 
                 {/* Message Canvas */}
-                <CardContent className="flex min-h-0 flex-1 flex-col overflow-hidden py-3">
+                <CardContent className="flex min-h-0 flex-1 flex-col overflow-clip py-3">
                   {messagesError ? (
                     <LoadErrorAlert
                       message={messagesError}
@@ -4483,47 +4898,49 @@ export default function InboxView() {
                     </Empty>
                   ) : (
                     <MessageScrollerProvider key={selectedKey ?? "none"} autoScroll>
+                      <MessageScrollerJumpBridge scrollToMessageRef={scrollerJumpRef} />
                       <MessageScroller className="min-h-[22rem] max-h-[58dvh] flex-1 lg:min-h-0 lg:max-h-none">
-                        <MessageScrollerViewport aria-label={threadTitle || t.inbox.eyebrow}>
-                          <MessageScrollerContent className="gap-4 px-1">
-                            {/* Load Older / Cloud History Controls */}
-                            <MessageScrollerItem messageId="history-controls" deferred={daySections.length > 1}>
-                              <div className="flex flex-wrap items-center justify-center gap-2 py-1">
-                                {hasMoreOlder ? (
-                                  <>
-                                    <Button
-                                      type="button"
-                                      variant="outline"
-                                      size="xs"
-                                      disabled={loadingHistory}
-                                      onClick={() => void handleLoadHistory("older")}
-                                    >
-                                      {loadingHistory ? (
-                                        <Spinner data-icon="inline-start" />
-                                      ) : (
-                                        <HistoryIcon data-icon="inline-start" aria-hidden="true" />
-                                      )}
-                                      <span>{t.inbox.loadOlderAction}</span>
-                                    </Button>
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="xs"
-                                      disabled={loadingHistory}
-                                      onClick={() => void handleLoadHistory("cloud")}
-                                    >
-                                      <CloudIcon data-icon="inline-start" aria-hidden="true" />
-                                      <span>{t.inbox.loadCloudAction}</span>
-                                    </Button>
-                                  </>
-                                ) : (
-                                  <span className="text-xs text-muted-foreground">
-                                    {t.inbox.noMoreHistory}
-                                  </span>
-                                )}
-                              </div>
-                            </MessageScrollerItem>
+                        <MessageScrollerViewport
+                          preserveScrollOnPrepend
+                          aria-label={threadTitle || t.inbox.eyebrow}
+                        >
+                          {/* Load Older / Cloud History Controls kept outside MessageScrollerContent so preserveScrollOnPrepend tracks oldest message item */}
+                          <div className="flex flex-wrap items-center justify-center gap-2 px-1 py-2">
+                            {hasMoreOlder ? (
+                              <>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="xs"
+                                  disabled={loadingHistory}
+                                  onClick={() => void handleLoadHistory("older")}
+                                >
+                                  {loadingHistory ? (
+                                    <Spinner data-icon="inline-start" />
+                                  ) : (
+                                    <HistoryIcon data-icon="inline-start" aria-hidden="true" />
+                                  )}
+                                  <span>{t.inbox.loadOlderAction}</span>
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="xs"
+                                  disabled={loadingHistory}
+                                  onClick={() => void handleLoadHistory("cloud")}
+                                >
+                                  <CloudIcon data-icon="inline-start" aria-hidden="true" />
+                                  <span>{t.inbox.loadCloudAction}</span>
+                                </Button>
+                              </>
+                            ) : (
+                              <Marker variant="separator" className="w-full">
+                                <MarkerContent>{t.inbox.noMoreHistory}</MarkerContent>
+                              </Marker>
+                            )}
+                          </div>
 
+                          <MessageScrollerContent className="min-h-0 gap-4 px-1">
                             {daySections.map((section, sectionIdx) => {
                               const isOlderSection = sectionIdx < daySections.length - 1;
                               return (
@@ -4546,7 +4963,6 @@ export default function InboxView() {
                                     <MessageScrollerItem
                                       key={first.id}
                                       messageId={first.id}
-                                      scrollAnchor={first.is_self}
                                       deferred={isDeferredGroup}
                                     >
                                       <MessageGroup>
@@ -4574,6 +4990,11 @@ export default function InboxView() {
                                               isPinned={msgPinned}
                                               preserveRecalled={chatSettings.preserve_recalled}
                                               showLinkPreviews={chatSettings.show_link_previews}
+                                              senderAvatarUrl={
+                                                msg.is_self
+                                                  ? undefined
+                                                  : memberAvatarById[msg.sender_uid]
+                                              }
                                               memberNameById={memberNameById}
                                               mentionAliasByUid={mentionAliasByUid}
                                               resignedUrls={resignedUrls}
@@ -4614,15 +5035,17 @@ export default function InboxView() {
                   )}
 
                   {activeTyping ? (
-                    <p
+                    <Marker
                       role="status"
                       aria-live="polite"
                       className="pt-1 text-xs font-medium text-brand"
                     >
-                      {activeTyping.senderName
-                        ? `${activeTyping.senderName}: ${t.inbox.typingNotice}`
-                        : t.inbox.typingNotice}
-                    </p>
+                      <MarkerContent className="shimmer motion-reduce:shimmer-none">
+                        {activeTyping.senderName
+                          ? `${activeTyping.senderName}: ${t.inbox.typingNotice}`
+                          : t.inbox.typingNotice}
+                      </MarkerContent>
+                    </Marker>
                   ) : null}
                 </CardContent>
 
@@ -4710,7 +5133,7 @@ export default function InboxView() {
   );
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex w-full min-w-0 flex-col gap-6">
       <PageHeader
         eyebrow={t.inbox.eyebrow}
         title={t.inbox.title}
@@ -4835,16 +5258,16 @@ export default function InboxView() {
               <DrawerTitle>{t.inbox.threadsHeading}</DrawerTitle>
               <DrawerDescription>{t.inbox.noThreadSelectedDescription}</DrawerDescription>
             </DrawerHeader>
-            <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-5 pt-2 pb-5">
-              {threadRailNode}
+            <div className="flex min-h-0 flex-1 flex-col overflow-clip px-5 pt-2 pb-5">
+              {renderThreadRail(true)}
             </div>
           </DrawerContent>
         </Drawer>
       ) : null}
 
-      {/* Lazy-mounted Inbox Modals (loaded only when opened) */}
+      {/* Lazy-mounted Inbox Modals (loaded on first open, kept mounted so Base UI exit transitions & focus restore cleanly) */}
       <React.Suspense fallback={null}>
-        {hiddenPinIntent !== null ? (
+        {mountedModals.hiddenPin || hiddenPinIntent !== null ? (
           <HiddenPinDialog
             intent={hiddenPinIntent}
             errorText={hiddenPinError}
@@ -4860,6 +5283,8 @@ export default function InboxView() {
                   : null) ??
                 activeAccountId ??
                 accounts[0]?.id;
+              setHiddenPinIntent(null);
+              setHiddenPinError(null);
               if (aid) {
                 setConfirmAction({ kind: "reset_hidden_pin", accountId: aid });
               }
@@ -4867,7 +5292,7 @@ export default function InboxView() {
           />
         ) : null}
 
-        {newChatOpen ? (
+        {mountedModals.newChat || newChatOpen ? (
           <NewChatDialog
             open={newChatOpen}
             accounts={accounts}
@@ -4901,12 +5326,13 @@ export default function InboxView() {
                 setThreadFilter("all");
                 setSelectedLabelKey(null);
               }
+              userSelectedThreadRef.current = true;
               setSelectedKey(key);
             }}
           />
         ) : null}
 
-        {newGroupOpen ? (
+        {mountedModals.newGroup || newGroupOpen ? (
           <NewGroupDialog
             open={newGroupOpen}
             accounts={accounts}
@@ -4918,13 +5344,14 @@ export default function InboxView() {
               setThreadFilter("all");
               setSelectedLabelKey(null);
               void loadThreads("all").then(() => {
+                userSelectedThreadRef.current = true;
                 setSelectedKey(`${aid}:${gid}`);
               });
             }}
           />
         ) : null}
 
-        {composerModal !== null ? (
+        {mountedModals.composerTools || composerModal !== null ? (
           <ComposerToolsDialog
             modal={composerModal}
             thread={selectedThread}
@@ -4936,7 +5363,7 @@ export default function InboxView() {
           />
         ) : null}
 
-        {lightboxItem !== null ? (
+        {mountedModals.lightbox || lightboxItem !== null ? (
           <MediaLightboxDialog
             item={lightboxItem}
             gallery={threadImageGallery}
@@ -4946,7 +5373,7 @@ export default function InboxView() {
           />
         ) : null}
 
-        {previewDocItem !== null ? (
+        {mountedModals.docPreview || previewDocItem !== null ? (
           <DocumentPreviewDialog
             item={previewDocItem}
             resignedUrls={resignedUrls}
@@ -4955,7 +5382,7 @@ export default function InboxView() {
           />
         ) : null}
 
-        {confirmAction !== null ? (
+        {mountedModals.confirmAction || confirmAction !== null ? (
           <ConfirmActionDialog
             state={confirmAction}
             onClose={() => setConfirmAction(null)}

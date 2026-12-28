@@ -32,7 +32,7 @@ const (
 )
 
 var (
-	embedScriptPattern = regexp.MustCompile(`https?://[^"'\s]*zalo-chat-static[^"'\s]*/default-embed-render\.([a-zA-Z0-9_-]+)\.js`)
+	embedScriptPattern = regexp.MustCompile(`https://[^"'\s]*zalo-chat-static[^"'\s]*/default-embed-render\.([a-zA-Z0-9_-]+)\.js`)
 	apiVersionPattern  = regexp.MustCompile(`(?i)(?:api[_]?version|zpw_version)\s*[:=]\s*["']?(\d{3,4})["']?`)
 	apiTypePattern     = regexp.MustCompile(`(?i)(?:api[_]?type|zpw_type)\s*[:=]\s*["']?(30|31)["']?`)
 	loginBundlePattern = regexp.MustCompile(`stc-zlogin\.zdn\.vn/main-([a-zA-Z0-9._-]+)\.js`)
@@ -112,6 +112,10 @@ func (d *VersionDiscovery) Discover(ctx context.Context, client *http.Client, en
 	}
 	scriptURL := match[0]
 	hash := match[1]
+	// Validate discovered bundle script URL strictly against allowed Zalo static hosts (or test ChatBaseURL host).
+	if parsedScript, parseErr := url.Parse(scriptURL); parseErr != nil || !isAllowedZaloScriptURL(parsedScript, ep.ChatBaseURL) {
+		return fallback
+	}
 
 	d.mu.RLock()
 	if cached, ok := d.cache[hash]; ok {
@@ -791,12 +795,52 @@ func getBytesWithOrigin(ctx context.Context, client *http.Client, targetURL, use
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		// Strip query parameters (imei, signkey, params) from *url.Error before propagating to logs/last_error.
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			return nil, &url.Error{Op: urlErr.Op, URL: stripURLQuery(urlErr.URL), Err: urlErr.Err}
+		}
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, req.URL.Path)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
+}
+
+func isAllowedZaloScriptURL(u *url.URL, chatBaseURL string) bool {
+	if u == nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Scheme, "https") &&
+		(host == "zdn.vn" || strings.HasSuffix(host, ".zdn.vn") ||
+			host == "zadn.vn" || strings.HasSuffix(host, ".zadn.vn") ||
+			host == "zalo.me" || strings.HasSuffix(host, ".zalo.me") ||
+			host == "zaloapp.com" || strings.HasSuffix(host, ".zaloapp.com")) {
+		return true
+	}
+	if chatParsed, err := url.Parse(chatBaseURL); err == nil && strings.EqualFold(chatParsed.Hostname(), host) {
+		return true
+	}
+	return false
+}
+
+func stripURLQuery(raw string) string {
+	if u, err := url.Parse(raw); err == nil {
+		u.RawQuery = ""
+		u.User = nil
+		return u.String()
+	}
+	if base, _, ok := strings.Cut(raw, "?"); ok {
+		return base
+	}
+	return raw
 }

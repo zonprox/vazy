@@ -22,6 +22,15 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -42,6 +51,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import { zaloApi, type ZaloLabelDTO } from "@/lib/api-zalo";
@@ -63,6 +73,7 @@ export function ZaloLabelsTab({
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
   const { locale, t } = useI18n();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
 
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
@@ -101,6 +112,8 @@ export function ZaloLabelsTab({
 
   React.useEffect(() => {
     setPage(1);
+    setDialogOpen(false);
+    setDeleteTarget(null);
     void load();
     return () => {
       reqIdRef.current += 1;
@@ -253,7 +266,11 @@ export function ZaloLabelsTab({
             {paginatedLabels.map((label) => {
               const token = resolveLabelColorToken(label.color);
               return (
-                <Item key={label.id} role="listitem" variant="muted" size="sm">
+                <ContextMenu key={label.id}>
+                  <ContextMenuTrigger
+                    className="select-text"
+                    render={<Item role="listitem" variant="muted" size="sm" />}
+                  >
                   <ItemContent className="min-w-0 flex-row items-center gap-2.5">
                     <span
                       aria-hidden="true"
@@ -300,7 +317,30 @@ export function ZaloLabelsTab({
                       <TooltipContent>{t.common.delete}</TooltipContent>
                     </Tooltip>
                   </ItemActions>
-                </Item>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                    <ContextMenuGroup>
+                      <ContextMenuLabel className="truncate">{label.text}</ContextMenuLabel>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem onClick={() => runDialogAction(() => openEdit(label))}>
+                        <PencilIcon aria-hidden="true" />
+                        <span>{t.common.edit}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        variant="destructive"
+                        onClick={() => runDialogAction(() => setDeleteTarget(label))}
+                      >
+                        <TrashIcon aria-hidden="true" />
+                        <span>{t.common.delete}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })}
           </ItemGroup>
@@ -331,7 +371,7 @@ export function ZaloLabelsTab({
                   data-disabled={saving || undefined}
                 >
                   <FieldLabel htmlFor="zalo-label-text">
-                    {t.connections.zaloSettings.labelNamePlaceholder}
+                    {t.connections.zaloSettings.labelNameLabel}
                   </FieldLabel>
                   <Input
                     ref={labelInputRef}
@@ -347,6 +387,9 @@ export function ZaloLabelsTab({
                     onChange={(e) => {
                       setLabelText(e.target.value);
                       if (labelError && e.target.value.trim()) setLabelError(null);
+                    }}
+                    onBlur={() => {
+                      if (!labelText.trim()) setLabelError(t.common.fieldRequired);
                     }}
                   />
                   {labelError ? (
@@ -377,21 +420,27 @@ export function ZaloLabelsTab({
                           token.id as keyof typeof t.connections.zaloSettings.labelColors
                         ] ?? token.id;
                       return (
-                        <ToggleGroupItem
-                          key={token.id}
-                          value={token.id}
-                          aria-label={colorLabel}
-                          className="px-2.5"
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={cn(
-                              "size-3.5 rounded-full ring-2 ring-offset-1 ring-offset-background",
-                              token.dotClass,
-                              labelColorId === token.id ? token.ringClass : "ring-transparent",
-                            )}
-                          />
-                        </ToggleGroupItem>
+                        <Tooltip key={token.id}>
+                          <TooltipTrigger
+                            render={
+                              <ToggleGroupItem
+                                value={token.id}
+                                aria-label={colorLabel}
+                                className="px-2.5"
+                              />
+                            }
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "size-3.5 rounded-full ring-2 ring-offset-1 ring-offset-background",
+                                token.dotClass,
+                                labelColorId === token.id ? token.ringClass : "ring-transparent",
+                              )}
+                            />
+                          </TooltipTrigger>
+                          <TooltipContent>{colorLabel}</TooltipContent>
+                        </Tooltip>
                       );
                     })}
                   </ToggleGroup>
@@ -411,7 +460,13 @@ export function ZaloLabelsTab({
       <ConfirmAlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
-        title={t.common.confirmDeleteTitle}
+        title={
+          deleteTarget
+            ? interpolate(t.connections.zaloSettings.deleteItemConfirmTitle, {
+                name: deleteTarget.text,
+              })
+            : t.common.confirmDeleteTitle
+        }
         description={t.common.confirmDeleteDescription}
         busy={deleting}
         onConfirm={confirmDelete}

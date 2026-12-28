@@ -57,6 +57,18 @@ export function CookieImportDialog({
   }>({});
   const [submitting, setSubmitting] = React.useState(false);
 
+  React.useEffect(() => {
+    if (!open) {
+      setLabel("");
+      setCookiesJson("");
+      setImei("");
+      setUserAgent("");
+      setProxy("");
+      setAdvancedOpen(false);
+      setErrors({});
+    }
+  }, [open]);
+
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const nextErrors: {
@@ -73,10 +85,10 @@ export function CookieImportDialog({
       try {
         const parsed: unknown = JSON.parse(trimmedCookies);
         if (typeof parsed !== "object" || parsed === null) {
-          nextErrors.cookiesJson = t.connections.cookieDialogDescription;
+          nextErrors.cookiesJson = t.connections.invalidJsonError;
         }
       } catch {
-        nextErrors.cookiesJson = t.connections.cookieDialogDescription;
+        nextErrors.cookiesJson = t.connections.invalidJsonError;
       }
     }
     if (!imei.trim()) nextErrors.imei = t.common.fieldRequired;
@@ -165,6 +177,11 @@ export function CookieImportDialog({
                       });
                     }
                   }}
+                  onBlur={() => {
+                    if (!label.trim()) {
+                      setErrors((prev) => ({ ...prev, label: t.connections.accountLabelRequired }));
+                    }
+                  }}
                 />
                 {errors.label ? (
                   <FieldError id="cookie-label-error">{errors.label}</FieldError>
@@ -188,7 +205,6 @@ export function CookieImportDialog({
                   value={cookiesJson}
                   aria-invalid={Boolean(errors.cookiesJson)}
                   aria-describedby={errors.cookiesJson ? "cookie-json-error" : undefined}
-                  onCompositionEnd={onCompositionEnd}
                   onChange={(e) => {
                     const nextVal = e.target.value;
                     setCookiesJson(nextVal);
@@ -205,6 +221,21 @@ export function CookieImportDialog({
                       } catch {
                         // Keep validation error until valid JSON is entered.
                       }
+                    }
+                  }}
+                  onBlur={() => {
+                    const trimmed = cookiesJson.trim();
+                    if (!trimmed) {
+                      setErrors((prev) => ({ ...prev, cookiesJson: t.common.fieldRequired }));
+                      return;
+                    }
+                    try {
+                      const parsed: unknown = JSON.parse(trimmed);
+                      if (typeof parsed !== "object" || parsed === null) {
+                        setErrors((prev) => ({ ...prev, cookiesJson: t.connections.invalidJsonError }));
+                      }
+                    } catch {
+                      setErrors((prev) => ({ ...prev, cookiesJson: t.connections.invalidJsonError }));
                     }
                   }}
                 />
@@ -241,6 +272,11 @@ export function CookieImportDialog({
                       });
                     }
                   }}
+                  onBlur={() => {
+                    if (!imei.trim()) {
+                      setErrors((prev) => ({ ...prev, imei: t.common.fieldRequired }));
+                    }
+                  }}
                 />
                 {errors.imei ? <FieldError id="cookie-imei-error">{errors.imei}</FieldError> : null}
               </Field>
@@ -272,6 +308,11 @@ export function CookieImportDialog({
                       });
                     }
                   }}
+                  onBlur={() => {
+                    if (!userAgent.trim()) {
+                      setErrors((prev) => ({ ...prev, userAgent: t.common.fieldRequired }));
+                    }
+                  }}
                 />
                 {errors.userAgent ? (
                   <FieldError id="cookie-ua-error">{errors.userAgent}</FieldError>
@@ -284,6 +325,7 @@ export function CookieImportDialog({
                       type="button"
                       variant="ghost"
                       size="sm"
+                      disabled={submitting}
                       className="w-full justify-between px-2"
                     />
                   }
@@ -299,21 +341,23 @@ export function CookieImportDialog({
                   />
                 </CollapsibleTrigger>
                 <CollapsibleContent className="pt-2">
-                  <Field data-disabled={submitting || undefined}>
-                    <FieldLabel htmlFor="cookie-proxy">{t.connections.proxyUrlField}</FieldLabel>
-                    <Input
-                      id="cookie-proxy"
-                      disabled={submitting}
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      placeholder={t.connections.proxyPlaceholder}
-                      value={proxy}
-                      onCompositionEnd={onCompositionEnd}
-                      onKeyDown={blockImeEnter}
-                      onChange={(e) => setProxy(e.target.value)}
-                    />
-                  </Field>
+                  <FieldGroup>
+                    <Field data-disabled={submitting || undefined}>
+                      <FieldLabel htmlFor="cookie-proxy">{t.connections.proxyUrlField}</FieldLabel>
+                      <Input
+                        id="cookie-proxy"
+                        disabled={submitting}
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        placeholder={t.connections.proxyPlaceholder}
+                        value={proxy}
+                        onCompositionEnd={onCompositionEnd}
+                        onKeyDown={blockImeEnter}
+                        onChange={(e) => setProxy(e.target.value)}
+                      />
+                    </Field>
+                  </FieldGroup>
                 </CollapsibleContent>
               </Collapsible>
             </FieldGroup>

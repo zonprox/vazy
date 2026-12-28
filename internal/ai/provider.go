@@ -354,8 +354,8 @@ func DefaultProviderSeeds(aiGatewayURL string) []ProviderConfig {
 			ProviderType:   providerOpenAI,
 			DisplayName:    "OpenAI",
 			BaseURL:        "",
-			TriageModel:    "gpt-5-mini",
-			ReasonerModel:  "gpt-5",
+			TriageModel:    "gpt-5.4-mini",
+			ReasonerModel:  "gpt-5.5",
 			EmbeddingModel: "text-embedding-3-small",
 			IsDefault:      false,
 			IsBuiltin:      true,
@@ -366,8 +366,8 @@ func DefaultProviderSeeds(aiGatewayURL string) []ProviderConfig {
 			ProviderType:   providerAnthropic,
 			DisplayName:    "Anthropic Claude",
 			BaseURL:        "",
-			TriageModel:    "claude-haiku-4-5",
-			ReasonerModel:  "claude-sonnet-4-6",
+			TriageModel:    "claude-haiku-5-5",
+			ReasonerModel:  "claude-sonnet-5-6",
 			EmbeddingModel: "",
 			IsDefault:      false,
 			IsBuiltin:      true,
@@ -632,6 +632,13 @@ func (r *Registry) UpdateProvider(ctx context.Context, providerID string, in Pro
 	}
 	if err := validateProviderBaseURL(cur.ProviderType, baseURL); err != nil {
 		return ProviderConfig{}, fmt.Errorf("%w: %w", ErrInvalidProvider, err)
+	}
+	// Prevent silently re-attaching a vaulted write-only API key to a different origin host.
+	hasExplicitNewKey := in.APIKey != nil && strings.TrimSpace(*in.APIKey) != ""
+	if !sameProviderOrigin(cur.ProviderType, cur.BaseURL, baseURL) && !in.ClearAPIKey && !hasExplicitNewKey {
+		if exists, _ := r.vault.Exists(ctx, storage.PurposeAIAPIKey, providerID); exists {
+			return ProviderConfig{}, fmt.Errorf("%w: changing base_url origin requires supplying a new api_key or clear_api_key=true", ErrInvalidProvider)
+		}
 	}
 
 	embedModel := cur.EmbeddingModel

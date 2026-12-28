@@ -1,12 +1,14 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -122,6 +124,16 @@ func (c *Client) UploadAttachment(ctx context.Context, threadID, threadType, fil
 	if len(data) == 0 {
 		return UploadResult{}, errors.New("attachment data must not be empty")
 	}
+	sum := sha256.Sum256(data)
+	return c.UploadAttachmentStream(ctx, threadID, threadType, fileName, bytes.NewReader(data), int64(len(data)), hex.EncodeToString(sum[:]))
+}
+
+// UploadAttachmentStream uploads an attachment from an io.ReaderAt chunk-by-chunk so large files
+// do not need to be materialized in Go heap at once.
+func (c *Client) UploadAttachmentStream(ctx context.Context, threadID, threadType, fileName string, r io.ReaderAt, totalSize int64, checksum string) (UploadResult, error) {
+	if r == nil || totalSize <= 0 {
+		return UploadResult{}, errors.New("attachment data must not be empty")
+	}
 	cleanName := filepath.Base(strings.TrimSpace(fileName))
 	if cleanName == "" || cleanName == "." {
 		cleanName = "attachment.bin"
@@ -153,8 +165,12 @@ func (c *Client) UploadAttachment(ctx context.Context, threadID, threadType, fil
 
 	var imgW, imgH int
 	if isImage {
-		if w, h, _, dimErr := ReadImageDimensions(data); dimErr == nil {
-			imgW, imgH = w, h
+		headLen := min(totalSize, int64(256<<10))
+		headBuf := make([]byte, headLen)
+		if n, _ := r.ReadAt(headBuf, 0); n > 0 {
+			if w, h, _, dimErr := ReadImageDimensions(headBuf[:n]); dimErr == nil {
+				imgW, imgH = w, h
+			}
 		}
 	}
 
@@ -167,21 +183,31 @@ func (c *Client) UploadAttachment(ctx context.Context, threadID, threadType, fil
 	}
 	if isImage {
 		// Photos upload in a single multipart frame per Zalo photo_original protocol.
-		chunkSize = int64(len(data))
+		chunkSize = totalSize
 	}
 
-	totalSize := int64(len(data))
 	totalChunks := max(int((totalSize+chunkSize-1)/chunkSize), 1)
-
 	clientFileID := strconv.FormatUint(uploadSeq.Add(1), 10)
-	sum := sha256.Sum256(data)
-	checksum := hex.EncodeToString(sum[:])
 
+	if checksum == "" {
+		h := sha256.New()
+		sr := io.NewSectionReader(r, 0, totalSize)
+		if _, err := io.Copy(h, sr); err != nil {
+			return UploadResult{}, fmt.Errorf("hash attachment: %w", err)
+		}
+		checksum = hex.EncodeToString(h.Sum(nil))
+	}
+
+	chunkBuf := make([]byte, min(chunkSize, totalSize))
 	var lastResp []byte
 	for chunkIdx := range totalChunks {
 		start := int64(chunkIdx) * chunkSize
 		end := min(start+chunkSize, totalSize)
-		chunkBytes := data[start:end]
+		partLen := int(end - start)
+		chunkBytes := chunkBuf[:partLen]
+		if _, err := io.ReadFull(io.NewSectionReader(r, start, int64(partLen)), chunkBytes); err != nil {
+			return UploadResult{}, fmt.Errorf("read upload chunk %d: %w", chunkIdx+1, err)
+		}
 
 		extra := map[string]string{
 			paramTotalSize: strconv.FormatInt(totalSize, 10),

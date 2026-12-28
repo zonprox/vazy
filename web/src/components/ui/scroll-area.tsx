@@ -21,7 +21,7 @@ function ScrollArea({
       <ScrollAreaPrimitive.Viewport
         {...(viewportRef ? { ref: viewportRef } : {})}
         data-slot="scroll-area-viewport"
-        className="min-h-0 min-w-0 w-full flex-auto overscroll-contain rounded-[inherit] transition-[color,box-shadow] motion-reduce:transition-none outline-none focus-visible:ring-3 focus-visible:ring-ring/30 focus-visible:outline-1"
+        className="min-h-0 min-w-0 w-full flex-auto overscroll-contain rounded-[inherit] transition-[color,box-shadow] motion-reduce:transition-none outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
       >
         {children}
       </ScrollAreaPrimitive.Viewport>
@@ -43,7 +43,7 @@ function ScrollBar({
       data-orientation={orientation}
       orientation={orientation}
       className={cn(
-        "flex touch-none p-px transition-colors motion-reduce:transition-none select-none data-horizontal:h-2.5 data-horizontal:flex-col data-horizontal:border-t data-horizontal:border-t-transparent data-vertical:h-full data-vertical:w-2.5 data-vertical:border-l data-vertical:border-l-transparent",
+        "flex touch-none p-px transition-colors motion-reduce:transition-none select-none data-horizontal:h-2.5 data-horizontal:flex-col data-horizontal:border-t data-horizontal:border-t-transparent data-vertical:h-full data-vertical:w-2.5 data-vertical:border-s data-vertical:border-s-transparent",
         className
       )}
       {...props}

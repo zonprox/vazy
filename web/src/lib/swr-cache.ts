@@ -7,7 +7,8 @@ const DEFAULT_TTL_MS = 60_000;
 const MAX_CACHE_ENTRIES = 250;
 
 const store = new Map<string, CacheEntry<unknown>>();
-const inFlight = new Map<string, Promise<unknown>>();
+const inFlight = new Map<string, { promise: Promise<unknown>; epoch: number }>();
+let cacheEpoch = 0;
 
 function touchEntry(key: string, entry: CacheEntry<unknown>) {
   store.delete(key);
@@ -42,14 +43,21 @@ export function setCached<T>(key: string, data: T, ttlMs = DEFAULT_TTL_MS, now =
 }
 
 export function invalidateCache(prefix: string): void {
+  cacheEpoch++;
   for (const key of Array.from(store.keys())) {
     if (key.startsWith(prefix)) {
       store.delete(key);
     }
   }
+  for (const key of Array.from(inFlight.keys())) {
+    if (key.startsWith(prefix)) {
+      inFlight.delete(key);
+    }
+  }
 }
 
 export function clearAllCache(): void {
+  cacheEpoch++;
   store.clear();
   inFlight.clear();
 }
@@ -67,22 +75,26 @@ export async function fetchCached<T>(
     }
   }
 
-  const pending = inFlight.get(key) as Promise<T> | undefined;
-  if (pending) {
-    return pending;
+  const pending = inFlight.get(key);
+  if (pending && pending.epoch === cacheEpoch) {
+    return pending.promise as Promise<T>;
   }
 
+  const startEpoch = cacheEpoch;
   const req = fetcher()
     .then((data) => {
-      setCached(key, data, ttlMs);
+      if (cacheEpoch === startEpoch) {
+        setCached(key, data, ttlMs);
+      }
       return data;
     })
     .finally(() => {
-      if (inFlight.get(key) === req) {
+      const cur = inFlight.get(key);
+      if (cur?.promise === req) {
         inFlight.delete(key);
       }
     });
 
-  inFlight.set(key, req);
+  inFlight.set(key, { promise: req, epoch: startEpoch });
   return req;
 }

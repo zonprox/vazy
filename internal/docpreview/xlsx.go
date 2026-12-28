@@ -19,6 +19,8 @@ const (
 	maxXLSXSharedStrings     = 200_000
 	maxXLSXSharedStringBytes = 16 << 20
 	maxXLSXCountedRows       = 50_000
+	maxXLSXColIndex          = 16_384 // Excel hard column limit (XFD)
+	maxOOXMLZipEntries       = 4096
 )
 
 var errZipDecompressionCap = errors.New("archive entry exceeds decompression cap")
@@ -107,8 +109,10 @@ func readZipFileLimited(zf *zip.File, budget *zipBudget) ([]byte, error) {
 }
 
 func indexZipEntries(zr *zip.Reader) map[string]*zip.File {
-	out := make(map[string]*zip.File, len(zr.File))
-	for _, f := range zr.File {
+	limit := min(len(zr.File), maxOOXMLZipEntries)
+	out := make(map[string]*zip.File, limit)
+	for i := range limit {
+		f := zr.File[i]
 		norm := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(f.Name, "\\", "/")), "/")
 		out[norm] = f
 	}
@@ -117,7 +121,7 @@ func indexZipEntries(zr *zip.Reader) map[string]*zip.File {
 
 func sniffOOXMLFormat(data []byte) string {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
+	if err != nil || len(zr.File) > maxOOXMLZipEntries {
 		return ""
 	}
 	entries := indexZipEntries(zr)
@@ -163,6 +167,9 @@ func extractXLSX(data []byte) (Result, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return Result{}, fmt.Errorf("invalid xlsx archive: %w", err)
+	}
+	if len(zr.File) > maxOOXMLZipEntries {
+		return Result{}, errors.New("xlsx archive exceeds maximum entry count")
 	}
 	entries := indexZipEntries(zr)
 	budget := newZipBudget()
@@ -432,10 +439,10 @@ func streamXLSXWorksheet(
 			maxCols = rowMaxCol + 1
 		}
 		totalNonEmpty++
-		displayCols := min(rowMaxCol+1, maxSheetCols)
+		displayCols := max(min(rowMaxCol+1, maxSheetCols), 0)
 		line := make([]string, displayCols)
 		for ci, v := range rowCells {
-			if ci < displayCols {
+			if ci >= 0 && ci < displayCols {
 				line[ci] = v
 			}
 		}
@@ -519,7 +526,11 @@ func decodeXLSXRow(
 			if colIdx < 0 {
 				colIdx = autoCol
 			}
-			autoCol = colIdx + 1
+			if colIdx < maxXLSXColIndex {
+				autoCol = colIdx + 1
+			} else {
+				autoCol = maxXLSXColIndex
+			}
 			if colIdx > rowMaxCol {
 				rowMaxCol = colIdx
 			}
@@ -534,7 +545,7 @@ func decodeXLSXRow(
 			if decoded != "" {
 				hasVal = true
 			}
-			if colIdx < maxSheetCols {
+			if colIdx >= 0 && colIdx < maxSheetCols {
 				rowCells[colIdx] = decoded
 			} else {
 				colTruncated = true
@@ -662,27 +673,36 @@ func parseXLSXColIndex(ref string) int {
 		return -1
 	}
 	col := 0
-	seen := false
+	letters := 0
 	for i := range len(ref) {
 		ch := ref[i]
 		switch {
 		case ch >= 'A' && ch <= 'Z':
+			letters++
+			if letters > 4 {
+				return maxXLSXColIndex
+			}
 			col = col*26 + int(ch-'A'+1)
-			seen = true
 		case ch >= 'a' && ch <= 'z':
+			letters++
+			if letters > 4 {
+				return maxXLSXColIndex
+			}
 			col = col*26 + int(ch-'a'+1)
-			seen = true
 		default:
-			if !seen {
+			if letters == 0 {
 				return -1
 			}
-			return col - 1
+			return min(col-1, maxXLSXColIndex)
+		}
+		if col > maxXLSXColIndex {
+			return maxXLSXColIndex
 		}
 	}
-	if !seen {
+	if letters == 0 {
 		return -1
 	}
-	return col - 1
+	return min(col-1, maxXLSXColIndex)
 }
 
 func isBuiltinExcelDateFmt(id int) bool {

@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -814,6 +815,20 @@ func (m *Manager) UploadAttachment(ctx context.Context, accountID, threadID, thr
 		return AttachmentResult{}, err
 	}
 	res, err := cli.UploadAttachment(ctx, threadID, threadType, fileName, data)
+	if err != nil {
+		return AttachmentResult{}, err
+	}
+	return toAttachmentResult(res), nil
+}
+
+// UploadAttachmentStream streams an attachment from an io.ReaderAt chunk-by-chunk without holding
+// the entire file in Go heap.
+func (m *Manager) UploadAttachmentStream(ctx context.Context, accountID, threadID, threadType, fileName string, r io.ReaderAt, totalSize int64, checksum string) (AttachmentResult, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return AttachmentResult{}, err
+	}
+	res, err := cli.UploadAttachmentStream(ctx, threadID, threadType, fileName, r, totalSize, checksum)
 	if err != nil {
 		return AttachmentResult{}, err
 	}

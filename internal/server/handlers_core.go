@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"vazy/internal/ai"
 	"vazy/internal/approval"
 	"vazy/internal/policy"
+	"vazy/internal/storage"
 	"vazy/internal/task"
 	"vazy/internal/zalo"
 	"vazy/internal/zalo/api"
@@ -368,16 +370,48 @@ type reactionSummaryDTO struct {
 	BySelf     bool     `json:"by_self,omitempty"`
 }
 
+const acctCacheTTL = 30 * time.Second
+
 func (s *Server) accountExists(ctx context.Context, accountID string) bool {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
 		return false
 	}
+	now := time.Now()
+	s.acctCacheMu.RLock()
+	exp, hit := s.acctCache[accountID]
+	s.acctCacheMu.RUnlock()
+	if hit && now.Before(exp) {
+		return true
+	}
+
 	var exists int
 	if err := s.db.SQL().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM zalo_accounts WHERE id = ?)`, accountID).Scan(&exists); err != nil {
 		return false
 	}
-	return exists == 1
+	if exists == 1 {
+		s.acctCacheMu.Lock()
+		if s.acctCache == nil {
+			s.acctCache = make(map[string]time.Time)
+		}
+		if len(s.acctCache) >= 128 {
+			clear(s.acctCache)
+		}
+		s.acctCache[accountID] = now.Add(acctCacheTTL)
+		s.acctCacheMu.Unlock()
+		return true
+	}
+	return false
+}
+
+func (s *Server) invalidateAccountExistsCache(accountID string) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return
+	}
+	s.acctCacheMu.Lock()
+	delete(s.acctCache, accountID)
+	s.acctCacheMu.Unlock()
 }
 
 func (s *Server) resolveThreadType(ctx context.Context, accountID, threadID, hint string) string {
@@ -450,8 +484,9 @@ type inboxThreadCursor struct {
 }
 
 type inboxThreadRow struct {
-	dto       inboxThreadDTO
-	updatedAt int64
+	dto                 inboxThreadDTO
+	updatedAt           int64
+	needsPreviewResolve bool
 }
 
 const inboxThreadSelectBase = `
@@ -510,7 +545,7 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func (s *Server) scanInboxThreadRow(ctx context.Context, scanner rowScanner, preserveRecalled bool, threadLabelMap map[string][]string) (inboxThreadRow, error) {
+func (s *Server) scanInboxThreadRow(scanner rowScanner, preserveRecalled bool, threadLabelMap map[string][]string) (inboxThreadRow, error) {
 	var t inboxThreadDTO
 	var isMyCloud, isPinned, isArchived, isHidden, unreadMarked, isFriend, lastMsgRecalled int
 	var lastMsgType, tpLabelsJSON, priorityBucket string
@@ -544,13 +579,11 @@ func (s *Server) scanInboxThreadRow(ctx context.Context, scanner rowScanner, pre
 	}
 	t.AvatarURL = s.signMediaURL(t.AccountID, t.AvatarURL, false)
 	trimmedMsg := strings.TrimSpace(t.LastMessage)
+	needsPreviewResolve := false
 	switch {
 	case zalo.IsControlMessage("", trimmedMsg) || (trimmedMsg == "" && zalo.IsControlMessage(lastMsgType, "")):
-		var resolvedRecalled bool
-		t.LastMessage, t.LastMessageEncrypted, resolvedRecalled = s.resolveLatestVisiblePreview(ctx, t.AccountID, t.ThreadID, preserveRecalled)
-		if resolvedRecalled {
-			t.LastMessageRecalled = true
-		}
+		// Defer DB lookup until after the outer *sql.Rows cursor is closed to avoid pool deadlock.
+		needsPreviewResolve = true
 	case zalo.IsEncryptedE2EEPayload(trimmedMsg) || (trimmedMsg == "" && zalo.IsEncryptedMsgType(lastMsgType)):
 		t.LastMessage = ""
 		t.LastMessageEncrypted = true
@@ -566,7 +599,7 @@ func (s *Server) scanInboxThreadRow(ctx context.Context, scanner rowScanner, pre
 			t.LastMessage = zalo.FormatContentPreview(cleanText, parsedAtts)
 		}
 	}
-	if t.LastMessageRecalled && !preserveRecalled {
+	if !needsPreviewResolve && t.LastMessageRecalled && !preserveRecalled {
 		t.LastMessage = ""
 	}
 
@@ -593,7 +626,7 @@ func (s *Server) scanInboxThreadRow(ctx context.Context, scanner rowScanner, pre
 		}
 		slices.Sort(t.Labels)
 	}
-	return inboxThreadRow{dto: t, updatedAt: updatedAt}, nil
+	return inboxThreadRow{dto: t, updatedAt: updatedAt, needsPreviewResolve: needsPreviewResolve}, nil
 }
 
 func encodeInboxThreadCursor(row inboxThreadRow) string {
@@ -755,26 +788,30 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 	query += ` ORDER BY zc.is_my_cloud DESC, zc.is_pinned DESC, zc.pin_order ASC, zc.last_msg_at DESC, zc.updated_at DESC, zc.account_id ASC, zc.thread_id ASC LIMIT ?`
 	args = append(args, limit+1)
 
-	rows, err := s.db.SQL().QueryContext(r.Context(), query, args...)
-	if err != nil {
-		s.writeInternalError(w, "inbox_threads_failed", "Failed to load inbox threads", err)
-		return
-	}
-	defer func() { _ = rows.Close() }()
-
 	preserveRecalled := s.getChatSettings(r.Context()).PreserveRecalled
 	threadLabelMap := s.loadThreadLabelsIndex(r.Context(), accountID)
 
-	scanned := make([]inboxThreadRow, 0, min(limit+1, 64))
-	for rows.Next() {
-		row, scanErr := s.scanInboxThreadRow(r.Context(), rows, preserveRecalled, threadLabelMap)
-		if scanErr != nil {
-			s.writeInternalError(w, "inbox_scan_failed", "Failed to load inbox threads", scanErr)
-			return
+	scanned, err := func(queryCtx context.Context) ([]inboxThreadRow, error) {
+		rows, qErr := s.db.SQL().QueryContext(queryCtx, query, args...)
+		if qErr != nil {
+			return nil, qErr
 		}
-		scanned = append(scanned, row)
-	}
-	if err := rows.Err(); err != nil {
+		defer func() { _ = rows.Close() }()
+
+		out := make([]inboxThreadRow, 0, min(limit+1, 64))
+		for rows.Next() {
+			row, scanErr := s.scanInboxThreadRow(rows, preserveRecalled, threadLabelMap)
+			if scanErr != nil {
+				return nil, scanErr
+			}
+			out = append(out, row)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			return nil, rErr
+		}
+		return out, nil
+	}(r.Context())
+	if err != nil {
 		s.writeInternalError(w, "inbox_threads_failed", "Failed to load inbox threads", err)
 		return
 	}
@@ -787,6 +824,23 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 	nextCursor := ""
 	if hasMore && len(scanned) > 0 {
 		nextCursor = encodeInboxThreadCursor(scanned[len(scanned)-1])
+	}
+
+	// Resolve deferred control-message previews AFTER closing outer rows so nested queries
+	// never deadlock the bounded SQLite connection pool.
+	for i := range scanned {
+		if !scanned[i].needsPreviewResolve {
+			continue
+		}
+		preview, enc, resolvedRecalled := s.resolveLatestVisiblePreview(r.Context(), scanned[i].dto.AccountID, scanned[i].dto.ThreadID, preserveRecalled)
+		scanned[i].dto.LastMessage = preview
+		scanned[i].dto.LastMessageEncrypted = enc
+		if resolvedRecalled {
+			scanned[i].dto.LastMessageRecalled = true
+		}
+		if scanned[i].dto.LastMessageRecalled && !preserveRecalled {
+			scanned[i].dto.LastMessage = ""
+		}
 	}
 
 	threads := make([]inboxThreadDTO, len(scanned))
@@ -804,16 +858,21 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 		s.triggerUnnamedThreadHydrationAsync(acctID)
 	}
 
-	etagPayload, _ := json.Marshal(struct {
-		Threads    []inboxThreadDTO `json:"threads"`
-		NextCursor string           `json:"next_cursor"`
-		HasMore    bool             `json:"has_more"`
-	}{
-		Threads:    threads,
-		NextCursor: nextCursor,
-		HasMore:    hasMore,
-	})
-	sum := sha256.Sum256(etagPayload)
+	threadsJSON, err := json.Marshal(threads)
+	if err != nil {
+		s.writeInternalError(w, "inbox_marshal_failed", "Failed to encode inbox threads", err)
+		return
+	}
+	h := sha256.New()
+	_, _ = h.Write(threadsJSON)
+	_, _ = h.Write([]byte{'\x00'})
+	_, _ = h.Write([]byte(nextCursor))
+	if hasMore {
+		_, _ = h.Write([]byte{'\x01'})
+	} else {
+		_, _ = h.Write([]byte{'\x00'})
+	}
+	sum := h.Sum(nil)
 	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "private, no-cache")
@@ -823,7 +882,7 @@ func (s *Server) handleListInboxThreads(w http.ResponseWriter, r *http.Request) 
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"threads":        threads,
+		"threads":        jsontext.Value(threadsJSON),
 		"next_cursor":    nextCursor,
 		keyHasMore:       hasMore,
 		"server_time_ms": time.Now().UTC().UnixMilli(),
@@ -849,7 +908,7 @@ func (s *Server) handleGetInboxThread(w http.ResponseWriter, r *http.Request) {
 		WHERE zc.account_id = ? AND zc.thread_id = ?
 		LIMIT 1
 	`, accountID, threadID)
-	scanned, err := s.scanInboxThreadRow(r.Context(), row, preserveRecalled, threadLabelMap)
+	scanned, err := s.scanInboxThreadRow(row, preserveRecalled, threadLabelMap)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "thread_not_found", "Conversation thread not found")
 		return
@@ -857,6 +916,17 @@ func (s *Server) handleGetInboxThread(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeInternalError(w, "inbox_thread_failed", "Failed to load inbox thread", err)
 		return
+	}
+	if scanned.needsPreviewResolve {
+		preview, enc, resolvedRecalled := s.resolveLatestVisiblePreview(r.Context(), scanned.dto.AccountID, scanned.dto.ThreadID, preserveRecalled)
+		scanned.dto.LastMessage = preview
+		scanned.dto.LastMessageEncrypted = enc
+		if resolvedRecalled {
+			scanned.dto.LastMessageRecalled = true
+		}
+		if scanned.dto.LastMessageRecalled && !preserveRecalled {
+			scanned.dto.LastMessage = ""
+		}
 	}
 	if scanned.dto.IsHidden && strings.TrimSpace(r.Header.Get("X-Zalo-Hidden-Pin")) == "" {
 		writeError(w, http.StatusForbidden, "hidden_pin_required", "Hidden chat PIN is required")
@@ -1005,30 +1075,6 @@ type contactNameEntry struct {
 	alias        string
 	originalName string
 	displayName  string
-}
-
-func (s *Server) loadContactNamesMap(ctx context.Context, accountID string) map[string]contactNameEntry {
-	out := make(map[string]contactNameEntry)
-	rows, err := s.db.SQL().QueryContext(ctx, `
-		SELECT user_id, alias, zalo_name, display_name
-		FROM zalo_contacts
-		WHERE account_id = ?
-	`, accountID)
-	if err != nil {
-		return out
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var uid, alias, zaloName, displayName string
-		if rows.Scan(&uid, &alias, &zaloName, &displayName) == nil && uid != "" {
-			out[uid] = contactNameEntry{
-				alias:        strings.TrimSpace(alias),
-				originalName: strings.TrimSpace(zaloName),
-				displayName:  strings.TrimSpace(displayName),
-			}
-		}
-	}
-	return out
 }
 
 func applyContactNamesToMessage(dto map[string]any, senderUID, fallbackName string, contacts map[string]contactNameEntry) {
@@ -1930,10 +1976,7 @@ func (s *Server) persistAndBroadcastOutboundMessageWithClientID(
 	if err == nil {
 		if n, _ := res.RowsAffected(); n > 0 {
 			if allowFTS && strings.TrimSpace(contentText) != "" {
-				_, _ = s.db.SQL().ExecContext(ctx, `
-					INSERT INTO message_fts (msg_id, account_id, thread_id, content_text, media_extract)
-					VALUES (?, ?, ?, ?, '')
-				`, msgID, accountID, threadID, contentText)
+				_ = storage.InsertMessageFTS(ctx, s.db.SQL(), msgID, accountID, threadID, contentText, "")
 			}
 			if s.mediaArchiver != nil && len(cleanAtts) > 0 {
 				archiveAtts := make([]zalo.AttachmentMeta, 0, len(cleanAtts))
@@ -2034,19 +2077,10 @@ func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 	if status == "" {
 		status = "pending"
 	}
-	items, err := s.approvals.List(r.Context(), accountID, status)
+	items, err := s.approvals.ListFiltered(r.Context(), accountID, threadID, status)
 	if err != nil {
 		s.writeInternalError(w, "approvals_list_failed", "Failed to load approvals", err)
 		return
-	}
-	if threadID != "" {
-		filtered := make([]approval.Item, 0, len(items))
-		for _, it := range items {
-			if it.ThreadID == threadID {
-				filtered = append(filtered, it)
-			}
-		}
-		items = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"approvals": items})
 }

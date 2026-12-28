@@ -1269,4 +1269,3 @@ export const api = {
 export const getStorageSettings = api.settings.getStorageSettings;
 export const updateStorageSettings = api.settings.updateStorageSettings;
 export const runStorageCleanup = api.settings.runStorageCleanup;
-export const getRecalledMessages = api.inbox.getRecalledMessages;

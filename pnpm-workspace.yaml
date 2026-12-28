@@ -25,4 +25,3 @@ minimumReleaseAgeExclude:
   - '@rolldown/binding-win32-arm64-msvc@1.6.0'
   - '@rolldown/binding-win32-x64-msvc@1.6.0'
   - rolldown@1.6.0
-  - '@cloudflare/workers-types@5.20261223.1'

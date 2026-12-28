@@ -1,6 +1,7 @@
 import * as React from "react";
 import {
   CheckIcon,
+  CreditCardIcon,
   DownloadIcon,
   EyeIcon,
   EyeOffIcon,
@@ -12,10 +13,11 @@ import {
   SearchIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
-  Trash2Icon,
+  TrashIcon,
 } from "lucide-react";
 import { AccountColorDot } from "@/components/account-badge";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { ContactName, formatContactNameText } from "@/components/contact-name";
 import {
   DateTimePicker,
   localDateTimeInputToEpochSec,
@@ -47,14 +49,6 @@ import {
   CarouselPrevious,
 } from "@/components/ui/carousel";
 import { Checkbox } from "@/components/ui/checkbox";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
   Field,
@@ -71,6 +65,7 @@ import {
   InputGroupAddon,
   InputGroupButton,
   InputGroupInput,
+  InputGroupText,
 } from "@/components/ui/input-group";
 import {
   InputOTP,
@@ -78,7 +73,7 @@ import {
   InputOTPSlot,
   REGEXP_ONLY_DIGITS,
 } from "@/components/ui/input-otp";
-import { Item, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
+import { ItemButton, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -94,6 +89,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
+import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SearchInput } from "@/components/search-input";
@@ -109,7 +105,7 @@ import {
   type ZaloContactDTO,
 } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
-import { sanitizeImageSrc } from "@/lib/media-url";
+import { sanitizeImageSrc, sanitizeSameOriginMediaUrl } from "@/lib/media-url";
 import { matchesSearchQuery } from "@/lib/search-normalize";
 import { invalidateCache } from "@/lib/swr-cache";
 import {
@@ -171,7 +167,7 @@ export function HiddenPinDialog({
       <ResponsiveDialogContent className="sm:max-w-sm">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle className="flex items-center gap-2">
-            <LockIcon aria-hidden="true" className="size-4 text-brand" />
+            <LockIcon aria-hidden="true" className="shrink-0 text-brand" />
             <span>{t.inbox.hiddenPinTitle}</span>
           </ResponsiveDialogTitle>
           <ResponsiveDialogDescription>{t.inbox.hiddenPinDescription}</ResponsiveDialogDescription>
@@ -213,14 +209,13 @@ export function HiddenPinDialog({
                   <Tooltip>
                     <TooltipTrigger
                       render={
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-sm"
+                        <Toggle
+                          variant="default"
+                          size="sm"
                           disabled={submitting}
+                          pressed={showPin}
+                          onPressedChange={setShowPin}
                           aria-label={showPin ? t.common.hideValue : t.common.showValue}
-                          aria-pressed={showPin}
-                          onClick={() => setShowPin((v) => !v)}
                         />
                       }
                     >
@@ -296,16 +291,28 @@ export function NewChatDialog({
   const [remoteResults, setRemoteResults] = React.useState<ZaloContactDTO[]>([]);
   const [searching, setSearching] = React.useState(false);
   const prevOpenRef = React.useRef(false);
+  const lookupSeqRef = React.useRef(0);
 
   React.useEffect(() => {
     const justOpened = open && !prevOpenRef.current;
     prevOpenRef.current = open;
     if (justOpened) {
+      lookupSeqRef.current += 1;
       setAccountId(defaultAccountId ?? accounts[0]?.id ?? "");
       setQuery("");
       setRemoteResults([]);
+      setSearching(false);
+    } else if (!open) {
+      lookupSeqRef.current += 1;
+      setSearching(false);
     }
   }, [open, defaultAccountId, accounts]);
+
+  React.useEffect(() => {
+    lookupSeqRef.current += 1;
+    setRemoteResults([]);
+    setSearching(false);
+  }, [accountId]);
 
   const friends = friendsByAccount[accountId] ?? [];
   const filteredFriends = React.useMemo(() => {
@@ -325,22 +332,28 @@ export function NewChatDialog({
 
   const handleLookup = async () => {
     const trimmed = query.trim();
-    if (!trimmed || !accountId || searching) return;
+    const targetAccountId = accountId;
+    if (!trimmed || !targetAccountId || searching) return;
+    const seq = ++lookupSeqRef.current;
     setSearching(true);
     try {
       const isPhone = /^[0-9+]{8,15}$/.test(trimmed);
       const res = await zaloApi.contacts.search(
-        accountId,
+        targetAccountId,
         isPhone ? { phone: trimmed } : { username: trimmed },
       );
+      if (lookupSeqRef.current !== seq) return;
       setRemoteResults(res);
     } catch (err) {
+      if (lookupSeqRef.current !== seq) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setSearching(false);
+      if (lookupSeqRef.current === seq) {
+        setSearching(false);
+      }
     }
   };
 
@@ -360,30 +373,32 @@ export function NewChatDialog({
         </ResponsiveDialogHeader>
         <ResponsiveDialogBody className="flex flex-col gap-3 py-3">
           {accounts.length > 1 ? (
-            <Field>
-              <FieldLabel htmlFor="new-chat-account-select">{t.tasks.accountField}</FieldLabel>
-              <Select
-                items={accountItems}
-                value={accountId}
-                onValueChange={(val) => {
-                  if (val) setAccountId(val);
-                }}
-              >
-                <SelectTrigger id="new-chat-account-select" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    {accounts.map((acc) => (
-                      <SelectItem key={acc.id} value={acc.id}>
-                        <AccountColorDot colorTag={acc.color_tag} />
-                        <span className="truncate">{acc.label || acc.display_name || acc.id}</span>
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </Field>
+            <FieldGroup>
+              <Field>
+                <FieldLabel htmlFor="new-chat-account-select">{t.tasks.accountField}</FieldLabel>
+                <Select
+                  items={accountItems}
+                  value={accountId}
+                  onValueChange={(val) => {
+                    if (val) setAccountId(val);
+                  }}
+                >
+                  <SelectTrigger id="new-chat-account-select" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      {accounts.map((acc) => (
+                        <SelectItem key={acc.id} value={acc.id}>
+                          <AccountColorDot colorTag={acc.color_tag} />
+                          <span className="truncate">{acc.label || acc.display_name || acc.id}</span>
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </Field>
+            </FieldGroup>
           ) : null}
 
           <SearchInput
@@ -397,14 +412,21 @@ export function NewChatDialog({
             onSubmitEnter={() => void handleLookup()}
             trailingAddon={
               <InputGroupAddon align="inline-end">
-                <InputGroupButton
-                  size="icon-xs"
-                  aria-label={t.contacts.searchAction}
-                  disabled={searching || !query.trim() || !accountId}
-                  onClick={() => void handleLookup()}
-                >
-                  {searching ? <Spinner /> : <SearchIcon aria-hidden="true" />}
-                </InputGroupButton>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <InputGroupButton
+                        size="icon-xs"
+                        aria-label={t.contacts.searchAction}
+                        disabled={searching || !query.trim() || !accountId}
+                        onClick={() => void handleLookup()}
+                      />
+                    }
+                  >
+                    {searching ? <Spinner /> : <SearchIcon aria-hidden="true" />}
+                  </TooltipTrigger>
+                  <TooltipContent>{t.contacts.searchAction}</TooltipContent>
+                </Tooltip>
               </InputGroupAddon>
             }
           />
@@ -426,21 +448,15 @@ export function NewChatDialog({
                   const safeAvatar = sanitizeImageSrc(contact.avatar_url);
                   const displayName = contactDisplayName(contact);
                   return (
-                    <Item
+                    <ItemButton
                       key={contact.user_id}
                       role="listitem"
                       size="xs"
                       variant="outline"
-                      render={
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onStartChat(accountId, contact);
-                            onClose();
-                          }}
-                          className="w-full text-start hover:bg-muted/70"
-                        />
-                      }
+                      onClick={() => {
+                        onStartChat(accountId, contact);
+                        onClose();
+                      }}
                     >
                       <ItemMedia>
                         <Avatar size="sm">
@@ -449,21 +465,30 @@ export function NewChatDialog({
                         </Avatar>
                       </ItemMedia>
                       <ItemContent>
-                        <ItemTitle className="truncate">{displayName}</ItemTitle>
+                        <ItemTitle className="truncate">
+                          <ContactName
+                            displayName={contact.display_name}
+                            alias={contact.alias}
+                            originalName={contact.original_name}
+                            zaloName={contact.zalo_name}
+                            fallback={contact.user_id}
+                            focusable={false}
+                          />
+                        </ItemTitle>
                         {contact.phone_number ? (
                           <ItemDescription className="text-xs tabular-nums">
                             {contact.phone_number}
                           </ItemDescription>
                         ) : null}
                       </ItemContent>
-                    </Item>
+                    </ItemButton>
                   );
                 })}
               </ItemGroup>
             )}
           </ScrollArea>
         </ResponsiveDialogBody>
-        <ResponsiveDialogFooter showCloseButton />
+        <ResponsiveDialogFooter showCloseButton closeLabel={t.common.close} />
       </ResponsiveDialogContent>
     </ResponsiveDialog>
   );
@@ -545,7 +570,7 @@ export function NewGroupDialog({
       });
       onGroupCreated(accountId, res.group.group_id);
       onClose();
-      toast.add({ title: t.common.create, type: "success" });
+      toast.add({ title: t.inbox.createdToast, type: "success" });
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
@@ -630,13 +655,17 @@ export function NewGroupDialog({
                     const checked = selectedIds.has(f.user_id);
                     const cid = `inbox-new-grp-${f.user_id}`;
                     return (
-                      <Field
+                      <FieldLabel
                         key={f.user_id}
-                        orientation="horizontal"
-                        data-disabled={creating || undefined}
-                        className="items-center rounded-2xl border border-border/75 bg-surface px-3 py-2"
+                        htmlFor={cid}
+                        size="sm"
+                        className="font-normal"
                       >
-                        <FieldLabel htmlFor={cid} className="min-w-0 flex-1 font-normal">
+                        <Field
+                          orientation="horizontal"
+                          data-disabled={creating || undefined}
+                          className="items-center"
+                        >
                           <Checkbox
                             id={cid}
                             disabled={creating}
@@ -649,9 +678,17 @@ export function NewGroupDialog({
                             ) : null}
                             <AvatarFallback>{initialsFromName(contactDisplayName(f))}</AvatarFallback>
                           </Avatar>
-                          <span className="truncate text-sm">{contactDisplayName(f)}</span>
-                        </FieldLabel>
-                      </Field>
+                          <ContactName
+                            displayName={f.display_name}
+                            alias={f.alias}
+                            originalName={f.original_name}
+                            zaloName={f.zalo_name}
+                            fallback={f.user_id}
+                            focusable={false}
+                            className="min-w-0 flex-1 text-sm"
+                          />
+                        </Field>
+                      </FieldLabel>
                     );
                   })}
                 </FieldGroup>
@@ -710,6 +747,9 @@ export function ComposerToolsDialog({
   const [linkPreview, setLinkPreview] = React.useState<LinkPreviewDTO | null>(null);
   const [linkScan, setLinkScan] = React.useState<URLScanResultDTO | null>(null);
   const [checkingLink, setCheckingLink] = React.useState(false);
+  const inspectSeqRef = React.useRef(0);
+  const latestLinkUrlRef = React.useRef(linkUrl);
+  latestLinkUrlRef.current = linkUrl;
 
   // Contact card state
   const [cardUserId, setCardUserId] = React.useState<string | null>(null);
@@ -753,14 +793,51 @@ export function ComposerToolsDialog({
   const [reportReason, setReportReason] = React.useState("1");
   const [reportContent, setReportContent] = React.useState("");
 
+  // Retain last rendered modal+thread across close transition so Base UI exit animations & focus return work cleanly.
+  const [lastActive, setLastActive] = React.useState<{
+    modal: ComposerModalKind;
+    thread: InboxThreadDTO;
+  } | null>(modal && thread ? { modal, thread } : null);
+
   React.useEffect(() => {
-    if (!modal) return;
+    if (modal && thread) {
+      setLastActive({ modal, thread });
+    }
+  }, [modal, thread]);
+
+  const modalIdentity = React.useMemo(() => {
+    if (!modal) return null;
+    switch (modal.kind) {
+      case "forward":
+        return `forward:${modal.message.id}`;
+      case "reminder":
+        return `reminder:${modal.initialText ?? ""}`;
+      case "task":
+        return `task:${modal.sourceThreadId}:${modal.initialText ?? ""}`;
+      case "report":
+        return `report:${modal.accountId}:${modal.userId}`;
+      default:
+        return modal.kind;
+    }
+  }, [modal]);
+
+  const modalKind = modal?.kind ?? null;
+  const modalInitialText =
+    modal?.kind === "reminder" || modal?.kind === "task" ? (modal.initialText ?? "") : "";
+  const threadAccountId = thread?.account_id ?? null;
+  const threadId = thread?.thread_id ?? null;
+
+  React.useEffect(() => {
+    if (!modalIdentity || !modalKind) return;
     let cancelled = false;
     setSubmitting(false);
     setForwardTargets(new Set());
     setForwardSearch("");
     setForwardNote("");
     setLinkUrl("");
+    latestLinkUrlRef.current = "";
+    inspectSeqRef.current += 1;
+    setCheckingLink(false);
     setLinkPreview(null);
     setLinkScan(null);
     setCardUserId(null);
@@ -781,18 +858,18 @@ export function ComposerToolsDialog({
     setPollAnonymous(false);
     setNoteTitle("");
     setNotePin(true);
-    setReminderTitle(modal.kind === "reminder" ? (modal.initialText ?? "") : "");
+    setReminderTitle(modalKind === "reminder" ? modalInitialText : "");
     setReminderTime("");
     setReminderRepeat("0");
-    setTaskTitle(modal.kind === "task" ? (modal.initialText ?? "") : "");
+    setTaskTitle(modalKind === "task" ? modalInitialText : "");
     setTaskPriority("medium");
     setTaskDueAt("");
     setReportReason("1");
     setReportContent("");
 
-    if (modal.kind === "bank_card" && thread) {
+    if (modalKind === "bank_card" && threadAccountId) {
       void zaloApi.account
-        .listBanks(thread.account_id)
+        .listBanks(threadAccountId)
         .then((res) => {
           if (cancelled) return;
           setBanks(res.banks);
@@ -815,11 +892,33 @@ export function ComposerToolsDialog({
     return () => {
       cancelled = true;
     };
-  }, [modal, thread, t.common.errorGeneric]);
+  }, [modalIdentity, modalKind, modalInitialText, threadAccountId, threadId, t.common.errorGeneric]);
 
-  if (!modal || !thread) return null;
+  const isOpen = Boolean(modal && thread);
+  const activeModal = modal ?? lastActive?.modal ?? null;
+  const activeThread = thread ?? lastActive?.thread ?? null;
 
-  const accountThreads = threads.filter((th) => th.account_id === thread.account_id);
+  const accountThreads = React.useMemo(
+    () => (activeThread ? threads.filter((th) => th.account_id === activeThread.account_id) : []),
+    [threads, activeThread],
+  );
+
+  const filteredForwardThreads = React.useMemo(
+    () =>
+      accountThreads.filter((th) =>
+        matchesSearchQuery(
+          forwardSearch,
+          th.is_my_cloud ? t.inbox.myCloudTitle : undefined,
+          th.display_name,
+          th.alias,
+          th.original_name,
+          th.thread_id,
+        ),
+      ),
+    [accountThreads, forwardSearch, t.inbox.myCloudTitle],
+  );
+
+  if (!activeModal || !activeThread) return null;
 
   const normalizeLinkInput = (raw: string): string => {
     const trimmed = raw.trim();
@@ -830,41 +929,52 @@ export function ComposerToolsDialog({
   const handleInspectLink = async () => {
     const normalized = normalizeLinkInput(linkUrl);
     if (!normalized) return;
+    const seq = ++inspectSeqRef.current;
+    const targetAccountId = activeThread.account_id;
     setLinkUrl(normalized);
+    latestLinkUrlRef.current = normalized;
     setCheckingLink(true);
     try {
       const [previewRes, scanRes] = await Promise.allSettled([
-        zaloApi.inbox.parseLink(thread.account_id, normalized),
-        zaloApi.inbox.scanURL(thread.account_id, normalized),
+        zaloApi.inbox.parseLink(targetAccountId, normalized),
+        zaloApi.inbox.scanURL(targetAccountId, normalized),
       ]);
+      if (
+        inspectSeqRef.current !== seq ||
+        normalizeLinkInput(latestLinkUrlRef.current) !== normalized
+      ) {
+        return;
+      }
       if (previewRes.status === "fulfilled") setLinkPreview(previewRes.value);
       if (scanRes.status === "fulfilled") setLinkScan(scanRes.value);
     } finally {
-      setCheckingLink(false);
+      if (inspectSeqRef.current === seq) {
+        setCheckingLink(false);
+      }
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || !isOpen) return;
     setSubmitting(true);
     try {
-      switch (modal.kind) {
+      switch (activeModal.kind) {
         case "forward": {
           if (forwardTargets.size === 0) return;
-          await zaloApi.inbox.forwardMessage(thread.account_id, {
+          await zaloApi.inbox.forwardMessage(activeThread.account_id, {
             target_thread_ids: [...forwardTargets],
-            msg_id: modal.message.zalo_msg_id || modal.message.id,
+            msg_id: activeModal.message.zalo_msg_id || activeModal.message.id,
             ...(forwardNote.trim() ? { message: forwardNote.trim() } : {}),
           });
-          toast.add({ title: t.inbox.forwardAction, type: "success" });
+          toast.add({ title: t.inbox.forwardedToast, type: "success" });
           onClose();
           break;
         }
         case "link": {
           const href = normalizeLinkInput(linkUrl);
           if (!href) return;
-          await zaloApi.inbox.sendLink(thread.account_id, thread.thread_id, {
+          await zaloApi.inbox.sendLink(activeThread.account_id, activeThread.thread_id, {
             href: linkPreview?.href || href,
             ...(linkPreview?.title ? { title: linkPreview.title } : {}),
             ...(linkPreview?.description ? { desc: linkPreview.description } : {}),
@@ -879,7 +989,7 @@ export function ComposerToolsDialog({
         case "card": {
           if (!cardUserId) return;
           const contact = friends.find((f) => f.user_id === cardUserId);
-          await zaloApi.inbox.sendCard(thread.account_id, thread.thread_id, {
+          await zaloApi.inbox.sendCard(activeThread.account_id, activeThread.thread_id, {
             user_id: cardUserId,
             ...(contact?.phone_number ? { phone_number: contact.phone_number } : {}),
           });
@@ -890,7 +1000,7 @@ export function ComposerToolsDialog({
         case "bank_card": {
           if (!selectedBin || !bankNumber.trim() || !bankHolder.trim()) return;
           const parsedAmt = Number(bankAmount);
-          await zaloApi.inbox.sendBankCard(thread.account_id, thread.thread_id, {
+          await zaloApi.inbox.sendBankCard(activeThread.account_id, activeThread.thread_id, {
             bin: selectedBin,
             bank_number: bankNumber.trim(),
             holder_name: bankHolder.trim(),
@@ -904,7 +1014,7 @@ export function ComposerToolsDialog({
         case "poll": {
           const validOpts = pollOptions.map((o) => o.text.trim()).filter(Boolean);
           if (!pollQuestion.trim() || validOpts.length < 2) return;
-          await zaloApi.boards.createPoll(thread.account_id, thread.thread_id, {
+          await zaloApi.boards.createPoll(activeThread.account_id, activeThread.thread_id, {
             question: pollQuestion.trim(),
             options: validOpts,
             allow_multi_choices: pollMulti,
@@ -918,7 +1028,7 @@ export function ComposerToolsDialog({
         }
         case "note": {
           if (!noteTitle.trim()) return;
-          await zaloApi.boards.createNote(thread.account_id, thread.thread_id, {
+          await zaloApi.boards.createNote(activeThread.account_id, activeThread.thread_id, {
             title: noteTitle.trim(),
             pin_act: notePin,
           });
@@ -929,12 +1039,13 @@ export function ComposerToolsDialog({
         }
         case "reminder": {
           if (!reminderTitle.trim()) return;
-          const startMs = reminderTime ? new Date(reminderTime).getTime() : Date.now() + 3_600_000;
-          await zaloApi.boards.createReminder(thread.account_id, thread.thread_id, {
+          const startEpochSec = localDateTimeInputToEpochSec(reminderTime);
+          const startMs = startEpochSec > 0 ? startEpochSec * 1000 : Date.now() + 3_600_000;
+          await zaloApi.boards.createReminder(activeThread.account_id, activeThread.thread_id, {
             title: reminderTitle.trim(),
-            start_time: Number.isFinite(startMs) ? startMs : Date.now() + 3_600_000,
+            start_time: startMs,
             repeat: Number(reminderRepeat) || 0,
-            thread_type: thread.thread_type,
+            thread_type: activeThread.thread_type,
           });
           onSuccessRefresh();
           onMessageAppended();
@@ -945,10 +1056,10 @@ export function ComposerToolsDialog({
           if (!taskTitle.trim()) return;
           const dueAtEpoch = localDateTimeInputToEpochSec(taskDueAt);
           await api.tasks.create({
-            account_id: thread.account_id,
+            account_id: activeThread.account_id,
             title: taskTitle.trim(),
             priority: taskPriority,
-            source_thread_id: modal.sourceThreadId,
+            source_thread_id: activeModal.sourceThreadId,
             ...(dueAtEpoch > 0 ? { due_at: dueAtEpoch } : {}),
           });
           invalidateCache("tasks:");
@@ -957,7 +1068,7 @@ export function ComposerToolsDialog({
           break;
         }
         case "report": {
-          await zaloApi.contacts.reportUser(modal.accountId, modal.userId, {
+          await zaloApi.contacts.reportUser(activeModal.accountId, activeModal.userId, {
             reason: Number(reportReason) || 1,
             ...(reportContent.trim() ? { content: reportContent.trim() } : {}),
           });
@@ -985,7 +1096,7 @@ export function ComposerToolsDialog({
     note: t.inbox.createNoteTitle,
     reminder: t.inbox.createReminderTitle,
     task: t.tasks.taskDialogCreateTitle,
-    report: `${t.inbox.reportUserAction}: ${modal.kind === "report" ? modal.name : ""}`,
+    report: `${t.inbox.reportUserAction}: ${activeModal.kind === "report" ? activeModal.name : ""}`,
   };
 
   const friendItems: SearchableComboboxOption[] = friends.map((f) => ({
@@ -1035,7 +1146,7 @@ export function ComposerToolsDialog({
   };
 
   const canSubmit = (() => {
-    switch (modal.kind) {
+    switch (activeModal.kind) {
       case "forward":
         return forwardTargets.size > 0;
       case "link":
@@ -1060,27 +1171,23 @@ export function ComposerToolsDialog({
     }
   })();
 
-  const filteredForwardThreads = React.useMemo(
-    () =>
-      accountThreads.filter((th) =>
-        matchesSearchQuery(
-          forwardSearch,
-          th.is_my_cloud ? t.inbox.myCloudTitle : undefined,
-          th.display_name,
-          th.alias,
-          th.original_name,
-          th.thread_id,
-        ),
-      ),
-    [accountThreads, forwardSearch, t.inbox.myCloudTitle],
-  );
-
   return (
-    <ResponsiveDialog open busy={submitting} onOpenChange={(v) => !v && onClose()}>
+    <ResponsiveDialog open={isOpen} busy={submitting} onOpenChange={(v) => !v && onClose()}>
       <ResponsiveDialogContent className="sm:max-w-md">
         <ResponsiveDialogHeader>
-          <ResponsiveDialogTitle>{titleMap[modal.kind]}</ResponsiveDialogTitle>
-          <ResponsiveDialogDescription>{thread.display_name || thread.thread_id}</ResponsiveDialogDescription>
+          <ResponsiveDialogTitle>{titleMap[activeModal.kind]}</ResponsiveDialogTitle>
+          <ResponsiveDialogDescription>
+            {activeThread.is_my_cloud
+              ? t.inbox.myCloudTitle
+              : activeThread.thread_type === "user"
+                ? formatContactNameText({
+                    displayName: activeThread.display_name,
+                    alias: activeThread.alias,
+                    originalName: activeThread.original_name,
+                    fallback: activeThread.thread_id,
+                  })
+                : activeThread.display_name || activeThread.thread_id}
+          </ResponsiveDialogDescription>
         </ResponsiveDialogHeader>
 
         <ResponsiveDialogBody>
@@ -1090,9 +1197,9 @@ export function ComposerToolsDialog({
             onSubmit={(e) => void handleSubmit(e)}
             className="flex flex-col gap-4"
           >
-            {modal.kind === "forward" ? (
+            {activeModal.kind === "forward" ? (
               <>
-                <FieldSet className="gap-2.5">
+                <FieldSet className="gap-2.5" disabled={submitting}>
                   <FieldLegend variant="label">{t.inbox.selectTargetThreads}</FieldLegend>
                   {accountThreads.length > 5 ? (
                     <SearchInput
@@ -1118,14 +1225,20 @@ export function ComposerToolsDialog({
                           const checked = forwardTargets.has(th.thread_id);
                           const cid = `fwd-thread-${th.thread_id}`;
                           return (
-                            <Field
+                            <FieldLabel
                               key={th.thread_id}
-                              orientation="horizontal"
-                              className="items-center rounded-2xl border border-border/75 bg-surface px-3 py-2"
+                              htmlFor={cid}
+                              size="sm"
+                              className="font-normal"
                             >
-                              <FieldLabel htmlFor={cid} className="min-w-0 flex-1 font-normal">
+                              <Field
+                                orientation="horizontal"
+                                data-disabled={submitting || undefined}
+                                className="items-center"
+                              >
                                 <Checkbox
                                   id={cid}
+                                  disabled={submitting}
                                   checked={checked}
                                   onCheckedChange={() =>
                                     setForwardTargets((prev) => {
@@ -1136,38 +1249,50 @@ export function ComposerToolsDialog({
                                     })
                                   }
                                 />
-                                <span className="truncate text-sm">
-                                  {th.is_my_cloud ? t.inbox.myCloudTitle : th.display_name || th.thread_id}
+                                <span className="min-w-0 flex-1 truncate text-sm">
+                                  {th.is_my_cloud
+                                    ? t.inbox.myCloudTitle
+                                    : th.thread_type === "user"
+                                      ? formatContactNameText({
+                                          displayName: th.display_name,
+                                          alias: th.alias,
+                                          originalName: th.original_name,
+                                          fallback: th.thread_id,
+                                        })
+                                      : th.display_name || th.thread_id}
                                 </span>
-                              </FieldLabel>
-                            </Field>
+                              </Field>
+                            </FieldLabel>
                           );
                         })}
                       </FieldGroup>
                     </ScrollArea>
                   )}
                 </FieldSet>
-                <Field>
-                  <FieldLabel htmlFor="forward-note-input" className="sr-only">
-                    {t.inbox.composerPlaceholder}
-                  </FieldLabel>
-                  <Input
-                    id="forward-note-input"
-                    value={forwardNote}
-                    placeholder={t.inbox.composerPlaceholder}
-                    onChange={(e) => setForwardNote(e.target.value)}
-                    onCompositionEnd={onCompositionEnd}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
-                    }}
-                  />
-                </Field>
+                <FieldGroup>
+                  <Field data-disabled={submitting || undefined}>
+                    <FieldLabel htmlFor="forward-note-input" className="sr-only">
+                      {t.inbox.composerPlaceholder}
+                    </FieldLabel>
+                    <Input
+                      id="forward-note-input"
+                      disabled={submitting}
+                      value={forwardNote}
+                      placeholder={t.inbox.composerPlaceholder}
+                      onChange={(e) => setForwardNote(e.target.value)}
+                      onCompositionEnd={onCompositionEnd}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
+                      }}
+                    />
+                  </Field>
+                </FieldGroup>
               </>
             ) : null}
 
-            {modal.kind === "link" ? (
+            {activeModal.kind === "link" ? (
               <FieldGroup className="gap-3">
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="send-link-url">{t.inbox.linkUrlLabel}</FieldLabel>
                   <InputGroup>
                     <InputGroupInput
@@ -1177,10 +1302,14 @@ export function ComposerToolsDialog({
                       autoCorrect="off"
                       autoCapitalize="none"
                       spellCheck={false}
+                      disabled={submitting}
                       value={linkUrl}
                       placeholder={t.inbox.linkUrlPlaceholder}
                       onChange={(e) => {
+                        inspectSeqRef.current += 1;
+                        setCheckingLink(false);
                         setLinkUrl(e.target.value);
+                        latestLinkUrlRef.current = e.target.value;
                         setLinkPreview(null);
                         setLinkScan(null);
                       }}
@@ -1190,14 +1319,21 @@ export function ComposerToolsDialog({
                       }}
                     />
                     <InputGroupAddon align="inline-end">
-                      <InputGroupButton
-                        size="icon-xs"
-                        aria-label={t.inbox.inspectLinkAction}
-                        disabled={checkingLink || !linkUrl.trim()}
-                        onClick={() => void handleInspectLink()}
-                      >
-                        {checkingLink ? <Spinner /> : <Link2Icon aria-hidden="true" />}
-                      </InputGroupButton>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <InputGroupButton
+                              size="icon-xs"
+                              aria-label={t.inbox.inspectLinkAction}
+                              disabled={submitting || checkingLink || !linkUrl.trim()}
+                              onClick={() => void handleInspectLink()}
+                            />
+                          }
+                        >
+                          {checkingLink ? <Spinner /> : <Link2Icon aria-hidden="true" />}
+                        </TooltipTrigger>
+                        <TooltipContent>{t.inbox.inspectLinkAction}</TooltipContent>
+                      </Tooltip>
                     </InputGroupAddon>
                   </InputGroup>
                 </Field>
@@ -1216,7 +1352,7 @@ export function ComposerToolsDialog({
                 {linkPreview ? (
                   <Card variant="surface" size="sm">
                     <CardHeader>
-                      <CardTitle className="text-sm">
+                      <CardTitle render={<h3 />} className="text-sm">
                         {linkPreview.title || linkPreview.href}
                       </CardTitle>
                       {linkPreview.description ? (
@@ -1230,21 +1366,23 @@ export function ComposerToolsDialog({
               </FieldGroup>
             ) : null}
 
-            {modal.kind === "card" ? (
-              <Field data-disabled={submitting || undefined}>
-                <FieldLabel htmlFor="card-contact-select">{t.inbox.selectContactsLabel}</FieldLabel>
-                <SearchableCombobox
-                  id="card-contact-select"
-                  items={friendItems}
-                  value={cardUserId}
-                  disabled={submitting}
-                  placeholder={t.inbox.selectContactsLabel}
-                  onValueChange={(val) => setCardUserId(val)}
-                />
-              </Field>
+            {activeModal.kind === "card" ? (
+              <FieldGroup>
+                <Field data-disabled={submitting || undefined}>
+                  <FieldLabel htmlFor="card-contact-select">{t.inbox.selectContactsLabel}</FieldLabel>
+                  <SearchableCombobox
+                    id="card-contact-select"
+                    items={friendItems}
+                    value={cardUserId}
+                    disabled={submitting}
+                    placeholder={t.inbox.selectContactsLabel}
+                    onValueChange={(val) => setCardUserId(val)}
+                  />
+                </Field>
+              </FieldGroup>
             ) : null}
 
-            {modal.kind === "bank_card" ? (
+            {activeModal.kind === "bank_card" ? (
               <FieldGroup className="gap-3">
                 {banksError ? <LoadErrorAlert message={banksError} /> : null}
                 {savedBankAccounts.length > 0 ? (
@@ -1292,13 +1430,23 @@ export function ComposerToolsDialog({
                 </Field>
                 <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="bank-number-input">{t.inbox.bankNumberLabel}</FieldLabel>
-                  <Input
-                    id="bank-number-input"
-                    disabled={submitting}
-                    inputMode="numeric"
-                    value={bankNumber}
-                    onChange={(e) => setBankNumber(e.target.value)}
-                  />
+                  <InputGroup data-disabled={submitting ? "true" : undefined}>
+                    <InputGroupAddon align="inline-start">
+                      <CreditCardIcon aria-hidden="true" />
+                    </InputGroupAddon>
+                    <InputGroupInput
+                      id="bank-number-input"
+                      disabled={submitting}
+                      inputMode="numeric"
+                      className="tabular-nums"
+                      value={bankNumber}
+                      onChange={(e) => setBankNumber(e.target.value)}
+                      onCompositionEnd={onCompositionEnd}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
+                      }}
+                    />
+                  </InputGroup>
                 </Field>
                 <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="bank-holder-input">{t.inbox.bankHolderLabel}</FieldLabel>
@@ -1315,13 +1463,23 @@ export function ComposerToolsDialog({
                 </Field>
                 <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="bank-amount-input">{t.inbox.amountLabel}</FieldLabel>
-                  <Input
-                    id="bank-amount-input"
-                    disabled={submitting}
-                    inputMode="numeric"
-                    value={bankAmount}
-                    onChange={(e) => setBankAmount(e.target.value)}
-                  />
+                  <InputGroup data-disabled={submitting ? "true" : undefined}>
+                    <InputGroupInput
+                      id="bank-amount-input"
+                      disabled={submitting}
+                      inputMode="numeric"
+                      className="tabular-nums"
+                      value={bankAmount}
+                      onChange={(e) => setBankAmount(e.target.value)}
+                      onCompositionEnd={onCompositionEnd}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
+                      }}
+                    />
+                    <InputGroupAddon align="inline-end">
+                      <InputGroupText>VND</InputGroupText>
+                    </InputGroupAddon>
+                  </InputGroup>
                 </Field>
                 <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="bank-note-input">{t.inbox.transferNoteLabel}</FieldLabel>
@@ -1339,12 +1497,13 @@ export function ComposerToolsDialog({
               </FieldGroup>
             ) : null}
 
-            {modal.kind === "poll" ? (
+            {activeModal.kind === "poll" ? (
               <FieldGroup className="gap-3">
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="poll-question-input">{t.inbox.pollQuestionLabel}</FieldLabel>
                   <Input
                     id="poll-question-input"
+                    disabled={submitting}
                     value={pollQuestion}
                     onChange={(e) => setPollQuestion(e.target.value)}
                     onCompositionEnd={onCompositionEnd}
@@ -1356,13 +1515,14 @@ export function ComposerToolsDialog({
                 {pollOptions.map((opt, idx) => {
                   const inputId = `poll-option-input-${opt.id}`;
                   return (
-                    <Field key={opt.id}>
+                    <Field key={opt.id} data-disabled={submitting || undefined}>
                       <FieldLabel htmlFor={inputId}>
                         {interpolate(t.inbox.pollOptionLabel, { count: idx + 1 })}
                       </FieldLabel>
-                      <div className="flex items-center gap-1.5">
-                        <Input
+                      <InputGroup>
+                        <InputGroupInput
                           id={inputId}
+                          disabled={submitting}
                           value={opt.text}
                           onChange={(e) =>
                             setPollOptions((prev) =>
@@ -1377,28 +1537,29 @@ export function ComposerToolsDialog({
                           }}
                         />
                         {pollOptions.length > 2 ? (
-                          <Tooltip>
-                            <TooltipTrigger
-                              render={
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  aria-label={t.common.delete}
-                                  onClick={() =>
-                                    setPollOptions((prev) =>
-                                      prev.filter((item) => item.id !== opt.id),
-                                    )
-                                  }
-                                />
-                              }
-                            >
-                              <Trash2Icon aria-hidden="true" />
-                            </TooltipTrigger>
-                            <TooltipContent>{t.common.delete}</TooltipContent>
-                          </Tooltip>
+                          <InputGroupAddon align="inline-end">
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <InputGroupButton
+                                    size="icon-xs"
+                                    disabled={submitting}
+                                    aria-label={t.common.delete}
+                                    onClick={() =>
+                                      setPollOptions((prev) =>
+                                        prev.filter((item) => item.id !== opt.id),
+                                      )
+                                    }
+                                  />
+                                }
+                              >
+                                <TrashIcon aria-hidden="true" />
+                              </TooltipTrigger>
+                              <TooltipContent>{t.common.delete}</TooltipContent>
+                            </Tooltip>
+                          </InputGroupAddon>
                         ) : null}
-                      </div>
+                      </InputGroup>
                     </Field>
                   );
                 })}
@@ -1406,6 +1567,7 @@ export function ComposerToolsDialog({
                   type="button"
                   variant="outline"
                   size="sm"
+                  disabled={submitting}
                   onClick={() => {
                     pollOptionIdRef.current += 1;
                     const nextId = `opt-${pollOptionIdRef.current}`;
@@ -1415,13 +1577,18 @@ export function ComposerToolsDialog({
                   <PlusIcon data-icon="inline-start" aria-hidden="true" />
                   <span>{t.inbox.addPollOption}</span>
                 </Button>
-                <Field orientation="horizontal">
+                <Field orientation="horizontal" data-disabled={submitting || undefined}>
                   <FieldContent>
                     <FieldLabel htmlFor="poll-multi-switch">{t.inbox.pollMultiChoice}</FieldLabel>
                   </FieldContent>
-                  <Switch id="poll-multi-switch" checked={pollMulti} onCheckedChange={setPollMulti} />
+                  <Switch
+                    id="poll-multi-switch"
+                    disabled={submitting}
+                    checked={pollMulti}
+                    onCheckedChange={setPollMulti}
+                  />
                 </Field>
-                <Field orientation="horizontal">
+                <Field orientation="horizontal" data-disabled={submitting || undefined}>
                   <FieldContent>
                     <FieldLabel htmlFor="poll-allow-add-switch">
                       {t.inbox.pollAllowAddOption}
@@ -1429,16 +1596,18 @@ export function ComposerToolsDialog({
                   </FieldContent>
                   <Switch
                     id="poll-allow-add-switch"
+                    disabled={submitting}
                     checked={pollAllowAdd}
                     onCheckedChange={setPollAllowAdd}
                   />
                 </Field>
-                <Field orientation="horizontal">
+                <Field orientation="horizontal" data-disabled={submitting || undefined}>
                   <FieldContent>
                     <FieldLabel htmlFor="poll-anonymous-switch">{t.inbox.pollAnonymous}</FieldLabel>
                   </FieldContent>
                   <Switch
                     id="poll-anonymous-switch"
+                    disabled={submitting}
                     checked={pollAnonymous}
                     onCheckedChange={setPollAnonymous}
                   />
@@ -1446,12 +1615,13 @@ export function ComposerToolsDialog({
               </FieldGroup>
             ) : null}
 
-            {modal.kind === "note" ? (
+            {activeModal.kind === "note" ? (
               <FieldGroup className="gap-3">
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="note-title-input">{t.inbox.noteTitleLabel}</FieldLabel>
                   <Textarea
                     id="note-title-input"
+                    disabled={submitting}
                     rows={3}
                     value={noteTitle}
                     onChange={(e) => setNoteTitle(e.target.value)}
@@ -1461,23 +1631,29 @@ export function ComposerToolsDialog({
                     }}
                   />
                 </Field>
-                <Field orientation="horizontal">
+                <Field orientation="horizontal" data-disabled={submitting || undefined}>
                   <FieldContent>
                     <FieldLabel htmlFor="note-pin-switch">{t.inbox.pinNoteLabel}</FieldLabel>
                   </FieldContent>
-                  <Switch id="note-pin-switch" checked={notePin} onCheckedChange={setNotePin} />
+                  <Switch
+                    id="note-pin-switch"
+                    disabled={submitting}
+                    checked={notePin}
+                    onCheckedChange={setNotePin}
+                  />
                 </Field>
               </FieldGroup>
             ) : null}
 
-            {modal.kind === "reminder" ? (
+            {activeModal.kind === "reminder" ? (
               <FieldGroup className="gap-3">
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="reminder-title-input">
                     {t.inbox.reminderTitleLabel}
                   </FieldLabel>
                   <Input
                     id="reminder-title-input"
+                    disabled={submitting}
                     value={reminderTitle}
                     onChange={(e) => setReminderTitle(e.target.value)}
                     onCompositionEnd={onCompositionEnd}
@@ -1495,12 +1671,13 @@ export function ComposerToolsDialog({
                     disabled={submitting}
                   />
                 </Field>
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="reminder-repeat-select">
                     {t.inbox.reminderRepeatLabel}
                   </FieldLabel>
                   <Select
                     items={repeatItems}
+                    disabled={submitting}
                     value={reminderRepeat}
                     onValueChange={(val) => {
                       if (val) setReminderRepeat(val);
@@ -1520,24 +1697,16 @@ export function ComposerToolsDialog({
                     </SelectContent>
                   </Select>
                 </Field>
-                <Field data-disabled={submitting || undefined}>
-                  <FieldLabel htmlFor="inbox-task-due-at">{t.tasks.dueDateField}</FieldLabel>
-                  <DateTimePicker
-                    id="inbox-task-due-at"
-                    value={taskDueAt}
-                    onValueChange={setTaskDueAt}
-                    disabled={submitting}
-                  />
-                </Field>
               </FieldGroup>
             ) : null}
 
-            {modal.kind === "task" ? (
+            {activeModal.kind === "task" ? (
               <FieldGroup className="gap-3">
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="inbox-task-title">{t.tasks.titleField}</FieldLabel>
                   <Input
                     id="inbox-task-title"
+                    disabled={submitting}
                     value={taskTitle}
                     onChange={(e) => setTaskTitle(e.target.value)}
                     onCompositionEnd={onCompositionEnd}
@@ -1546,10 +1715,11 @@ export function ComposerToolsDialog({
                     }}
                   />
                 </Field>
-                <Field>
+                <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="task-priority-select">{t.tasks.priorityField}</FieldLabel>
                   <Select
                     items={priorityItems}
+                    disabled={submitting}
                     value={taskPriority}
                     onValueChange={(val) => {
                       if (val === "low" || val === "medium" || val === "high" || val === "urgent") {
@@ -1583,7 +1753,7 @@ export function ComposerToolsDialog({
               </FieldGroup>
             ) : null}
 
-            {modal.kind === "report" ? (
+            {activeModal.kind === "report" ? (
               <FieldGroup className="gap-4">
                 <FieldSet className="gap-2.5" disabled={submitting}>
                   <FieldLegend variant="label">{t.inbox.reportReasonField}</FieldLegend>
@@ -1598,17 +1768,21 @@ export function ComposerToolsDialog({
                     {reportReasonItems.map((item) => {
                       const radioId = `report-reason-${item.value}`;
                       return (
-                        <Field
+                        <FieldLabel
                           key={item.value}
-                          orientation="horizontal"
-                          data-disabled={submitting || undefined}
-                          className="items-center rounded-2xl border border-border/75 bg-surface px-3 py-2.5"
+                          htmlFor={radioId}
+                          size="sm"
+                          className="font-normal"
                         >
-                          <RadioGroupItem id={radioId} value={item.value} />
-                          <FieldLabel htmlFor={radioId} className="min-w-0 flex-1 font-normal">
-                            {item.label}
-                          </FieldLabel>
-                        </Field>
+                          <Field
+                            orientation="horizontal"
+                            data-disabled={submitting || undefined}
+                            className="items-center"
+                          >
+                            <RadioGroupItem id={radioId} value={item.value} />
+                            <span className="min-w-0 flex-1">{item.label}</span>
+                          </Field>
+                        </FieldLabel>
                       );
                     })}
                   </RadioGroup>
@@ -1642,7 +1816,7 @@ export function ComposerToolsDialog({
             disabled={submitting || !canSubmit}
           >
             {submitting ? <Spinner data-icon="inline-start" /> : null}
-            <span>{submitLabelMap[modal.kind]}</span>
+            <span>{submitLabelMap[activeModal.kind]}</span>
           </Button>
         </ResponsiveDialogFooter>
       </ResponsiveDialogContent>
@@ -1673,9 +1847,12 @@ function LightboxSlideImage({
   const safeEffectiveUrl = sanitizeImageSrc(effectiveUrl);
 
   React.useEffect(() => {
-    setLoadFailed(false);
     triedResignRef.current = null;
-  }, [slide.url, resignedUrl]);
+  }, [slide.rawUrl]);
+
+  React.useEffect(() => {
+    setLoadFailed(false);
+  }, [slide.rawUrl, resignedUrl]);
 
   if (loadFailed || !safeEffectiveUrl) {
     return (
@@ -1698,14 +1875,14 @@ function LightboxSlideImage({
       decoding="async"
       className="max-h-[68dvh] w-auto rounded-2xl object-contain"
       onError={async () => {
-        if (triedResignRef.current === slide.url) {
+        if (triedResignRef.current === slide.rawUrl) {
           setLoadFailed(true);
           return;
         }
-        triedResignRef.current = slide.url;
+        triedResignRef.current = slide.rawUrl;
         onResigningChange(true);
         try {
-          const next = await onResignMediaUrl(slide.accountId, slide.url, "");
+          const next = await onResignMediaUrl(slide.accountId, slide.rawUrl, slide.msgId ?? "");
           if (!next) {
             setLoadFailed(true);
           }
@@ -1734,10 +1911,17 @@ export function MediaLightboxDialog({
   const [resigning, setResigning] = React.useState(false);
   const [carouselApi, setCarouselApi] = React.useState<CarouselApi | undefined>(undefined);
 
+  const itemSlideKey = item ? `${item.msgId ?? ""}:${item.rawUrl}` : "lightbox";
+
   const { slides, initialIndex } = React.useMemo(() => {
     if (!item) return { slides: [] as MediaLightboxItem[], initialIndex: 0 };
     if (gallery && gallery.length > 1) {
-      const idx = gallery.findIndex((g) => g.url === item.url);
+      let idx = gallery.findIndex(
+        (g) => g.rawUrl === item.rawUrl && (g.msgId ?? "") === (item.msgId ?? ""),
+      );
+      if (idx < 0) {
+        idx = gallery.findIndex((g) => g.rawUrl === item.rawUrl);
+      }
       if (idx >= 0) {
         return { slides: gallery, initialIndex: idx };
       }
@@ -1749,7 +1933,7 @@ export function MediaLightboxDialog({
 
   React.useEffect(() => {
     setActiveIndex(initialIndex);
-  }, [initialIndex, item?.url]);
+  }, [initialIndex, itemSlideKey]);
 
   React.useEffect(() => {
     if (!carouselApi) return;
@@ -1768,6 +1952,9 @@ export function MediaLightboxDialog({
   React.useEffect(() => {
     if (!item || slides.length <= 1 || !carouselApi) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-slot="carousel"]')) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
         carouselApi.scrollPrev();
@@ -1781,17 +1968,19 @@ export function MediaLightboxDialog({
   }, [carouselApi, item, slides.length]);
 
   const activeSlide = slides[activeIndex] ?? item;
-  const effectiveUrl = activeSlide ? (resignedUrls[activeSlide.url] ?? activeSlide.url) : "";
-  const safeEffectiveUrl = sanitizeImageSrc(effectiveUrl);
+  const effectiveUrl = activeSlide
+    ? (resignedUrls[activeSlide.rawUrl] ?? activeSlide.url)
+    : "";
+  const safeDownloadUrl = sanitizeSameOriginMediaUrl(effectiveUrl);
 
   return (
-    <Dialog open={item !== null} onOpenChange={(v) => !v && onClose()}>
-      <DialogContent className="sm:max-w-3xl">
-        <DialogHeader className="pe-12">
+    <ResponsiveDialog open={item !== null} onOpenChange={(v) => !v && onClose()}>
+      <ResponsiveDialogContent className="sm:max-w-3xl">
+        <ResponsiveDialogHeader>
           <div className="flex min-w-0 items-center gap-2">
-            <DialogTitle className="min-w-0 truncate">
+            <ResponsiveDialogTitle className="min-w-0 truncate">
               {activeSlide?.title || t.inbox.imageAlt}
-            </DialogTitle>
+            </ResponsiveDialogTitle>
             {slides.length > 1 ? (
               <Badge variant="secondary" className="shrink-0 tabular-nums">
                 {interpolate(t.common.slidePosition, {
@@ -1801,13 +1990,15 @@ export function MediaLightboxDialog({
               </Badge>
             ) : null}
           </div>
-          <DialogDescription className="sr-only">{t.inbox.imageAlt}</DialogDescription>
-        </DialogHeader>
-        {activeSlide ? (
-          <>
-            {slides.length > 1 ? (
+          <ResponsiveDialogDescription className="sr-only">
+            {t.inbox.imageAlt}
+          </ResponsiveDialogDescription>
+        </ResponsiveDialogHeader>
+        <ResponsiveDialogBody>
+          {activeSlide ? (
+            slides.length > 1 ? (
               <Carousel
-                key={item?.url ?? "lightbox"}
+                key={itemSlideKey}
                 opts={{ startIndex: initialIndex }}
                 setApi={setCarouselApi}
                 className="w-full px-10"
@@ -1815,75 +2006,90 @@ export function MediaLightboxDialog({
                 <CarouselContent>
                   {slides.map((slide, idx) => (
                     <CarouselItem
-                      key={`${slide.url}-${idx}`}
+                      key={`${slide.msgId ?? ""}-${slide.rawUrl}-${idx}`}
                       className="flex items-center justify-center"
                     >
                       <LightboxSlideImage
                         slide={slide}
-                        resignedUrl={resignedUrls[slide.url]}
+                        resignedUrl={resignedUrls[slide.rawUrl]}
                         onResignMediaUrl={onResignMediaUrl}
                         onResigningChange={setResigning}
                       />
                     </CarouselItem>
                   ))}
                 </CarouselContent>
-                <CarouselPrevious className="left-0" />
-                <CarouselNext className="right-0" />
+                <CarouselPrevious className="start-0" />
+                <CarouselNext className="end-0" />
               </Carousel>
             ) : (
               <div className="flex flex-col items-center">
                 <LightboxSlideImage
                   slide={activeSlide}
-                  resignedUrl={resignedUrls[activeSlide.url]}
+                  resignedUrl={resignedUrls[activeSlide.rawUrl]}
                   onResignMediaUrl={onResignMediaUrl}
                   onResigningChange={setResigning}
                 />
               </div>
-            )}
-            <DialogFooter showCloseButton>
-              {slides.length > 1 ? (
-                <KbdGroup className="hidden items-center gap-1 sm:me-auto sm:inline-flex">
-                  <Kbd>←</Kbd>
-                  <Kbd>→</Kbd>
-                </KbdGroup>
-              ) : null}
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={resigning}
-                onClick={async () => {
-                  setResigning(true);
-                  try {
-                    await onResignMediaUrl(activeSlide.accountId, activeSlide.url, "");
-                  } finally {
-                    setResigning(false);
-                  }
-                }}
+            )
+          ) : null}
+        </ResponsiveDialogBody>
+        {activeSlide ? (
+          <ResponsiveDialogFooter showCloseButton closeLabel={t.common.close}>
+            {slides.length > 1 ? (
+              <KbdGroup
+                aria-label={t.common.keyboardNavHint}
+                className="hidden items-center gap-1 sm:me-auto sm:inline-flex"
               >
-                {resigning ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
-                )}
-                <span>{t.inbox.resignMediaAction}</span>
+                <Kbd>←</Kbd>
+                <Kbd>→</Kbd>
+              </KbdGroup>
+            ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={resigning}
+              onClick={async () => {
+                setResigning(true);
+                try {
+                  await onResignMediaUrl(
+                    activeSlide.accountId,
+                    activeSlide.rawUrl,
+                    activeSlide.msgId ?? "",
+                  );
+                } finally {
+                  setResigning(false);
+                }
+              }}
+            >
+              {resigning ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+              )}
+              <span>{t.inbox.resignMediaAction}</span>
+            </Button>
+            {safeDownloadUrl ? (
+              <Button
+                render={
+                  <a
+                    href={safeDownloadUrl}
+                    download
+                    rel="noopener noreferrer"
+                  />
+                }
+                nativeButton={false}
+                variant="brand"
+                size="sm"
+              >
+                <DownloadIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.inbox.downloadAction}</span>
               </Button>
-              {safeEffectiveUrl ? (
-                <Button
-                  render={<a href={safeEffectiveUrl} download rel="noopener noreferrer" />}
-                  nativeButton={false}
-                  variant="brand"
-                  size="sm"
-                >
-                  <DownloadIcon data-icon="inline-start" aria-hidden="true" />
-                  <span>{t.inbox.downloadAction}</span>
-                </Button>
-              ) : null}
-            </DialogFooter>
-          </>
+            ) : null}
+          </ResponsiveDialogFooter>
         ) : null}
-      </DialogContent>
-    </Dialog>
+      </ResponsiveDialogContent>
+    </ResponsiveDialog>
   );
 }
 
@@ -1902,17 +2108,31 @@ export function ConfirmActionDialog({
 }) {
   const { t } = useI18n();
   const [busy, setBusy] = React.useState(false);
+  const [lastState, setLastState] = React.useState<ConfirmActionState | null>(state);
 
-  if (!state) return null;
+  React.useEffect(() => {
+    if (state) setLastState(state);
+  }, [state]);
+
+  const activeState = state ?? lastState;
+  if (!activeState) return null;
 
   let title = t.common.confirmDeleteTitle;
   let description = t.common.confirmDeleteDescription;
   let confirmLabel = t.common.delete;
 
-  switch (state.kind) {
+  switch (activeState.kind) {
     case "delete_chat":
       title = interpolate(t.inbox.confirmDeleteChatTitle, {
-        name: state.thread.display_name || state.thread.thread_id,
+        name:
+          activeState.thread.thread_type === "user"
+            ? formatContactNameText({
+                displayName: activeState.thread.display_name,
+                alias: activeState.thread.alias,
+                originalName: activeState.thread.original_name,
+                fallback: activeState.thread.thread_id,
+              })
+            : activeState.thread.display_name || activeState.thread.thread_id,
       });
       description = t.inbox.confirmDeleteChatDescription;
       confirmLabel = t.inbox.deleteChatAction;
@@ -1925,35 +2145,35 @@ export function ConfirmActionDialog({
     case "delete_message":
       title = t.inbox.confirmDeleteMessageTitle;
       description = t.inbox.confirmDeleteMessageDescription;
-      confirmLabel = state.onlyMe ? t.inbox.deleteForMeAction : t.inbox.deleteForAllAction;
+      confirmLabel = activeState.onlyMe ? t.inbox.deleteForMeAction : t.inbox.deleteForAllAction;
       break;
     case "block_user":
-      title = interpolate(t.inbox.confirmBlockUserTitle, { name: state.name });
+      title = interpolate(t.inbox.confirmBlockUserTitle, { name: activeState.name });
       description = t.inbox.confirmBlockUserDescription;
       confirmLabel = t.inbox.blockUserAction;
       break;
     case "remove_friend":
-      title = interpolate(t.inbox.confirmRemoveFriendTitle, { name: state.name });
+      title = interpolate(t.inbox.confirmRemoveFriendTitle, { name: activeState.name });
       description = t.inbox.confirmRemoveFriendDescription;
       confirmLabel = t.inbox.removeFriendAction;
       break;
     case "leave_group":
-      title = interpolate(t.inbox.confirmLeaveGroupTitle, { name: state.name });
+      title = interpolate(t.inbox.confirmLeaveGroupTitle, { name: activeState.name });
       description = t.inbox.confirmLeaveGroupDescription;
       confirmLabel = t.inbox.leaveGroupAction;
       break;
     case "disperse_group":
-      title = interpolate(t.inbox.confirmDisperseGroupTitle, { name: state.name });
+      title = interpolate(t.inbox.confirmDisperseGroupTitle, { name: activeState.name });
       description = t.inbox.confirmDisperseGroupDescription;
       confirmLabel = t.inbox.disperseGroupAction;
       break;
     case "transfer_owner":
-      title = interpolate(t.inbox.transferOwnerConfirmTitle, { name: state.name });
+      title = interpolate(t.inbox.transferOwnerConfirmTitle, { name: activeState.name });
       description = t.inbox.transferOwnerConfirmDescription;
       confirmLabel = t.inbox.transferOwnerAction;
       break;
     case "remove_member":
-      title = interpolate(t.inbox.removeMemberConfirmTitle, { name: state.name });
+      title = interpolate(t.inbox.removeMemberConfirmTitle, { name: activeState.name });
       description = t.inbox.removeMemberConfirmDescription;
       confirmLabel = t.inbox.removeMemberAction;
       break;
@@ -1962,17 +2182,28 @@ export function ConfirmActionDialog({
       description = t.inbox.confirmResetPinDescription;
       confirmLabel = t.inbox.hiddenPinResetAction;
       break;
+    case "delete_reminder":
+      title = interpolate(t.inbox.deleteReminderConfirmTitle, { title: activeState.title });
+      description = t.common.confirmDeleteDescription;
+      confirmLabel = t.common.delete;
+      break;
+    case "upgrade_community":
+      title = interpolate(t.inbox.upgradeCommunityConfirmTitle, { name: activeState.name });
+      description = t.inbox.upgradeCommunityConfirmDescription;
+      confirmLabel = t.inbox.upgradeCommunityAction;
+      break;
   }
 
   return (
     <ConfirmAlertDialog
-      open
+      open={state !== null}
       onOpenChange={(v) => !v && onClose()}
       title={title}
       description={description}
       confirmLabel={confirmLabel}
       busy={busy}
       onConfirm={async () => {
+        if (!state) return;
         setBusy(true);
         try {
           await onConfirm(state);

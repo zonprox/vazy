@@ -63,8 +63,10 @@ export type HiddenPinIntent =
 
 export interface MediaLightboxItem {
   accountId: string;
+  rawUrl: string;
   url: string;
   title: string;
+  msgId?: string | undefined;
 }
 
 export interface DocumentPreviewItem {
@@ -78,15 +80,30 @@ export interface DocumentPreviewItem {
 
 export type ConfirmActionState =
   | { kind: "delete_chat"; thread: InboxThreadDTO }
-  | { kind: "undo_message"; message: MessageDTO }
-  | { kind: "delete_message"; message: MessageDTO; onlyMe: boolean }
+  | {
+      kind: "undo_message";
+      accountId: string;
+      threadId: string;
+      threadType: "user" | "group";
+      message: MessageDTO;
+    }
+  | {
+      kind: "delete_message";
+      accountId: string;
+      threadId: string;
+      threadType: "user" | "group";
+      message: MessageDTO;
+      onlyMe: boolean;
+    }
   | { kind: "block_user"; accountId: string; userId: string; name: string }
   | { kind: "remove_friend"; accountId: string; userId: string; name: string }
   | { kind: "leave_group"; accountId: string; groupId: string; name: string }
   | { kind: "disperse_group"; accountId: string; groupId: string; name: string }
   | { kind: "transfer_owner"; accountId: string; groupId: string; userId: string; name: string }
   | { kind: "remove_member"; accountId: string; groupId: string; userId: string; name: string }
-  | { kind: "reset_hidden_pin"; accountId: string };
+  | { kind: "reset_hidden_pin"; accountId: string }
+  | { kind: "delete_reminder"; accountId: string; threadId: string; reminderId: string; title: string }
+  | { kind: "upgrade_community"; accountId: string; groupId: string; name: string };
 
 export type ComposerModalKind =
   | { kind: "link" }
@@ -239,11 +256,15 @@ export function resolveMentionPayload(
     let idx = text.indexOf(token);
     while (idx !== -1) {
       const end = idx + token.length;
-      let overlaps = false;
-      for (let i = idx; i < end; i += 1) {
-        if (used[i] === 1) {
-          overlaps = true;
-          break;
+      const before = idx > 0 ? text[idx - 1] : "";
+      const validBoundary = idx === 0 || !before || /\s|[(["'{\u3000]/.test(before);
+      let overlaps = !validBoundary;
+      if (!overlaps) {
+        for (let i = idx; i < end; i += 1) {
+          if (used[i] === 1) {
+            overlaps = true;
+            break;
+          }
         }
       }
       if (!overlaps) {

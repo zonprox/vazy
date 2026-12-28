@@ -1,11 +1,13 @@
 import * as React from "react";
 import {
+  CopyIcon,
   LandmarkIcon,
   PencilIcon,
   PlusIcon,
   TrashIcon,
 } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import {
@@ -24,6 +26,15 @@ import {
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   Empty,
   EmptyContent,
@@ -55,6 +66,7 @@ import {
   type ZaloBankInfoDTO,
 } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { sanitizeImageSrc } from "@/lib/media-url";
 
 const PAGE_SIZE = 10;
@@ -79,6 +91,8 @@ export function ZaloBanksSection({
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
   const { locale, t } = useI18n();
+  const { copy } = useCopyToClipboard();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
 
   const [page, setPage] = React.useState(1);
   const [dialogOpen, setDialogOpen] = React.useState(false);
@@ -125,10 +139,10 @@ export function ZaloBanksSection({
       banks.map((b) => ({
         value: b.bin,
         label: b.short_name ? `${b.short_name} — ${b.name}` : b.name,
-        description: `BIN ${b.bin}`,
+        description: interpolate(t.connections.zaloSettings.bankBinLabel, { bin: b.bin }),
         keywords: `${b.short_name ?? ""} ${b.name} ${b.bin}`,
       })),
-    [banks],
+    [banks, t.connections.zaloSettings.bankBinLabel],
   );
 
   const bankMap = React.useMemo(() => {
@@ -278,7 +292,7 @@ export function ZaloBanksSection({
       {banksError ? (
         <LoadErrorAlert message={banksError} onRetry={onRetry} />
       ) : bankAccounts.length === 0 ? (
-        <Empty>
+        <Empty size="sm">
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <LandmarkIcon aria-hidden="true" />
@@ -303,7 +317,11 @@ export function ZaloBanksSection({
               const bankTitle = bankInfo?.short_name || acc.bank_name || acc.bin;
               const logoSrc = sanitizeImageSrc(bankInfo?.logo_url);
               return (
-                <Item key={acc.id} role="listitem" variant="muted" size="sm">
+                <ContextMenu key={acc.id}>
+                  <ContextMenuTrigger
+                    className="select-text"
+                    render={<Item role="listitem" variant="muted" size="sm" />}
+                  >
                   <ItemMedia>
                     <Avatar className="size-9 shrink-0">
                       {logoSrc ? <AvatarImage src={logoSrc} alt={bankTitle} /> : null}
@@ -319,9 +337,11 @@ export function ZaloBanksSection({
                         </Badge>
                       ) : null}
                     </ItemTitle>
-                    <ItemDescription>
-                      <span className="font-mono tabular-nums">{acc.bank_number}</span> ·{" "}
-                      {acc.holder_name}
+                    <ItemDescription className="flex flex-wrap items-center gap-1">
+                      <span className="font-mono tabular-nums">{acc.bank_number}</span>
+                      <CopyButton value={acc.bank_number} label={t.inbox.copyAccountNumber} />
+                      <span aria-hidden="true">·</span>
+                      <span>{acc.holder_name}</span>
                     </ItemDescription>
                   </ItemContent>
                   <ItemActions>
@@ -358,7 +378,34 @@ export function ZaloBanksSection({
                       <TooltipContent>{t.common.delete}</TooltipContent>
                     </Tooltip>
                   </ItemActions>
-                </Item>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                    <ContextMenuGroup>
+                      <ContextMenuLabel className="truncate">{bankTitle}</ContextMenuLabel>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem onClick={() => void copy(acc.bank_number)}>
+                        <CopyIcon aria-hidden="true" />
+                        <span>{t.inbox.copyAccountNumber}</span>
+                      </ContextMenuItem>
+                      <ContextMenuItem onClick={() => runDialogAction(() => openEdit(acc))}>
+                        <PencilIcon aria-hidden="true" />
+                        <span>{t.common.edit}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        variant="destructive"
+                        onClick={() => runDialogAction(() => setDeleteTarget(acc))}
+                      >
+                        <TrashIcon aria-hidden="true" />
+                        <span>{t.common.delete}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })}
           </ItemGroup>
@@ -446,6 +493,11 @@ export function ZaloBanksSection({
                         });
                       }
                     }}
+                    onBlur={() => {
+                      if (!bankNumber.trim()) {
+                        setErrors((prev) => ({ ...prev, number: t.common.fieldRequired }));
+                      }
+                    }}
                   />
                   {errors.number ? (
                     <FieldError id="zalo-bank-number-error">{errors.number}</FieldError>
@@ -477,6 +529,11 @@ export function ZaloBanksSection({
                           delete next.holder;
                           return next;
                         });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (!bankHolder.trim()) {
+                        setErrors((prev) => ({ ...prev, holder: t.common.fieldRequired }));
                       }
                     }}
                   />
@@ -515,7 +572,13 @@ export function ZaloBanksSection({
       <ConfirmAlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
-        title={t.common.confirmDeleteTitle}
+        title={
+          deleteTarget
+            ? interpolate(t.connections.zaloSettings.deleteItemConfirmTitle, {
+                name: deleteTarget.bank_name || deleteTarget.bin,
+              })
+            : t.common.confirmDeleteTitle
+        }
         description={t.common.confirmDeleteDescription}
         busy={deleting}
         onConfirm={confirmDelete}

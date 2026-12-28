@@ -65,6 +65,7 @@ jobs:
     name: Multi-Arch GHCR Container & Provenance
     needs: prepare-web
     runs-on: ubuntu-latest
+    environment: release
     timeout-minutes: 30
     permissions:
       contents: read
@@ -90,15 +91,33 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Validate Release Tag
+        id: reltag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="$REF_NAME"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid semantic release tag: ${tag}"
+            exit 1
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
       - name: Extract Docker Metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}},value=${{ steps.reltag.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.reltag.outputs.tag }}
+            type=raw,value=latest,enable=${{ !contains(steps.reltag.outputs.tag, '-') }}
 
       - name: Build & Push Multi-Arch Distroless Image
         id: push
@@ -125,8 +144,9 @@ jobs:
   binaries:
     name: Static Binaries & GitHub Release
     needs: [prepare-web, container]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    environment: release
     timeout-minutes: 25
     permissions:
       contents: write
@@ -150,10 +170,28 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Validate & Resolve Release Tag
+        id: reltag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="$REF_NAME"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid semantic release tag: ${tag}"
+            exit 1
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
       - name: Build Cross-Platform Pure-Go Binaries & Checksums
         env:
           CGO_ENABLED: "0"
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ steps.reltag.outputs.tag }}
         run: |
           mkdir -p dist-release
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
@@ -174,7 +212,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ steps.reltag.outputs.tag }}
         run: |
           gh release create "${RELEASE_TAG}" \
             dist-release/*.tar.gz \

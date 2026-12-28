@@ -17,6 +17,9 @@ func extractDOCX(data []byte) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("invalid docx archive: %w", err)
 	}
+	if len(zr.File) > maxOOXMLZipEntries {
+		return Result{}, errors.New("docx archive exceeds maximum entry count")
+	}
 	entries := indexZipEntries(zr)
 	docFile, ok := entries["word/document.xml"]
 	if !ok {
@@ -269,6 +272,9 @@ func extractPPTX(data []byte) (Result, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return Result{}, fmt.Errorf("invalid pptx archive: %w", err)
+	}
+	if len(zr.File) > maxOOXMLZipEntries {
+		return Result{}, errors.New("pptx archive exceeds maximum entry count")
 	}
 	entries := indexZipEntries(zr)
 	budget := newZipBudget()

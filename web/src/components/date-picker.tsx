@@ -2,12 +2,12 @@ import * as React from "react";
 import { cn } from "cn";
 import { enUS } from "date-fns/locale/en-US";
 import { vi } from "date-fns/locale/vi";
-import { CalendarIcon, ClockIcon, XIcon } from "lucide-react";
+import { CalendarIcon, XIcon } from "lucide-react";
+import { TimeInput } from "@/components/time-input";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
 import { Calendar } from "@/components/ui/calendar";
-import { Field, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -78,7 +78,7 @@ export function DatePicker({
           aria-invalid={invalid || undefined}
           aria-describedby={describedBy}
           className={cn(
-            "min-w-0 flex-1 justify-start font-normal tabular-nums",
+            "h-11 min-w-0 flex-1 justify-start font-normal tabular-nums md:h-9",
             !selected && "text-muted-foreground",
           )}
         />
@@ -145,6 +145,7 @@ export function DatePicker({
                 type="button"
                 variant="outline"
                 size="icon"
+                className="size-11 md:size-9"
                 aria-label={t.common.clearDate}
                 onClick={() => onValueChange("")}
               />
@@ -212,7 +213,7 @@ export function DateTimePicker({
           aria-invalid={invalid || undefined}
           aria-describedby={describedBy}
           className={cn(
-            "min-w-0 flex-1 justify-start font-normal tabular-nums",
+            "h-11 min-w-0 flex-1 justify-start font-normal tabular-nums md:h-9",
             !parsed && "text-muted-foreground",
           )}
         />
@@ -239,21 +240,19 @@ export function DateTimePicker({
             }}
           />
           <Separator />
-          <div className="flex flex-col gap-2.5 p-3">
-            <Field orientation="horizontal">
+          <FieldGroup className="gap-2.5 p-3">
+            <Field orientation="horizontal" data-disabled={disabled || undefined}>
               <FieldLabel
                 htmlFor={timeInputId}
-                className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"
+                className="shrink-0 text-muted-foreground"
               >
-                <ClockIcon aria-hidden="true" className="size-3.5" />
-                <span>{t.common.timeLabel}</span>
+                {t.common.timeLabel}
               </FieldLabel>
-              <Input
+              <TimeInput
                 id={timeInputId}
-                type="time"
                 value={currentTime}
                 disabled={disabled}
-                className="w-32 tabular-nums"
+                className="w-36"
                 onChange={(e) => {
                   const nextTime = e.target.value;
                   if (!nextTime) return;
@@ -268,10 +267,9 @@ export function DateTimePicker({
                 size="xs"
                 onClick={() => {
                   const now = new Date();
-                  const inOneHour = new Date(now.getTime() + 3_600_000);
                   commitDateAndTime(
-                    inOneHour,
-                    `${pad2(inOneHour.getHours())}:${pad2(inOneHour.getMinutes())}`,
+                    now,
+                    parsed?.time ?? `${pad2(now.getHours())}:${pad2(now.getMinutes())}`,
                   );
                 }}
               >
@@ -296,7 +294,7 @@ export function DateTimePicker({
                 </Button>
               </div>
             </div>
-          </div>
+          </FieldGroup>
         </PopoverContent>
       </Popover>
       {showClear ? (
@@ -307,6 +305,7 @@ export function DateTimePicker({
                 type="button"
                 variant="outline"
                 size="icon"
+                className="size-11 md:size-9"
                 aria-label={t.common.clearDate}
                 onClick={() => onValueChange("")}
               />

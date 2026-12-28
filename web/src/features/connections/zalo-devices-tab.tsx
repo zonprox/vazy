@@ -1,14 +1,25 @@
 import * as React from "react";
 import {
+  CopyIcon,
   LaptopIcon,
   MonitorIcon,
   RefreshCwIcon,
   SmartphoneIcon,
 } from "lucide-react";
+import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   Empty,
   EmptyContent,
@@ -19,6 +30,7 @@ import {
 } from "@/components/ui/empty";
 import {
   Item,
+  ItemActions,
   ItemContent,
   ItemDescription,
   ItemGroup,
@@ -43,6 +55,7 @@ function DevicePlatformIcon({ platform }: { platform: string }) {
 
 export function ZaloDevicesTab({ accountId }: { accountId: string }) {
   const { locale, t } = useI18n();
+  const { copy } = useCopyToClipboard();
 
   const [loading, setLoading] = React.useState(true);
   const [refreshing, setRefreshing] = React.useState(false);
@@ -145,28 +158,54 @@ export function ZaloDevicesTab({ accountId }: { accountId: string }) {
 
       <ItemGroup className="gap-2.5">
         {devices.map((device) => (
-          <Item key={device.device_id} role="listitem" variant="muted" size="sm">
-            <ItemMedia variant="icon" className="text-muted-foreground">
-              <DevicePlatformIcon platform={device.platform} />
-            </ItemMedia>
-            <ItemContent className="min-w-0">
-              <ItemTitle>
-                <span className="truncate">{device.device_name}</span>
-                {device.is_current ? (
-                  <Badge variant="secondary">
-                    {t.connections.zaloSettings.deviceCurrentBadge}
-                  </Badge>
-                ) : null}
-              </ItemTitle>
-              <ItemDescription className="text-xs tabular-nums">
-                {device.last_active_at > 0
-                  ? `${device.platform} · ${interpolate(t.connections.zaloSettings.deviceLastActive, {
-                      time: formatRelativeTime(device.last_active_at, locale),
-                    })}`
-                  : device.platform}
-              </ItemDescription>
-            </ItemContent>
-          </Item>
+          <ContextMenu key={device.device_id}>
+            <ContextMenuTrigger
+              className="select-text"
+              render={<Item role="listitem" variant="muted" size="sm" />}
+            >
+              <ItemMedia variant="icon" className="text-muted-foreground">
+                <DevicePlatformIcon platform={device.platform} />
+              </ItemMedia>
+              <ItemContent className="min-w-0">
+                <ItemTitle>
+                  <span className="truncate">{device.device_name}</span>
+                  {device.is_current ? (
+                    <Badge variant="secondary">
+                      {t.connections.zaloSettings.deviceCurrentBadge}
+                    </Badge>
+                  ) : null}
+                </ItemTitle>
+                <ItemDescription className="text-xs tabular-nums">
+                  {device.last_active_at > 0
+                    ? `${device.platform} · ${interpolate(t.connections.zaloSettings.deviceLastActive, {
+                        time: formatRelativeTime(device.last_active_at, locale),
+                      })}`
+                    : device.platform}
+                </ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                <CopyButton
+                  value={`${device.device_name} (${device.platform})`}
+                  size="icon-xs"
+                  label={t.common.copy}
+                />
+              </ItemActions>
+            </ContextMenuTrigger>
+            <ContextMenuContent className="w-52">
+              <ContextMenuGroup>
+                <ContextMenuLabel className="truncate">{device.device_name}</ContextMenuLabel>
+              </ContextMenuGroup>
+              <ContextMenuSeparator />
+              <ContextMenuGroup>
+                <ContextMenuItem
+                  onClick={() => void copy(`${device.device_name} (${device.platform})`)}
+                >
+                  <CopyIcon aria-hidden="true" />
+                  <span>{t.common.copy}</span>
+                </ContextMenuItem>
+              </ContextMenuGroup>
+            </ContextMenuContent>
+          </ContextMenu>
         ))}
       </ItemGroup>
     </div>

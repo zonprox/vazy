@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"vazy/internal/docpreview"
 	"vazy/internal/mediacodec"
@@ -85,11 +86,18 @@ func NewMediaProcessor(fetcher *netguard.Fetcher, allowedHosts []string) *MediaP
 	}
 }
 
-// ExtractBatchMedia processes all attachments across a coalesced batch, returning combined
+const (
+	maxBatchAttachments    = 4
+	maxBatchMediaTextBytes = 32 << 10 // 32 KiB combined media extract cap per coalesced batch
+)
+
+// ExtractBatchMedia processes bounded attachments across a coalesced batch, returning combined
 // media extracts (transcriptions, vision descriptions, file extracts) and an untrusted-input wrapped payload.
 func (m *MediaProcessor) ExtractBatchMedia(ctx context.Context, batch CoalescedBatch, provider Provider) (mediaExtract string, wrappedPromptInput string) {
 	var extracts []string
 	var sections []string
+	processedAtts := 0
+	totalMediaBytes := 0
 
 	for _, ev := range batch.Events {
 		sender := ev.SenderName
@@ -100,15 +108,49 @@ func (m *MediaProcessor) ExtractBatchMedia(ctx context.Context, batch CoalescedB
 			sections = append(sections, WrapUntrustedInput("zalo_text", sender, ev.Text))
 		}
 		for _, att := range ev.Attachments {
+			if processedAtts >= maxBatchAttachments || totalMediaBytes >= maxBatchMediaTextBytes {
+				break
+			}
+			processedAtts++
 			ext, channel := m.processAttachment(ctx, att, provider)
 			if ext != "" {
-				extracts = append(extracts, ext)
-				sections = append(sections, WrapUntrustedInput(channel, sender, ext))
+				if remaining := maxBatchMediaTextBytes - totalMediaBytes; len(ext) > remaining {
+					ext = truncateUTF8Bytes(ext, remaining)
+				}
+				if ext != "" {
+					totalMediaBytes += len(ext)
+					extracts = append(extracts, ext)
+					sections = append(sections, WrapUntrustedInput(channel, sender, ext))
+				}
 			}
 		}
 	}
 
 	return strings.Join(extracts, "\n"), strings.Join(sections, "\n\n")
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func safeExtractPlainText(fileName, mimeType string, data []byte, maxRunes int) (out string, ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = ""
+			ok = false
+		}
+	}()
+	return docpreview.ExtractPlainText(fileName, mimeType, data, maxRunes)
 }
 
 func (m *MediaProcessor) processAttachment(ctx context.Context, att zalo.AttachmentMeta, provider Provider) (string, string) {
@@ -160,7 +202,7 @@ func (m *MediaProcessor) processAttachment(ctx context.Context, att zalo.Attachm
 				if strings.TrimSpace(docMIME) == "" {
 					docMIME = detectedMIME
 				}
-				if extracted, ok := docpreview.ExtractPlainText(att.FileName, docMIME, data, 12_000); ok {
+				if extracted, ok := safeExtractPlainText(att.FileName, docMIME, data, 12_000); ok {
 					if att.FileName != "" {
 						return fmt.Sprintf("[Document %s]\n%s", att.FileName, extracted), channelDocumentExtract
 					}
@@ -282,7 +324,7 @@ func (m *MediaProcessor) processStickerAttachment(ctx context.Context, att zalo.
 
 		prompt := stickerVisionPrompt
 		if metaHint != "" {
-			prompt += "\nSticker metadata hint: " + metaHint
+			prompt += "\n" + WrapUntrustedInput("sticker_meta", "", metaHint)
 		}
 		if desc, err := vision.DescribeImage(ctx, imgBytes, imgMIME, prompt); err == nil && strings.TrimSpace(desc) != "" {
 			cleanDesc := strings.TrimSpace(desc)

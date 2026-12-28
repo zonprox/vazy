@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json/v2"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"vazy/internal/zalo"
 )
@@ -25,7 +27,7 @@ func (s *Server) handleGetProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"profile": s.toProfileDTO(accountID, prof),
+		"profile": s.toProfileDTO(r.Context(), accountID, prof),
 	})
 }
 
@@ -69,7 +71,7 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"profile": s.toProfileDTO(accountID, prof),
+		"profile": s.toProfileDTO(r.Context(), accountID, prof),
 	})
 }
 
@@ -576,35 +578,70 @@ func (s *Server) handleUpdateBankAccount(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		BIN        string `json:"bin"`
-		BankName   string `json:"bank_name"`
-		BankNumber string `json:"bank_number"`
-		HolderName string `json:"holder_name"`
-		IsDefault  bool   `json:"is_default"`
+		BIN        *string `json:"bin"`
+		BankName   *string `json:"bank_name"`
+		BankNumber *string `json:"bank_number"`
+		HolderName *string `json:"holder_name"`
+		IsDefault  *bool   `json:"is_default"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	bankName := strings.TrimSpace(req.BankName)
-	if bankName == "" && s.db != nil {
-		var existingBin, existingName string
-		if err := s.db.SQL().QueryRowContext(
-			r.Context(),
-			`SELECT bin, bank_name FROM zalo_bank_accounts WHERE account_id = ? AND bank_account_id = ?`,
-			accountID, baID,
-		).Scan(&existingBin, &existingName); err == nil {
-			if strings.TrimSpace(existingBin) == strings.TrimSpace(req.BIN) && strings.TrimSpace(existingName) != "" {
-				bankName = existingName
+
+	var existing zalo.BankAccount
+	foundExisting := false
+	needExisting := req.BIN == nil || req.BankName == nil || req.BankNumber == nil || req.HolderName == nil || req.IsDefault == nil
+	if needExisting {
+		if s.db != nil {
+			var isDefInt int
+			if err := s.db.SQL().QueryRowContext(
+				r.Context(),
+				`SELECT bin, bank_name, bank_number, holder_name, is_default FROM zalo_bank_accounts WHERE account_id = ? AND bank_account_id = ?`,
+				accountID, baID,
+			).Scan(&existing.BIN, &existing.BankName, &existing.BankNumber, &existing.HolderName, &isDefInt); err == nil {
+				existing.ID = baID
+				existing.IsDefault = isDefInt == 1
+				foundExisting = true
+			}
+		}
+		if !foundExisting {
+			if list, err := s.zaloMgr.GetListBankAccount(r.Context(), accountID); err == nil {
+				for _, acc := range list {
+					if acc.ID == baID {
+						existing = acc
+						break
+					}
+				}
 			}
 		}
 	}
+
+	merged := existing
+	if req.BIN != nil {
+		merged.BIN = strings.TrimSpace(*req.BIN)
+	}
+	if req.BankName != nil {
+		merged.BankName = strings.TrimSpace(*req.BankName)
+	} else if req.BIN != nil && strings.TrimSpace(existing.BIN) != merged.BIN {
+		merged.BankName = ""
+	}
+	if req.BankNumber != nil {
+		merged.BankNumber = strings.TrimSpace(*req.BankNumber)
+	}
+	if req.HolderName != nil {
+		merged.HolderName = strings.TrimSpace(*req.HolderName)
+	}
+	if req.IsDefault != nil {
+		merged.IsDefault = *req.IsDefault
+	}
+
 	if err := s.zaloMgr.UpdateBankAccount(r.Context(), accountID, baID, zalo.BankAccountRequest{
-		BIN:        req.BIN,
-		BankName:   bankName,
-		BankNumber: req.BankNumber,
-		HolderName: req.HolderName,
-		IsDefault:  req.IsDefault,
+		BIN:        merged.BIN,
+		BankName:   merged.BankName,
+		BankNumber: merged.BankNumber,
+		HolderName: merged.HolderName,
+		IsDefault:  merged.IsDefault,
 	}); err != nil {
 		s.writeZaloDomainError(w, "update_bank_account_failed", err)
 		return
@@ -612,11 +649,11 @@ func (s *Server) handleUpdateBankAccount(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bank_account": zalo.BankAccount{
 			ID:         baID,
-			BIN:        req.BIN,
-			BankName:   bankName,
-			BankNumber: req.BankNumber,
-			HolderName: req.HolderName,
-			IsDefault:  req.IsDefault,
+			BIN:        merged.BIN,
+			BankName:   merged.BankName,
+			BankNumber: merged.BankNumber,
+			HolderName: merged.HolderName,
+			IsDefault:  merged.IsDefault,
 		},
 	})
 }
@@ -740,43 +777,115 @@ func (s *Server) handleUpdateAutoReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Content   string   `json:"content"`
-		StartTime int64    `json:"start_time"`
-		EndTime   int64    `json:"end_time"`
-		Scope     int      `json:"scope"`
-		Enabled   bool     `json:"enabled"`
-		UIDs      []string `json:"uids"`
+		Content   *string   `json:"content"`
+		StartTime *int64    `json:"start_time"`
+		EndTime   *int64    `json:"end_time"`
+		Scope     *int      `json:"scope"`
+		Enabled   *bool     `json:"enabled"`
+		UIDs      *[]string `json:"uids"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	content := strings.TrimSpace(req.Content)
+
+	var (
+		existing      zalo.AutoReplyRule
+		cachedRules   []zalo.AutoReplyRule
+		foundExisting bool
+	)
+	needExisting := req.Content == nil || req.StartTime == nil || req.EndTime == nil || req.Scope == nil || req.Enabled == nil || req.UIDs == nil
+	if needExisting {
+		if s.db != nil {
+			var rawRules string
+			if err := s.db.SQL().QueryRowContext(
+				r.Context(),
+				`SELECT auto_replies_json FROM zalo_account_state WHERE account_id = ?`,
+				accountID,
+			).Scan(&rawRules); err == nil && strings.TrimSpace(rawRules) != "" {
+				if json.Unmarshal([]byte(rawRules), &cachedRules) == nil {
+					for _, rule := range cachedRules {
+						if rule.ID == arID {
+							existing = rule
+							foundExisting = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if !foundExisting {
+			if list, err := s.zaloMgr.GetAutoReplyList(r.Context(), accountID); err == nil {
+				cachedRules = list
+				for _, rule := range list {
+					if rule.ID == arID {
+						existing = rule
+						break
+					}
+				}
+			}
+		}
+	}
+
+	merged := existing
+	merged.ID = arID
+	if req.Content != nil {
+		merged.Content = *req.Content
+	}
+	if req.StartTime != nil {
+		merged.StartTime = *req.StartTime
+	}
+	if req.EndTime != nil {
+		merged.EndTime = *req.EndTime
+	}
+	if req.Scope != nil {
+		merged.Scope = *req.Scope
+	}
+	if req.Enabled != nil {
+		merged.Enable = *req.Enabled
+	}
+	if req.UIDs != nil {
+		merged.UIDs = *req.UIDs
+	}
+
+	content := strings.TrimSpace(merged.Content)
 	if content == "" {
 		writeError(w, http.StatusBadRequest, "invalid_content", "Auto-reply content is required")
 		return
 	}
+	merged.Content = content
+
 	if err := s.zaloMgr.UpdateAutoReply(r.Context(), accountID, arID, zalo.AutoReplyRequest{
-		Content:   content,
-		StartTime: req.StartTime,
-		EndTime:   req.EndTime,
-		Scope:     req.Scope,
-		Enable:    req.Enabled,
-		UIDs:      req.UIDs,
+		Content:   merged.Content,
+		StartTime: merged.StartTime,
+		EndTime:   merged.EndTime,
+		Scope:     merged.Scope,
+		Enable:    merged.Enable,
+		UIDs:      merged.UIDs,
 	}); err != nil {
 		s.writeZaloDomainError(w, "update_auto_reply_failed", err)
 		return
 	}
+	if s.db != nil && len(cachedRules) > 0 {
+		updatedCache := false
+		for i := range cachedRules {
+			if cachedRules[i].ID == arID {
+				cachedRules[i] = merged
+				updatedCache = true
+				break
+			}
+		}
+		if updatedCache {
+			if raw, mErr := json.Marshal(cachedRules); mErr == nil {
+				_, _ = s.db.SQL().ExecContext(r.Context(), `
+					UPDATE zalo_account_state SET auto_replies_json = ?, updated_at = ? WHERE account_id = ?
+				`, string(raw), time.Now().UTC().Unix(), accountID)
+				s.db.MarkDirty()
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"auto_reply": toAutoReplyDTO(zalo.AutoReplyRule{
-			ID:        arID,
-			Content:   content,
-			StartTime: req.StartTime,
-			EndTime:   req.EndTime,
-			Scope:     req.Scope,
-			Enable:    req.Enabled,
-			UIDs:      req.UIDs,
-		}),
+		"auto_reply": toAutoReplyDTO(merged),
 	})
 }
 
@@ -961,39 +1070,87 @@ func (s *Server) handleUpdateProduct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		CatalogID   string   `json:"catalog_id"`
-		Name        string   `json:"name"`
-		Price       string   `json:"price"`
-		Description string   `json:"description"`
-		PhotoURLs   []string `json:"photo_urls"`
+		CatalogID   *string   `json:"catalog_id"`
+		Name        *string   `json:"name"`
+		Price       *string   `json:"price"`
+		Description *string   `json:"description"`
+		PhotoURLs   *[]string `json:"photo_urls"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	rawPhotos := make([]string, len(req.PhotoURLs))
-	for i, u := range req.PhotoURLs {
-		rawPhotos[i] = s.unwrapMediaURL(accountID, u)
+
+	catalogID := strings.TrimSpace(r.URL.Query().Get("catalog_id"))
+	if req.CatalogID != nil && strings.TrimSpace(*req.CatalogID) != "" {
+		catalogID = strings.TrimSpace(*req.CatalogID)
 	}
+
+	var existing zalo.ProductCatalogItem
+	needExisting := req.CatalogID == nil || req.Name == nil || req.Price == nil || req.Description == nil || req.PhotoURLs == nil
+	if needExisting {
+		findInCatalog := func(ctx context.Context, cid string) bool {
+			prods, err := s.zaloMgr.GetProductCatalogList(ctx, accountID, cid, 1, 50)
+			if err != nil {
+				return false
+			}
+			for _, p := range prods {
+				if p.ID == prodID {
+					existing = p
+					if existing.CatalogID == "" {
+						existing.CatalogID = cid
+					}
+					return true
+				}
+			}
+			return false
+		}
+		if catalogID != "" {
+			findInCatalog(r.Context(), catalogID)
+		} else if cats, err := s.zaloMgr.GetCatalogList(r.Context(), accountID, 1, 50); err == nil {
+			for _, cat := range cats {
+				if findInCatalog(r.Context(), cat.ID) {
+					catalogID = cat.ID
+					break
+				}
+			}
+		}
+	}
+
+	merged := existing
+	merged.ID = prodID
+	if catalogID != "" {
+		merged.CatalogID = catalogID
+	}
+	if req.Name != nil {
+		merged.Name = *req.Name
+	}
+	if req.Price != nil {
+		merged.Price = *req.Price
+	}
+	if req.Description != nil {
+		merged.Description = *req.Description
+	}
+	if req.PhotoURLs != nil {
+		rawPhotos := make([]string, len(*req.PhotoURLs))
+		for i, u := range *req.PhotoURLs {
+			rawPhotos[i] = s.unwrapMediaURL(accountID, u)
+		}
+		merged.Photos = rawPhotos
+	}
+
 	if err := s.zaloMgr.UpdateProductCatalog(r.Context(), accountID, prodID, zalo.ProductRequest{
-		CatalogID:   req.CatalogID,
-		Name:        req.Name,
-		Price:       req.Price,
-		Description: req.Description,
-		Photos:      rawPhotos,
+		CatalogID:   merged.CatalogID,
+		Name:        merged.Name,
+		Price:       merged.Price,
+		Description: merged.Description,
+		Photos:      merged.Photos,
 	}); err != nil {
 		s.writeZaloDomainError(w, "update_product_failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"product": s.toProductDTO(accountID, zalo.ProductCatalogItem{
-			ID:          prodID,
-			CatalogID:   req.CatalogID,
-			Name:        req.Name,
-			Price:       req.Price,
-			Description: req.Description,
-			Photos:      rawPhotos,
-		}),
+		"product": s.toProductDTO(accountID, merged),
 	})
 }
 
@@ -1044,9 +1201,9 @@ func (s *Server) handleUploadProductPhoto(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func (s *Server) toProfileDTO(accountID string, p zalo.AccountProfile) map[string]any {
+func (s *Server) toProfileDTO(ctx context.Context, accountID string, p zalo.AccountProfile) map[string]any {
 	var send2meID string
-	_ = s.db.SQL().QueryRowContext(s.bgCtx, `
+	_ = s.db.SQL().QueryRowContext(ctx, `
 		SELECT thread_id FROM zalo_conversations WHERE account_id = ? AND is_my_cloud = 1 LIMIT 1
 	`, accountID).Scan(&send2meID)
 	return map[string]any{

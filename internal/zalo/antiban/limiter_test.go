@@ -323,3 +323,94 @@ func TestLimiterClassDestructiveSpacingAndRollingCapSynctest(t *testing.T) {
 		}
 	})
 }
+
+func TestLimiterHalfOpenProbeCancellationReleaseAndTimeoutSynctest(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		lim := NewLimiter(Config{
+			Capacity:             5,
+			RefillPerSecond:      5,
+			MinJitter:            500 * time.Millisecond,
+			MaxJitter:            500 * time.Millisecond,
+			FailureThreshold:     1,
+			OpenCooldown:         5 * time.Second,
+			HalfOpenProbeTimeout: 10 * time.Second,
+		})
+
+		// Trip breaker -> open -> advance past cooldown -> half_open.
+		lim.RecordFailure()
+		if lim.State() != StateOpen {
+			t.Fatalf("state = %s, want open", lim.State())
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if lim.State() != StateHalfOpen {
+			t.Fatalf("state = %s, want half_open", lim.State())
+		}
+
+		// 1. Context cancellation during half-open jitter MUST release halfOpenBusy.
+		ctx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- lim.Acquire(ctx)
+		}()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		cancel()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled during jitter, got %v", err)
+		}
+
+		// Next probe must succeed immediately (not deadlocked with "probe in progress").
+		probeCh := make(chan error, 1)
+		go func() {
+			probeCh <- lim.Acquire(t.Context())
+		}()
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		if err := <-probeCh; err != nil {
+			t.Fatalf("probe after canceled jitter failed: %v", err)
+		}
+
+		// While probe is busy, a second acquire fails with ErrCircuitOpen.
+		if err := lim.Acquire(t.Context()); !errors.Is(err, ErrCircuitOpen) {
+			t.Fatalf("expected ErrCircuitOpen while probe busy, got %v", err)
+		}
+
+		// 2. Explicit ReleaseProbe clears halfOpenBusy without tripping/closing the breaker.
+		lim.ReleaseProbe()
+		if lim.State() != StateHalfOpen {
+			t.Fatalf("state after ReleaseProbe = %s, want half_open", lim.State())
+		}
+
+		// Re-acquire probe and abandon it without calling Record*/ReleaseProbe.
+		go func() {
+			probeCh <- lim.Acquire(t.Context())
+		}()
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		if err := <-probeCh; err != nil {
+			t.Fatalf("probe after ReleaseProbe failed: %v", err)
+		}
+		if err := lim.Acquire(t.Context()); !errors.Is(err, ErrCircuitOpen) {
+			t.Fatalf("expected ErrCircuitOpen while abandoned probe busy, got %v", err)
+		}
+
+		// 3. Advancing past HalfOpenProbeTimeout automatically recovers the half-open slot.
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		go func() {
+			probeCh <- lim.Acquire(t.Context())
+		}()
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		if err := <-probeCh; err != nil {
+			t.Fatalf("probe after HalfOpenProbeTimeout failed: %v", err)
+		}
+		lim.RecordSuccess()
+		if lim.State() != StateClosed {
+			t.Fatalf("state after final RecordSuccess = %s, want closed", lim.State())
+		}
+	})
+}

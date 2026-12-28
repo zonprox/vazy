@@ -1,11 +1,14 @@
 import * as React from "react";
 import { cn } from "cn";
 import {
+  ArchiveIcon,
   BellRingIcon,
+  CalendarClockIcon,
   ChevronDownIcon,
   CircleCheckIcon,
   Columns3Icon,
   EyeIcon,
+  HistoryIcon,
   ListChecksIcon,
   ListTodoIcon,
   LockIcon,
@@ -42,16 +45,26 @@ import {
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
 import { TaskPriorityBadge, TaskStatusBadge } from "@/components/status-badges";
+import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuGroup,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import {
@@ -60,6 +73,9 @@ import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
@@ -77,6 +93,7 @@ import {
   FieldLabel,
   FieldTitle,
 } from "@/components/ui/field";
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Input } from "@/components/ui/input";
 import {
   Item,
@@ -87,6 +104,7 @@ import {
   ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -113,8 +131,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { matchesSearchQuery } from "@/lib/search-normalize";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
   formatDateTime,
@@ -122,7 +143,13 @@ import {
   formatPercent,
   toIsoDateTime,
 } from "@/i18n/formatters";
-import { api, type TaskDTO, type TaskPriority, type TaskStatus } from "@/lib/api";
+import {
+  api,
+  type BulkFailureDTO,
+  type TaskDTO,
+  type TaskPriority,
+  type TaskStatus,
+} from "@/lib/api";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useWorkspace } from "@/lib/workspace-context";
 
@@ -130,11 +157,33 @@ type TaskViewMode = "board" | "table";
 
 const BOARD_STATUSES: TaskStatus[] = ["new", "in_progress", "waiting", "done", "overdue"];
 const TABLE_PAGE_SIZE = 20;
+const TASK_BULK_CHUNK_SIZE = 500;
+
+function chunkIds(ids: string[], size: number): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += size) {
+    chunks.push(ids.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function clampProgress(value: number): number {
+  return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
+}
+
+function taskProgressVariant(
+  status: string,
+  progressPct: number,
+): React.ComponentProps<typeof Progress>["variant"] {
+  if (status === "overdue") return "destructive";
+  if (progressPct >= 100) return "success";
+  return "brand";
+}
 
 export default function TasksView() {
   const { accounts, activeAccountId, openInboxThread, subscribeEvents } = useWorkspace();
   const { locale, t } = useI18n();
-  const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
+  const { onCompositionEnd, isImeComposing, blockImeEnter } = useImeEnterGuard();
   const titleInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const tasksCacheKey = `tasks:${activeAccountId ?? "all"}`;
@@ -146,7 +195,10 @@ export default function TasksView() {
   const [priorityFilter, setPriorityFilter] = React.useState<TaskPriority | null>(null);
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | null>(null);
   const [page, setPage] = React.useState(1);
-  const [loading, setLoading] = React.useState(() => getCached<TaskDTO[]>(tasksCacheKey) === null);
+  const [initialLoading, setInitialLoading] = React.useState(
+    () => getCached<TaskDTO[]>(tasksCacheKey) === null,
+  );
+  const [refreshing, setRefreshing] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<TaskDTO | null>(null);
@@ -160,7 +212,19 @@ export default function TasksView() {
   const [selectMode, setSelectMode] = React.useState(false);
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
   const [bulkDeleteOpen, setBulkDeleteOpen] = React.useState(false);
-  const [bulkBusy, setBulkBusy] = React.useState(false);
+  const [bulkAction, setBulkAction] = React.useState<
+    "done" | "status" | "priority" | "delete" | null
+  >(null);
+  const bulkBusy = bulkAction !== null;
+  const suppressDialogFinalFocusRef = React.useRef(false);
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
+  const editingIdRef = React.useRef<string | null>(null);
+  const errorGenericRef = React.useRef(t.common.errorGeneric);
+
+  React.useLayoutEffect(() => {
+    editingIdRef.current = editing?.id ?? null;
+    errorGenericRef.current = t.common.errorGeneric;
+  }, [editing, t.common.errorGeneric]);
 
   const reqIdRef = React.useRef(0);
   const busyTaskIdsRef = React.useRef(new Set<string>());
@@ -183,16 +247,20 @@ export default function TasksView() {
   const [note, setNote] = React.useState("");
 
   const loadTasks = React.useCallback(
-    async (opts?: { silent?: boolean }) => {
+    async (opts?: { silent?: boolean; refresh?: boolean }) => {
       const reqId = ++reqIdRef.current;
       const key = `tasks:${activeAccountId ?? "all"}`;
       const cached = getCached<TaskDTO[]>(key);
-      if (cached) {
-        setTasks(cached.data);
-        setLoading(false);
+      if (opts?.refresh) {
+        setRefreshing(true);
       } else if (!opts?.silent) {
-        setTasks([]);
-        setLoading(true);
+        if (cached) {
+          setTasks(cached.data);
+          setInitialLoading(false);
+        } else {
+          setTasks([]);
+          setInitialLoading(true);
+        }
       }
       setLoadError(null);
       try {
@@ -202,14 +270,15 @@ export default function TasksView() {
         setTasks(list);
       } catch (err) {
         if (reqId !== reqIdRef.current) return;
-        setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
+        setLoadError(err instanceof Error ? err.message : errorGenericRef.current);
       } finally {
         if (reqId === reqIdRef.current) {
-          setLoading(false);
+          setInitialLoading(false);
+          setRefreshing(false);
         }
       }
     },
-    [activeAccountId, t.common.errorGeneric],
+    [activeAccountId],
   );
 
   React.useEffect(() => {
@@ -228,6 +297,7 @@ export default function TasksView() {
           rawTask.id
         ) {
           const taskObj = rawTask as TaskDTO;
+          invalidateCache("tasks:");
           if (activeAccountId && taskObj.account_id && taskObj.account_id !== activeAccountId) {
             return;
           }
@@ -238,34 +308,32 @@ export default function TasksView() {
               return next;
             });
           }
-          const cacheKey = `tasks:${activeAccountId ?? "all"}`;
           React.startTransition(() => {
             setTasks((prev) => {
               const exists = prev.some((item) => item.id === taskObj.id);
-              const next = exists
+              return exists
                 ? prev.map((item) => (item.id === taskObj.id ? taskObj : item))
                 : [taskObj, ...prev];
-              setCached(cacheKey, next, 30_000);
-              return next;
             });
           });
           return;
         }
         invalidateCache("tasks:");
-        void loadTasks();
+        void loadTasks({ silent: true });
         return;
       }
       if (event.type === "task.deleted") {
         const deletedTaskId =
           typeof event.payload.task_id === "string" ? event.payload.task_id : "";
         if (deletedTaskId) {
-          const cacheKey = `tasks:${activeAccountId ?? "all"}`;
+          invalidateCache("tasks:");
+          setDeleteId((prev) => (prev === deletedTaskId ? null : prev));
+          if (editingIdRef.current === deletedTaskId) {
+            setDialogOpen(false);
+            setEditing(null);
+          }
           React.startTransition(() => {
-            setTasks((prev) => {
-              const next = prev.filter((item) => item.id !== deletedTaskId);
-              setCached(cacheKey, next, 30_000);
-              return next;
-            });
+            setTasks((prev) => prev.filter((item) => item.id !== deletedTaskId));
           });
           setSelectedIds((prev) => {
             if (!prev.has(deletedTaskId)) return prev;
@@ -276,12 +344,12 @@ export default function TasksView() {
           return;
         }
         invalidateCache("tasks:");
-        void loadTasks();
+        void loadTasks({ silent: true });
         return;
       }
       if (event.type === "zalo.board_updated" || event.type === "system.resync_required") {
         invalidateCache("tasks:");
-        void loadTasks();
+        void loadTasks({ silent: true });
       }
     });
   }, [subscribeEvents, activeAccountId, loadTasks]);
@@ -315,10 +383,22 @@ export default function TasksView() {
     });
   }, [tasks, deferredQuery, priorityFilter, statusFilter]);
 
-  const archivedCount = React.useMemo(
-    () => filteredTasks.filter((item) => item.status === "archived").length,
-    [filteredTasks],
-  );
+  const tasksByStatus = React.useMemo(() => {
+    const map: Record<TaskStatus, TaskDTO[]> = {
+      new: [],
+      in_progress: [],
+      waiting: [],
+      done: [],
+      overdue: [],
+      archived: [],
+    };
+    for (const item of filteredTasks) {
+      map[item.status].push(item);
+    }
+    return map;
+  }, [filteredTasks]);
+
+  const archivedCount = tasksByStatus.archived.length;
 
   React.useEffect(() => {
     setPage(1);
@@ -329,27 +409,6 @@ export default function TasksView() {
     setSelectedIds(new Set());
     lastSelectedIdRef.current = null;
   }, [activeAccountId]);
-
-  React.useEffect(() => {
-    const present = new Set(tasks.map((item) => item.id));
-    setSelectedIds((prev) => {
-      if (prev.size === 0) return prev;
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (present.has(id)) {
-          next.add(id);
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-    if (!loading && tasks.length === 0) {
-      setSelectMode(false);
-      lastSelectedIdRef.current = null;
-    }
-  }, [tasks, loading]);
 
   React.useEffect(() => {
     if (!selectMode) return;
@@ -369,15 +428,57 @@ export default function TasksView() {
 
   const totalTablePages = Math.max(1, Math.ceil(filteredTasks.length / TABLE_PAGE_SIZE));
   const safePage = Math.min(page, totalTablePages);
+
+  React.useEffect(() => {
+    if (page > totalTablePages) setPage(totalTablePages);
+  }, [page, totalTablePages]);
+
   const pagedTableTasks = React.useMemo(
     () => filteredTasks.slice((safePage - 1) * TABLE_PAGE_SIZE, safePage * TABLE_PAGE_SIZE),
     [filteredTasks, safePage],
   );
+  const visibleBoardStatuses: readonly TaskStatus[] =
+    statusFilter === "archived" ? (["archived"] as const) : BOARD_STATUSES;
   const boardVisibleTasks = React.useMemo(
-    () => filteredTasks.filter((item) => item.status !== "archived"),
-    [filteredTasks],
+    () =>
+      statusFilter === "archived"
+        ? filteredTasks
+        : filteredTasks.filter((item) => item.status !== "archived"),
+    [filteredTasks, statusFilter],
   );
+  const selectableTasks = viewMode === "board" ? boardVisibleTasks : filteredTasks;
   const currentVisibleTasks = viewMode === "table" ? pagedTableTasks : boardVisibleTasks;
+
+  React.useEffect(() => {
+    const present = new Set(selectableTasks.map((item) => item.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (present.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    if (lastSelectedIdRef.current && !present.has(lastSelectedIdRef.current)) {
+      lastSelectedIdRef.current = null;
+    }
+    if (!initialLoading && tasks.length === 0) {
+      setSelectMode(false);
+      lastSelectedIdRef.current = null;
+    }
+  }, [selectableTasks, tasks.length, initialLoading]);
+
+  React.useEffect(() => {
+    if (selectedIds.size === 0 && !bulkBusy) {
+      setBulkDeleteOpen(false);
+    }
+  }, [selectedIds.size, bulkBusy]);
+
   const selectedCount = selectedIds.size;
   const visibleSelectedCount = React.useMemo(
     () => currentVisibleTasks.reduce((acc, item) => (selectedIds.has(item.id) ? acc + 1 : acc), 0),
@@ -387,7 +488,7 @@ export default function TasksView() {
     currentVisibleTasks.length > 0 && visibleSelectedCount === currentVisibleTasks.length;
   const someVisibleSelected = visibleSelectedCount > 0 && !allVisibleSelected;
   const allFilteredSelected =
-    filteredTasks.length > 0 && filteredTasks.every((item) => selectedIds.has(item.id));
+    selectableTasks.length > 0 && selectableTasks.every((item) => selectedIds.has(item.id));
 
   const toggleSelectMode = () => {
     if (bulkBusy) return;
@@ -452,7 +553,7 @@ export default function TasksView() {
   };
 
   const handleSelectAllFiltered = () => {
-    setSelectedIds(new Set(filteredTasks.map((item) => item.id)));
+    setSelectedIds(new Set(selectableTasks.map((item) => item.id)));
   };
 
   const handleClearSelection = () => {
@@ -460,29 +561,64 @@ export default function TasksView() {
     lastSelectedIdRef.current = null;
   };
 
-  const handleBulkUpdateStatus = async (nextStatus: TaskStatus) => {
+  const handleBulkUpdateStatus = async (
+    nextStatus: TaskStatus,
+    kind: "done" | "status" = "status",
+  ) => {
     if (bulkBusy || selectedIds.size === 0) return;
     const ids = [...selectedIds];
-    setBulkBusy(true);
+    setBulkAction(kind);
+    const allSucceeded: string[] = [];
+    const allFailed: BulkFailureDTO[] = [];
+    let fatalError: unknown = null;
     try {
-      const res = await api.tasks.bulk({
-        action: "update_status",
-        ids,
-        status: nextStatus,
-      });
-      invalidateCache("tasks:");
-      if (res.failed.length > 0) {
+      for (const chunk of chunkIds(ids, TASK_BULK_CHUNK_SIZE)) {
+        try {
+          const res = await api.tasks.bulk({
+            action: "update_status",
+            ids: chunk,
+            status: nextStatus,
+          });
+          allSucceeded.push(...res.succeeded);
+          allFailed.push(...res.failed);
+        } catch (err) {
+          fatalError = err;
+          break;
+        }
+      }
+      if (allSucceeded.length > 0) {
+        invalidateCache("tasks:");
+      }
+      if (fatalError !== null) {
+        if (allSucceeded.length > 0) {
+          const succeededSet = new Set(allSucceeded);
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of succeededSet) next.delete(id);
+            return next;
+          });
+        }
+        toast.add({
+          title: fatalError instanceof Error ? fatalError.message : t.common.errorGeneric,
+          type: "error",
+        });
+        if (allSucceeded.length > 0) {
+          await loadTasks({ silent: true });
+        }
+        return;
+      }
+      if (allFailed.length > 0) {
         toast.add({
           title: interpolate(t.tasks.bulkPartialToast, {
-            succeeded: formatNumber(res.succeeded.length, locale),
-            failed: formatNumber(res.failed.length, locale),
+            succeeded: formatNumber(allSucceeded.length, locale),
+            failed: formatNumber(allFailed.length, locale),
           }),
           type: "warning",
         });
-      } else if (res.succeeded.length > 0) {
+      } else if (allSucceeded.length > 0) {
         toast.add({
           title: interpolate(t.tasks.bulkUpdatedToast, {
-            count: formatNumber(res.succeeded.length, locale),
+            count: formatNumber(allSucceeded.length, locale),
           }),
           type: "success",
         });
@@ -490,39 +626,66 @@ export default function TasksView() {
       setSelectedIds(new Set());
       lastSelectedIdRef.current = null;
       await loadTasks({ silent: true });
-    } catch (err) {
-      toast.add({
-        title: err instanceof Error ? err.message : t.common.errorGeneric,
-        type: "error",
-      });
     } finally {
-      setBulkBusy(false);
+      setBulkAction(null);
     }
   };
 
   const handleBulkUpdatePriority = async (nextPriority: TaskPriority) => {
     if (bulkBusy || selectedIds.size === 0) return;
     const ids = [...selectedIds];
-    setBulkBusy(true);
+    setBulkAction("priority");
+    const allSucceeded: string[] = [];
+    const allFailed: BulkFailureDTO[] = [];
+    let fatalError: unknown = null;
     try {
-      const res = await api.tasks.bulk({
-        action: "update_priority",
-        ids,
-        priority: nextPriority,
-      });
-      invalidateCache("tasks:");
-      if (res.failed.length > 0) {
+      for (const chunk of chunkIds(ids, TASK_BULK_CHUNK_SIZE)) {
+        try {
+          const res = await api.tasks.bulk({
+            action: "update_priority",
+            ids: chunk,
+            priority: nextPriority,
+          });
+          allSucceeded.push(...res.succeeded);
+          allFailed.push(...res.failed);
+        } catch (err) {
+          fatalError = err;
+          break;
+        }
+      }
+      if (allSucceeded.length > 0) {
+        invalidateCache("tasks:");
+      }
+      if (fatalError !== null) {
+        if (allSucceeded.length > 0) {
+          const succeededSet = new Set(allSucceeded);
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of succeededSet) next.delete(id);
+            return next;
+          });
+        }
+        toast.add({
+          title: fatalError instanceof Error ? fatalError.message : t.common.errorGeneric,
+          type: "error",
+        });
+        if (allSucceeded.length > 0) {
+          await loadTasks({ silent: true });
+        }
+        return;
+      }
+      if (allFailed.length > 0) {
         toast.add({
           title: interpolate(t.tasks.bulkPartialToast, {
-            succeeded: formatNumber(res.succeeded.length, locale),
-            failed: formatNumber(res.failed.length, locale),
+            succeeded: formatNumber(allSucceeded.length, locale),
+            failed: formatNumber(allFailed.length, locale),
           }),
           type: "warning",
         });
-      } else if (res.succeeded.length > 0) {
+      } else if (allSucceeded.length > 0) {
         toast.add({
           title: interpolate(t.tasks.bulkUpdatedToast, {
-            count: formatNumber(res.succeeded.length, locale),
+            count: formatNumber(allSucceeded.length, locale),
           }),
           type: "success",
         });
@@ -530,28 +693,35 @@ export default function TasksView() {
       setSelectedIds(new Set());
       lastSelectedIdRef.current = null;
       await loadTasks({ silent: true });
-    } catch (err) {
-      toast.add({
-        title: err instanceof Error ? err.message : t.common.errorGeneric,
-        type: "error",
-      });
     } finally {
-      setBulkBusy(false);
+      setBulkAction(null);
     }
   };
 
   const handleConfirmBulkDelete = async () => {
     if (bulkBusy || selectedIds.size === 0) return;
     const ids = [...selectedIds];
-    setBulkBusy(true);
+    setBulkAction("delete");
+    const allSucceeded: string[] = [];
+    const allFailed: BulkFailureDTO[] = [];
+    let fatalError: unknown = null;
     try {
-      const res = await api.tasks.bulk({
-        action: "delete",
-        ids,
-      });
-      const succeededSet = new Set(res.succeeded);
-      invalidateCache("tasks:");
+      for (const chunk of chunkIds(ids, TASK_BULK_CHUNK_SIZE)) {
+        try {
+          const res = await api.tasks.bulk({
+            action: "delete",
+            ids: chunk,
+          });
+          allSucceeded.push(...res.succeeded);
+          allFailed.push(...res.failed);
+        } catch (err) {
+          fatalError = err;
+          break;
+        }
+      }
+      const succeededSet = new Set(allSucceeded);
       if (succeededSet.size > 0) {
+        invalidateCache("tasks:");
         setTasks((prev) => prev.filter((item) => !succeededSet.has(item.id)));
         setSelectedIds((prev) => {
           const next = new Set(prev);
@@ -559,31 +729,36 @@ export default function TasksView() {
           return next;
         });
       }
+      if (fatalError !== null) {
+        toast.add({
+          title: fatalError instanceof Error ? fatalError.message : t.common.errorGeneric,
+          type: "error",
+        });
+        if (succeededSet.size > 0) {
+          await loadTasks({ silent: true });
+        }
+        return;
+      }
       setBulkDeleteOpen(false);
-      if (res.failed.length > 0) {
+      if (allFailed.length > 0) {
         toast.add({
           title: interpolate(t.tasks.bulkPartialToast, {
-            succeeded: formatNumber(res.succeeded.length, locale),
-            failed: formatNumber(res.failed.length, locale),
+            succeeded: formatNumber(allSucceeded.length, locale),
+            failed: formatNumber(allFailed.length, locale),
           }),
           type: "warning",
         });
         await loadTasks({ silent: true });
-      } else if (res.succeeded.length > 0) {
+      } else if (allSucceeded.length > 0) {
         toast.add({
           title: interpolate(t.tasks.bulkDeletedToast, {
-            count: formatNumber(res.succeeded.length, locale),
+            count: formatNumber(allSucceeded.length, locale),
           }),
           type: "success",
         });
       }
-    } catch (err) {
-      toast.add({
-        title: err instanceof Error ? err.message : t.common.errorGeneric,
-        type: "error",
-      });
     } finally {
-      setBulkBusy(false);
+      setBulkAction(null);
     }
   };
 
@@ -663,7 +838,7 @@ export default function TasksView() {
         toast.add({ title: t.tasks.createdToast, type: "success" });
       }
       setDialogOpen(false);
-      await loadTasks();
+      await loadTasks({ silent: true });
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
@@ -705,7 +880,7 @@ export default function TasksView() {
               }),
         type: "success",
       });
-      await loadTasks();
+      await loadTasks({ silent: true });
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
@@ -778,26 +953,83 @@ export default function TasksView() {
     [t],
   );
 
-  const renderTaskActionsMenu = (task: TaskDTO) => {
+  const renderTaskTitleButton = (task: TaskDTO, orderedTasks: TaskDTO[]) => {
+    const buttonProps: React.ComponentProps<typeof Button> = {
+      type: "button",
+      variant: "ghost",
+      size: "sm",
+      disabled: bulkBusy,
+      onClick: (e) => {
+        if (bulkBusy) return;
+        if (selectMode) {
+          toggleTaskSelection(task.id, orderedTasks, e.shiftKey);
+        } else {
+          openEdit(task);
+        }
+      },
+      className:
+        "h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0",
+    };
+
+    if (!task.description.trim()) {
+      return <Button {...buttonProps}>{task.title}</Button>;
+    }
+
+    return (
+      <HoverCard>
+        <HoverCardTrigger render={<Button {...buttonProps} />}>{task.title}</HoverCardTrigger>
+        <HoverCardContent align="start" className="flex flex-col gap-2">
+          <p className="text-xs font-medium text-foreground">{task.title}</p>
+          <p className="line-clamp-4 text-xs whitespace-pre-wrap text-muted-foreground">
+            {task.description}
+          </p>
+          <Separator />
+          <div className="flex flex-wrap items-center gap-1.5">
+            <TaskStatusBadge status={task.status} />
+            <TaskPriorityBadge priority={task.priority} />
+            <Badge variant="outline" className="tabular-nums">
+              {formatPercent(clampProgress(task.progress_pct) / 100, locale)}
+            </Badge>
+          </div>
+        </HoverCardContent>
+      </HoverCard>
+    );
+  };
+
+  const renderTaskActionsMenu = (
+    task: TaskDTO,
+    triggerVariant: "ghost" | "outline" = "ghost",
+  ) => {
     const isTaskBusy = busyTaskIds.has(task.id);
+    const isActionDisabled = isTaskBusy || bulkBusy;
     return (
       <DropdownMenu>
-        <DropdownMenuTrigger
-          render={
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              disabled={isTaskBusy}
-              aria-label={interpolate(t.common.actionsForAria, { name: task.title })}
-            />
-          }
-        >
-          {isTaskBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <DropdownMenuTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant={triggerVariant}
+                    size="icon-xs"
+                    disabled={isActionDisabled}
+                    aria-label={interpolate(t.common.actionsForAria, { name: task.title })}
+                  />
+                }
+              />
+            }
+          >
+            {isTaskBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
+          </TooltipTrigger>
+          <TooltipContent>{t.common.actions}</TooltipContent>
+        </Tooltip>
+        <DropdownMenuContent align="end" finalFocus={menuFinalFocus}>
           <DropdownMenuGroup>
-            <DropdownMenuItem onClick={() => openEdit(task)}>
+            <DropdownMenuItem
+              disabled={isActionDisabled}
+              onClick={() => runDialogAction(() => openEdit(task))}
+            >
               <PencilIcon aria-hidden="true" />
               <span>{t.tasks.editTaskAction}</span>
             </DropdownMenuItem>
@@ -814,19 +1046,29 @@ export default function TasksView() {
             <>
               <DropdownMenuSeparator />
               <DropdownMenuGroup>
-                {([25, 50, 75] as const).map((pct) => (
-                  <DropdownMenuItem
-                    key={pct}
-                    disabled={isTaskBusy}
-                    onClick={() => void handleQuickProgress(task, pct)}
-                  >
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger disabled={isActionDisabled}>
                     <RefreshCwIcon aria-hidden="true" />
-                    <span>
-                      {t.tasks.quickProgressLabel}: {formatPercent(pct / 100, locale)}
-                    </span>
-                  </DropdownMenuItem>
-                ))}
-                <DropdownMenuItem disabled={isTaskBusy} onClick={() => void handleMarkDone(task)}>
+                    <span>{t.tasks.quickProgressLabel}</span>
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent>
+                    <DropdownMenuGroup>
+                      {([25, 50, 75] as const).map((pct) => (
+                        <DropdownMenuItem
+                          key={pct}
+                          disabled={isActionDisabled}
+                          onClick={() => void handleQuickProgress(task, pct)}
+                        >
+                          <span className="tabular-nums">{formatPercent(pct / 100, locale)}</span>
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuGroup>
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+                <DropdownMenuItem
+                  disabled={isActionDisabled}
+                  onClick={() => void handleMarkDone(task)}
+                >
                   <CircleCheckIcon aria-hidden="true" />
                   <span>{t.tasks.markDoneAction}</span>
                 </DropdownMenuItem>
@@ -835,7 +1077,11 @@ export default function TasksView() {
           ) : null}
           <DropdownMenuSeparator />
           <DropdownMenuGroup>
-            <DropdownMenuItem variant="destructive" onClick={() => setDeleteId(task.id)}>
+            <DropdownMenuItem
+              variant="destructive"
+              disabled={isActionDisabled}
+              onClick={() => runDialogAction(() => setDeleteId(task.id))}
+            >
               <TrashIcon aria-hidden="true" />
               <span>{t.common.delete}</span>
             </DropdownMenuItem>
@@ -846,11 +1092,14 @@ export default function TasksView() {
   };
 
   const renderTaskContextMenuContent = (task: TaskDTO) => {
-    const isTaskBusy = busyTaskIds.has(task.id);
+    const isActionDisabled = busyTaskIds.has(task.id) || bulkBusy;
     return (
-      <ContextMenuContent>
+      <ContextMenuContent finalFocus={menuFinalFocus}>
         <ContextMenuGroup>
-          <ContextMenuItem onClick={() => openEdit(task)}>
+          <ContextMenuItem
+            disabled={isActionDisabled}
+            onClick={() => runDialogAction(() => openEdit(task))}
+          >
             <PencilIcon aria-hidden="true" />
             <span>{t.tasks.editTaskAction}</span>
           </ContextMenuItem>
@@ -867,19 +1116,29 @@ export default function TasksView() {
           <>
             <ContextMenuSeparator />
             <ContextMenuGroup>
-              {([25, 50, 75] as const).map((pct) => (
-                <ContextMenuItem
-                  key={pct}
-                  disabled={isTaskBusy}
-                  onClick={() => void handleQuickProgress(task, pct)}
-                >
+              <ContextMenuSub>
+                <ContextMenuSubTrigger disabled={isActionDisabled}>
                   <RefreshCwIcon aria-hidden="true" />
-                  <span>
-                    {t.tasks.quickProgressLabel}: {formatPercent(pct / 100, locale)}
-                  </span>
-                </ContextMenuItem>
-              ))}
-              <ContextMenuItem disabled={isTaskBusy} onClick={() => void handleMarkDone(task)}>
+                  <span>{t.tasks.quickProgressLabel}</span>
+                </ContextMenuSubTrigger>
+                <ContextMenuSubContent>
+                  <ContextMenuGroup>
+                    {([25, 50, 75] as const).map((pct) => (
+                      <ContextMenuItem
+                        key={pct}
+                        disabled={isActionDisabled}
+                        onClick={() => void handleQuickProgress(task, pct)}
+                      >
+                        <span className="tabular-nums">{formatPercent(pct / 100, locale)}</span>
+                      </ContextMenuItem>
+                    ))}
+                  </ContextMenuGroup>
+                </ContextMenuSubContent>
+              </ContextMenuSub>
+              <ContextMenuItem
+                disabled={isActionDisabled}
+                onClick={() => void handleMarkDone(task)}
+              >
                 <CircleCheckIcon aria-hidden="true" />
                 <span>{t.tasks.markDoneAction}</span>
               </ContextMenuItem>
@@ -888,7 +1147,11 @@ export default function TasksView() {
         ) : null}
         <ContextMenuSeparator />
         <ContextMenuGroup>
-          <ContextMenuItem variant="destructive" onClick={() => setDeleteId(task.id)}>
+          <ContextMenuItem
+            variant="destructive"
+            disabled={isActionDisabled}
+            onClick={() => runDialogAction(() => setDeleteId(task.id))}
+          >
             <TrashIcon aria-hidden="true" />
             <span>{t.common.delete}</span>
           </ContextMenuItem>
@@ -953,34 +1216,36 @@ export default function TasksView() {
                 </Badge>
               </div>
             ) : null}
-            {tasks.length > 0 ? (
-              <Toggle
+            <ButtonGroup>
+              {tasks.length > 0 ? (
+                <Toggle
+                  variant="outline"
+                  size="sm"
+                  disabled={bulkBusy}
+                  pressed={selectMode}
+                  onPressedChange={toggleSelectMode}
+                >
+                  <ListChecksIcon data-icon="inline-start" aria-hidden="true" />
+                  <span>
+                    {selectMode ? t.tasks.exitSelectModeAction : t.tasks.selectModeAction}
+                  </span>
+                </Toggle>
+              ) : null}
+              <Button
+                type="button"
                 variant="outline"
                 size="sm"
-                disabled={bulkBusy}
-                pressed={selectMode}
-                onPressedChange={toggleSelectMode}
+                disabled={initialLoading || refreshing || bulkBusy}
+                onClick={() => void loadTasks({ refresh: true })}
               >
-                <ListChecksIcon data-icon="inline-start" aria-hidden="true" />
-                <span>
-                  {selectMode ? t.tasks.exitSelectModeAction : t.tasks.selectModeAction}
-                </span>
-              </Toggle>
-            ) : null}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={loading || bulkBusy}
-              onClick={() => void loadTasks()}
-            >
-              {loading ? (
-                <Spinner data-icon="inline-start" />
-              ) : (
-                <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
-              )}
-              <span>{t.common.refresh}</span>
-            </Button>
+                {refreshing ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                )}
+                <span>{t.common.refresh}</span>
+              </Button>
+            </ButtonGroup>
             <Button
               type="button"
               variant="brand"
@@ -996,10 +1261,13 @@ export default function TasksView() {
       />
 
       {loadError ? (
-        <LoadErrorAlert message={loadError} onRetry={() => void loadTasks()} />
+        <LoadErrorAlert
+          message={loadError}
+          onRetry={() => void loadTasks(tasks.length > 0 ? { refresh: true } : undefined)}
+        />
       ) : null}
 
-      {loading && tasks.length === 0 ? (
+      {initialLoading && tasks.length === 0 ? (
         <SectionLoadingSkeleton variant={viewMode === "table" ? "table" : "board"} rows={5} />
       ) : loadError && tasks.length === 0 ? null : tasks.length === 0 ? (
         <Empty>
@@ -1048,7 +1316,7 @@ export default function TasksView() {
                   setPage(1);
                 }}
                 placeholder={t.tasks.searchPlaceholder}
-                className="w-full sm:w-64"
+                className="w-full sm:w-72"
               />
 
               <Select
@@ -1097,7 +1365,7 @@ export default function TasksView() {
             </div>
           </div>
 
-          {selectMode && filteredTasks.length > 0 ? (
+          {selectMode && selectableTasks.length > 0 ? (
             <BulkSelectionBar
               className="mt-4"
               ariaLabel={t.tasks.selectionToolbarAria}
@@ -1110,11 +1378,11 @@ export default function TasksView() {
               })}
               showSelectAllFiltered={
                 allVisibleSelected &&
-                filteredTasks.length > currentVisibleTasks.length &&
+                selectableTasks.length > currentVisibleTasks.length &&
                 !allFilteredSelected
               }
               selectAllFilteredLabel={interpolate(t.tasks.selectAllFilteredAction, {
-                count: formatNumber(filteredTasks.length, locale),
+                count: formatNumber(selectableTasks.length, locale),
               })}
               onSelectAllFiltered={handleSelectAllFiltered}
               clearSelectionLabel={t.tasks.clearSelectionAction}
@@ -1128,9 +1396,9 @@ export default function TasksView() {
                     variant="outline"
                     size="sm"
                     disabled={selectedCount === 0 || bulkBusy}
-                    onClick={() => void handleBulkUpdateStatus("done")}
+                    onClick={() => void handleBulkUpdateStatus("done", "done")}
                   >
-                    {bulkBusy ? (
+                    {bulkAction === "done" ? (
                       <Spinner data-icon="inline-start" />
                     ) : (
                       <CircleCheckIcon data-icon="inline-start" aria-hidden="true" />
@@ -1149,6 +1417,7 @@ export default function TasksView() {
                         />
                       }
                     >
+                      {bulkAction === "status" ? <Spinner data-icon="inline-start" /> : null}
                       <span>{t.tasks.bulkStatusAction}</span>
                       <ChevronDownIcon data-icon="inline-end" aria-hidden="true" />
                     </DropdownMenuTrigger>
@@ -1160,7 +1429,7 @@ export default function TasksView() {
                           <DropdownMenuItem
                             key={st}
                             disabled={bulkBusy}
-                            onClick={() => void handleBulkUpdateStatus(st)}
+                            onClick={() => void handleBulkUpdateStatus(st, "status")}
                           >
                             <span>{t.tasks.statuses[st]}</span>
                           </DropdownMenuItem>
@@ -1180,6 +1449,7 @@ export default function TasksView() {
                         />
                       }
                     >
+                      {bulkAction === "priority" ? <Spinner data-icon="inline-start" /> : null}
                       <span>{t.tasks.bulkPriorityAction}</span>
                       <ChevronDownIcon data-icon="inline-end" aria-hidden="true" />
                     </DropdownMenuTrigger>
@@ -1205,7 +1475,11 @@ export default function TasksView() {
                     disabled={selectedCount === 0 || bulkBusy}
                     onClick={() => setBulkDeleteOpen(true)}
                   >
-                    <TrashIcon data-icon="inline-start" aria-hidden="true" />
+                    {bulkAction === "delete" ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <TrashIcon data-icon="inline-start" aria-hidden="true" />
+                    )}
                     <span>{t.tasks.bulkDeleteAction}</span>
                   </Button>
                 </>
@@ -1218,16 +1492,15 @@ export default function TasksView() {
               renderNoFilterMatches()
             ) : (
               <>
-                {archivedCount > 0 ? (
-                  <Item variant="muted" size="sm">
-                    <ItemContent>
-                      <ItemDescription className="tabular-nums">
-                        {interpolate(t.tasks.archivedHiddenNotice, {
-                          count: formatNumber(archivedCount, locale),
-                        })}
-                      </ItemDescription>
-                    </ItemContent>
-                    <ItemActions>
+                {archivedCount > 0 && statusFilter !== "archived" ? (
+                  <Alert>
+                    <ArchiveIcon aria-hidden="true" />
+                    <AlertDescription className="tabular-nums">
+                      {interpolate(t.tasks.archivedHiddenNotice, {
+                        count: formatNumber(archivedCount, locale),
+                      })}
+                    </AlertDescription>
+                    <AlertAction>
                       <Button
                         type="button"
                         variant="outline"
@@ -1236,14 +1509,14 @@ export default function TasksView() {
                       >
                         {t.tasks.viewInTableAction}
                       </Button>
-                    </ItemActions>
-                  </Item>
+                    </AlertAction>
+                  </Alert>
                 ) : null}
 
                 <ScrollArea orientation="horizontal" className="w-full">
                   <div className="grid w-full min-w-0 grid-flow-col auto-cols-[minmax(16.5rem,1fr)] gap-4 pb-3">
-                  {BOARD_STATUSES.map((colStatus) => {
-                    const colTasks = filteredTasks.filter((item) => item.status === colStatus);
+                  {visibleBoardStatuses.map((colStatus) => {
+                    const colTasks = tasksByStatus[colStatus];
                     const colSelectedCount = colTasks.reduce(
                       (acc, item) => (selectedIds.has(item.id) ? acc + 1 : acc),
                       0,
@@ -1305,6 +1578,7 @@ export default function TasksView() {
                               const followupCount = task.followup_count ?? 0;
                               const hasFollowup = followupCount > 0 || followupTaskIds.has(task.id);
                               const isSelected = selectMode && selectedIds.has(task.id);
+                              const clampedProgress = clampProgress(task.progress_pct);
                               return (
                                 <ContextMenu key={task.id}>
                                   <ContextMenuTrigger
@@ -1312,12 +1586,11 @@ export default function TasksView() {
                                     render={
                                       <Card
                                         size="sm"
-                                        className={cn(
-                                          selectMode && "cursor-pointer",
-                                          isSelected && "border-primary ring-2 ring-primary/40",
-                                        )}
+                                        selected={isSelected}
+                                        className={cn(selectMode && "cursor-pointer")}
                                         onClick={(e) => {
                                           if (!selectMode || bulkBusy) return;
+                                          if (window.getSelection()?.toString()) return;
                                           const target = e.target as HTMLElement | null;
                                           if (
                                             target?.closest(
@@ -1345,6 +1618,7 @@ export default function TasksView() {
                                             })}
                                             onClick={(e) => {
                                               if (e.shiftKey) {
+                                                e.preventBaseUIHandler();
                                                 e.preventDefault();
                                                 toggleTaskSelection(task.id, colTasks, true);
                                               }
@@ -1354,21 +1628,7 @@ export default function TasksView() {
                                             }
                                           />
                                         ) : null}
-                                        <Button
-                                          type="button"
-                                          variant="ghost"
-                                          size="sm"
-                                          onClick={(e) => {
-                                            if (selectMode) {
-                                              toggleTaskSelection(task.id, colTasks, e.shiftKey);
-                                            } else {
-                                              openEdit(task);
-                                            }
-                                          }}
-                                          className="h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0"
-                                        >
-                                          {task.title}
-                                        </Button>
+                                        {renderTaskTitleButton(task, colTasks)}
                                       </CardTitle>
                                       <CardAction>{renderTaskActionsMenu(task)}</CardAction>
                                     </CardHeader>
@@ -1404,14 +1664,15 @@ export default function TasksView() {
                                         ) : null}
                                         {task.zalo_reminder_id ? (
                                           <Badge variant="secondary">
-                                            <BellRingIcon data-icon="inline-start" aria-hidden="true" />
+                                            <CalendarClockIcon data-icon="inline-start" aria-hidden="true" />
                                             <span>{t.tasks.linkedReminderBadge}</span>
                                           </Badge>
                                         ) : null}
                                       </div>
                                       <Progress
-                                        value={task.progress_pct}
+                                        value={clampedProgress}
                                         size="sm"
+                                        variant={taskProgressVariant(task.status, clampedProgress)}
                                         aria-label={t.tasks.progressField}
                                         className="gap-1.5"
                                       />
@@ -1425,7 +1686,7 @@ export default function TasksView() {
                                           <span>{t.tasks.visibilityLabels[task.visibility]}</span>
                                         </Badge>
                                         <span className="tabular-nums">
-                                          {formatPercent(task.progress_pct / 100, locale)}
+                                          {formatPercent(clampedProgress / 100, locale)}
                                         </span>
                                       </div>
                                       {hasFollowup && task.status !== "done" ? (
@@ -1433,6 +1694,7 @@ export default function TasksView() {
                                           type="button"
                                           variant="outline"
                                           size="xs"
+                                          disabled={bulkBusy || busyTaskIds.has(task.id)}
                                           onClick={() => openEdit(task)}
                                         >
                                           <PencilIcon data-icon="inline-start" aria-hidden="true" />
@@ -1469,7 +1731,7 @@ export default function TasksView() {
               renderNoFilterMatches()
             ) : (
               <>
-                <Card className="py-0">
+                <Card padding="none">
                   <Table aria-label={t.tasks.title} className="density-compact">
                     <TableHeader>
                       <TableRow>
@@ -1505,6 +1767,7 @@ export default function TasksView() {
                         const followupCount = task.followup_count ?? 0;
                         const hasFollowup = followupCount > 0 || followupTaskIds.has(task.id);
                         const isSelected = selectMode && selectedIds.has(task.id);
+                        const clampedProgress = clampProgress(task.progress_pct);
                         return (
                           <ContextMenu key={task.id}>
                             <ContextMenuTrigger
@@ -1515,6 +1778,7 @@ export default function TasksView() {
                                   className={cn(selectMode && "cursor-pointer")}
                                   onClick={(e) => {
                                     if (!selectMode || bulkBusy) return;
+                                    if (window.getSelection()?.toString()) return;
                                     const target = e.target as HTMLElement | null;
                                     if (
                                       target?.closest(
@@ -1538,6 +1802,7 @@ export default function TasksView() {
                                     })}
                                     onClick={(e) => {
                                       if (e.shiftKey) {
+                                        e.preventBaseUIHandler();
                                         e.preventDefault();
                                         toggleTaskSelection(task.id, pagedTableTasks, true);
                                       }
@@ -1550,21 +1815,7 @@ export default function TasksView() {
                               ) : null}
                               <TableCell>
                                 <div className="flex flex-wrap items-center gap-2">
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={(e) => {
-                                      if (selectMode) {
-                                        toggleTaskSelection(task.id, pagedTableTasks, e.shiftKey);
-                                      } else {
-                                        openEdit(task);
-                                      }
-                                    }}
-                                    className="h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0"
-                                  >
-                                    {task.title}
-                                  </Button>
+                                  {renderTaskTitleButton(task, pagedTableTasks)}
                                   {hasFollowup && task.status !== "done" ? (
                                     <Badge variant="warning" className="tabular-nums">
                                       <BellRingIcon data-icon="inline-start" aria-hidden="true" />
@@ -1589,7 +1840,7 @@ export default function TasksView() {
                                   ) : null}
                                   {task.zalo_reminder_id ? (
                                     <Badge variant="secondary">
-                                      <BellRingIcon data-icon="inline-start" aria-hidden="true" />
+                                      <CalendarClockIcon data-icon="inline-start" aria-hidden="true" />
                                       <span>{t.tasks.linkedReminderBadge}</span>
                                     </Badge>
                                   ) : null}
@@ -1620,13 +1871,14 @@ export default function TasksView() {
                               <TableCell>
                                 <div className="flex min-w-28 items-center gap-2">
                                   <Progress
-                                    value={task.progress_pct}
+                                    value={clampedProgress}
                                     size="sm"
+                                    variant={taskProgressVariant(task.status, clampedProgress)}
                                     aria-label={t.tasks.progressField}
                                     className="flex-1"
                                   />
                                   <span className="text-xs text-muted-foreground tabular-nums">
-                                    {formatPercent(task.progress_pct / 100, locale)}
+                                    {formatPercent(clampedProgress / 100, locale)}
                                   </span>
                                 </div>
                               </TableCell>
@@ -1641,7 +1893,23 @@ export default function TasksView() {
                                 </Badge>
                               </TableCell>
                               <TableCell className="text-end">
-                                {renderTaskActionsMenu(task)}
+                                {hasFollowup && task.status !== "done" ? (
+                                  <ButtonGroup className="ms-auto">
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="xs"
+                                      disabled={bulkBusy || busyTaskIds.has(task.id)}
+                                      onClick={() => openEdit(task)}
+                                    >
+                                      <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                                      <span>{t.tasks.followupQuickUpdateAction}</span>
+                                    </Button>
+                                    {renderTaskActionsMenu(task, "outline")}
+                                  </ButtonGroup>
+                                ) : (
+                                  renderTaskActionsMenu(task)
+                                )}
                               </TableCell>
                             </ContextMenuTrigger>
                             {renderTaskContextMenuContent(task)}
@@ -1665,7 +1933,16 @@ export default function TasksView() {
       )}
 
       <ResponsiveDialog open={dialogOpen} busy={saving} onOpenChange={setDialogOpen}>
-        <ResponsiveDialogContent className="sm:max-w-lg">
+        <ResponsiveDialogContent
+          className="sm:max-w-lg"
+          finalFocus={() => {
+            if (suppressDialogFinalFocusRef.current) {
+              suppressDialogFinalFocusRef.current = false;
+              return false;
+            }
+            return true;
+          }}
+        >
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>
               {editing ? t.tasks.taskDialogEditTitle : t.tasks.taskDialogCreateTitle}
@@ -1675,7 +1952,25 @@ export default function TasksView() {
             </ResponsiveDialogDescription>
           </ResponsiveDialogHeader>
           <ResponsiveDialogBody>
-            <form id="task-form" onSubmit={handleSave} noValidate className="flex flex-col gap-5">
+            <form
+              id="task-form"
+              onCompositionEnd={onCompositionEnd}
+              onKeyDown={(e) => {
+                blockImeEnter(e);
+                if (
+                  e.key === "Enter" &&
+                  (e.metaKey || e.ctrlKey) &&
+                  !isImeComposing(e) &&
+                  !saving
+                ) {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              onSubmit={handleSave}
+              noValidate
+              className="flex flex-col gap-5"
+            >
               <FieldGroup>
                 {!editing ? (
                   <Field data-disabled={saving || undefined}>
@@ -1716,8 +2011,6 @@ export default function TasksView() {
                     value={title}
                     aria-invalid={titleError}
                     aria-describedby={titleError ? "task-title-error" : undefined}
-                    onCompositionEnd={onCompositionEnd}
-                    onKeyDown={blockImeEnter}
                     onChange={(e) => {
                       const next = e.target.value;
                       setTitle(next);
@@ -1740,7 +2033,6 @@ export default function TasksView() {
                     rows={3}
                     disabled={saving}
                     value={description}
-                    onCompositionEnd={onCompositionEnd}
                     onChange={(e) => setDescription(e.target.value)}
                   />
                 </Field>
@@ -1775,9 +2067,8 @@ export default function TasksView() {
                   <ToggleGroup
                     size="sm"
                     variant="outline"
-                    spacing={1}
+                    spacing={0}
                     disabled={saving}
-                    className="flex-wrap"
                     aria-labelledby="task-priority-label"
                     value={[priority]}
                     onValueChange={(vals) => {
@@ -1830,9 +2121,8 @@ export default function TasksView() {
                   <ToggleGroup
                     size="sm"
                     variant="outline"
-                    spacing={1}
+                    spacing={0}
                     disabled={saving}
-                    className="flex-wrap"
                     aria-labelledby="task-visibility-label"
                     value={[visibility]}
                     onValueChange={(vals) => {
@@ -1858,8 +2148,6 @@ export default function TasksView() {
                       id="task-note"
                       disabled={saving}
                       value={note}
-                      onCompositionEnd={onCompositionEnd}
-                      onKeyDown={blockImeEnter}
                       onChange={(e) => setNote(e.target.value)}
                     />
                   </Field>
@@ -1870,14 +2158,16 @@ export default function TasksView() {
                 <Item variant="muted" size="xs">
                   {editing.zalo_reminder_id ? (
                     <ItemMedia variant="icon" className="text-muted-foreground">
-                      <BellRingIcon aria-hidden="true" />
+                      <CalendarClockIcon aria-hidden="true" />
                     </ItemMedia>
                   ) : null}
                   <ItemContent>
                     <ItemTitle>
                       {editing.zalo_reminder_id
                         ? t.tasks.linkedReminderBadge
-                        : t.tasks.dueDateField}
+                        : editing.due_at > 0
+                          ? t.tasks.dueDateField
+                          : t.tasks.sourceThreadHeading}
                     </ItemTitle>
                     {editing.zalo_reminder_id ? (
                       <ItemDescription>{t.tasks.syncReminderHint}</ItemDescription>
@@ -1914,35 +2204,55 @@ export default function TasksView() {
               {editing?.updates && editing.updates.length > 0 ? (
                 <>
                   <Separator />
-                  <div className="flex flex-col gap-2">
-                    <h3 className="text-xs font-medium text-foreground">
-                      {t.tasks.historyHeading}
-                    </h3>
-                    <ItemGroup className="gap-1.5">
-                      {editing.updates.map((upd) => {
-                        const pctText = formatPercent(upd.progress_pct / 100, locale);
-                        const trimmedNote = upd.note.trim();
-                        return (
-                          <Item key={upd.id} role="listitem" variant="muted" size="xs">
-                            <ItemContent>
-                              <div className="flex w-full items-center justify-between gap-2">
-                                <ItemTitle>{t.tasks.authorRoles[upd.author_role]}</ItemTitle>
-                                <time
-                                  dateTime={toIsoDateTime(upd.created_at)}
-                                  className="shrink-0 text-xs text-muted-foreground tabular-nums"
-                                >
-                                  {formatDateTime(upd.created_at, locale)}
-                                </time>
-                              </div>
-                              <ItemDescription>
-                                {trimmedNote ? `${trimmedNote} (${pctText})` : pctText}
-                              </ItemDescription>
-                            </ItemContent>
-                          </Item>
-                        );
-                      })}
-                    </ItemGroup>
-                  </div>
+                  <Collapsible defaultOpen={editing.updates.length <= 3} className="flex flex-col gap-2">
+                    <CollapsibleTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          className="group/collapsible-trigger w-full justify-start px-1"
+                        />
+                      }
+                    >
+                      <HistoryIcon data-icon="inline-start" aria-hidden="true" />
+                      <span className="font-medium text-foreground">{t.tasks.historyHeading}</span>
+                      <Badge variant="secondary" className="tabular-nums">
+                        {formatNumber(editing.updates.length, locale)}
+                      </Badge>
+                      <ChevronDownIcon
+                        data-icon="inline-end"
+                        aria-hidden="true"
+                        className="ms-auto transition-transform motion-reduce:transition-none group-data-[panel-open]/collapsible-trigger:rotate-180"
+                      />
+                    </CollapsibleTrigger>
+                    <CollapsibleContent>
+                      <ItemGroup className="gap-1.5">
+                        {editing.updates.map((upd) => {
+                          const pctText = formatPercent(upd.progress_pct / 100, locale);
+                          const trimmedNote = upd.note.trim();
+                          return (
+                            <Item key={upd.id} role="listitem" variant="muted" size="xs">
+                              <ItemContent>
+                                <div className="flex w-full items-center justify-between gap-2">
+                                  <ItemTitle>{t.tasks.authorRoles[upd.author_role]}</ItemTitle>
+                                  <time
+                                    dateTime={toIsoDateTime(upd.created_at)}
+                                    className="shrink-0 text-xs text-muted-foreground tabular-nums"
+                                  >
+                                    {formatDateTime(upd.created_at, locale)}
+                                  </time>
+                                </div>
+                                <ItemDescription>
+                                  {trimmedNote ? `${trimmedNote} (${pctText})` : pctText}
+                                </ItemDescription>
+                              </ItemContent>
+                            </Item>
+                          );
+                        })}
+                      </ItemGroup>
+                    </CollapsibleContent>
+                  </Collapsible>
                 </>
               ) : null}
             </form>
@@ -1955,13 +2265,22 @@ export default function TasksView() {
                 disabled={saving}
                 className="sm:me-auto"
                 onClick={() => {
+                  suppressDialogFinalFocusRef.current = true;
                   setDialogOpen(false);
                   setDeleteId(editing.id);
                 }}
               >
-                {t.common.delete}
+                <TrashIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.common.delete}</span>
               </Button>
             ) : null}
+            <KbdGroup
+              className={cn("hidden self-center sm:inline-flex", !editing && "me-auto")}
+            >
+              {SUBMIT_SHORTCUT_KEYS.map((key) => (
+                <Kbd key={key}>{key}</Kbd>
+              ))}
+            </KbdGroup>
             <Button type="submit" form="task-form" variant="brand" disabled={saving}>
               {saving ? <Spinner data-icon="inline-start" /> : null}
               <span>{t.common.save}</span>

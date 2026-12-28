@@ -902,9 +902,24 @@ func TestM4MediaProxyPermissionsPolicyHiddenPINAndDomainFlow(t *testing.T) {
 		t.Fatalf("media proxy range failed: status=%d len=%d", proxyResp.StatusCode, len(proxyResp.Body))
 	}
 
-	// 3. Resign works and malicious SVG forces sandbox attachment headers.
+	// 3. Resign rejects unverified arbitrary external URLs (anti-oracle) and accepts persisted account media;
+	//    malicious SVG forces sandbox attachment headers.
+	rejectResign := doJSONReq(t, client, http.MethodPost, h.httpSrv.URL+"/api/v1/zalo/accounts/"+acctID+"/media/resign",
+		`{"urls":["https://cdn.zadn.vn/malicious.svg"]}`, cookie, nil)
+	if rejectResign.StatusCode != http.StatusForbidden {
+		t.Fatalf("unverified arbitrary URL resign status=%d, want 403", rejectResign.StatusCode)
+	}
+	if _, err := h.db.SQL().ExecContext(t.Context(), `
+		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, msg_type, attachments_json, sent_at, created_at)
+		VALUES ('m-svg-1', ?, 'u-1', 'zm-svg-1', 'u-1', 'chat.photo', '[{"type":"image","url":"https://cdn.zadn.vn/malicious.svg"}]', ?, ?)
+	`, acctID, now*1000, now); err != nil {
+		t.Fatalf("seed svg attachment message: %v", err)
+	}
 	resignResp := doJSONReq(t, client, http.MethodPost, h.httpSrv.URL+"/api/v1/zalo/accounts/"+acctID+"/media/resign",
 		`{"urls":["https://cdn.zadn.vn/malicious.svg"]}`, cookie, nil)
+	if resignResp.StatusCode != http.StatusOK {
+		t.Fatalf("verified URL resign status=%d body=%s", resignResp.StatusCode, resignResp.Body)
+	}
 	var resignOut struct {
 		URLs map[string]string `json:"urls"`
 	}
@@ -913,7 +928,7 @@ func TestM4MediaProxyPermissionsPolicyHiddenPINAndDomainFlow(t *testing.T) {
 	svgResp := doJSONReq(t, client, http.MethodGet, h.httpSrv.URL+svgProxy, "", cookie, nil)
 	if svgResp.StatusCode != http.StatusOK ||
 		!strings.HasPrefix(svgResp.Header.Get("Content-Disposition"), "attachment;") ||
-		svgResp.Header.Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		svgResp.Header.Get("Content-Security-Policy") != "default-src 'none'; frame-ancestors 'none'; sandbox" {
 		t.Fatalf("SVG proxy security headers mismatch: status=%d hdr=%+v", svgResp.StatusCode, svgResp.Header)
 	}
 

@@ -33,25 +33,38 @@ export function scoreSearchMatch(value: string, search: string, keywords?: strin
 }
 
 /**
+ * Pre-compiles a Vietnamese diacritic-insensitive search matcher so large lists
+ * normalize and tokenize the query only once instead of on every candidate item.
+ */
+export function createSearchMatcher(
+  query: string,
+): (...fields: ReadonlyArray<string | null | undefined>) => boolean {
+  const q = normalizeSearchText(query);
+  if (!q) return () => true;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const multiToken = tokens.length > 1;
+  return (...fields) => {
+    let combined = "";
+    for (const field of fields) {
+      if (field) {
+        combined = combined ? `${combined} ${field}` : field;
+      }
+    }
+    if (!combined) return false;
+    const haystack = normalizeSearchText(combined);
+    if (haystack.includes(q)) return true;
+    return multiToken && tokens.every((token) => haystack.includes(token));
+  };
+}
+
+/**
  * Returns true when all whitespace-delimited query tokens match across the
  * provided candidate fields (case- and Vietnamese diacritic-insensitive).
- * Pass a pre-normalized query when filtering large lists in a loop.
+ * Use `createSearchMatcher(query)` when filtering large lists in a loop.
  */
 export function matchesSearchQuery(
   query: string,
   ...fields: ReadonlyArray<string | null | undefined>
 ): boolean {
-  const q = normalizeSearchText(query);
-  if (!q) return true;
-  let combined = "";
-  for (const field of fields) {
-    if (field) {
-      combined = combined ? `${combined} ${field}` : field;
-    }
-  }
-  if (!combined) return false;
-  const haystack = normalizeSearchText(combined);
-  if (haystack.includes(q)) return true;
-  const tokens = q.split(/\s+/).filter(Boolean);
-  return tokens.length > 1 && tokens.every((token) => haystack.includes(token));
+  return createSearchMatcher(query)(...fields);
 }

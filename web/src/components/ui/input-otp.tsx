@@ -20,7 +20,7 @@ const InputOTPContext = React.createContext<InputOTPContextValue | null>(null)
 
 export interface InputOTPProps
   extends Omit<
-    React.InputHTMLAttributes<HTMLInputElement>,
+    React.ComponentProps<"input">,
     "value" | "defaultValue" | "onChange" | "maxLength" | "pattern"
   > {
   maxLength: number
@@ -34,6 +34,7 @@ export interface InputOTPProps
 }
 
 function InputOTP({
+  ref,
   maxLength,
   value: controlledValue,
   defaultValue = "",
@@ -41,6 +42,7 @@ function InputOTP({
   onComplete,
   pattern,
   disabled = false,
+  autoComplete = "one-time-code",
   className,
   containerClassName,
   children,
@@ -58,6 +60,17 @@ function InputOTP({
   const [selectionStart, setSelectionStart] = React.useState(0)
   const [selectionEnd, setSelectionEnd] = React.useState(0)
   const inputRef = React.useRef<HTMLInputElement | null>(null)
+  const setCombinedRef = React.useCallback(
+    (node: HTMLInputElement | null) => {
+      inputRef.current = node
+      if (typeof ref === "function") {
+        ref(node)
+      } else if (ref && "current" in ref) {
+        ref.current = node
+      }
+    },
+    [ref]
+  )
 
   const regex = React.useMemo(() => {
     if (!pattern) return null
@@ -110,9 +123,13 @@ function InputOTP({
 
   const ariaInvalid = props["aria-invalid"]
   const invalid = ariaInvalid === true || ariaInvalid === "true"
+  const contextValue = React.useMemo(
+    () => ({ slots, isFocused, invalid }),
+    [slots, isFocused, invalid]
+  )
 
   return (
-    <InputOTPContext.Provider value={{ slots, isFocused, invalid }}>
+    <InputOTPContext value={contextValue}>
       <div
         data-slot="input-otp-container"
         data-disabled={disabled || undefined}
@@ -128,14 +145,14 @@ function InputOTP({
       >
         {children}
         <input
-          ref={inputRef}
+          ref={setCombinedRef}
           data-slot="input-otp"
           type="text"
           value={value}
           maxLength={maxLength}
           disabled={disabled}
           spellCheck={false}
-          autoComplete={props.autoComplete ?? "one-time-code"}
+          autoComplete={autoComplete}
           className={cn(
             "absolute inset-0 size-full cursor-text bg-transparent text-transparent caret-transparent opacity-0 outline-none disabled:cursor-not-allowed",
             className
@@ -164,7 +181,7 @@ function InputOTP({
           {...props}
         />
       </div>
-    </InputOTPContext.Provider>
+    </InputOTPContext>
   )
 }
 
@@ -205,7 +222,7 @@ function InputOTPSlot({
       data-active={isActive}
       data-invalid={invalid || undefined}
       className={cn(
-        "relative flex size-11 items-center justify-center border-y border-r border-input-border/75 bg-input/90 text-base font-medium tabular-nums transition-[color,box-shadow,border-color] motion-reduce:transition-none outline-none first:rounded-l-3xl first:border-l last:rounded-r-3xl data-invalid:border-destructive data-[active=true]:z-10 data-[active=true]:border-ring data-[active=true]:ring-3 data-[active=true]:ring-ring/30 data-[active=true]:data-invalid:border-destructive data-[active=true]:data-invalid:ring-destructive/20 dark:data-[active=true]:data-invalid:ring-destructive/40",
+        "relative flex size-11 items-center justify-center border-y border-e border-input-border/75 bg-input/90 text-base font-medium tabular-nums transition-[color,box-shadow,border-color] motion-reduce:transition-none outline-none first:rounded-s-3xl first:border-s last:rounded-e-3xl data-invalid:border-destructive data-[active=true]:z-10 data-[active=true]:border-ring data-[active=true]:ring-3 data-[active=true]:ring-ring/30 data-[active=true]:data-invalid:border-destructive data-[active=true]:data-invalid:ring-destructive/20 dark:data-[active=true]:data-invalid:ring-destructive/40",
         className
       )}
       {...props}

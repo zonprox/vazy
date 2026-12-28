@@ -69,7 +69,11 @@ export function AddBotDialog({
 
   React.useEffect(() => {
     if (!open) {
+      setLabel("");
       setToken("");
+      setMode("polling");
+      setBoundAccountId(null);
+      setOwnerIds("");
       setWebhookSecret("");
       setErrors({});
     }
@@ -186,6 +190,11 @@ export function AddBotDialog({
                       });
                     }
                   }}
+                  onBlur={() => {
+                    if (!label.trim()) {
+                      setErrors((prev) => ({ ...prev, label: t.common.fieldRequired }));
+                    }
+                  }}
                 />
                 {errors.label ? <FieldError id="bot-label-error">{errors.label}</FieldError> : null}
               </Field>
@@ -200,7 +209,7 @@ export function AddBotDialog({
                   autoComplete="off"
                   required
                   disabled={submitting}
-                  className="font-mono"
+                  inputClassName="font-mono"
                   value={token}
                   aria-invalid={Boolean(errors.token)}
                   aria-describedby={errors.token ? "bot-token-error" : undefined}
@@ -214,6 +223,11 @@ export function AddBotDialog({
                         delete next.token;
                         return next;
                       });
+                    }
+                  }}
+                  onBlur={() => {
+                    if (!token.trim()) {
+                      setErrors((prev) => ({ ...prev, token: t.common.fieldRequired }));
                     }
                   }}
                 />
@@ -306,6 +320,15 @@ export function AddBotDialog({
                       });
                     }
                   }}
+                  onBlur={() => {
+                    const parsed = ownerIds
+                      .split(",")
+                      .map((s) => s.trim())
+                      .filter(Boolean);
+                    if (parsed.length === 0) {
+                      setErrors((prev) => ({ ...prev, owners: t.common.fieldRequired }));
+                    }
+                  }}
                 />
                 <FieldDescription id="bot-owners-hint">
                   {t.connections.botOwnerIdsHint}
@@ -323,7 +346,7 @@ export function AddBotDialog({
                     id="bot-webhook-secret"
                     autoComplete="off"
                     disabled={submitting}
-                    className="font-mono"
+                    inputClassName="font-mono"
                     value={webhookSecret}
                     onCompositionEnd={onCompositionEnd}
                     onKeyDown={blockImeEnter}

@@ -268,7 +268,12 @@ export function createRealtimeCoordinator(
         break;
       case "event":
         if (!leader) {
-          if (typeof msg.event.seq === "number" && msg.event.seq > latestSeq) {
+          if (msg.event.type === "system.resync_required") {
+            const payload = msg.event.payload as { latest_seq?: unknown; epoch?: unknown } | undefined;
+            const nextSeq = typeof payload?.latest_seq === "number" ? payload.latest_seq : (typeof msg.event.seq === "number" ? msg.event.seq : latestSeq);
+            const nextEpoch = typeof payload?.epoch === "string" ? payload.epoch : latestEpoch;
+            updateCursor(nextSeq, nextEpoch);
+          } else if (typeof msg.event.seq === "number" && msg.event.seq > latestSeq) {
             latestSeq = msg.event.seq;
           }
           options.onFollowerEvent(msg.event);
@@ -324,7 +329,12 @@ export function createRealtimeCoordinator(
       }
     },
     publishEvent: (event) => {
-      if (typeof event.seq === "number" && event.seq > latestSeq) {
+      if (event.type === "system.resync_required") {
+        const payload = event.payload as { latest_seq?: unknown; epoch?: unknown } | undefined;
+        const nextSeq = typeof payload?.latest_seq === "number" ? payload.latest_seq : (typeof event.seq === "number" ? event.seq : latestSeq);
+        const nextEpoch = typeof payload?.epoch === "string" ? payload.epoch : latestEpoch;
+        updateCursor(nextSeq, nextEpoch);
+      } else if (typeof event.seq === "number" && event.seq > latestSeq) {
         latestSeq = event.seq;
       }
       if (!leader || !sharedMode) return;

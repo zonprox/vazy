@@ -28,40 +28,6 @@ function AvatarImage({
   decoding = "async",
   ...props
 }: AvatarPrimitive.Image.Props) {
-  const eager = loading === "eager" || typeof IntersectionObserver === "undefined";
-  const [inView, setInView] = React.useState(eager);
-  const anchorRef = React.useRef<HTMLSpanElement | null>(null);
-
-  React.useEffect(() => {
-    if (eager || inView) return;
-    const node = anchorRef.current;
-    if (!node) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting || entry.intersectionRatio > 0) {
-            setInView(true);
-            observer.disconnect();
-            break;
-          }
-        }
-      },
-      { rootMargin: "200px" },
-    );
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [eager, inView]);
-
-  if (!inView) {
-    return (
-      <span
-        ref={anchorRef}
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0"
-      />
-    );
-  }
-
   return (
     <AvatarPrimitive.Image
       data-slot="avatar-image"
@@ -97,7 +63,7 @@ function AvatarBadge({ className, ...props }: React.ComponentProps<"span">) {
     <span
       data-slot="avatar-badge"
       className={cn(
-        "absolute right-0 bottom-0 z-10 inline-flex items-center justify-center rounded-full bg-primary text-primary-foreground bg-blend-color ring-2 ring-background select-none",
+        "absolute end-0 bottom-0 z-10 inline-flex items-center justify-center rounded-full bg-primary text-primary-foreground bg-blend-color ring-2 ring-background select-none",
         "group-data-[size=sm]/avatar:size-2 group-data-[size=sm]/avatar:[&>svg]:hidden",
         "group-data-[size=default]/avatar:size-2.5 group-data-[size=default]/avatar:[&>svg]:size-2",
         "group-data-[size=lg]/avatar:size-3 group-data-[size=lg]/avatar:[&>svg]:size-2",

@@ -11,6 +11,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { CopyButton } from "@/components/copy-button";
+import { FormattedMessageContent } from "@/components/formatted-message-content";
 import { Badge } from "@/components/ui/badge";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
@@ -20,6 +21,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { Field, FieldLabel } from "@/components/ui/field";
 import {
   InputGroup,
   InputGroupAddon,
@@ -35,6 +37,7 @@ import {
   ItemGroup,
   ItemHeader,
 } from "@/components/ui/item";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
@@ -49,6 +52,7 @@ import {
   extractApprovalPreviewText,
   isApprovalTextEditableAction,
 } from "@/lib/approval-utils";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
 interface CopilotDockProps {
   approvals: ApprovalDTO[];
@@ -71,7 +75,7 @@ interface CopilotDockProps {
   onSendSuggestion: (suggestion: ReplySuggestionDTO) => void;
 }
 
-export function CopilotDock({
+export const CopilotDock = React.memo(function CopilotDock({
   approvals,
   busyApprovalId,
   editingApprovalId,
@@ -236,29 +240,35 @@ export function CopilotDock({
                         ) : null}
 
                         {isEditing ? (
-                          <Textarea
-                            rows={2}
-                            value={editingApprovalText}
-                            onCompositionEnd={onCompositionEnd}
-                            onKeyDown={(e) => {
-                              if (
-                                e.key === "Enter" &&
-                                (e.metaKey || e.ctrlKey) &&
-                                !isImeComposing(e) &&
-                                !isBusy &&
-                                editingApprovalText.trim()
-                              ) {
-                                e.preventDefault();
-                                onApproveDraft(item, editingApprovalText.trim());
-                              }
-                            }}
-                            onChange={(e) => onEditingApprovalChange(item.id, e.target.value)}
-                            aria-label={t.approvals.editDraftLabel}
-                          />
+                          <Field data-disabled={isBusy || undefined}>
+                            <FieldLabel htmlFor={`approval-edit-${item.id}`} className="sr-only">
+                              {t.approvals.editDraftLabel}
+                            </FieldLabel>
+                            <Textarea
+                              id={`approval-edit-${item.id}`}
+                              rows={2}
+                              disabled={isBusy}
+                              value={editingApprovalText}
+                              onCompositionEnd={onCompositionEnd}
+                              onKeyDown={(e) => {
+                                if (
+                                  e.key === "Enter" &&
+                                  (e.metaKey || e.ctrlKey) &&
+                                  !isImeComposing(e) &&
+                                  !isBusy &&
+                                  editingApprovalText.trim()
+                                ) {
+                                  e.preventDefault();
+                                  onApproveDraft(item, editingApprovalText.trim());
+                                }
+                              }}
+                              onChange={(e) => onEditingApprovalChange(item.id, e.target.value)}
+                            />
+                          </Field>
                         ) : (
                           <Bubble variant="muted" align="start" className="max-w-full">
-                            <BubbleContent className="px-2.5 py-1.5 whitespace-pre-wrap sm:px-3">
-                              {draftText}
+                            <BubbleContent>
+                              <FormattedMessageContent text={draftText} />
                             </BubbleContent>
                           </Bubble>
                         )}
@@ -266,31 +276,38 @@ export function CopilotDock({
 
                       <ItemFooter className="gap-1.5 pt-0.5">
                         {isEditing ? (
-                          <ItemActions className="ms-auto flex-wrap justify-end gap-1.5">
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              disabled={isBusy}
-                              onClick={() => onEditingApprovalChange(null, "")}
-                            >
-                              {t.common.cancel}
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="brand"
-                              size="xs"
-                              disabled={isBusy || !editingApprovalText.trim()}
-                              onClick={() => onApproveDraft(item, editingApprovalText.trim())}
-                            >
-                              {isBusy ? (
-                                <Spinner data-icon="inline-start" />
-                              ) : (
-                                <CheckIcon data-icon="inline-start" aria-hidden="true" />
-                              )}
-                              <span>{t.approvals.approveSend}</span>
-                            </Button>
-                          </ItemActions>
+                          <>
+                            <KbdGroup className="hidden sm:inline-flex">
+                              {SUBMIT_SHORTCUT_KEYS.map((key) => (
+                                <Kbd key={key}>{key}</Kbd>
+                              ))}
+                            </KbdGroup>
+                            <ItemActions className="ms-auto flex-wrap justify-end gap-1.5">
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                disabled={isBusy}
+                                onClick={() => onEditingApprovalChange(null, "")}
+                              >
+                                {t.common.cancel}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="brand"
+                                size="xs"
+                                disabled={isBusy || !editingApprovalText.trim()}
+                                onClick={() => onApproveDraft(item, editingApprovalText.trim())}
+                              >
+                                {isBusy ? (
+                                  <Spinner data-icon="inline-start" />
+                                ) : (
+                                  <CheckIcon data-icon="inline-start" aria-hidden="true" />
+                                )}
+                                <span>{t.approvals.approveSend}</span>
+                              </Button>
+                            </ItemActions>
+                          </>
                         ) : (
                           <>
                             {canLoadInComposer && canEditText ? (
@@ -443,8 +460,8 @@ export function CopilotDock({
                               </div>
                             ) : null}
                             <Bubble variant="muted" align="start" className="max-w-full">
-                              <BubbleContent className="px-3 py-1.5 whitespace-pre-wrap">
-                                {suggestion.text}
+                              <BubbleContent>
+                                <FormattedMessageContent text={suggestion.text} />
                               </BubbleContent>
                             </Bubble>
                           </ItemContent>
@@ -523,4 +540,4 @@ export function CopilotDock({
       <Separator />
     </Collapsible>
   );
-}
+});

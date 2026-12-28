@@ -1,5 +1,6 @@
 import * as React from "react";
 import {
+  CircleMinusIcon,
   GlobeIcon,
   KeyRoundIcon,
   MoreHorizontalIcon,
@@ -9,6 +10,7 @@ import {
   SparklesIcon,
   StarIcon,
   TrashIcon,
+  TriangleAlertIcon,
 } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ListPagination } from "@/components/list-pagination";
@@ -18,6 +20,15 @@ import { SearchInput } from "@/components/search-input";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -34,7 +45,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
@@ -51,7 +62,9 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isBuiltinProvider, resolveProviderType } from "@/features/settings/ai-provider-helpers";
 import { interpolate, useI18n } from "@/i18n/context";
+import { formatNumber } from "@/i18n/formatters";
 import { api, type AIProviderDTO } from "@/lib/api";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { matchesSearchQuery } from "@/lib/search-normalize";
 
 const AIProviderDialog = React.lazy(() =>
@@ -105,7 +118,8 @@ export function AIProvidersSection({
   onCompositionEnd: React.CompositionEventHandler<HTMLElement>;
   blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
 
   const [filter, setFilter] = React.useState<ProviderFilter>("all");
   const [query, setQuery] = React.useState("");
@@ -148,6 +162,7 @@ export function AIProvidersSection({
     return { all: providers.length, enabled, custom };
   }, [providers]);
 
+  const deferredQuery = React.useDeferredValue(query);
   const filtered = React.useMemo(() => {
     return providers.filter((p) => {
       const pType = resolveProviderType(p);
@@ -156,7 +171,7 @@ export function AIProvidersSection({
         return false;
       }
       return matchesSearchQuery(
-        query,
+        deferredQuery,
         p.display_name,
         p.id,
         p.base_url,
@@ -166,7 +181,7 @@ export function AIProvidersSection({
         t.settings.providerTypes[pType],
       );
     });
-  }, [providers, filter, query, t.settings.providerTypes]);
+  }, [providers, filter, deferredQuery, t.settings.providerTypes]);
 
   React.useEffect(() => {
     setPage(1);
@@ -174,6 +189,12 @@ export function AIProvidersSection({
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PROVIDERS_PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
+
+  React.useEffect(() => {
+    if (page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [page, totalPages]);
 
   const paginatedProviders = React.useMemo(() => {
     const start = (safePage - 1) * PROVIDERS_PAGE_SIZE;
@@ -219,7 +240,7 @@ export function AIProvidersSection({
         toast.add({
           title: interpolate(t.settings.connectionCheckToastOk, {
             name: provider.display_name,
-            ms: res.latency_ms,
+            ms: formatNumber(res.latency_ms, locale),
           }),
           type: "success",
         });
@@ -276,13 +297,17 @@ export function AIProvidersSection({
           }}
         >
           <ToggleGroupItem value="all" className="tabular-nums">
-            {interpolate(t.settings.providerFilterAll, { count: counts.all })}
+            {interpolate(t.settings.providerFilterAll, { count: formatNumber(counts.all, locale) })}
           </ToggleGroupItem>
           <ToggleGroupItem value="enabled" className="tabular-nums">
-            {interpolate(t.settings.providerFilterEnabled, { count: counts.enabled })}
+            {interpolate(t.settings.providerFilterEnabled, {
+              count: formatNumber(counts.enabled, locale),
+            })}
           </ToggleGroupItem>
           <ToggleGroupItem value="custom" className="tabular-nums">
-            {interpolate(t.settings.providerFilterCustom, { count: counts.custom })}
+            {interpolate(t.settings.providerFilterCustom, {
+              count: formatNumber(counts.custom, locale),
+            })}
           </ToggleGroupItem>
         </ToggleGroup>
 
@@ -291,7 +316,7 @@ export function AIProvidersSection({
             value={query}
             onValueChange={setQuery}
             placeholder={t.settings.providerSearchPlaceholder}
-            className="flex-1 sm:w-64 sm:flex-none"
+            className="flex-1 sm:w-72 sm:flex-none"
           />
 
           <Button
@@ -318,8 +343,8 @@ export function AIProvidersSection({
             <EmptyMedia variant="icon">
               <SparklesIcon aria-hidden="true" />
             </EmptyMedia>
-            <EmptyTitle>{t.settings.createProviderDialogTitle}</EmptyTitle>
-            <EmptyDescription>{t.settings.createProviderDialogDescription}</EmptyDescription>
+            <EmptyTitle>{t.settings.noProvidersTitle}</EmptyTitle>
+            <EmptyDescription>{t.settings.noProvidersDescription}</EmptyDescription>
           </EmptyHeader>
           <EmptyContent>
             <Button type="button" variant="brand" size="sm" onClick={openCreateDialog}>
@@ -364,7 +389,7 @@ export function AIProvidersSection({
         </Empty>
       ) : (
         <div className="flex flex-col gap-4">
-          <Card className="py-0">
+          <Card padding="none">
             <Table aria-label={t.settings.aiProvidersTab} className="density-compact">
               <TableHeader>
                 <TableRow>
@@ -386,7 +411,8 @@ export function AIProvidersSection({
                     (pType === "openai_compatible" && isLocalEndpoint(provider.base_url));
 
                   return (
-                    <TableRow key={provider.id}>
+                    <ContextMenu key={provider.id}>
+                      <ContextMenuTrigger className="select-text" render={<TableRow />}>
                       <TableCell>
                         <div className="flex flex-col gap-1">
                           <div className="flex items-center gap-2">
@@ -440,23 +466,30 @@ export function AIProvidersSection({
                             {provider.reasoner_model || "—"}
                           </span>
                           {provider.triage_model || provider.embedding_model ? (
-                            <HoverCard>
-                              <HoverCardTrigger
+                            <Popover>
+                              <PopoverTrigger
                                 render={
                                   <Button
                                     type="button"
                                     variant="secondary"
                                     size="xs"
                                     className="font-mono tabular-nums"
-                                    aria-label={t.settings.colModels}
+                                    aria-label={`${t.settings.colModels} (+${formatNumber(
+                                      (provider.triage_model ? 1 : 0) +
+                                        (provider.embedding_model ? 1 : 0),
+                                      locale,
+                                    )})`}
                                   />
                                 }
                               >
                                 +
-                                {(provider.triage_model ? 1 : 0) +
-                                  (provider.embedding_model ? 1 : 0)}
-                              </HoverCardTrigger>
-                              <HoverCardContent align="start" side="bottom" className="w-72">
+                                {formatNumber(
+                                  (provider.triage_model ? 1 : 0) +
+                                    (provider.embedding_model ? 1 : 0),
+                                  locale,
+                                )}
+                              </PopoverTrigger>
+                              <PopoverContent align="start" side="bottom" className="w-72">
                                 <div className="flex flex-col gap-2 text-xs">
                                   <p className="font-medium text-foreground">
                                     {t.settings.colModels}
@@ -489,22 +522,28 @@ export function AIProvidersSection({
                                     </div>
                                   ) : null}
                                 </div>
-                              </HoverCardContent>
-                            </HoverCard>
+                              </PopoverContent>
+                            </Popover>
                           ) : null}
                         </div>
                       </TableCell>
 
                       <TableCell>
                         {provider.has_api_key ? (
-                          <Badge variant="success">
+                          <Badge variant="success" data-status-indicator="">
                             <KeyRoundIcon data-icon="inline-start" aria-hidden="true" />
                             <span>{t.settings.apiKeyConfiguredBadge}</span>
                           </Badge>
                         ) : keyOptional ? (
-                          <Badge variant="muted">{t.settings.apiKeyOptionalBadge}</Badge>
+                          <Badge variant="muted" data-status-indicator="">
+                            <CircleMinusIcon data-icon="inline-start" aria-hidden="true" />
+                            <span>{t.settings.apiKeyOptionalBadge}</span>
+                          </Badge>
                         ) : (
-                          <Badge variant="warning">{t.settings.apiKeyMissingBadge}</Badge>
+                          <Badge variant="warning" data-status-indicator="">
+                            <TriangleAlertIcon data-icon="inline-start" aria-hidden="true" />
+                            <span>{t.settings.apiKeyMissingBadge}</span>
+                          </Badge>
                         )}
                       </TableCell>
 
@@ -532,7 +571,7 @@ export function AIProvidersSection({
                           <Button
                             type="button"
                             variant="outline"
-                            size="xs"
+                            size="sm"
                             disabled={isBusy}
                             onClick={() => openEditDialog(provider)}
                           >
@@ -541,22 +580,33 @@ export function AIProvidersSection({
                           </Button>
 
                           <DropdownMenu>
-                            <DropdownMenuTrigger
-                              render={
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  disabled={isBusy}
-                                  aria-label={interpolate(t.settings.providerActionsAria, {
-                                    name: provider.display_name,
-                                  })}
-                                />
-                              }
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <DropdownMenuTrigger
+                                    render={
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon-sm"
+                                        disabled={isBusy}
+                                        aria-label={interpolate(t.settings.providerActionsAria, {
+                                          name: provider.display_name,
+                                        })}
+                                      />
+                                    }
+                                  />
+                                }
+                              >
+                                {isBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
+                              </TooltipTrigger>
+                              <TooltipContent>{t.common.actions}</TooltipContent>
+                            </Tooltip>
+                            <DropdownMenuContent
+                              align="end"
+                              className="min-w-48"
+                              finalFocus={menuFinalFocus}
                             >
-                              {isBusy ? <Spinner /> : <MoreHorizontalIcon aria-hidden="true" />}
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end" className="min-w-48">
                               <DropdownMenuGroup>
                                 <DropdownMenuItem
                                   onClick={() => void handleTestProvider(provider)}
@@ -564,7 +614,9 @@ export function AIProvidersSection({
                                   <PlugZapIcon aria-hidden="true" />
                                   <span>{t.settings.testConnectionAction}</span>
                                 </DropdownMenuItem>
-                                <DropdownMenuItem onClick={() => openEditDialog(provider)}>
+                                <DropdownMenuItem
+                                  onClick={() => runDialogAction(() => openEditDialog(provider))}
+                                >
                                   <SlidersHorizontalIcon aria-hidden="true" />
                                   <span>{t.settings.configureAction}</span>
                                 </DropdownMenuItem>
@@ -588,7 +640,7 @@ export function AIProvidersSection({
                                   <DropdownMenuGroup>
                                     <DropdownMenuItem
                                       variant="destructive"
-                                      onClick={() => setDeleteTarget(provider)}
+                                      onClick={() => runDialogAction(() => setDeleteTarget(provider))}
                                     >
                                       <TrashIcon aria-hidden="true" />
                                       <span>{t.settings.deleteProviderAction}</span>
@@ -600,7 +652,59 @@ export function AIProvidersSection({
                           </DropdownMenu>
                         </div>
                       </TableCell>
-                    </TableRow>
+                      </ContextMenuTrigger>
+                      <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                        <ContextMenuGroup>
+                          <ContextMenuLabel className="truncate">
+                            {provider.display_name}
+                          </ContextMenuLabel>
+                        </ContextMenuGroup>
+                        <ContextMenuSeparator />
+                        <ContextMenuGroup>
+                          <ContextMenuItem
+                            disabled={isBusy}
+                            onClick={() => void handleTestProvider(provider)}
+                          >
+                            <PlugZapIcon aria-hidden="true" />
+                            <span>{t.settings.testConnectionAction}</span>
+                          </ContextMenuItem>
+                          <ContextMenuItem
+                            disabled={isBusy}
+                            onClick={() => runDialogAction(() => openEditDialog(provider))}
+                          >
+                            <SlidersHorizontalIcon aria-hidden="true" />
+                            <span>{t.settings.configureAction}</span>
+                          </ContextMenuItem>
+                          <ContextMenuItem
+                            disabled={isBusy || provider.is_default}
+                            onClick={() =>
+                              void handleQuickUpdate(provider, {
+                                is_default: true,
+                                enabled: true,
+                              })
+                            }
+                          >
+                            <StarIcon aria-hidden="true" />
+                            <span>{t.settings.setDefaultAction}</span>
+                          </ContextMenuItem>
+                        </ContextMenuGroup>
+                        {!builtin ? (
+                          <>
+                            <ContextMenuSeparator />
+                            <ContextMenuGroup>
+                              <ContextMenuItem
+                                variant="destructive"
+                                disabled={isBusy}
+                                onClick={() => runDialogAction(() => setDeleteTarget(provider))}
+                              >
+                                <TrashIcon aria-hidden="true" />
+                                <span>{t.settings.deleteProviderAction}</span>
+                              </ContextMenuItem>
+                            </ContextMenuGroup>
+                          </>
+                        ) : null}
+                      </ContextMenuContent>
+                    </ContextMenu>
                   );
                 })}
               </TableBody>

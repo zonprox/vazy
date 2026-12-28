@@ -13,15 +13,16 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
 
-	"github.com/anthropics/anthropic-sdk-go"
-	aoption "github.com/anthropics/anthropic-sdk-go/option"
-	"github.com/openai/openai-go/v3"
-	ooption "github.com/openai/openai-go/v3/option"
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	aoption "github.com/anthropics/anthropic-sdk-go/v2/option"
+	"github.com/openai/openai-go/v4"
+	ooption "github.com/openai/openai-go/v4/option"
 	"google.golang.org/genai"
 
 	"vazy/internal/netguard"
@@ -95,7 +96,7 @@ type resolvedProbeTarget struct {
 }
 
 // extractProviderErrorDetail extracts the human-readable upstream error message from SDK error wrappers
-// (e.g. openai-go/v3 and anthropic-sdk-go omit JSON error messages from Error() by default).
+// (e.g. openai-go/v4 and anthropic-sdk-go/v2 omit JSON error messages from Error() by default).
 func extractProviderErrorDetail(err error) string {
 	if err == nil {
 		return ""
@@ -146,7 +147,16 @@ func extractJSONErrorMessage(raw string) string {
 	return ""
 }
 
-// SanitizeProviderError redacts any secret substring, strips control characters, and bounds message length.
+var (
+	providerErrURLCredRe    = regexp.MustCompile(`(https?|socks5h?)://[^/\s:@]+:[^/\s@]+@`)
+	providerErrBearerRe     = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}`)
+	providerErrAPIKeyRe     = regexp.MustCompile(`\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,})\b`)
+	providerErrQueryKeyRe   = regexp.MustCompile(`(?i)([?&](?:key|api_key|token|secret)=)[^&\s"'<>]+`)
+	maxProviderResponseSize = int64(8 << 20) // 8 MiB hard cap on AI provider HTTP responses
+)
+
+// SanitizeProviderError redacts any secret substring and common credential patterns,
+// strips control characters, and bounds message length.
 func SanitizeProviderError(err error, secret string) string {
 	if err == nil {
 		return ""
@@ -155,6 +165,10 @@ func SanitizeProviderError(err error, secret string) string {
 	if trimmedSecret := strings.TrimSpace(secret); len(trimmedSecret) >= 4 {
 		msg = strings.ReplaceAll(msg, trimmedSecret, "[REDACTED]")
 	}
+	msg = providerErrURLCredRe.ReplaceAllString(msg, "$1://[REDACTED]@")
+	msg = providerErrBearerRe.ReplaceAllString(msg, "Bearer [REDACTED]")
+	msg = providerErrAPIKeyRe.ReplaceAllString(msg, "[REDACTED]")
+	msg = providerErrQueryKeyRe.ReplaceAllString(msg, "${1}[REDACTED]")
 	var b strings.Builder
 	b.Grow(min(len(msg), maxSanitizedErrorRunes))
 	lastSpace := false
@@ -320,6 +334,7 @@ func (r *Registry) resolveProbeTarget(ctx context.Context, in ProviderProbeInput
 		target.reasonerModel = cfg.ReasonerModel
 		target.embedModel = cfg.EmbeddingModel
 
+		origBaseURL := cfg.BaseURL
 		if strings.TrimSpace(in.BaseURL) != "" {
 			target.baseURL = strings.TrimSpace(in.BaseURL)
 		}
@@ -332,6 +347,10 @@ func (r *Registry) resolveProbeTarget(ctx context.Context, in ProviderProbeInput
 		if strings.TrimSpace(in.APIKey) != "" {
 			target.apiKey = strings.TrimSpace(in.APIKey)
 		} else if !in.ClearAPIKey {
+			// Refuse to forward a vaulted write-only API key to a different origin than the saved base_url.
+			if !sameProviderOrigin(target.providerType, origBaseURL, target.baseURL) {
+				return resolvedProbeTarget{}, fmt.Errorf("%w: re-enter api_key or set clear_api_key when changing base_url origin", ErrInvalidProvider)
+			}
 			if keyBytes, kErr := r.vault.Open(ctx, storage.PurposeAIAPIKey, cfg.ID); kErr == nil {
 				target.apiKey = strings.TrimSpace(string(keyBytes))
 			}
@@ -434,7 +453,8 @@ func (r *Registry) buildProviderFromTarget(ctx context.Context, t resolvedProbeT
 }
 
 func (r *Registry) listModelsForTarget(ctx context.Context, t resolvedProbeTarget) ([]ProviderModelInfo, string, error) {
-	httpClient := r.providerHTTPClient(t.providerType, modelsFetchTimeout)
+	httpClient, releaseClient := r.acquireProviderHTTPClient(t.providerType, modelsFetchTimeout)
+	defer releaseClient()
 	endpoint := displayEndpointForTarget(t)
 
 	switch t.providerType {
@@ -526,6 +546,9 @@ func listOpenAIModels(ctx context.Context, t resolvedProbeTarget, httpClient *ht
 	}
 	if t.baseURL != "" {
 		opts = append(opts, ooption.WithBaseURL(t.baseURL))
+		if isLoopbackHTTPURL(t.baseURL) {
+			opts = append(opts, ooption.WithUnsafeAllowHTTP())
+		}
 	}
 	client := openai.NewClient(opts...)
 	page, err := client.Models.List(ctx)
@@ -807,14 +830,20 @@ func displayEndpointForTarget(t resolvedProbeTarget) string {
 }
 
 func (r *Registry) providerHTTPClient(providerType string, timeout time.Duration) *http.Client {
+	client, _ := r.acquireProviderHTTPClient(providerType, timeout)
+	return client
+}
+
+func (r *Registry) acquireProviderHTTPClient(providerType string, timeout time.Duration) (*http.Client, func()) {
 	r.mu.RLock()
 	custom := r.probeHTTPClient
 	r.mu.RUnlock()
 	if custom != nil {
-		return custom
+		return custom, func() {}
 	}
 	allowLocal := providerType == providerOllama || providerType == providerOpenAICompatible
-	return newHardenedProviderHTTPClient(allowLocal, timeout)
+	client := newHardenedProviderHTTPClient(allowLocal, timeout)
+	return client, client.CloseIdleConnections
 }
 
 func newHardenedProviderHTTPClient(allowLocal bool, timeout time.Duration) *http.Client {
@@ -885,12 +914,90 @@ func newHardenedProviderHTTPClient(allowLocal bool, timeout time.Duration) *http
 		},
 	}
 	return &http.Client{
-		Transport: transport,
+		Transport: &maxBodyRoundTripper{base: transport, maxBytes: maxProviderResponseSize},
 		Timeout:   timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+type maxBodyRoundTripper struct {
+	base     http.RoundTripper
+	maxBytes int64
+}
+
+func (rt *maxBodyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := rt.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	if resp.ContentLength > rt.maxBytes {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("provider response exceeds %d bytes", rt.maxBytes)
+	}
+	resp.Body = &boundedBodyReadCloser{
+		rc:        resp.Body,
+		remaining: rt.maxBytes,
+		limit:     rt.maxBytes,
+	}
+	return resp, nil
+}
+
+type boundedBodyReadCloser struct {
+	rc        io.ReadCloser
+	remaining int64
+	limit     int64
+}
+
+func (b *boundedBodyReadCloser) Read(p []byte) (int, error) {
+	if b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.rc.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("provider response exceeds %d bytes", b.limit)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.rc.Read(p)
+	b.remaining -= int64(n)
+	return n, err
+}
+
+func (b *boundedBodyReadCloser) Close() error {
+	return b.rc.Close()
+}
+
+func sameProviderOrigin(providerType, oldURL, newURL string) bool {
+	norm := func(raw string) string {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			switch providerType {
+			case providerGemini:
+				return "https://generativelanguage.googleapis.com"
+			case providerOpenAI:
+				return "https://api.openai.com"
+			case providerAnthropic:
+				return "https://api.anthropic.com"
+			case providerOllama:
+				return "http://127.0.0.1:11434"
+			default:
+				return ""
+			}
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return trimmed
+		}
+		return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+	}
+	return norm(oldURL) == norm(newURL)
 }
 
 func isForbiddenMetadataOrLinkLocal(ip netip.Addr) bool {

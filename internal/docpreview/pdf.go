@@ -18,10 +18,12 @@ import (
 
 const (
 	maxPDFStreamDecompressed = 4 << 20  // 4 MiB per stream (zlib bomb guard)
-	maxPDFTotalDecompressed  = 16 << 20 // 16 MiB total decompressed across a single PDF
+	maxPDFTotalDecompressed  = 16 << 20 // 16 MiB total decompressed/scanned across a single PDF
 	maxPDFDictBytes          = 256 << 10
 	maxPDFObjStmEntries      = 100_000
 	maxPDFCMapEntries        = 65_536
+	maxPDFTotalCMapEntries   = 131_072
+	maxPDFPageContentRefs    = 256
 	maxPDFOperandStack       = 4096
 	maxPDFStringBytes        = 256 << 10
 )
@@ -315,12 +317,13 @@ func expandPDFObjectStreams(objs map[int]*pdfObject) {
 		for i := range n {
 			oid, err1 := strconv.Atoi(headerFields[i*2])
 			ooff, err2 := strconv.Atoi(headerFields[i*2+1])
-			if err1 == nil && err2 == nil && oid > 0 && ooff >= 0 {
+			// Bound ooff before adding first to prevent signed integer overflow -> negative slice index panic.
+			if err1 == nil && err2 == nil && oid > 0 && ooff >= 0 && ooff <= len(decoded)-first {
 				entries = append(entries, entry{id: oid, off: first + ooff})
 			}
 		}
 		for i, e := range entries {
-			if e.off >= len(decoded) {
+			if e.off < first || e.off >= len(decoded) {
 				continue
 			}
 			end := len(decoded)
@@ -359,19 +362,19 @@ func decodePDFStream(dict string, raw []byte, budget *int64) ([]byte, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
+	capB := int64(maxPDFStreamDecompressed)
+	if budget != nil && *budget < capB {
+		capB = *budget
+	}
+	if capB <= 0 {
+		return nil, errors.New("pdf decompression budget exhausted")
+	}
 	if strings.Contains(dict, "/FlateDecode") {
 		zr, err := zlib.NewReader(bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
 		}
 		defer func() { _ = zr.Close() }()
-		capB := int64(maxPDFStreamDecompressed)
-		if budget != nil && *budget < capB {
-			capB = *budget
-		}
-		if capB <= 0 {
-			return nil, errors.New("pdf decompression budget exhausted")
-		}
 		out, err := io.ReadAll(io.LimitReader(zr, capB+1))
 		if err != nil {
 			return nil, err
@@ -386,8 +389,8 @@ func decodePDFStream(dict string, raw []byte, budget *int64) ([]byte, error) {
 	}
 	if strings.Contains(dict, "/ASCIIHexDecode") {
 		limited := raw
-		if len(limited) > maxPDFStreamDecompressed*2 {
-			limited = limited[:maxPDFStreamDecompressed*2]
+		if int64(len(limited)) > capB*2 {
+			limited = limited[:capB*2]
 		}
 		clean := strings.Map(func(r rune) rune {
 			if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
@@ -398,16 +401,30 @@ func decodePDFStream(dict string, raw []byte, budget *int64) ([]byte, error) {
 		if len(clean)%2 == 1 {
 			clean += "0"
 		}
-		return hex.DecodeString(clean)
+		out, err := hex.DecodeString(clean)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(out)) > capB {
+			out = out[:capB]
+		}
+		if budget != nil {
+			*budget -= int64(len(out))
+		}
+		return out, nil
 	}
 	// Unsupported filter (e.g. DCTDecode / JPXDecode / JBIG2Decode image streams) -> skip.
 	if strings.Contains(dict, "/Filter") {
 		return nil, errors.New("unsupported pdf stream filter")
 	}
-	if len(raw) > maxPDFStreamDecompressed {
-		return raw[:maxPDFStreamDecompressed], nil
+	out := raw
+	if int64(len(out)) > capB {
+		out = out[:capB]
 	}
-	return raw, nil
+	if budget != nil {
+		*budget -= int64(len(out))
+	}
+	return out, nil
 }
 
 func isPDFPageObject(dict string) bool {
@@ -515,8 +532,16 @@ func resolvePDFPageContents(page *pdfObject) []int {
 	if strings.HasPrefix(rest, "[") {
 		arr := extractPDFArrayAfterKey(page.dict, "/Contents")
 		var ids []int
+		seen := make(map[int]struct{})
 		for _, m := range pdfRefRe.FindAllStringSubmatch(arr, -1) {
+			if len(ids) >= maxPDFPageContentRefs {
+				break
+			}
 			if id, err := strconv.Atoi(m[1]); err == nil {
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				seen[id] = struct{}{}
 				ids = append(ids, id)
 			}
 		}
@@ -532,11 +557,12 @@ func resolvePDFPageContents(page *pdfObject) []int {
 
 func buildPDFFontCMaps(objs map[int]*pdfObject) map[int]*pdfToUnicodeMap {
 	out := make(map[int]*pdfToUnicodeMap)
+	// Deduplicate shared CMap stream objects and bound total CMap entries across the whole PDF
+	// so many font objects referencing one compact CMap cannot multiply heap usage.
+	parsedByCMapID := make(map[int]*pdfToUnicodeMap)
+	totalEntries := 0
 	budget := int64(maxPDFTotalDecompressed)
 	for fontID, o := range objs {
-		if budget <= 0 {
-			break
-		}
 		idx := strings.Index(o.dict, "/ToUnicode")
 		if idx < 0 {
 			continue
@@ -549,15 +575,30 @@ func buildPDFFontCMaps(objs map[int]*pdfObject) map[int]*pdfToUnicodeMap {
 		if err != nil {
 			continue
 		}
+		if cached, ok := parsedByCMapID[cmapObjID]; ok {
+			if cached != nil {
+				out[fontID] = cached
+			}
+			continue
+		}
+		if budget <= 0 || totalEntries >= maxPDFTotalCMapEntries {
+			break
+		}
 		cmapObj, ok := objs[cmapObjID]
 		if !ok || len(cmapObj.stream) == 0 {
+			parsedByCMapID[cmapObjID] = nil
 			continue
 		}
 		decoded, err := decodePDFStream(cmapObj.dict, cmapObj.stream, &budget)
 		if err != nil {
+			parsedByCMapID[cmapObjID] = nil
 			continue
 		}
-		if parsed := parseToUnicodeCMap(string(decoded)); parsed != nil {
+		remaining := maxPDFTotalCMapEntries - totalEntries
+		parsed := parseToUnicodeCMap(string(decoded), min(maxPDFCMapEntries, remaining))
+		parsedByCMapID[cmapObjID] = parsed
+		if parsed != nil {
+			totalEntries += len(parsed.single)
 			out[fontID] = parsed
 		}
 	}
@@ -604,7 +645,10 @@ func resolvePDFPageFonts(page *pdfObject, objs map[int]*pdfObject, fontCMaps map
 	return res
 }
 
-func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
+func parseToUnicodeCMap(raw string, maxEntries int) *pdfToUnicodeMap {
+	if maxEntries <= 0 {
+		return nil
+	}
 	cm := &pdfToUnicodeMap{
 		single:    make(map[uint32]string),
 		codeBytes: 1,
@@ -612,7 +656,7 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 
 	// Parse beginbfchar ... endbfchar
 	pos := 0
-	for len(cm.single) < maxPDFCMapEntries {
+	for len(cm.single) < maxEntries {
 		start := strings.Index(raw[pos:], "beginbfchar")
 		if start < 0 {
 			break
@@ -624,7 +668,7 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 		}
 		section := raw[start : start+end]
 		hexTokens := extractHexTokens(section)
-		for i := 0; i+1 < len(hexTokens) && len(cm.single) < maxPDFCMapEntries; i += 2 {
+		for i := 0; i+1 < len(hexTokens) && len(cm.single) < maxEntries; i += 2 {
 			srcHex := hexTokens[i]
 			dstHex := hexTokens[i+1]
 			if len(srcHex)/2 > cm.codeBytes && len(srcHex) <= 4 {
@@ -641,7 +685,7 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 
 	// Parse beginbfrange ... endbfrange
 	pos = 0
-	for len(cm.single) < maxPDFCMapEntries {
+	for len(cm.single) < maxEntries {
 		start := strings.Index(raw[pos:], "beginbfrange")
 		if start < 0 {
 			break
@@ -653,7 +697,7 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 		}
 		section := raw[start : start+end]
 		for line := range strings.SplitSeq(section, "\n") {
-			if len(cm.single) >= maxPDFCMapEntries {
+			if len(cm.single) >= maxEntries {
 				break
 			}
 			toks := extractHexTokens(line)
@@ -670,7 +714,7 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 			}
 			if strings.Contains(line, "[") {
 				for idx, dstHex := range toks[2:] {
-					if len(cm.single) >= maxPDFCMapEntries {
+					if len(cm.single) >= maxEntries {
 						break
 					}
 					code := lo + uint64(idx)
@@ -686,7 +730,7 @@ func parseToUnicodeCMap(raw string) *pdfToUnicodeMap {
 				if err != nil {
 					continue
 				}
-				for code := lo; code <= hi && code <= math.MaxUint32 && len(cm.single) < maxPDFCMapEntries; code++ {
+				for code := lo; code <= hi && code <= math.MaxUint32 && len(cm.single) < maxEntries; code++ {
 					cp := baseVal + (code - lo)
 					if cp > unicode.MaxRune {
 						break

@@ -204,9 +204,13 @@ func (m *BotManager) Start(ctx context.Context) error {
 		var token, secret string
 		if tokBytes, err := m.vault.Open(ctx, storage.PurposeZaloBot, r.id); err == nil {
 			token = string(tokBytes)
+		} else if !errors.Is(err, storage.ErrSecretNotFound) {
+			m.logger.Warn("failed to open zalo bot token from vault", "bot_id", r.id, "error", err)
 		}
 		if secBytes, err := m.vault.Open(ctx, storage.PurposeZaloBotWebhook, r.id); err == nil {
 			secret = string(secBytes)
+		} else if !errors.Is(err, storage.ErrSecretNotFound) {
+			m.logger.Warn("failed to open zalo bot webhook secret from vault", "bot_id", r.id, "error", err)
 		}
 
 		rt := &botRuntime{
@@ -376,79 +380,106 @@ func (m *BotManager) UpdateBot(ctx context.Context, botID string, req UpdateBotR
 		return BotDTO{}, err
 	}
 
+	// Pre-validate candidate state BEFORE stopping the running bot loop or mutating memory/SQLite.
+	if req.Mode != nil && *req.Mode != ModePolling && *req.Mode != ModeWebhook {
+		return BotDTO{}, fmt.Errorf("invalid bot mode %q", *req.Mode)
+	}
+	var explicitSecret string
+	hasExplicitSecret := false
+	if req.WebhookSecret != nil && strings.TrimSpace(*req.WebhookSecret) != "" {
+		explicitSecret = strings.TrimSpace(*req.WebhookSecret)
+		if len(explicitSecret) < 16 {
+			return BotDTO{}, errors.New("webhook_secret must be at least 16 characters")
+		}
+		hasExplicitSecret = true
+	}
+
+	rt.mu.RLock()
+	nextLabel := rt.label
+	nextMode := rt.mode
+	nextBoundAccountID := rt.boundAccountID
+	nextOwnerIDs := rt.ownerIDs
+	nextWebhookURL := rt.webhookURL
+	nextWebhookSecret := rt.webhookSecret
+	nextEnabled := rt.enabled
+	token := rt.token
+	rt.mu.RUnlock()
+
+	if req.Label != nil && strings.TrimSpace(*req.Label) != "" {
+		nextLabel = strings.TrimSpace(*req.Label)
+	}
+	if req.Mode != nil {
+		nextMode = *req.Mode
+	}
+	if req.ClearBinding {
+		nextBoundAccountID = ""
+	} else if req.BoundAccountID != nil {
+		nextBoundAccountID = strings.TrimSpace(*req.BoundAccountID)
+	}
+	if req.OwnerIDs != nil {
+		nextOwnerIDs = normalizeIDs(*req.OwnerIDs)
+	}
+	if req.Enabled != nil {
+		nextEnabled = *req.Enabled
+	}
+
+	needSealSecret := false
+	if hasExplicitSecret {
+		nextWebhookSecret = explicitSecret
+		needSealSecret = true
+	}
+	if nextMode == ModeWebhook {
+		if m.publicWebhookBase == "" {
+			return BotDTO{}, errors.New("VAZY_PUBLIC_BASE_URL is required for webhook mode")
+		}
+		nextWebhookURL = m.publicWebhookBase + "/webhooks/zalobot/" + botID
+		if nextWebhookSecret == "" {
+			nextWebhookSecret = generateRandomSecret()
+			needSealSecret = true
+		}
+	}
+
+	if needSealSecret {
+		if err := m.vault.Seal(ctx, storage.PurposeZaloBotWebhook, botID, 1, []byte(nextWebhookSecret)); err != nil {
+			return BotDTO{}, fmt.Errorf("seal webhook secret: %w", err)
+		}
+	}
+
 	rt.stopLoop()
 	now := time.Now().Unix()
 
 	rt.mu.Lock()
-	if req.Label != nil && strings.TrimSpace(*req.Label) != "" {
-		rt.label = strings.TrimSpace(*req.Label)
-	}
-	if req.Mode != nil && (*req.Mode == ModePolling || *req.Mode == ModeWebhook) {
-		rt.mode = *req.Mode
-	}
-	if req.ClearBinding {
-		rt.boundAccountID = ""
-	} else if req.BoundAccountID != nil {
-		rt.boundAccountID = strings.TrimSpace(*req.BoundAccountID)
-	}
-	if req.OwnerIDs != nil {
-		rt.ownerIDs = normalizeIDs(*req.OwnerIDs)
-	}
-	if req.WebhookSecret != nil && strings.TrimSpace(*req.WebhookSecret) != "" {
-		sec := strings.TrimSpace(*req.WebhookSecret)
-		if len(sec) < 16 {
-			rt.mu.Unlock()
-			return BotDTO{}, errors.New("webhook_secret must be at least 16 characters")
-		}
-		rt.webhookSecret = sec
-		if err := m.vault.Seal(ctx, storage.PurposeZaloBotWebhook, botID, 1, []byte(rt.webhookSecret)); err != nil {
-			rt.mu.Unlock()
-			return BotDTO{}, err
-		}
-	}
-	if req.Enabled != nil {
-		rt.enabled = *req.Enabled
-	}
-	if rt.mode == ModeWebhook && m.publicWebhookBase != "" {
-		rt.webhookURL = m.publicWebhookBase + "/webhooks/zalobot/" + botID
-		if rt.webhookSecret == "" {
-			rt.webhookSecret = generateRandomSecret()
-			_ = m.vault.Seal(ctx, storage.PurposeZaloBotWebhook, botID, 1, []byte(rt.webhookSecret))
-		}
-	}
+	rt.label = nextLabel
+	rt.mode = nextMode
+	rt.boundAccountID = nextBoundAccountID
+	rt.ownerIDs = nextOwnerIDs
+	rt.webhookURL = nextWebhookURL
+	rt.webhookSecret = nextWebhookSecret
+	rt.enabled = nextEnabled
+	rt.mu.Unlock()
 
-	ownerJSON, _ := json.Marshal(rt.ownerIDs)
+	ownerJSON, _ := json.Marshal(nextOwnerIDs)
 	var boundVal any
-	if rt.boundAccountID != "" {
-		boundVal = rt.boundAccountID
+	if nextBoundAccountID != "" {
+		boundVal = nextBoundAccountID
 	}
 	enabledInt := 0
-	if rt.enabled {
+	if nextEnabled {
 		enabledInt = 1
 	}
-	mode := rt.mode
-	webhookURL := rt.webhookURL
-	webhookSecret := rt.webhookSecret
-	token := rt.token
-	enabled := rt.enabled
-	label := rt.label
-	rt.mu.Unlock()
 
 	if _, err := m.db.SQL().ExecContext(ctx, `
 		UPDATE zalo_bots
 		SET label = ?, mode = ?, bound_account_id = ?, owner_ids_json = ?, webhook_url = ?, enabled = ?, updated_at = ?
 		WHERE id = ?
-	`, label, string(mode), boundVal, string(ownerJSON), webhookURL, enabledInt, now, botID); err != nil {
+	`, nextLabel, string(nextMode), boundVal, string(ownerJSON), nextWebhookURL, enabledInt, now, botID); err != nil {
 		return BotDTO{}, fmt.Errorf("update zalo_bot: %w", err)
 	}
 	m.db.MarkDirty()
 
-	if enabled {
-		if mode == ModeWebhook {
-			if webhookURL == "" {
-				return BotDTO{}, errors.New("VAZY_PUBLIC_BASE_URL is required for webhook mode")
-			}
-			if err := m.client.SetWebhook(ctx, token, webhookURL, webhookSecret); err != nil {
+	if nextEnabled {
+		if nextMode == ModeWebhook {
+			if err := m.client.SetWebhook(ctx, token, nextWebhookURL, nextWebhookSecret); err != nil {
 				m.setBotStatus(ctx, rt, StatusError, err.Error())
 				return BotDTO{}, err
 			}

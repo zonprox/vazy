@@ -22,7 +22,7 @@ function Command({
     <CommandPrimitive
       data-slot="command"
       className={cn(
-        "flex size-full flex-col overflow-hidden rounded-4xl bg-popover p-1 text-popover-foreground in-data-[slot=dialog-content]:bg-transparent",
+        "flex size-full flex-col overflow-clip rounded-4xl bg-popover p-1 text-popover-foreground in-data-[slot=dialog-content]:bg-transparent",
         className
       )}
       {...props}
@@ -52,7 +52,7 @@ function CommandDialog({
     <Dialog {...props}>
       <DialogContent
         className={cn(
-          "top-[18%] max-h-[75dvh] translate-y-0 gap-0 overflow-hidden rounded-4xl! p-0 sm:max-w-lg",
+          "top-[18%] max-h-[75dvh] translate-y-0 gap-0 overflow-clip rounded-4xl! p-0 sm:max-w-lg",
           className
         )}
         showCloseButton={showCloseButton}
@@ -150,7 +150,7 @@ function CommandGroup({
     <CommandPrimitive.Group
       data-slot="command-group"
       className={cn(
-        "overflow-hidden p-1.5 text-foreground **:[[cmdk-group-heading]]:px-3 **:[[cmdk-group-heading]]:py-1.5 **:[[cmdk-group-heading]]:text-xs **:[[cmdk-group-heading]]:font-medium **:[[cmdk-group-heading]]:text-muted-foreground",
+        "overflow-clip p-1.5 text-foreground **:[[cmdk-group-heading]]:px-3 **:[[cmdk-group-heading]]:py-1.5 **:[[cmdk-group-heading]]:text-xs **:[[cmdk-group-heading]]:font-medium **:[[cmdk-group-heading]]:text-muted-foreground",
         className
       )}
       {...props}

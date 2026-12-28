@@ -1,5 +1,10 @@
 import { bindings, defineConfig, defineContainer, exports } from "cf/config";
 import * as entrypoint from "./cloudflare/worker.ts" with { type: "cf-worker" };
+import {
+  CLOUDFLARE_COMPATIBILITY_DATE,
+  CLOUDFLARE_OBSERVABILITY,
+  FULLSTACK_WORKER_PATHS,
+} from "./cloudflare/shared-config.ts";
 
 const WORKER_NAME = "vazy";
 
@@ -14,19 +19,26 @@ const vazyContainer = defineContainer({
   rollout: {
     stepPercentage: 100,
   },
+  observability: {
+    logs: {
+      enabled: true,
+    },
+  },
 });
 
 export default defineConfig({
   containers: [vazyContainer],
   worker: {
     name: WORKER_NAME,
-    compatibilityDate: "2026-12-26",
-    compatibilityFlags: ["nodejs_compat"],
+    compatibilityDate: CLOUDFLARE_COMPATIBILITY_DATE,
+    compatibilityFlags: ["enable_ctx_exports"],
     entrypoint,
     workersDev: false,
+    previewUrls: false,
+    observability: CLOUDFLARE_OBSERVABILITY,
     assets: {
-      notFoundHandling: "single-page-application",
-      runWorkerFirst: ["/*", "!/assets/*"],
+      notFoundHandling: "none",
+      runWorkerFirst: [...FULLSTACK_WORKER_PATHS],
     },
     exports: {
       VazyRuntimeDO: exports.durableObject({
@@ -37,10 +49,6 @@ export default defineConfig({
     },
     env: {
       ASSETS: bindings.assets(),
-      VAZY_RUNTIME: bindings.durableObject({
-        worker: WORKER_NAME,
-        exportName: "VazyRuntimeDO",
-      }),
       VAZY_STATE: bindings.r2({
         name: "vazy-state",
       }),

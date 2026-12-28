@@ -1,4 +1,5 @@
 import * as React from "react"
+import { Button as ButtonPrimitive } from "@base-ui/react/button"
 import { mergeProps } from "@base-ui/react/merge-props"
 import { useRender } from "@base-ui/react/use-render"
 import { cva, type VariantProps } from "class-variance-authority"
@@ -6,17 +7,26 @@ import { cn } from "cn"
 
 import { Separator } from "@/components/ui/separator"
 
-function ItemGroup({ className, ...props }: React.ComponentProps<"div">) {
+const ItemGroupContext = React.createContext(false)
+
+function ItemGroup({
+  className,
+  role = "list",
+  ...props
+}: React.ComponentProps<"div">) {
+  const isList = role === "list"
   return (
-    <div
-      role="list"
-      data-slot="item-group"
-      className={cn(
-        "group/item-group flex w-full flex-col gap-4 has-data-[size=sm]:gap-2.5 has-data-[size=xs]:gap-2",
-        className
-      )}
-      {...props}
-    />
+    <ItemGroupContext value={isList}>
+      <div
+        role={role}
+        data-slot="item-group"
+        className={cn(
+          "group/item-group flex w-full flex-col gap-4 has-data-[size=sm]:gap-2.5 has-data-[size=xs]:gap-2",
+          className
+        )}
+        {...props}
+      />
+    </ItemGroupContext>
   )
 }
 
@@ -24,10 +34,13 @@ function ItemSeparator({
   className,
   ...props
 }: React.ComponentProps<typeof Separator>) {
+  const inList = React.useContext(ItemGroupContext)
   return (
     <Separator
       data-slot="item-separator"
       orientation="horizontal"
+      role={inList ? "presentation" : undefined}
+      aria-hidden={inList ? "true" : undefined}
       className={cn("my-2", className)}
       {...props}
     />
@@ -66,10 +79,12 @@ function Item({
   render,
   ...props
 }: useRender.ComponentProps<"div"> & VariantProps<typeof itemVariants>) {
+  const inList = React.useContext(ItemGroupContext)
   return useRender({
     defaultTagName: "div",
     props: mergeProps<"div">(
       {
+        role: inList ? "listitem" : undefined,
         className: cn(itemVariants({ variant, size, className })),
       },
       props
@@ -81,6 +96,32 @@ function Item({
       size,
     },
   })
+}
+
+function ItemButton({
+  className,
+  variant = "default",
+  size = "default",
+  type = "button",
+  role,
+  ...props
+}: ButtonPrimitive.Props & VariantProps<typeof itemVariants>) {
+  const inList = React.useContext(ItemGroupContext)
+  return (
+    <ButtonPrimitive
+      data-slot="item"
+      data-variant={variant}
+      data-size={size}
+      type={type}
+      role={role ?? (inList ? "listitem" : undefined)}
+      className={cn(
+        itemVariants({ variant, size }),
+        "cursor-pointer text-start hover:bg-muted/70 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50",
+        className
+      )}
+      {...props}
+    />
+  )
 }
 
 const itemMediaVariants = cva(
@@ -195,6 +236,7 @@ function ItemFooter({ className, ...props }: React.ComponentProps<"div">) {
 
 export {
   Item,
+  ItemButton,
   ItemMedia,
   ItemContent,
   ItemActions,

@@ -319,6 +319,12 @@ func (c *Client) DoUnencryptedGET(ctx context.Context, serviceKey, path string, 
 	if err := c.limiter.AcquireClass(ctx, class, ""); err != nil {
 		return nil, err
 	}
+	probeRecorded := false
+	defer func() {
+		if !probeRecorded {
+			c.limiter.ReleaseProbe()
+		}
+	}()
 
 	sess := c.Session()
 	apiVer := max(sess.APIVersion, auth.DefaultAPIVersion)
@@ -341,7 +347,7 @@ func (c *Client) DoUnencryptedGET(ctx context.Context, serviceKey, path string, 
 		return nil, err
 	}
 	c.applyBrowserHeaders(req, "", sess.UserAgent)
-	return c.executeAndUnwrap(req, serviceKey, path, sess.ZpwEnk)
+	return c.executeAndUnwrap(req, serviceKey, path, sess.ZpwEnk, &probeRecorded)
 }
 
 // KeepAlive invokes the official Zalo Web /keepalive endpoint (GET ${chat[0]}/keepalive?params=<AES({imei})>)
@@ -359,6 +365,12 @@ func (c *Client) doEncryptedOpts(ctx context.Context, method, serviceKey, path s
 	if err := c.limiter.AcquireClass(ctx, class, threadID); err != nil {
 		return nil, err
 	}
+	probeRecorded := false
+	defer func() {
+		if !probeRecorded {
+			c.limiter.ReleaseProbe()
+		}
+	}()
 
 	sess := c.Session()
 	if params == nil {
@@ -409,7 +421,7 @@ func (c *Client) doEncryptedOpts(ctx context.Context, method, serviceKey, path s
 		return nil, err
 	}
 	c.applyBrowserHeaders(req, contentType, sess.UserAgent)
-	return c.executeAndUnwrap(req, serviceKey, path, sess.ZpwEnk)
+	return c.executeAndUnwrap(req, serviceKey, path, sess.ZpwEnk, &probeRecorded)
 }
 
 func (c *Client) applyBrowserHeaders(req *http.Request, contentType, userAgent string) {
@@ -425,7 +437,12 @@ func (c *Client) applyBrowserHeaders(req *http.Request, contentType, userAgent s
 	}
 }
 
-func (c *Client) executeAndUnwrap(req *http.Request, serviceKey, path, zpwEnk string) (jsontext.Value, error) {
+func (c *Client) executeAndUnwrap(req *http.Request, serviceKey, path, zpwEnk string, probeRecorded *bool) (jsontext.Value, error) {
+	markRecorded := func() {
+		if probeRecorded != nil {
+			*probeRecorded = true
+		}
+	}
 	host := ""
 	if req.URL != nil {
 		host = req.URL.Host
@@ -433,21 +450,36 @@ func (c *Client) executeAndUnwrap(req *http.Request, serviceKey, path, zpwEnk st
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.limiter.RecordFailure()
+		markRecorded()
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			safeURL := urlErr.URL
+			if parsed, pErr := url.Parse(safeURL); pErr == nil {
+				parsed.RawQuery = ""
+				parsed.User = nil
+				safeURL = parsed.String()
+			}
+			err = &url.Error{Op: urlErr.Op, URL: safeURL, Err: urlErr.Err}
+		}
 		return nil, fmt.Errorf("zalo request %s%s (svc=%s): %w", host, path, serviceKey, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
 		c.limiter.RecordRateLimit(0)
+		markRecorded()
 		return nil, fmt.Errorf("zalo rate limited (HTTP %d) on %s%s (svc=%s)", resp.StatusCode, host, path, serviceKey)
 	}
 	if resp.StatusCode >= 500 {
 		c.limiter.RecordFailure()
+		markRecorded()
 		return nil, fmt.Errorf("zalo server HTTP %d on %s%s (svc=%s)", resp.StatusCode, host, path, serviceKey)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Do not trip the account-wide anti-ban circuit breaker on non-429/403 4xx endpoint errors
-		// (e.g., 404/400 on an unsupported or non-admin sub-endpoint).
+		// (e.g., 404/400 on an unsupported or non-admin sub-endpoint); caller defer releases any half-open probe.
 		return nil, &HTTPStatusError{
 			StatusCode: resp.StatusCode,
 			Host:       host,
@@ -459,6 +491,7 @@ func (c *Client) executeAndUnwrap(req *http.Request, serviceKey, path, zpwEnk st
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIRespBytes))
 	if err != nil {
 		c.limiter.RecordFailure()
+		markRecorded()
 		return nil, fmt.Errorf("zalo read body on %s%s (svc=%s): %w", host, path, serviceKey, err)
 	}
 
@@ -470,16 +503,19 @@ func (c *Client) executeAndUnwrap(req *http.Request, serviceKey, path, zpwEnk st
 			if apiErr.Code == -69 || apiErr.Code == 216 {
 				// -69 ("no more cloud messages") and 216 ("user not found") are non-rate-limit domain sentinels.
 				c.limiter.RecordSuccess()
+				markRecorded()
 				return nil, fmt.Errorf("zalo %s%s (svc=%s): %w", host, path, serviceKey, err)
 			}
 			if isRateLimitError(apiErr) {
 				c.limiter.RecordRateLimit(0)
+				markRecorded()
 			}
 		}
 		return nil, fmt.Errorf("zalo %s%s (svc=%s): %w", host, path, serviceKey, err)
 	}
 
 	c.limiter.RecordSuccess()
+	markRecorded()
 	return data, nil
 }
 
@@ -515,6 +551,12 @@ func (c *Client) doMultipartUploadWithQuery(
 	if err := c.limiter.AcquireClass(ctx, antiban.ClassUpload, ""); err != nil {
 		return nil, err
 	}
+	probeRecorded := false
+	defer func() {
+		if !probeRecorded {
+			c.limiter.ReleaseProbe()
+		}
+	}()
 
 	sess := c.Session()
 
@@ -566,7 +608,7 @@ func (c *Client) doMultipartUploadWithQuery(
 		return nil, err
 	}
 	c.applyBrowserHeaders(req, mw.FormDataContentType(), sess.UserAgent)
-	return c.executeAndUnwrap(req, serviceKey, path, sess.ZpwEnk)
+	return c.executeAndUnwrap(req, serviceKey, path, sess.ZpwEnk, &probeRecorded)
 }
 
 // extractUIDSlice decodes a Zalo JSON array of UIDs encoded either as strings/numbers

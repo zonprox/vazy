@@ -19,6 +19,8 @@ import (
 type stubZaloManager struct {
 	zalo.AccountManager
 	sendCount atomic.Int64
+	sendErr   error
+	fixedID   string
 	lastText  string
 	lastQuote string
 	reactions []string
@@ -33,7 +35,15 @@ func (s *stubZaloManager) SendText(_ context.Context, _ string, req zalo.SendTex
 	s.mu.Lock()
 	s.lastText = req.Text
 	s.lastQuote = req.QuoteMsgID
+	err := s.sendErr
+	fixedID := s.fixedID
 	s.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	if fixedID != "" {
+		return fixedID, nil
+	}
 	return "zmsg-" + uuid.NewV7().String(), nil
 }
 
@@ -450,5 +460,87 @@ func TestDeleteAndBulkApproveRejectDelete(t *testing.T) {
 	}
 	if len(resolvedEvents) < 6 {
 		t.Fatalf("expected approval.resolved events for all bulk operations, got %v", resolvedEvents)
+	}
+}
+
+func TestApproveDispatchFailureEmitsResolvedAndRecordBotMessageNoOrphanFTS(t *testing.T) {
+	t.Parallel()
+
+	db, q, zMgr, acctID := setupApprovalTest(t)
+
+	var events []Item
+	q.SetEventListener(func(_ context.Context, eventType string, item Item) {
+		if eventType == "approval.resolved" {
+			events = append(events, item)
+		}
+	})
+
+	// 1. Dispatch failure marks approval 'failed' and emits approval.resolved event.
+	failItem, err := q.Enqueue(t.Context(), EnqueueInput{
+		AccountID:  acctID,
+		ThreadID:   "t-fail",
+		ActionType: ActionSendReply,
+		Payload: map[string]any{
+			"thread_type": "user",
+			"text":        "Will fail",
+		},
+		Confidence:  0.8,
+		SourceQuote: "hello",
+	})
+	if err != nil {
+		t.Fatalf("Enqueue failItem: %v", err)
+	}
+
+	zMgr.mu.Lock()
+	zMgr.sendErr = errors.New("upstream unavailable")
+	zMgr.mu.Unlock()
+
+	if _, err := q.Approve(t.Context(), failItem.ID, "webui:admin", ""); err == nil {
+		t.Fatal("expected Approve to return dispatch error")
+	}
+	if len(events) != 1 || events[0].ID != failItem.ID || events[0].Status != "failed" {
+		t.Fatalf("expected approval.resolved event with status='failed', got %+v", events)
+	}
+
+	// 2. recordBotMessage on (account_id, zalo_msg_id) conflict uses persisted row ID without creating orphan FTS entries.
+	existingID := uuid.NewV7().String()
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name, msg_type, content_text, is_self, is_bot_sent, sent_at, created_at)
+		VALUES (?, ?, 't-dup', 'zmsg-echo-1', '', 'self', 'Me', 'text', 'Echoed reply unique phrase', 1, 0, ?, ?)
+	`, existingID, acctID, now*1000, now); err != nil {
+		t.Fatalf("seed echoed message: %v", err)
+	}
+
+	zMgr.mu.Lock()
+	zMgr.sendErr = nil
+	zMgr.fixedID = "zmsg-echo-1"
+	zMgr.mu.Unlock()
+
+	okItem, err := q.Enqueue(t.Context(), EnqueueInput{
+		AccountID:  acctID,
+		ThreadID:   "t-dup",
+		ActionType: ActionSendReply,
+		Payload: map[string]any{
+			"thread_type": "user",
+			"text":        "Echoed reply unique phrase",
+		},
+		Confidence:  0.9,
+		SourceQuote: "ping",
+	})
+	if err != nil {
+		t.Fatalf("Enqueue okItem: %v", err)
+	}
+	if _, err := q.Approve(t.Context(), okItem.ID, "webui:admin", ""); err != nil {
+		t.Fatalf("Approve okItem: %v", err)
+	}
+
+	var ftsMsgID string
+	var ftsCount int
+	if err := db.SQL().QueryRowContext(t.Context(), `SELECT COUNT(*), COALESCE(MIN(msg_id), '') FROM message_fts WHERE account_id = ?`, acctID).Scan(&ftsCount, &ftsMsgID); err != nil {
+		t.Fatalf("query message_fts: %v", err)
+	}
+	if ftsCount != 1 || ftsMsgID != existingID {
+		t.Fatalf("expected single FTS row with persisted id %s, got count=%d msg_id=%s", existingID, ftsCount, ftsMsgID)
 	}
 }

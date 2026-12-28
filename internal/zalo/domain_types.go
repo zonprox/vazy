@@ -622,7 +622,7 @@ type ConversationOps interface {
 	GetArchivedChatList(ctx context.Context, accountID string) ([]ArchivedConversation, error)
 	UpdateArchivedChatList(ctx context.Context, accountID, threadID, threadType string, archive bool) error
 	GetHiddenConversations(ctx context.Context, accountID string) ([]HiddenConversation, error)
-	SetHiddenConversations(ctx context.Context, accountID string, threadIDs []string, hidden bool, pin string) error
+	SetHiddenConversations(ctx context.Context, accountID string, threads []HiddenConversation, hidden bool, pin string) error
 	UpdateHiddenConversPin(ctx context.Context, accountID, oldPin, newPin string) error
 	ResetHiddenConversPin(ctx context.Context, accountID string) error
 	GetAutoDeleteChat(ctx context.Context, accountID string) ([]AutoDeleteSetting, error)

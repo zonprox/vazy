@@ -28,9 +28,14 @@ import {
   QuestionnaireTitle,
 } from "@/components/ui/questionnaire";
 import { Spinner } from "@/components/ui/spinner";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useI18n } from "@/i18n/context";
 import type { GroupReplyPolicy, ReplyLength, ReplyTone, ScopeDTO, ThreadMode } from "@/lib/api";
-import { normalizeScopeForEdit } from "./scope-reply-form";
+import {
+  MAX_CUSTOM_PROMPT_CHARS,
+  normalizeScopeForEdit,
+  type ScopeRelationRole,
+} from "./scope-reply-form";
 
 type StylePresetId =
   | "concise_professional"
@@ -39,12 +44,13 @@ type StylePresetId =
   | "detailed_formal";
 
 const RELATION_PRESETS: ReadonlyArray<{
-  role: "client" | "boss" | "colleague" | "partner" | "personal" | "contact";
+  role: ScopeRelationRole;
   pronouns: "anh_em" | "chi_em" | "em_anh" | "minh_ban" | "neutral";
 }> = [
   { role: "client", pronouns: "em_anh" },
   { role: "boss", pronouns: "em_anh" },
   { role: "colleague", pronouns: "minh_ban" },
+  { role: "vendor", pronouns: "anh_em" },
   { role: "partner", pronouns: "anh_em" },
   { role: "personal", pronouns: "minh_ban" },
   { role: "contact", pronouns: "neutral" },
@@ -105,78 +111,96 @@ export function ScopeWizardDialog({
   onOpenFullForm,
 }: ScopeWizardDialogProps) {
   const { t } = useI18n();
+  const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
   const normalized = React.useMemo(
     () => (scope ? normalizeScopeForEdit(scope) : null),
     [scope],
   );
   const isGroup = normalized?.thread_type === "group";
 
-  const items = React.useMemo(
-    () =>
-      isGroup
-        ? ([
-            { name: "mode", required: true },
-            { name: "group_policy", required: true },
-            { name: "style", required: true },
-            { name: "custom_prompt", required: false },
-          ] as const)
-        : ([
-            { name: "mode", required: true },
-            { name: "relation", required: true },
-            { name: "style", required: true },
-            { name: "custom_prompt", required: false },
-          ] as const),
-    [isGroup],
-  );
-
   const initialStyle = normalized ? inferStylePreset(normalized) : "friendly_natural";
-  const initialRelation = normalized
+  const initialRelation: ScopeRelationRole = normalized
     ? (RELATION_PRESETS.find((r) => r.role === normalized.relation_role)?.role ?? "contact")
     : "contact";
 
+  const [activeStep, setActiveStep] = React.useState("mode");
+  const [draftPrompt, setDraftPrompt] = React.useState(normalized?.custom_prompt ?? "");
+  const promptSkippedRef = React.useRef(false);
+  const formRef = React.useRef<HTMLFormElement | null>(null);
+  const suppressFinalFocusRef = React.useRef(false);
+
+  const isOpen = normalized !== null;
+  const scopeIdentity = normalized
+    ? `${normalized.account_id}:${normalized.thread_id}:${normalized.thread_type}`
+    : "";
+  const initialCustomPrompt = normalized?.custom_prompt ?? "";
+  React.useEffect(() => {
+    setActiveStep("mode");
+    setDraftPrompt(initialCustomPrompt);
+    promptSkippedRef.current = false;
+    suppressFinalFocusRef.current = false;
+  }, [isOpen, scopeIdentity, initialCustomPrompt]);
+
+  const buildDraftScope = React.useCallback(
+    (formEl: HTMLFormElement | null): ScopeDTO | null => {
+      if (!normalized) return null;
+      const formData = formEl ? new FormData(formEl) : null;
+      const rawMode = String(formData?.get("mode") ?? "");
+      const rawStyle = String(formData?.get("style") ?? "");
+
+      const nextMode: ThreadMode = isThreadMode(rawMode) ? rawMode : normalized.mode;
+      const styleSpec = isStylePreset(rawStyle)
+        ? STYLE_PRESET_MAP[rawStyle]
+        : {
+            tone: normalized.reply_tone ?? "natural",
+            length: normalized.reply_length ?? "medium",
+          };
+
+      let nextScope: ScopeDTO = {
+        ...normalized,
+        mode: nextMode,
+        reply_tone: styleSpec.tone,
+        reply_length: styleSpec.length,
+        custom_prompt: promptSkippedRef.current ? normalized.custom_prompt : draftPrompt.trim(),
+      };
+
+      if (isGroup) {
+        const rawPolicy = String(formData?.get("group_policy") ?? "");
+        if (isGroupPolicy(rawPolicy)) {
+          nextScope = { ...nextScope, group_reply_policy: rawPolicy };
+        }
+      } else {
+        const rawRelation = String(formData?.get("relation") ?? "");
+        const matchedRelation = RELATION_PRESETS.find((r) => r.role === rawRelation);
+        if (matchedRelation) {
+          nextScope = {
+            ...nextScope,
+            relation_role: matchedRelation.role,
+            pronouns_profile:
+              matchedRelation.role === normalized.relation_role && normalized.pronouns_profile
+                ? normalized.pronouns_profile
+                : matchedRelation.pronouns,
+          };
+        }
+      }
+      return nextScope;
+    },
+    [draftPrompt, isGroup, normalized],
+  );
+
+  const submitCurrentForm = React.useCallback(
+    async (formEl: HTMLFormElement | null = formRef.current) => {
+      if (!normalized || saving) return;
+      const nextScope = buildDraftScope(formEl);
+      if (!nextScope) return;
+      await onSave(nextScope);
+    },
+    [buildDraftScope, normalized, onSave, saving],
+  );
+
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!normalized || saving) return;
-
-    const formData = new FormData(event.currentTarget);
-    const rawMode = String(formData.get("mode") ?? "");
-    const rawStyle = String(formData.get("style") ?? "");
-    const rawPrompt = formData.get("custom_prompt");
-
-    const nextMode: ThreadMode = isThreadMode(rawMode) ? rawMode : normalized.mode;
-    const styleSpec = isStylePreset(rawStyle)
-      ? STYLE_PRESET_MAP[rawStyle]
-      : { tone: normalized.reply_tone ?? "natural", length: normalized.reply_length ?? "medium" };
-
-    let nextScope: ScopeDTO = {
-      ...normalized,
-      mode: nextMode,
-      reply_tone: styleSpec.tone,
-      reply_length: styleSpec.length,
-      custom_prompt: typeof rawPrompt === "string" ? rawPrompt.trim() : normalized.custom_prompt,
-    };
-
-    if (isGroup) {
-      const rawPolicy = String(formData.get("group_policy") ?? "");
-      if (isGroupPolicy(rawPolicy)) {
-        nextScope = { ...nextScope, group_reply_policy: rawPolicy };
-      }
-    } else {
-      const rawRelation = String(formData.get("relation") ?? "");
-      const matchedRelation = RELATION_PRESETS.find((r) => r.role === rawRelation);
-      if (matchedRelation) {
-        nextScope = {
-          ...nextScope,
-          relation_role: matchedRelation.role,
-          pronouns_profile:
-            matchedRelation.role === normalized.relation_role && normalized.pronouns_profile
-              ? normalized.pronouns_profile
-              : matchedRelation.pronouns,
-        };
-      }
-    }
-
-    await onSave(nextScope);
+    await submitCurrentForm(event.currentTarget);
   };
 
   return (
@@ -187,9 +211,18 @@ export function ScopeWizardDialog({
         if (!open) onClose();
       }}
     >
-      <ResponsiveDialogContent className="sm:max-w-lg">
+      <ResponsiveDialogContent
+        className="sm:max-w-lg"
+        finalFocus={() => {
+          if (suppressFinalFocusRef.current) {
+            suppressFinalFocusRef.current = false;
+            return false;
+          }
+          return true;
+        }}
+      >
         <ResponsiveDialogHeader>
-          <div className="flex flex-wrap items-center gap-2 pe-10">
+          <div className="flex flex-wrap items-center gap-2">
             <ResponsiveDialogTitle>{t.scopes.guidedSetupTitle}</ResponsiveDialogTitle>
             {threadLabel ? (
               <Badge variant="secondary" className="max-w-52 truncate">
@@ -205,10 +238,28 @@ export function ScopeWizardDialog({
         <ResponsiveDialogBody>
           {normalized ? (
             <Questionnaire
-              key={`${normalized.account_id}:${normalized.thread_id}:${normalized.thread_type}`}
+              ref={formRef}
+              key={scopeIdentity}
               defaultItem="mode"
-              items={items}
               shortcuts="numbers"
+              onItemChange={setActiveStep}
+              onCompositionEnd={onCompositionEnd}
+              onKeyDown={(e) => {
+                if (
+                  activeStep === "custom_prompt" &&
+                  e.key === "Enter" &&
+                  (e.metaKey || e.ctrlKey) &&
+                  !e.altKey &&
+                  !e.shiftKey &&
+                  !isImeComposing(e)
+                ) {
+                  e.preventDefault();
+                  if (!saving) {
+                    promptSkippedRef.current = false;
+                    void submitCurrentForm(e.currentTarget);
+                  }
+                }
+              }}
               onSubmit={(e) => void handleSubmit(e)}
             >
               <div className="flex items-center justify-between gap-2">
@@ -218,14 +269,18 @@ export function ScopeWizardDialog({
                   variant="ghost"
                   size="xs"
                   disabled={saving}
-                  onClick={() => onOpenFullForm(normalized)}
+                  onClick={() => {
+                    suppressFinalFocusRef.current = true;
+                    const merged = buildDraftScope(formRef.current) ?? normalized;
+                    onOpenFullForm(merged);
+                  }}
                 >
                   <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
                   <span>{t.scopes.wizardOpenFullForm}</span>
                 </Button>
               </div>
 
-              <QuestionnaireItem name="mode" required disabled={saving}>
+              <QuestionnaireItem name="mode" required>
                 <QuestionnaireTitle>{t.scopes.wizardStepModeTitle}</QuestionnaireTitle>
                 <QuestionnaireDescription>
                   {t.scopes.wizardStepModeDescription}
@@ -233,6 +288,7 @@ export function ScopeWizardDialog({
                 <QuestionnaireChoices>
                   <QuestionnaireChoice
                     value="observe"
+                    disabled={saving}
                     defaultChecked={normalized.mode === "observe"}
                   >
                     <span className="font-medium">{t.scopes.modeObserve}</span>
@@ -242,6 +298,7 @@ export function ScopeWizardDialog({
                   </QuestionnaireChoice>
                   <QuestionnaireChoice
                     value="copilot"
+                    disabled={saving}
                     defaultChecked={normalized.mode === "copilot"}
                   >
                     <span className="font-medium">{t.scopes.modeCopilot}</span>
@@ -251,6 +308,7 @@ export function ScopeWizardDialog({
                   </QuestionnaireChoice>
                   <QuestionnaireChoice
                     value="autonomous"
+                    disabled={saving}
                     defaultChecked={normalized.mode === "autonomous"}
                   >
                     <span className="font-medium">{t.scopes.modeAutonomous}</span>
@@ -260,6 +318,7 @@ export function ScopeWizardDialog({
                   </QuestionnaireChoice>
                   <QuestionnaireChoice
                     value="ignore"
+                    disabled={saving}
                     defaultChecked={normalized.mode === "ignore"}
                   >
                     <span className="font-medium">{t.scopes.modeIgnore}</span>
@@ -272,7 +331,7 @@ export function ScopeWizardDialog({
               </QuestionnaireItem>
 
               {isGroup ? (
-                <QuestionnaireItem name="group_policy" required disabled={saving}>
+                <QuestionnaireItem name="group_policy" required>
                   <QuestionnaireTitle>{t.scopes.wizardStepGroupTitle}</QuestionnaireTitle>
                   <QuestionnaireDescription>
                     {t.scopes.wizardStepGroupDescription}
@@ -280,6 +339,7 @@ export function ScopeWizardDialog({
                   <QuestionnaireChoices>
                     <QuestionnaireChoice
                       value="mentions_only"
+                      disabled={saving}
                       defaultChecked={normalized.group_reply_policy === "mentions_only"}
                     >
                       <span className="font-medium">
@@ -288,6 +348,7 @@ export function ScopeWizardDialog({
                     </QuestionnaireChoice>
                     <QuestionnaireChoice
                       value="mentions_or_questions"
+                      disabled={saving}
                       defaultChecked={normalized.group_reply_policy === "mentions_or_questions"}
                     >
                       <span className="font-medium">
@@ -296,6 +357,7 @@ export function ScopeWizardDialog({
                     </QuestionnaireChoice>
                     <QuestionnaireChoice
                       value="all"
+                      disabled={saving}
                       defaultChecked={normalized.group_reply_policy === "all"}
                     >
                       <span className="font-medium">{t.scopes.groupReplyPolicies.all}</span>
@@ -304,7 +366,7 @@ export function ScopeWizardDialog({
                   <QuestionnaireError />
                 </QuestionnaireItem>
               ) : (
-                <QuestionnaireItem name="relation" required disabled={saving}>
+                <QuestionnaireItem name="relation" required>
                   <QuestionnaireTitle>{t.scopes.wizardStepRelationTitle}</QuestionnaireTitle>
                   <QuestionnaireDescription>
                     {t.scopes.wizardStepRelationDescription}
@@ -314,6 +376,7 @@ export function ScopeWizardDialog({
                       <QuestionnaireChoice
                         key={preset.role}
                         value={preset.role}
+                        disabled={saving}
                         defaultChecked={initialRelation === preset.role}
                       >
                         <span className="font-medium">{t.scopes.roles[preset.role]}</span>
@@ -327,7 +390,7 @@ export function ScopeWizardDialog({
                 </QuestionnaireItem>
               )}
 
-              <QuestionnaireItem name="style" required disabled={saving}>
+              <QuestionnaireItem name="style" required>
                 <QuestionnaireTitle>{t.scopes.wizardStepStyleTitle}</QuestionnaireTitle>
                 <QuestionnaireDescription>
                   {t.scopes.wizardStepStyleDescription}
@@ -335,6 +398,7 @@ export function ScopeWizardDialog({
                 <QuestionnaireChoices>
                   <QuestionnaireChoice
                     value="concise_professional"
+                    disabled={saving}
                     defaultChecked={initialStyle === "concise_professional"}
                   >
                     <span className="font-medium">
@@ -346,6 +410,7 @@ export function ScopeWizardDialog({
                   </QuestionnaireChoice>
                   <QuestionnaireChoice
                     value="friendly_natural"
+                    disabled={saving}
                     defaultChecked={initialStyle === "friendly_natural"}
                   >
                     <span className="font-medium">{t.scopes.wizardStyles.friendlyNatural}</span>
@@ -355,6 +420,7 @@ export function ScopeWizardDialog({
                   </QuestionnaireChoice>
                   <QuestionnaireChoice
                     value="warm_casual"
+                    disabled={saving}
                     defaultChecked={initialStyle === "warm_casual"}
                   >
                     <span className="font-medium">{t.scopes.wizardStyles.warmCasual}</span>
@@ -364,6 +430,7 @@ export function ScopeWizardDialog({
                   </QuestionnaireChoice>
                   <QuestionnaireChoice
                     value="detailed_formal"
+                    disabled={saving}
                     defaultChecked={initialStyle === "detailed_formal"}
                   >
                     <span className="font-medium">{t.scopes.wizardStyles.detailedFormal}</span>
@@ -375,7 +442,12 @@ export function ScopeWizardDialog({
                 <QuestionnaireError />
               </QuestionnaireItem>
 
-              <QuestionnaireItem name="custom_prompt" disabled={saving}>
+              <QuestionnaireItem
+                name="custom_prompt"
+                onStatusChange={(status) => {
+                  promptSkippedRef.current = status === "skipped";
+                }}
+              >
                 <QuestionnaireTitle>{t.scopes.wizardStepContextTitle}</QuestionnaireTitle>
                 <QuestionnaireDescription>
                   {t.scopes.wizardStepContextDescription}
@@ -384,18 +456,48 @@ export function ScopeWizardDialog({
                   <QuestionnaireInput
                     aria-label={t.scopes.wizardContextInputLabel}
                     placeholder={t.scopes.wizardContextInputPlaceholder}
-                    defaultValue={normalized.custom_prompt ?? ""}
-                    maxLength={4000}
+                    disabled={saving}
+                    value={draftPrompt}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (!saving) {
+                          promptSkippedRef.current = false;
+                          void submitCurrentForm();
+                        }
+                      }
+                    }}
+                    onChange={(e) => {
+                      setDraftPrompt(e.target.value);
+                      promptSkippedRef.current = false;
+                    }}
+                    maxLength={MAX_CUSTOM_PROMPT_CHARS}
                   />
                 </QuestionnaireChoices>
-                <QuestionnaireError />
               </QuestionnaireItem>
 
               <QuestionnaireActions>
                 <QuestionnairePrevious disabled={saving} />
-                <QuestionnaireSkip disabled={saving} />
+                <QuestionnaireSkip
+                  disabled={saving}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    if (saving) return;
+                    promptSkippedRef.current = true;
+                    void submitCurrentForm();
+                  }}
+                />
                 <QuestionnaireNext disabled={saving} />
-                <QuestionnaireSubmit disabled={saving}>
+                <QuestionnaireSubmit
+                  type="button"
+                  disabled={saving}
+                  onClick={() => {
+                    if (saving) return;
+                    promptSkippedRef.current = false;
+                    void submitCurrentForm();
+                  }}
+                >
                   {saving ? <Spinner data-icon="inline-start" /> : null}
                   <span>{t.common.save}</span>
                 </QuestionnaireSubmit>

@@ -6,7 +6,17 @@ import (
 	"strings"
 )
 
+const (
+	maxCSVPreviewBytes = 4 << 20   // 4 MiB bounded CSV scan cap
+	maxCSVLineBytes    = 128 << 10 // 128 KiB per-line cap preventing multi-million-comma field bombs
+)
+
 func extractCSV(data []byte, isTSV bool) (Result, error) {
+	truncated := false
+	if len(data) > maxCSVPreviewBytes {
+		data = data[:maxCSVPreviewBytes]
+		truncated = true
+	}
 	raw := decodeTextBytes(data)
 	if strings.ContainsRune(raw, '\r') {
 		raw = strings.ReplaceAll(raw, "\r\n", "\n")
@@ -20,6 +30,22 @@ func extractCSV(data []byte, isTSV bool) (Result, error) {
 		delim = detectCSVDelimiter(raw)
 	}
 
+	// Cap individual line lengths before csv.Reader so a single-line multi-million-delimiter payload
+	// cannot allocate hundreds of MiB inside csv.Reader.Read().
+	if hasOversizedCSVLine(raw, maxCSVLineBytes) {
+		var capped strings.Builder
+		capped.Grow(min(len(raw), maxCSVPreviewBytes))
+		for line := range strings.SplitSeq(raw, "\n") {
+			if len(line) > maxCSVLineBytes {
+				line = truncateBytesValidUTF8(line, maxCSVLineBytes)
+				truncated = true
+			}
+			capped.WriteString(line)
+			capped.WriteByte('\n')
+		}
+		raw = capped.String()
+	}
+
 	r := csv.NewReader(strings.NewReader(raw))
 	r.Comma = delim
 	r.FieldsPerRecord = -1
@@ -29,7 +55,6 @@ func extractCSV(data []byte, isTSV bool) (Result, error) {
 	var rows [][]string
 	totalRows := 0
 	maxCols := 0
-	truncated := false
 
 	for {
 		rec, err := r.Read()
@@ -123,6 +148,21 @@ func extractCSV(data []byte, isTSV bool) (Result, error) {
 			Truncated: truncated,
 		}},
 	}, nil
+}
+
+func hasOversizedCSVLine(raw string, maxLine int) bool {
+	start := 0
+	for start < len(raw) {
+		nl := strings.IndexByte(raw[start:], '\n')
+		if nl < 0 {
+			return len(raw)-start > maxLine
+		}
+		if nl > maxLine {
+			return true
+		}
+		start += nl + 1
+	}
+	return false
 }
 
 func detectCSVDelimiter(raw string) rune {

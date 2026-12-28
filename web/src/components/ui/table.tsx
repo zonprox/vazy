@@ -1,18 +1,32 @@
 import * as React from "react"
 import { cn } from "cn"
 
-function Table({ className, ...props }: React.ComponentProps<"table">) {
+function Table({
+  className,
+  scrollable = true,
+  ...props
+}: React.ComponentProps<"table"> & {
+  scrollable?: boolean
+}) {
+  const tableEl = (
+    <table
+      data-slot="table"
+      className={cn("w-full caption-bottom text-sm", className)}
+      {...props}
+    />
+  )
+
+  if (!scrollable) {
+    return tableEl
+  }
+
   return (
     <div
       data-slot="table-container"
       tabIndex={0}
       className="relative w-full overflow-x-auto overscroll-x-contain rounded-md focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
     >
-      <table
-        data-slot="table"
-        className={cn("w-full caption-bottom text-sm", className)}
-        {...props}
-      />
+      {tableEl}
     </div>
   )
 }

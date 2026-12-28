@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
 )
 
 // AnthropicConfig configures the Anthropic Messages API adapter.
@@ -22,7 +22,7 @@ type AnthropicConfig struct {
 	HTTPClient    *http.Client
 }
 
-// AnthropicProvider implements Provider and VisionProvider using github.com/anthropics/anthropic-sdk-go.
+// AnthropicProvider implements Provider and VisionProvider using github.com/anthropics/anthropic-sdk-go/v2.
 type AnthropicProvider struct {
 	client        anthropic.Client
 	triageModel   string
@@ -45,11 +45,11 @@ func NewAnthropicProvider(cfg AnthropicConfig) *AnthropicProvider {
 
 	triageModel := strings.TrimSpace(cfg.TriageModel)
 	if triageModel == "" {
-		triageModel = "claude-haiku-4-5"
+		triageModel = anthropic.ModelClaudeHaiku5_5
 	}
 	reasonerModel := strings.TrimSpace(cfg.ReasonerModel)
 	if reasonerModel == "" {
-		reasonerModel = "claude-sonnet-4-6"
+		reasonerModel = anthropic.ModelClaudeSonnet5_6
 	}
 
 	return &AnthropicProvider{

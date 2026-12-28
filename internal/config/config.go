@@ -211,7 +211,7 @@ func (c *Config) validateAndNormalize() error {
 		}
 		c.AllowedOrigins = dedupStrings(normalized)
 	} else {
-		c.AllowedOrigins = deriveDefaultOrigins(host, port, c.TurnstileHostnames)
+		c.AllowedOrigins = deriveDefaultOrigins(host, port, c.TurnstileHostnames, c.RequireTurnstile)
 	}
 
 	return nil
@@ -377,20 +377,24 @@ func normalizeOrigin(raw string) (string, error) {
 	return scheme + "://" + strings.ToLower(u.Host), nil
 }
 
-func deriveDefaultOrigins(host, port string, turnstileHosts []string) []string {
-	cleanHost := strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+func deriveDefaultOrigins(host, port string, turnstileHosts []string, requireTurnstile bool) []string {
 	var origins []string
-	switch cleanHost {
-	case "", "0.0.0.0", "::":
-		origins = append(origins, "http://127.0.0.1:"+port, "http://localhost:"+port)
-	default:
-		if strings.Contains(cleanHost, ":") {
-			origins = append(origins, "http://["+cleanHost+"]:"+port)
-		} else {
-			origins = append(origins, "http://"+cleanHost+":"+port)
-		}
-		if cleanHost == "127.0.0.1" {
-			origins = append(origins, "http://localhost:"+port)
+	// In production Turnstile-gated deployments with explicit hostnames, do not implicitly
+	// allow cleartext loopback origins; trust only the configured HTTPS Turnstile hostnames.
+	if !requireTurnstile || len(turnstileHosts) == 0 {
+		cleanHost := strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+		switch cleanHost {
+		case "", "0.0.0.0", "::":
+			origins = append(origins, "http://127.0.0.1:"+port, "http://localhost:"+port)
+		default:
+			if strings.Contains(cleanHost, ":") {
+				origins = append(origins, "http://["+cleanHost+"]:"+port)
+			} else {
+				origins = append(origins, "http://"+cleanHost+":"+port)
+			}
+			if cleanHost == "127.0.0.1" {
+				origins = append(origins, "http://localhost:"+port)
+			}
 		}
 	}
 	for _, th := range turnstileHosts {

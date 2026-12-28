@@ -30,14 +30,15 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useI18n } from "@/i18n/context";
 import { zaloApi, type ZaloPrivacySettingsDTO } from "@/lib/api-zalo";
 
-type BooleanPrivacyKey = Exclude<keyof ZaloPrivacySettingsDTO, "view_birthday">;
+type BooleanPrivacyKey = Exclude<
+  keyof ZaloPrivacySettingsDTO,
+  "view_birthday" | "show_online_status"
+>;
 
 const PRESENCE_PRIVACY_KEYS: readonly BooleanPrivacyKey[] = [
-  "show_online_status",
   "display_seen_status",
   "archived_chat_status",
   "enable_quick_message",
@@ -58,7 +59,6 @@ const STRANGER_PRIVACY_KEYS: readonly BooleanPrivacyKey[] = [
 
 export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
   const { t } = useI18n();
-  const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
 
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
@@ -104,6 +104,7 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
   }, [accountId, t.common.errorGeneric]);
 
   React.useEffect(() => {
+    setZaloLang(null);
     void load();
     return () => {
       reqIdRef.current += 1;
@@ -181,7 +182,6 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
   }
 
   const labelByKey: Record<BooleanPrivacyKey, string> = {
-    show_online_status: t.connections.zaloSettings.privacy.showOnlineStatus,
     display_seen_status: t.connections.zaloSettings.privacy.displaySeenStatus,
     add_friend_via_phone: t.connections.zaloSettings.privacy.addFriendViaPhone,
     add_friend_via_qr: t.connections.zaloSettings.privacy.addFriendViaQr,
@@ -214,9 +214,6 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
                 checked={settings[key]}
                 onCheckedChange={(checked) => {
                   setSettings((prev) => (prev ? { ...prev, [key]: checked } : prev));
-                  if (key === "show_online_status") {
-                    setActiveStatus(checked);
-                  }
                 }}
               />
             </Field>
@@ -290,8 +287,6 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
 
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        onCompositionEnd={onCompositionEnd}
-        onKeyDown={blockImeEnter}
         noValidate
         className="flex flex-col gap-5"
       >

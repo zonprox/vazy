@@ -8,6 +8,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
+import { FileInput } from "@/components/file-input";
 import { ListPagination } from "@/components/list-pagination";
 import {
   ResponsiveDialog,
@@ -27,6 +28,15 @@ import {
 } from "@/components/ui/attachment";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   Empty,
   EmptyContent,
@@ -70,6 +80,7 @@ import {
   type ZaloCatalogDTO,
   type ZaloProductDTO,
 } from "@/lib/api-zalo";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { sanitizeImageSrc } from "@/lib/media-url";
 
 const PAGE_SIZE = 10;
@@ -96,6 +107,7 @@ export function ZaloProductsSection({
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
   const { t } = useI18n();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
 
   const [page, setPage] = React.useState(1);
   const [dialogOpen, setDialogOpen] = React.useState(false);
@@ -173,9 +185,8 @@ export function ZaloProductsSection({
     setDialogOpen(true);
   };
 
-  const handlePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
+  const handlePhotoSelected = async (files: FileList) => {
+    const file = files[0];
     if (!file) return;
     if (!ALLOWED_IMAGE_MIME.has(file.type) || file.size > MAX_IMAGE_BYTES) {
       toast.add({ title: t.common.invalidImageFile, type: "error" });
@@ -271,6 +282,8 @@ export function ZaloProductsSection({
     }
   };
 
+  const formBusy = saving || uploadingPhoto;
+
   return (
     <div className="flex flex-col gap-3">
       {products.length > 0 ? (
@@ -295,13 +308,11 @@ export function ZaloProductsSection({
               const cat = catalogs.find((c) => c.id === prod.catalog_id);
               const thumb = sanitizeImageSrc(prod.photo_urls[0]);
               return (
-                <Item
-                  key={prod.id}
-                  role="listitem"
-                  variant="muted"
-                  size="sm"
-                  className="items-start"
-                >
+                <ContextMenu key={prod.id}>
+                  <ContextMenuTrigger
+                    className="select-text"
+                    render={<Item role="listitem" variant="muted" size="sm" className="items-start" />}
+                  >
                   {thumb ? (
                     <ItemMedia variant="image" className="size-11 rounded-xl">
                       <img
@@ -318,7 +329,7 @@ export function ZaloProductsSection({
                     </ItemMedia>
                   )}
                   <ItemContent className="min-w-0">
-                    <ItemTitle className="flex-wrap">
+                    <ItemTitle className="line-clamp-none flex-wrap">
                       <span className="truncate">{prod.name}</span>
                       <Badge variant="secondary" className="tabular-nums">
                         {prod.price}
@@ -365,7 +376,30 @@ export function ZaloProductsSection({
                       <TooltipContent>{t.common.delete}</TooltipContent>
                     </Tooltip>
                   </ItemActions>
-                </Item>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                    <ContextMenuGroup>
+                      <ContextMenuLabel className="truncate">{prod.name}</ContextMenuLabel>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem onClick={() => runDialogAction(() => openEdit(prod))}>
+                        <PencilIcon aria-hidden="true" />
+                        <span>{t.common.edit}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        variant="destructive"
+                        onClick={() => runDialogAction(() => setDeleteTarget(prod))}
+                      >
+                        <TrashIcon aria-hidden="true" />
+                        <span>{t.common.delete}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })}
           </ItemGroup>
@@ -382,11 +416,13 @@ export function ZaloProductsSection({
             <EmptyMedia variant="icon">
               <PackageIcon aria-hidden="true" />
             </EmptyMedia>
-            <EmptyTitle className="text-sm">
+            <EmptyTitle>
               {t.connections.zaloSettings.noProductsTitle}
             </EmptyTitle>
             <EmptyDescription>
-              {t.connections.zaloSettings.noProductsDescription}
+              {catalogs.length === 0
+                ? t.connections.zaloSettings.createCatalogFirstHint
+                : t.connections.zaloSettings.noProductsDescription}
             </EmptyDescription>
           </EmptyHeader>
           {catalogs.length > 0 ? (
@@ -419,14 +455,14 @@ export function ZaloProductsSection({
               <FieldGroup>
                 <Field
                   data-invalid={errors.catalog ? true : undefined}
-                  data-disabled={saving || undefined}
+                  data-disabled={formBusy || undefined}
                 >
                   <FieldLabel htmlFor="zalo-prod-catalog">
                     {t.connections.zaloSettings.catalogsHeading}
                   </FieldLabel>
                   <Select
                     items={catalogSelectItems}
-                    disabled={saving}
+                    disabled={formBusy}
                     value={prodCatalogId}
                     onValueChange={(val) => {
                       setProdCatalogId(val ?? null);
@@ -465,7 +501,7 @@ export function ZaloProductsSection({
 
                 <Field
                   data-invalid={errors.name ? true : undefined}
-                  data-disabled={saving || undefined}
+                  data-disabled={formBusy || undefined}
                 >
                   <FieldLabel htmlFor="zalo-prod-name">
                     {t.connections.zaloSettings.productNameLabel}
@@ -474,7 +510,7 @@ export function ZaloProductsSection({
                     ref={nameRef}
                     id="zalo-prod-name"
                     required
-                    disabled={saving}
+                    disabled={formBusy}
                     value={prodName}
                     aria-invalid={Boolean(errors.name)}
                     aria-describedby={errors.name ? "zalo-prod-name-error" : undefined}
@@ -490,6 +526,11 @@ export function ZaloProductsSection({
                         });
                       }
                     }}
+                    onBlur={() => {
+                      if (!prodName.trim()) {
+                        setErrors((prev) => ({ ...prev, name: t.common.fieldRequired }));
+                      }
+                    }}
                   />
                   {errors.name ? (
                     <FieldError id="zalo-prod-name-error">{errors.name}</FieldError>
@@ -498,7 +539,7 @@ export function ZaloProductsSection({
 
                 <Field
                   data-invalid={errors.price ? true : undefined}
-                  data-disabled={saving || undefined}
+                  data-disabled={formBusy || undefined}
                 >
                   <FieldLabel htmlFor="zalo-prod-price">
                     {t.connections.zaloSettings.productPriceLabel}
@@ -507,7 +548,7 @@ export function ZaloProductsSection({
                     ref={priceRef}
                     id="zalo-prod-price"
                     required
-                    disabled={saving}
+                    disabled={formBusy}
                     className="tabular-nums"
                     value={prodPrice}
                     aria-invalid={Boolean(errors.price)}
@@ -524,19 +565,24 @@ export function ZaloProductsSection({
                         });
                       }
                     }}
+                    onBlur={() => {
+                      if (!prodPrice.trim()) {
+                        setErrors((prev) => ({ ...prev, price: t.common.fieldRequired }));
+                      }
+                    }}
                   />
                   {errors.price ? (
                     <FieldError id="zalo-prod-price-error">{errors.price}</FieldError>
                   ) : null}
                 </Field>
 
-                <Field data-disabled={saving || undefined}>
+                <Field data-disabled={formBusy || undefined}>
                   <FieldLabel htmlFor="zalo-prod-desc">
                     {t.connections.zaloSettings.productDescLabel}
                   </FieldLabel>
                   <Textarea
                     id="zalo-prod-desc"
-                    disabled={saving}
+                    disabled={formBusy}
                     rows={3}
                     value={prodDesc}
                     onCompositionEnd={onCompositionEnd}
@@ -545,23 +591,19 @@ export function ZaloProductsSection({
                   />
                 </Field>
 
-                <Field>
+                <Field data-disabled={formBusy || undefined}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <FieldTitle>{t.connections.zaloSettings.uploadProductPhotoAction}</FieldTitle>
-                    <input
+                    <FieldTitle>{t.connections.zaloSettings.productPhotosLabel}</FieldTitle>
+                    <FileInput
                       ref={photoInputRef}
-                      type="file"
                       accept="image/jpeg,image/png,image/webp"
-                      tabIndex={-1}
-                      aria-hidden="true"
-                      className="sr-only"
-                      onChange={(e) => void handlePhotoSelected(e)}
+                      onFilesChange={(files) => void handlePhotoSelected(files)}
                     />
                     <Button
                       type="button"
                       variant="outline"
                       size="sm"
-                      disabled={uploadingPhoto}
+                      disabled={formBusy}
                       onClick={() => photoInputRef.current?.click()}
                     >
                       {uploadingPhoto ? (
@@ -594,16 +636,24 @@ export function ZaloProductsSection({
                               />
                             </AttachmentMedia>
                             <AttachmentActions>
-                              <AttachmentAction
-                                aria-label={interpolate(t.common.deleteItemAria, {
-                                  name: `${prodName || t.connections.zaloSettings.productNameLabel} #${idx + 1}`,
-                                })}
-                                onClick={() =>
-                                  setProdPhotos((prev) => prev.filter((_, i) => i !== idx))
-                                }
-                              >
-                                <XIcon aria-hidden="true" />
-                              </AttachmentAction>
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={
+                                    <AttachmentAction
+                                      disabled={formBusy}
+                                      aria-label={interpolate(t.common.deleteItemAria, {
+                                        name: `${prodName || t.connections.zaloSettings.productNameLabel} #${idx + 1}`,
+                                      })}
+                                      onClick={() =>
+                                        setProdPhotos((prev) => prev.filter((_, i) => i !== idx))
+                                      }
+                                    />
+                                  }
+                                >
+                                  <XIcon aria-hidden="true" />
+                                </TooltipTrigger>
+                                <TooltipContent>{t.common.delete}</TooltipContent>
+                              </Tooltip>
                             </AttachmentActions>
                           </Attachment>
                         );
@@ -619,7 +669,7 @@ export function ZaloProductsSection({
               type="submit"
               form="zalo-product-form"
               variant="brand"
-              disabled={saving}
+              disabled={formBusy}
             >
               {saving ? <Spinner data-icon="inline-start" /> : null}
               <span>{t.common.save}</span>
@@ -631,7 +681,13 @@ export function ZaloProductsSection({
       <ConfirmAlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
-        title={t.common.confirmDeleteTitle}
+        title={
+          deleteTarget
+            ? interpolate(t.connections.zaloSettings.deleteItemConfirmTitle, {
+                name: deleteTarget.name,
+              })
+            : t.common.confirmDeleteTitle
+        }
         description={t.common.confirmDeleteDescription}
         busy={deleting}
         onConfirm={confirmDelete}

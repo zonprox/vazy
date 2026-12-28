@@ -342,7 +342,10 @@ func TestChatMediaStickerConversationDomains(t *testing.T) {
 	if hid, err := client.GetHiddenConversations(ctx); err != nil || len(hid) != 1 {
 		t.Fatalf("GetHiddenConversations = (%+v, %v)", hid, err)
 	}
-	if err := client.SetHiddenConversations(ctx, []string{"u4"}, true, "1234"); err != nil {
+	if err := client.SetHiddenConversations(ctx, []HiddenConversation{
+		{ThreadID: "u4", ThreadType: "user"},
+		{ThreadID: "g4", ThreadType: "group"},
+	}, true, "1234"); err != nil {
 		t.Fatalf("SetHiddenConversations: %v", err)
 	}
 	if err := client.UpdateHiddenConversPin(ctx, "1234", "5678"); err != nil {
@@ -863,6 +866,38 @@ func TestFlexibleWireParsingAndNo404BreakerTrip(t *testing.T) {
 	}
 	if limiter.State() != antiban.StateClosed {
 		t.Fatalf("HTTP 404 unexpectedly tripped circuit breaker: state=%s", limiter.State())
+	}
+
+	// Half-open probe hitting HTTP 404 must release halfOpenBusy so a subsequent valid call closes the circuit.
+	halfLim := antiban.NewLimiter(antiban.Config{
+		Capacity:         10,
+		RefillPerSecond:  10,
+		FailureThreshold: 1,
+		OpenCooldown:     time.Millisecond,
+	})
+	halfClient, err := NewClient(srv.Client(), halfLim, auth.PersistedSession{
+		UID:      "u-half",
+		IMEI:     "imei-half",
+		ZpwEnk:   zpwEnk,
+		Language: "vi",
+	})
+	if err != nil {
+		t.Fatalf("NewClient half-open: %v", err)
+	}
+	halfClient.SetFallbackBaseURL(srv.URL)
+	halfLim.RecordFailure()
+	time.Sleep(5 * time.Millisecond)
+	if halfLim.State() != antiban.StateHalfOpen {
+		t.Fatalf("expected half_open before 404 probe, got %s", halfLim.State())
+	}
+	if _, err := halfClient.DoEncryptedGET(ctx, svcChat, "/api/missing/endpoint", nil); !IsHTTPNotFound(err) {
+		t.Fatalf("expected 404 during half-open probe, got %v", err)
+	}
+	if _, err := halfClient.GetFriendOnlines(ctx); err != nil {
+		t.Fatalf("subsequent call after 404 half-open probe deadlocked or failed: %v", err)
+	}
+	if halfLim.State() != antiban.StateClosed {
+		t.Fatalf("expected circuit closed after successful probe, got %s", halfLim.State())
 	}
 }
 

@@ -2,6 +2,7 @@ import * as React from "react";
 import { cn } from "cn";
 import {
   RefreshCwIcon,
+  SearchIcon,
   ShieldCheckIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
@@ -53,6 +54,7 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -67,7 +69,12 @@ import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
+import { formatNumber } from "@/i18n/formatters";
+import { initialsFromName } from "@/lib/initials";
+import { sanitizeImageSrc } from "@/lib/media-url";
 import { matchesSearchQuery } from "@/lib/search-normalize";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
   api,
@@ -91,17 +98,18 @@ const SCOPES_PAGE_SIZE = 25;
 
 export default function ScopesView() {
   const { accounts, activeAccountId, subscribeEvents, startAccountSync } = useWorkspace();
-  const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
+  const { onCompositionEnd, isImeComposing, blockImeEnter } = useImeEnterGuard();
   const syncProgressByAccount = useSyncProgress();
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
 
   const scopesCacheKey = `scopes:${activeAccountId ?? "all"}`;
   const [scopes, setScopes] = React.useState<ScopeDTO[]>(
     () => getCached<ScopeDTO[]>(scopesCacheKey)?.data ?? [],
   );
-  const [loading, setLoading] = React.useState(
+  const [initialLoading, setInitialLoading] = React.useState(
     () => getCached<ScopeDTO[]>(scopesCacheKey) === null,
   );
+  const [refreshing, setRefreshing] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [query, setQuery] = React.useState("");
   const [filter, setFilter] = React.useState<ScopeFilter>("all");
@@ -115,39 +123,51 @@ export default function ScopesView() {
   const lastActiveModeRef = React.useRef<Map<string, Exclude<ThreadMode, "ignore">>>(new Map());
   const wsReloadTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const reqIdRef = React.useRef(0);
+  const activeAccountIdRef = React.useRef(activeAccountId);
+  const errorGenericRef = React.useRef(t.common.errorGeneric);
+
+  React.useLayoutEffect(() => {
+    activeAccountIdRef.current = activeAccountId;
+    errorGenericRef.current = t.common.errorGeneric;
+  }, [activeAccountId, t.common.errorGeneric]);
 
   const openEditPersona = (scope: ScopeDTO) => {
     setEditing(normalizeScopeForEdit(scope));
   };
 
   const loadScopes = React.useCallback(
-    async (opts?: { silent?: boolean }) => {
+    async (opts?: { silent?: boolean; refresh?: boolean }) => {
       const reqId = ++reqIdRef.current;
       const cacheKey = `scopes:${activeAccountId ?? "all"}`;
       const cached = getCached<ScopeDTO[]>(cacheKey);
-      if (cached) {
-        setScopes(cached.data);
-        if (!opts?.silent) setLoading(false);
+      if (opts?.refresh) {
+        setRefreshing(true);
       } else if (!opts?.silent) {
-        setScopes([]);
-        setLoading(true);
+        if (cached) {
+          setScopes(cached.data);
+          setInitialLoading(false);
+        } else {
+          setScopes([]);
+          setInitialLoading(true);
+        }
       }
       setLoadError(null);
       try {
         const list = await api.scopes.list(activeAccountId);
-        setCached(cacheKey, list, 60_000);
         if (reqId !== reqIdRef.current) return;
+        setCached(cacheKey, list, 60_000);
         setScopes(list);
       } catch (err) {
         if (reqId !== reqIdRef.current) return;
-        setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
+        setLoadError(err instanceof Error ? err.message : errorGenericRef.current);
       } finally {
         if (reqId === reqIdRef.current) {
-          setLoading(false);
+          setInitialLoading(false);
+          setRefreshing(false);
         }
       }
     },
-    [activeAccountId, t.common.errorGeneric],
+    [activeAccountId],
   );
 
   React.useEffect(() => {
@@ -200,8 +220,8 @@ export default function ScopesView() {
             : null;
 
         if (payloadScope && payloadScope.account_id && payloadScope.thread_id) {
+          invalidateCache("scopes:");
           if (activeAccountId && payloadScope.account_id !== activeAccountId) return;
-          const key = `scopes:${activeAccountId ?? "all"}`;
           React.startTransition(() => {
             setScopes((prev) => {
               const exists = prev.some(
@@ -209,7 +229,7 @@ export default function ScopesView() {
                   s.account_id === payloadScope.account_id &&
                   s.thread_id === payloadScope.thread_id,
               );
-              const next = exists
+              return exists
                 ? prev.map((s) =>
                     s.account_id === payloadScope.account_id &&
                     s.thread_id === payloadScope.thread_id
@@ -217,8 +237,6 @@ export default function ScopesView() {
                       : s,
                   )
                 : [payloadScope, ...prev];
-              setCached(key, next, 60_000);
-              return next;
             });
           });
           return;
@@ -232,11 +250,11 @@ export default function ScopesView() {
             evTaskCreationMode !== null ||
             evTaskConfirmBy !== null)
         ) {
+          invalidateCache("scopes:");
           if (activeAccountId && evAid !== activeAccountId) return;
-          const key = `scopes:${activeAccountId ?? "all"}`;
           React.startTransition(() => {
-            setScopes((prev) => {
-              const next = prev.map((s) =>
+            setScopes((prev) =>
+              prev.map((s) =>
                 s.account_id === evAid && s.thread_id === evTid
                   ? {
                       ...s,
@@ -251,10 +269,8 @@ export default function ScopesView() {
                         : {}),
                     }
                   : s,
-              );
-              setCached(key, next, 60_000);
-              return next;
-            });
+              ),
+            );
           });
           return;
         }
@@ -350,6 +366,14 @@ export default function ScopesView() {
   const totalPages = Math.max(1, Math.ceil(filtered.length / SCOPES_PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
 
+  React.useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+
+  const [busyModeKeys, setBusyModeKeys] = React.useState<Set<string>>(() => new Set());
+  const modeSeqByKeyRef = React.useRef<Map<string, number>>(new Map());
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
+
   const paginatedScopes = React.useMemo(() => {
     const start = (safePage - 1) * SCOPES_PAGE_SIZE;
     return filtered.slice(start, start + SCOPES_PAGE_SIZE);
@@ -357,6 +381,14 @@ export default function ScopesView() {
 
   const handleModeChange = async (scope: ScopeDTO, nextMode: ThreadMode) => {
     const key = `${scope.account_id}:${scope.thread_id}`;
+    const reqAccountId = activeAccountIdRef.current;
+    const seq = (modeSeqByKeyRef.current.get(key) ?? 0) + 1;
+    modeSeqByKeyRef.current.set(key, seq);
+    setBusyModeKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
     if (nextMode !== "ignore") {
       lastActiveModeRef.current.set(key, nextMode);
     } else if (scope.mode !== "ignore") {
@@ -375,21 +407,32 @@ export default function ScopesView() {
         thread_type: scope.thread_type,
       });
       invalidateCache("scopes:");
-      setScopes((prev) => {
-        const next = prev.map((item) =>
+      if (modeSeqByKeyRef.current.get(key) !== seq) return;
+      if (activeAccountIdRef.current !== reqAccountId) return;
+      setScopes((prev) =>
+        prev.map((item) =>
           item.account_id === res.scope.account_id && item.thread_id === res.scope.thread_id
             ? res.scope
             : item,
-        );
-        setCached(scopesCacheKey, next, 60_000);
-        return next;
-      });
+        ),
+      );
     } catch (err) {
+      if (modeSeqByKeyRef.current.get(key) !== seq) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
-      void loadScopes();
+      if (activeAccountIdRef.current === reqAccountId) {
+        void loadScopes({ silent: true });
+      }
+    } finally {
+      if (modeSeqByKeyRef.current.get(key) === seq) {
+        setBusyModeKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
     }
   };
 
@@ -402,20 +445,29 @@ export default function ScopesView() {
   };
 
   const persistScopeUpdate = async (nextScope: ScopeDTO): Promise<boolean> => {
+    if (
+      nextScope.quiet_hours?.enabled &&
+      (nextScope.quiet_hours.start || "22:00") === (nextScope.quiet_hours.end || "07:00")
+    ) {
+      toast.add({ title: t.scopes.quietHoursSameTimeError, type: "warning" });
+      document.getElementById("scope-dialog-quiet-start")?.focus();
+      return false;
+    }
+    const reqAccountId = activeAccountIdRef.current;
     const payload = buildScopeUpdatePayload(nextScope);
     setSaving(true);
     try {
       const res = await api.scopes.update(nextScope.account_id, nextScope.thread_id, payload);
       invalidateCache("scopes:");
-      setScopes((prev) => {
-        const next = prev.map((item) =>
-          item.account_id === res.scope.account_id && item.thread_id === res.scope.thread_id
-            ? res.scope
-            : item,
+      if (activeAccountIdRef.current === reqAccountId) {
+        setScopes((prev) =>
+          prev.map((item) =>
+            item.account_id === res.scope.account_id && item.thread_id === res.scope.thread_id
+              ? res.scope
+              : item,
+          ),
         );
-        setCached(scopesCacheKey, next, 60_000);
-        return next;
-      });
+      }
       toast.add({ title: t.common.savedToast, type: "success" });
       return true;
     } catch (err) {
@@ -446,28 +498,44 @@ export default function ScopesView() {
   };
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex w-full min-w-0 flex-col gap-6">
       <PageHeader
         eyebrow={t.scopes.eyebrow}
         title={t.scopes.title}
         subtitle={t.scopes.subtitle}
         actions={
-          connectedTargetAccounts.length > 0 ? (
+          <ButtonGroup>
             <Button
               type="button"
               variant="outline"
               size="sm"
-              disabled={syncing}
-              onClick={() => void handleSyncThreads()}
+              disabled={initialLoading || refreshing}
+              onClick={() => void loadScopes({ refresh: true })}
             >
-              {syncing ? (
+              {refreshing ? (
                 <Spinner data-icon="inline-start" />
               ) : (
                 <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
               )}
-              <span>{syncButtonLabel}</span>
+              <span>{t.common.refresh}</span>
             </Button>
-          ) : undefined
+            {connectedTargetAccounts.length > 0 ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={syncing}
+                onClick={() => void handleSyncThreads()}
+              >
+                {syncing ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                )}
+                <span>{syncButtonLabel}</span>
+              </Button>
+            ) : null}
+          </ButtonGroup>
         }
       />
 
@@ -490,16 +558,16 @@ export default function ScopesView() {
             }}
           >
             <ToggleGroupItem value="all" className="tabular-nums">
-              {interpolate(t.scopes.filterAll, { count: counts.all })}
+              {interpolate(t.scopes.filterAll, { count: formatNumber(counts.all, locale) })}
             </ToggleGroupItem>
             <ToggleGroupItem value="checked" className="tabular-nums">
-              {interpolate(t.scopes.filterChecked, { count: counts.checked })}
+              {interpolate(t.scopes.filterChecked, { count: formatNumber(counts.checked, locale) })}
             </ToggleGroupItem>
             <ToggleGroupItem value="user" className="tabular-nums">
-              {interpolate(t.scopes.filterDirect, { count: counts.direct })}
+              {interpolate(t.scopes.filterDirect, { count: formatNumber(counts.direct, locale) })}
             </ToggleGroupItem>
             <ToggleGroupItem value="group" className="tabular-nums">
-              {interpolate(t.scopes.filterGroups, { count: counts.groups })}
+              {interpolate(t.scopes.filterGroups, { count: formatNumber(counts.groups, locale) })}
             </ToggleGroupItem>
           </ToggleGroup>
 
@@ -513,16 +581,23 @@ export default function ScopesView() {
       ) : null}
 
       {loadError ? (
-        <LoadErrorAlert message={loadError} onRetry={() => void loadScopes()} />
+        <LoadErrorAlert
+          message={loadError}
+          onRetry={() => void loadScopes(scopes.length > 0 ? { refresh: true } : undefined)}
+        />
       ) : null}
 
-      {loading && scopes.length === 0 ? (
+      {initialLoading && scopes.length === 0 ? (
         <SectionLoadingSkeleton variant="table" rows={4} />
       ) : loadError && scopes.length === 0 ? null : filtered.length === 0 ? (
         <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
-              <SlidersHorizontalIcon aria-hidden="true" />
+              {scopes.length === 0 ? (
+                <SlidersHorizontalIcon aria-hidden="true" />
+              ) : (
+                <SearchIcon aria-hidden="true" />
+              )}
             </EmptyMedia>
             <EmptyTitle>
               {scopes.length === 0 ? t.scopes.noScopesTitle : t.scopes.noFilterMatchesTitle}
@@ -568,7 +643,7 @@ export default function ScopesView() {
         </Empty>
       ) : (
         <div className="flex flex-col gap-4">
-        <Card className="py-0">
+        <Card padding="none">
           <Table aria-label={t.scopes.title} className="density-compact">
             <TableHeader>
               <TableRow>
@@ -610,12 +685,16 @@ export default function ScopesView() {
                   scope.reply_length && scope.reply_length in t.scopes.replyLengths
                     ? t.scopes.replyLengths[scope.reply_length as keyof typeof t.scopes.replyLengths]
                     : null;
+                const rowKey = `${scope.account_id}:${scope.thread_id}`;
+                const rowBusy = busyModeKeys.has(rowKey);
+                const safeAvatarUrl = sanitizeImageSrc(scope.avatar_url);
                 return (
-                  <ContextMenu key={`${scope.account_id}:${scope.thread_id}`}>
+                  <ContextMenu key={rowKey}>
                     <ContextMenuTrigger className="select-text" render={<TableRow />}>
                     <TableCell>
                       <Checkbox
                         checked={isChecked}
+                        disabled={rowBusy}
                         aria-label={interpolate(t.scopes.toggleReadAria, { name: threadLabel })}
                         onCheckedChange={(nextChecked) => handleToggleRead(scope, nextChecked)}
                       />
@@ -623,12 +702,10 @@ export default function ScopesView() {
                     <TableCell>
                       <div className="flex items-center gap-2.5">
                         <Avatar className="size-8 shrink-0">
-                          {scope.avatar_url ? (
-                            <AvatarImage src={scope.avatar_url} alt="" />
-                          ) : null}
+                          {safeAvatarUrl ? <AvatarImage src={safeAvatarUrl} alt="" /> : null}
                           <AvatarFallback>
                             {hasResolvedName ? (
-                              threadLabel.slice(0, 2).toUpperCase()
+                              initialsFromName(threadLabel)
                             ) : scope.thread_type === "group" ? (
                               <UsersIcon aria-hidden="true" />
                             ) : (
@@ -675,6 +752,7 @@ export default function ScopesView() {
                           size="xs"
                           variant="outline"
                           spacing={0}
+                          disabled={rowBusy}
                           aria-label={interpolate(t.scopes.modeAria, { name: threadLabel })}
                           value={[scope.mode]}
                           onValueChange={(vals) => {
@@ -716,7 +794,7 @@ export default function ScopesView() {
                                 <Badge
                                   variant="outline"
                                   tabIndex={0}
-                                  className="cursor-default outline-none"
+                                  className="cursor-default"
                                 />
                               }
                             >
@@ -796,20 +874,24 @@ export default function ScopesView() {
                       </ButtonGroup>
                     </TableCell>
                     </ContextMenuTrigger>
-                    <ContextMenuContent>
+                    <ContextMenuContent finalFocus={menuFinalFocus}>
                       <ContextMenuGroup>
                         <ContextMenuItem
                           onClick={() =>
-                            setWizardTarget({
-                              scope: normalizeScopeForEdit(scope),
-                              label: threadLabel,
-                            })
+                            runDialogAction(() =>
+                              setWizardTarget({
+                                scope: normalizeScopeForEdit(scope),
+                                label: threadLabel,
+                              }),
+                            )
                           }
                         >
                           <SparklesIcon aria-hidden="true" />
                           <span>{t.scopes.guidedSetupAction}</span>
                         </ContextMenuItem>
-                        <ContextMenuItem onClick={() => openEditPersona(scope)}>
+                        <ContextMenuItem
+                          onClick={() => runDialogAction(() => openEditPersona(scope))}
+                        >
                           <SlidersHorizontalIcon aria-hidden="true" />
                           <span>{t.scopes.editPersona}</span>
                         </ContextMenuItem>
@@ -823,16 +905,16 @@ export default function ScopesView() {
                             void handleModeChange(scope, nextMode);
                           }}
                         >
-                          <ContextMenuRadioItem value="ignore">
+                          <ContextMenuRadioItem value="ignore" disabled={rowBusy}>
                             {t.scopes.modeIgnore}
                           </ContextMenuRadioItem>
-                          <ContextMenuRadioItem value="observe">
+                          <ContextMenuRadioItem value="observe" disabled={rowBusy}>
                             {t.scopes.modeObserve}
                           </ContextMenuRadioItem>
-                          <ContextMenuRadioItem value="copilot">
+                          <ContextMenuRadioItem value="copilot" disabled={rowBusy}>
                             {t.scopes.modeCopilot}
                           </ContextMenuRadioItem>
-                          <ContextMenuRadioItem value="autonomous">
+                          <ContextMenuRadioItem value="autonomous" disabled={rowBusy}>
                             {t.scopes.modeAutonomous}
                           </ContextMenuRadioItem>
                         </ContextMenuRadioGroup>
@@ -871,7 +953,18 @@ export default function ScopesView() {
                 id="edit-persona-form"
                 noValidate
                 onCompositionEnd={onCompositionEnd}
-                onKeyDown={blockImeEnter}
+                onKeyDown={(e) => {
+                  blockImeEnter(e);
+                  if (
+                    e.key === "Enter" &&
+                    (e.metaKey || e.ctrlKey) &&
+                    !isImeComposing(e) &&
+                    !saving
+                  ) {
+                    e.preventDefault();
+                    e.currentTarget.requestSubmit();
+                  }
+                }}
                 onSubmit={handleSavePersona}
               >
                 <ScopeReplyForm
@@ -886,6 +979,11 @@ export default function ScopesView() {
             ) : null}
           </ResponsiveDialogBody>
           <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+            <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+              {SUBMIT_SHORTCUT_KEYS.map((key) => (
+                <Kbd key={key}>{key}</Kbd>
+              ))}
+            </KbdGroup>
             <Button type="submit" form="edit-persona-form" variant="brand" disabled={saving}>
               {saving ? <Spinner data-icon="inline-start" /> : null}
               <span>{t.common.save}</span>

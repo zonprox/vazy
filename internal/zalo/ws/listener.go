@@ -598,10 +598,9 @@ func (l *Listener) dispatchFrame(frame wire.WSFrame) {
 		return
 	}
 
-	// Correlation precedence: inspect reqId right after decryptFrameBody, falling back
-	// to the oldest pending waiter for the same cmd when Zalo omits reqId (e.g. 510/511, 610/611).
-	// Matched RPC replies resolve the waiter and return WITHOUT emitting a duplicate OnEvent notification.
-	if l.resolveRPC(frame.Cmd, extractReqID(decrypted), decrypted) {
+	// Correlation precedence: inspect reqId right after decryptFrameBody ONLY when an RPC waiter is active,
+	// avoiding unnecessary JSON unmarshaling on every regular incoming message frame.
+	if l.hasPendingRPC() && l.resolveRPC(frame.Cmd, extractReqID(decrypted), decrypted) {
 		return
 	}
 

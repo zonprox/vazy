@@ -43,6 +43,20 @@ type SPAHandler struct {
 	fsys    fs.FS
 	headers *HeaderPolicy
 	cache   map[string]*cachedStaticAsset
+	isHTTPS func(*http.Request) bool
+}
+
+// SetHTTPSDetector configures how SPAHandler determines whether a request arrived over HTTPS
+// (used to emit wss:// vs ws:// in dynamic connect-src when VAZY_ALLOWED_ORIGINS is unset).
+func (h *SPAHandler) SetHTTPSDetector(fn func(*http.Request) bool) {
+	h.isHTTPS = fn
+}
+
+func (h *SPAHandler) isHTTPSRequest(r *http.Request) bool {
+	if h.isHTTPS != nil {
+		return h.isHTTPS(r)
+	}
+	return r != nil && r.TLS != nil
 }
 
 // NewSPAHandler constructs an SPAHandler backed by fsys (defaulting to EmbeddedWebDist if nil).
@@ -139,8 +153,11 @@ func preloadStaticAssets(fsys fs.FS) map[string]*cachedStaticAsset {
 }
 
 func (h *SPAHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	isHTTPS := h.isHTTPSRequest(r)
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		h.headers.ApplySecurityHeaders(w, false)
+		h.headers.ApplySecurityHeadersForRequest(w, r, isHTTPS, false)
+		w.Header().Set("Allow", "GET, HEAD")
+		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -153,7 +170,8 @@ func (h *SPAHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Prevent serving directory listings, dotfiles, precompressed sidecar files directly, or Cloudflare edge config files.
 	if isForbiddenStaticPath(relPath) || isPrecompressedVariantPath(relPath) {
-		h.headers.ApplySecurityHeaders(w, false)
+		h.headers.ApplySecurityHeadersForRequest(w, r, isHTTPS, false)
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
 	}
@@ -164,7 +182,8 @@ func (h *SPAHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if path.Ext(relPath) != "" {
-			h.headers.ApplySecurityHeaders(w, false)
+			h.headers.ApplySecurityHeadersForRequest(w, r, isHTTPS, false)
+			w.Header().Set("Cache-Control", "no-store")
 			http.NotFound(w, r)
 			return
 		}
@@ -172,7 +191,8 @@ func (h *SPAHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.serveCachedAsset(w, r, indexAsset)
 			return
 		}
-		h.headers.ApplySecurityHeaders(w, false)
+		h.headers.ApplySecurityHeadersForRequest(w, r, isHTTPS, false)
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
 	}
@@ -184,7 +204,8 @@ func (h *SPAHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Missing file with an extension -> 404 (do not mask missing JS/CSS chunks with index.html).
 	if path.Ext(relPath) != "" {
-		h.headers.ApplySecurityHeaders(w, false)
+		h.headers.ApplySecurityHeadersForRequest(w, r, isHTTPS, false)
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
 	}
@@ -198,6 +219,7 @@ func (a *cachedStaticAsset) hasAnyVariant() bool {
 }
 
 func (h *SPAHandler) serveCachedAsset(w http.ResponseWriter, r *http.Request, asset *cachedStaticAsset) {
+	isHTTPS := h.isHTTPSRequest(r)
 	ae := r.Header.Get("Accept-Encoding")
 	var variant *cachedStaticVariant
 	encoding := ""
@@ -212,12 +234,12 @@ func (h *SPAHandler) serveCachedAsset(w http.ResponseWriter, r *http.Request, as
 	case asset.raw != nil:
 		variant = asset.raw
 	default:
-		h.headers.ApplySecurityHeaders(w, false)
+		h.headers.ApplySecurityHeadersForRequest(w, r, isHTTPS, false)
 		http.NotFound(w, r)
 		return
 	}
 
-	h.headers.ApplySecurityHeaders(w, true)
+	h.headers.ApplySecurityHeadersForRequest(w, r, isHTTPS, true)
 	hdr := w.Header()
 	hdr.Set("Content-Type", asset.contentType)
 	if encoding != "" {
@@ -239,6 +261,7 @@ func (h *SPAHandler) serveCachedAsset(w http.ResponseWriter, r *http.Request, as
 }
 
 func (h *SPAHandler) serveFile(w http.ResponseWriter, r *http.Request, relPath string) {
+	isHTTPS := h.isHTTPSRequest(r)
 	// Determine MIME type strictly from the UNCOMPRESSED filename BEFORE .br/.gz selection.
 	contentType := detectStaticMIME(relPath)
 
@@ -260,7 +283,7 @@ func (h *SPAHandler) serveFile(w http.ResponseWriter, r *http.Request, relPath s
 
 	f, err := h.fsys.Open(chosenPath)
 	if err != nil {
-		h.headers.ApplySecurityHeaders(w, false)
+		h.headers.ApplySecurityHeadersForRequest(w, r, isHTTPS, false)
 		http.NotFound(w, r)
 		return
 	}
@@ -268,12 +291,12 @@ func (h *SPAHandler) serveFile(w http.ResponseWriter, r *http.Request, relPath s
 
 	data, err := io.ReadAll(f)
 	if err != nil {
-		h.headers.ApplySecurityHeaders(w, false)
+		h.headers.ApplySecurityHeadersForRequest(w, r, isHTTPS, false)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
 
-	h.headers.ApplySecurityHeaders(w, true)
+	h.headers.ApplySecurityHeadersForRequest(w, r, isHTTPS, true)
 	w.Header().Set("Content-Type", contentType)
 	if encoding != "" {
 		w.Header().Set("Content-Encoding", encoding)

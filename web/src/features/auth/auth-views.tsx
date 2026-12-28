@@ -71,10 +71,18 @@ export function AuthViews() {
   const usernameRef = React.useRef<HTMLInputElement | null>(null);
   const passwordRef = React.useRef<HTMLInputElement | null>(null);
   const setupCodeRef = React.useRef<HTMLInputElement | null>(null);
+  const turnstileRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
     setPreferredLocale(locale);
   }, [locale]);
+
+  React.useEffect(() => {
+    if (typeof document !== "undefined") {
+      const pageTitle = isSetupMode ? t.auth.setupTitle : t.auth.loginTitle;
+      document.title = `${pageTitle} — ${t.common.appName}`;
+    }
+  }, [isSetupMode, t.auth.loginTitle, t.auth.setupTitle, t.common.appName]);
 
   const clearFieldError = (key: keyof AuthFieldErrors) => {
     setFieldErrors((prev) => {
@@ -115,10 +123,8 @@ export function AuthViews() {
   const turnstileRequired = formError?.kind === "turnstileRequired";
 
   const formErrorText = React.useMemo(() => {
-    if (!formError) return null;
+    if (!formError || formError.kind === "turnstileRequired") return null;
     switch (formError.kind) {
-      case "turnstileRequired":
-        return t.auth.turnstileRequired;
       case "rateLimited":
         return t.auth.rateLimited;
       case "loginFailed":
@@ -167,6 +173,7 @@ export function AuthViews() {
 
     if (needsTurnstile && !turnstileToken) {
       setFormError({ kind: "turnstileRequired" });
+      turnstileRef.current?.focus();
       return;
     }
 
@@ -217,6 +224,8 @@ export function AuthViews() {
     }
   };
 
+  const nextLocaleLabel = locale === "en" ? t.common.languageVi : t.common.languageEn;
+
   return (
     <AuthShell
       brandIcon={<VazyMark />}
@@ -224,7 +233,7 @@ export function AuthViews() {
       subtitle={isSetupMode ? t.auth.setupSubtitle : t.auth.loginSubtitle}
       skipToContentLabel={t.common.skipToContent}
       localeAction={{
-        label: t.common.languageLabel,
+        label: `${t.common.languageLabel}: ${nextLocaleLabel}`,
         displayCode: locale.toUpperCase(),
         onClick: handleToggleLocale,
       }}
@@ -246,18 +255,14 @@ export function AuthViews() {
         />
       }
     >
-      <Card className="[--card-spacing:--spacing(5)] sm:[--card-spacing:--spacing(6)]">
+      <Card>
         <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-(--card-spacing)">
           <CardContent className="flex flex-col gap-5">
             {formErrorText ? (
               <Alert variant="destructive">
                 <ShieldAlertIcon aria-hidden="true" />
                 <AlertTitle>
-                  {turnstileRequired
-                    ? t.auth.turnstileLabel
-                    : isSetupMode
-                      ? t.auth.createAdminAction
-                      : t.auth.signInAction}
+                  {isSetupMode ? t.auth.createAdminAction : t.auth.signInAction}
                 </AlertTitle>
                 <AlertDescription>{formErrorText}</AlertDescription>
               </Alert>
@@ -417,6 +422,14 @@ export function AuthViews() {
                         clearFieldError("setupCode");
                       }
                     }}
+                    onBlur={() => {
+                      if (setupCode.length > 0) {
+                        const err = validateSetupCode(setupCode);
+                        if (err) {
+                          setFieldErrors((prev) => ({ ...prev, setupCode: err }));
+                        }
+                      }
+                    }}
                   />
                   <FieldDescription id="auth-setup-code-hint">
                     {t.auth.setupCodeHint}
@@ -462,14 +475,16 @@ export function AuthViews() {
               {needsTurnstile ? (
                 <Field
                   aria-labelledby="auth-turnstile-label"
+                  aria-describedby={turnstileRequired ? "auth-turnstile-error" : undefined}
                   data-invalid={Boolean(turnstileError || turnstileRequired) || undefined}
                   data-disabled={submitting || undefined}
                 >
                   <FieldTitle id="auth-turnstile-label">{t.auth.turnstileLabel}</FieldTitle>
                   <div
-                    className="flex flex-col gap-2"
+                    ref={turnstileRef}
+                    tabIndex={-1}
                     aria-invalid={Boolean(turnstileError || turnstileRequired) || undefined}
-                    aria-describedby={turnstileRequired ? "auth-turnstile-error" : undefined}
+                    className="flex flex-col gap-2 outline-none"
                   >
                     <TurnstileWidget
                       siteKey={turnstileSiteKey}
@@ -502,7 +517,6 @@ export function AuthViews() {
                             variant="outline"
                             size="sm"
                             disabled={submitting}
-                            className="min-h-11 sm:min-h-0"
                             onClick={() => {
                               setTurnstileError(false);
                               setTurnstileResetKey((k) => k + 1);
@@ -524,7 +538,7 @@ export function AuthViews() {
           </CardContent>
 
           <CardFooter>
-            <Button type="submit" variant="brand" disabled={submitting} className="w-full">
+            <Button type="submit" variant="brand" size="lg" disabled={submitting} className="w-full">
               {submitting ? (
                 <Spinner data-icon="inline-start" />
               ) : (

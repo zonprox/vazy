@@ -8,7 +8,7 @@ import { useOptionalI18n } from "@/i18n/context"
 import { CheckIcon, CopyIcon } from "lucide-react"
 
 const codeBlockVariants = cva(
-  "group/code-block relative flex w-full min-w-0 flex-col overflow-hidden rounded-2xl text-sm has-[>[data-slot=code-block-content]:focus-visible]:ring-3 has-[>[data-slot=code-block-content]:focus-visible]:ring-ring/30 data-[size=sm]:rounded-xl data-[size=sm]:text-xs",
+  "group/code-block relative flex w-full min-w-0 flex-col overflow-clip rounded-2xl text-sm has-[>[data-slot=code-block-content]:focus-visible]:ring-3 has-[>[data-slot=code-block-content]:focus-visible]:ring-ring/30 data-[size=sm]:rounded-xl data-[size=sm]:text-xs",
   {
     variants: {
       variant: {
@@ -119,7 +119,12 @@ function CodeBlockCopyButton({
         )}
         onClick={(event) => {
           onClick?.(event)
-          navigator.clipboard
+          const clipboard = navigator.clipboard
+          if (!clipboard?.writeText) {
+            toast.add({ title: t.common.errorGeneric, type: "error" })
+            return
+          }
+          clipboard
             .writeText(value)
             .then(() => setCopied(true))
             .catch(() => {

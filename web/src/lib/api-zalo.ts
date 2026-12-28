@@ -77,7 +77,7 @@ export const ZALO_REACTIONS: readonly ZaloReactionSpec[] = [
   { code: "/-weak", glyph: "👎", labelKey: "dislike", category: "other" },
   { code: "/-rose", glyph: "🌹", labelKey: "rose", category: "love" },
   { code: "/-fade", glyph: "🥀", labelKey: "wilted", category: "sad" },
-  { code: "/-break", glyph: "💔", labelKey: "speechless", category: "sad" },
+  { code: "/-break", glyph: "💔", labelKey: "brokenHeart", category: "sad" },
   { code: "/-bd", glyph: "🎂", labelKey: "cake", category: "happy" },
   { code: "/-beer", glyph: "🍻", labelKey: "cheers", category: "happy" },
   { code: ":handclap", glyph: "👏", labelKey: "clap", category: "happy" },
@@ -88,15 +88,15 @@ export const ZALO_REACTIONS: readonly ZaloReactionSpec[] = [
   { code: "/-punch", glyph: "👊", labelKey: "fistBump", category: "other" },
   { code: "/-li", glyph: "☀️", labelKey: "sun", category: "happy" },
   { code: "/-bome", glyph: "💣", labelKey: "bomb", category: "surprise" },
-  { code: "|-)", glyph: "😴", labelKey: "smile", category: "other" },
-  { code: ":-bye", glyph: "👋", labelKey: "celebrate", category: "happy" },
-  { code: "$-)", glyph: "🤑", labelKey: "hundred", category: "funny" },
-  { code: "/-shit", glyph: "💩", labelKey: "tongue", category: "funny" },
+  { code: "|-)", glyph: "😴", labelKey: "sleepy", category: "other" },
+  { code: ":-bye", glyph: "👋", labelKey: "wave", category: "happy" },
+  { code: "$-)", glyph: "🤑", labelKey: "moneyMouth", category: "funny" },
+  { code: "/-shit", glyph: "💩", labelKey: "poop", category: "funny" },
   { code: "/-share", glyph: "🙌", labelKey: "party", category: "happy" },
-  { code: "/-no", glyph: "🙅", labelKey: "triumph", category: "other" },
-  { code: "/-bad", glyph: "👎", labelKey: "rain", category: "sad" },
-  { code: ":wipe", glyph: "😅", labelKey: "smirk", category: "funny" },
-  { code: ":-dig", glyph: "🤔", labelKey: "smooch", category: "other" },
+  { code: "/-no", glyph: "🙅", labelKey: "nope", category: "other" },
+  { code: "/-bad", glyph: "👎", labelKey: "dislike", category: "sad" },
+  { code: ":wipe", glyph: "😅", labelKey: "sweatSmile", category: "funny" },
+  { code: ":-dig", glyph: "🤔", labelKey: "thinking", category: "other" },
 ] as const;
 
 export const ZALO_QUICK_REACTIONS = ZALO_REACTIONS.slice(0, 6);
@@ -747,12 +747,14 @@ export const zaloApi = {
     previewDocument: (
       accountId: string,
       params: { url: string; filename?: string; mime?: string },
+      options?: { signal?: AbortSignal },
     ) => {
       const qs = new URLSearchParams({ url: params.url });
       if (params.filename) qs.set("filename", params.filename);
       if (params.mime) qs.set("mime", params.mime);
       return requestJSON<DocumentPreviewDTO>(
         `${acctBase(accountId)}/media/preview?${qs.toString()}`,
+        options?.signal ? { signal: options.signal } : undefined,
       );
     },
   },

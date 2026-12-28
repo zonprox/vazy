@@ -55,9 +55,15 @@ export function SearchableCombobox({
   const { t } = useOptionalI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
 
+  const effectiveItems = React.useMemo(() => {
+    if (!value) return items;
+    if (items.some((item) => item.value === value)) return items;
+    return [{ value, label: value }, ...items];
+  }, [items, value]);
+
   const selectedItem = React.useMemo(
-    () => (value ? (items.find((item) => item.value === value) ?? null) : null),
-    [items, value],
+    () => (value ? (effectiveItems.find((item) => item.value === value) ?? null) : null),
+    [effectiveItems, value],
   );
 
   const filterItem = React.useCallback(
@@ -74,7 +80,7 @@ export function SearchableCombobox({
 
   return (
     <Combobox<SearchableComboboxOption>
-      items={items}
+      items={effectiveItems}
       value={selectedItem}
       disabled={disabled}
       itemToStringLabel={(item) => item.label}

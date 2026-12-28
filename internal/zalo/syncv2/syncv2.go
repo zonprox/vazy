@@ -132,7 +132,6 @@ type Runner struct {
 
 	mu         sync.Mutex
 	cachedHash string
-	cachedWASM []byte
 }
 
 // NewRunner creates a Sync v2 Runner with a global 1-permit semaphore.
@@ -214,11 +213,10 @@ func (r *Runner) EnsureWASM(ctx context.Context, chatBaseURL string) (string, []
 	r.mu.Lock()
 	customFetcher := r.wasmFetcher
 	cachedHash := r.cachedHash
-	cachedBytes := r.cachedWASM
 	r.mu.Unlock()
 
-	if cachedHash != "" && len(cachedBytes) > 0 {
-		return cachedHash, cachedBytes, nil
+	if cachedHash != "" {
+		return cachedHash, nil, nil
 	}
 
 	if customFetcher != nil {
@@ -231,7 +229,6 @@ func (r *Runner) EnsureWASM(ctx context.Context, chatBaseURL string) (string, []
 		}
 		r.mu.Lock()
 		r.cachedHash = "test"
-		r.cachedWASM = wasmBytes
 		r.mu.Unlock()
 		return "test", wasmBytes, nil
 	}
@@ -285,9 +282,9 @@ func (r *Runner) EnsureWASM(ctx context.Context, chatBaseURL string) (string, []
 		return "", nil, err
 	}
 
+	// Retain only cachedHash after validation so up to 16 MiB of raw WASM bytes are not pinned in RAM forever.
 	r.mu.Lock()
 	r.cachedHash = wasmHash
-	r.cachedWASM = wasmBytes
 	r.mu.Unlock()
 	return wasmHash, wasmBytes, nil
 }

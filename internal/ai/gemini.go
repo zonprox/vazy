@@ -216,12 +216,10 @@ func (g *GeminiProvider) Reason(ctx context.Context, req ReasonRequest) (ReasonR
 			}
 		case roleTool:
 			for _, tr := range msg.ToolResults {
-				name := tr.Name
-				isErr := tr.IsError
 				steps = append(steps, imodels.NewStep(imodels.FunctionResultStep{
 					CallID:  tr.CallID,
-					Name:    &name,
-					IsError: &isErr,
+					Name:    new(tr.Name),
+					IsError: new(tr.IsError),
 					Result:  imodels.NewFunctionResultStepResultUnion(tr.Content),
 				}))
 			}
@@ -354,15 +352,17 @@ func (g *GeminiProvider) Embed(ctx context.Context, texts []string) ([][]float32
 	for i, txt := range texts {
 		contents[i] = genai.NewContentFromText(txt, genai.RoleUser)
 	}
-	dims := int32(VectorDims)
 	resp, err := g.client.Models.EmbedContent(ctx, g.embeddingModel, contents, &genai.EmbedContentConfig{
-		OutputDimensionality: &dims,
+		OutputDimensionality: new(int32(VectorDims)),
 		AutoTruncate:         true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("gemini embedContent: %w", err)
 	}
-	if resp == nil || len(resp.Embeddings) != len(texts) {
+	if resp == nil {
+		return nil, errors.New("gemini embedContent returned nil response")
+	}
+	if len(resp.Embeddings) != len(texts) {
 		return nil, fmt.Errorf("gemini embedContent returned %d embeddings, want %d", len(resp.Embeddings), len(texts))
 	}
 
@@ -381,18 +381,15 @@ func (g *GeminiProvider) Embed(ctx context.Context, texts []string) ([][]float32
 }
 
 func newInteractionsStringInput(s string) *imodels.InteractionsInput {
-	v := imodels.NewInteractionsInput(s)
-	return &v
+	return new(imodels.NewInteractionsInput(s))
 }
 
 func newInteractionsStepsInput(steps []imodels.Step) *imodels.InteractionsInput {
-	v := imodels.NewInteractionsInput(steps)
-	return &v
+	return new(imodels.NewInteractionsInput(steps))
 }
 
 func newInteractionsContentInput(items []imodels.Content) *imodels.InteractionsInput {
-	v := imodels.NewInteractionsInput(items)
-	return &v
+	return new(imodels.NewInteractionsInput(items))
 }
 
 func extractInteractionText(resp *operations.CreateInteractionResponse) string {

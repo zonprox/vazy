@@ -54,7 +54,6 @@ export function useVirtualList<T>({
   const viewportElRef = React.useRef<HTMLDivElement | null>(null);
   const spacerElRef = React.useRef<HTMLDivElement | null>(null);
   const windowElRef = React.useRef<HTMLDivElement | null>(null);
-  const cleanupViewportRef = React.useRef<(() => void) | null>(null);
   const latestTotalHeightRef = React.useRef<number>(0);
   const latestOffsetYRef = React.useRef<number>(0);
 
@@ -141,9 +140,6 @@ export function useVirtualList<T>({
   }, [items, getItemKey]);
 
   const viewportRef = React.useCallback((el: HTMLDivElement | null) => {
-    if (el === viewportElRef.current) return;
-    cleanupViewportRef.current?.();
-    cleanupViewportRef.current = null;
     viewportElRef.current = el;
     if (!el) return;
 
@@ -171,17 +167,12 @@ export function useVirtualList<T>({
       ro.observe(el);
     }
 
-    cleanupViewportRef.current = () => {
+    return () => {
       el.removeEventListener("scroll", onScroll);
       ro?.disconnect();
-    };
-  }, []);
-
-  React.useEffect(() => {
-    return () => {
-      cleanupViewportRef.current?.();
-      cleanupViewportRef.current = null;
-      viewportElRef.current = null;
+      if (viewportElRef.current === el) {
+        viewportElRef.current = null;
+      }
     };
   }, []);
 
@@ -266,10 +257,10 @@ export function useVirtualList<T>({
   }, [items.length, offsets, clampedScrollTop, effectiveHeight, overscan]);
 
   const offsetY = offsets[startIndex] ?? 0;
-  latestTotalHeightRef.current = totalHeight;
-  latestOffsetYRef.current = offsetY;
 
   React.useLayoutEffect(() => {
+    latestTotalHeightRef.current = totalHeight;
+    latestOffsetYRef.current = offsetY;
     spacerElRef.current?.style.setProperty("--virtual-total-h", `${totalHeight}px`);
     windowElRef.current?.style.setProperty("--virtual-offset-y", `${offsetY}px`);
   }, [totalHeight, offsetY]);

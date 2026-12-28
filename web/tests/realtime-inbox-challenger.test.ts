@@ -648,7 +648,12 @@ describe("Virtual List & Inbox State Challenger Probes", () => {
     );
     assert.equal(pubHeaders, distHeaders);
     assert.equal(distHeaders, goHeaders);
-    assert.match(pubHeaders, /connect-src 'self' wss: https:\/\/challenges\.cloudflare\.com/);
+    assert.match(pubHeaders, /connect-src 'self' https:\/\/challenges\.cloudflare\.com/);
+    assert.equal(/\bwss:\s/.test(pubHeaders), false, "Static _headers must not allow wildcard wss:");
+    const edgeWorker = readFileSync(resolve(REPO_ROOT, "cloudflare/edge-worker.ts"), "utf8");
+    const fullWorker = readFileSync(resolve(REPO_ROOT, "cloudflare/worker.ts"), "utf8");
+    assert.match(edgeWorker, /connect-src 'self' \$\{wsOrigin\} https:\/\/challenges\.cloudflare\.com/);
+    assert.match(fullWorker, /connect-src 'self' \$\{wsOrigin\} https:\/\/challenges\.cloudflare\.com/);
 
     const { en } = await import("../src/i18n/en.ts");
     const { vi } = await import("../src/i18n/vi.ts");
