@@ -9,6 +9,7 @@ import {
   SearchXIcon,
 } from "lucide-react";
 import { CopyButton } from "@/components/copy-button";
+import { HighlightedCodeBlock } from "@/components/highlighted-code-block";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -22,19 +23,11 @@ import {
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
 import { Card, CardContent } from "@/components/ui/card";
-import {
-  CodeBlock,
-  CodeBlockActions,
-  CodeBlockContent,
-  CodeBlockCopyButton,
-  CodeBlockHeader,
-  CodeBlockTitle,
-} from "@/components/ui/code-block";
 import {
   Empty,
   EmptyDescription,
@@ -64,6 +57,7 @@ import {
   type DocumentPreviewSheetDTO,
 } from "@/lib/api-zalo";
 import { getDocumentFormatLabel } from "@/lib/doc-preview";
+import { resolveHighlightLanguage } from "@/lib/highlighter";
 import { sanitizeSameOriginMediaUrl } from "@/lib/media-url";
 import { createSearchMatcher } from "@/lib/search-normalize";
 import type { DocumentPreviewItem } from "./types";
@@ -217,8 +211,12 @@ function DocumentBlocksRenderer({
           const [firstRow, ...bodyRows] = blk.rows;
           return (
             <Card key={`tbl-${idx}`} variant="surface" size="sm" padding="none">
-              <CardContent className="p-0">
-                <ScrollArea orientation="horizontal" className="w-full">
+              <CardContent padding="none">
+                <ScrollArea
+                  orientation="horizontal"
+                  className="w-full"
+                  viewportClassName="scroll-fade-x"
+                >
                   <Table
                     scrollable={false}
                     aria-label={tableAriaLabel}
@@ -327,14 +325,18 @@ function SheetTableView({
   return (
     <div className="flex flex-col gap-3">
       <Card variant="surface" size="sm" padding="none">
-        <CardContent className="p-0">
-          <ScrollArea orientation="both" className="h-[50dvh] w-full">
+        <CardContent padding="none">
+          <ScrollArea
+            orientation="both"
+            className="h-[50dvh] w-full"
+            viewportClassName="scroll-fade"
+          >
             <Table
               scrollable={false}
               aria-label={sheet.name}
               className="density-compact"
             >
-              <TableHeader className="sticky top-0 bg-muted">
+              <TableHeader className="sticky top-0 z-10 bg-muted">
                 <TableRow>
                   <TableHead className="w-11 text-end text-muted-foreground tabular-nums">#</TableHead>
                   {headers.map((h, idx) => (
@@ -622,19 +624,21 @@ export function DocumentPreviewDialog({
               {item?.fileName || t.inbox.previewTitleFallback}
             </span>
           </ResponsiveDialogTitle>
-          <ResponsiveDialogDescription className="flex flex-wrap items-center gap-1.5 pt-1">
-            {formatLabel ? <Badge variant="secondary">{formatLabel}</Badge> : null}
-            {preview?.byte_size || item?.fileSize ? (
-              <Badge variant="outline" className="tabular-nums">
-                {formatFileSize(preview?.byte_size || item?.fileSize || 0, locale)}
-              </Badge>
-            ) : null}
-            {summaryBadge ? (
-              <Badge variant="outline" className="tabular-nums">
-                {summaryBadge}
-              </Badge>
-            ) : null}
-          </ResponsiveDialogDescription>
+          {formatLabel || preview?.byte_size || item?.fileSize || summaryBadge ? (
+            <ResponsiveDialogDescription className="flex flex-wrap items-center gap-1.5 pt-1">
+              {formatLabel ? <Badge variant="secondary">{formatLabel}</Badge> : null}
+              {preview?.byte_size || item?.fileSize ? (
+                <Badge variant="outline" className="tabular-nums">
+                  {formatFileSize(preview?.byte_size || item?.fileSize || 0, locale)}
+                </Badge>
+              ) : null}
+              {summaryBadge ? (
+                <Badge variant="outline" className="tabular-nums">
+                  {summaryBadge}
+                </Badge>
+              ) : null}
+            </ResponsiveDialogDescription>
+          ) : null}
         </ResponsiveDialogHeader>
 
         <ResponsiveDialogBody className="flex min-h-0 flex-col gap-3">
@@ -655,6 +659,7 @@ export function DocumentPreviewDialog({
                   ) : (
                     <InfoIcon aria-hidden="true" />
                   )}
+                  <AlertTitle>{t.inbox.previewNoticeTitle}</AlertTitle>
                   <AlertDescription>{noticeText}</AlertDescription>
                 </Alert>
               ) : null}
@@ -720,8 +725,8 @@ export function DocumentPreviewDialog({
                   </Empty>
                 ) : pages.length === 1 && pages[0] ? (
                   <Card variant="surface" size="sm" padding="none">
-                    <CardContent className="p-0">
-                      <ScrollArea className="h-[54dvh] w-full">
+                    <CardContent padding="none">
+                      <ScrollArea className="h-[54dvh] w-full" viewportClassName="scroll-fade-y">
                         <div className="p-4 sm:p-5">
                           <DocumentBlocksRenderer
                             blocks={pages[0].blocks}
@@ -746,8 +751,8 @@ export function DocumentPreviewDialog({
                     {pages.map((pg, idx) => (
                       <TabsContent key={`panel-pg-${idx}`} value={String(idx)} className="mt-0">
                         <Card variant="surface" size="sm" padding="none">
-                          <CardContent className="p-0">
-                            <ScrollArea className="h-[50dvh] w-full">
+                          <CardContent padding="none">
+                            <ScrollArea className="h-[50dvh] w-full" viewportClassName="scroll-fade-y">
                               <div className="p-4 sm:p-5">
                                 <DocumentBlocksRenderer
                                   blocks={pg.blocks}
@@ -767,21 +772,18 @@ export function DocumentPreviewDialog({
                   </Tabs>
                 )
               ) : (
-                <CodeBlock size="sm" className="max-h-[56dvh]">
-                  <CodeBlockHeader>
-                    <CodeBlockTitle>{preview.language || formatLabel}</CodeBlockTitle>
-                    <CodeBlockActions>
-                      <CodeBlockCopyButton value={preview.text ?? ""} />
-                    </CodeBlockActions>
-                  </CodeBlockHeader>
-                  <CodeBlockContent
-                    lineNumbers={(preview.line_count ?? 0) <= 400 && (preview.text?.length ?? 0) <= 40_000}
-                    wrap
-                    className="max-h-[48dvh]"
-                  >
-                    {preview.text ?? ""}
-                  </CodeBlockContent>
-                </CodeBlock>
+                <HighlightedCodeBlock
+                  code={preview.text ?? ""}
+                  language={resolveHighlightLanguage(preview.language, item?.fileName)}
+                  title={preview.language || formatLabel}
+                  size="sm"
+                  wrap
+                  lineNumbers={
+                    (preview.line_count ?? 0) <= 400 && (preview.text?.length ?? 0) <= 40_000
+                  }
+                  className="max-h-[56dvh]"
+                  contentClassName="max-h-[48dvh]"
+                />
               )}
             </>
           )}
@@ -796,14 +798,13 @@ export function DocumentPreviewDialog({
                   label={t.inbox.previewCopyText}
                   copiedLabel={t.inbox.previewCopied}
                   variant="outline"
-                  size="sm"
+                  size="default"
                   iconOnly={false}
                 />
               ) : null}
               {safeDownloadUrl ? (
                 <Button
                   variant="outline"
-                  size="sm"
                   nativeButton={false}
                   render={
                     <a

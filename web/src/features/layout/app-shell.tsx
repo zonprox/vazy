@@ -115,7 +115,7 @@ function SidebarAccountSwitcher({
   setActiveAccountId: (id: string | null) => void;
   navigate: (next: AppRoute) => void;
 }) {
-  const { isMobile, setOpenMobile } = useSidebar();
+  const { isMobile, setOpenMobile, state } = useSidebar();
   const { locale, t } = useI18n();
 
   const activeAccount = React.useMemo(
@@ -141,44 +141,57 @@ function SidebarAccountSwitcher({
     <SidebarMenu>
       <SidebarMenuItem>
         <DropdownMenu>
-          <DropdownMenuTrigger
-            render={
-              <SidebarMenuButton
-                size="lg"
-                aria-label={`${t.nav.accountSwitcherLabel}: ${activeAccountDisplay}`}
-                className="data-open:bg-sidebar-accent data-open:text-sidebar-accent-foreground group-data-[collapsible=icon]:justify-center"
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <DropdownMenuTrigger
+                  render={
+                    <SidebarMenuButton
+                      size="lg"
+                      aria-label={`${t.nav.accountSwitcherLabel}: ${activeAccountDisplay}`}
+                      className="data-open:bg-sidebar-accent data-open:text-sidebar-accent-foreground group-data-[collapsible=icon]:justify-center"
+                    />
+                  }
+                />
+              }
+            >
+              {activeAccount ? (
+                <Avatar className="group-data-[collapsible=icon]:size-7">
+                  {activeAvatarSrc ? (
+                    <AvatarImage
+                      src={activeAvatarSrc}
+                      alt={activeAccount.display_name || activeAccount.label}
+                    />
+                  ) : null}
+                  <AvatarFallback>{initialsFromName(activeAccount.label)}</AvatarFallback>
+                  <AccountAvatarBadge status={activeAccount.status} />
+                </Avatar>
+              ) : (
+                <Avatar className="group-data-[collapsible=icon]:size-7">
+                  <AvatarFallback className="bg-sidebar-accent text-sidebar-accent-foreground">
+                    <LayersIcon aria-hidden="true" />
+                  </AvatarFallback>
+                </Avatar>
+              )}
+              <div className="grid min-w-0 flex-1 text-start text-sm leading-tight group-data-[collapsible=icon]:hidden">
+                <span className="truncate font-medium">{activeAccountDisplay}</span>
+                <span className="truncate text-xs text-muted-foreground tabular-nums">
+                  {sublabel}
+                </span>
+              </div>
+              <ChevronsUpDownIcon
+                className="ms-auto group-data-[collapsible=icon]:hidden"
+                aria-hidden="true"
               />
-            }
-          >
-            {activeAccount ? (
-              <Avatar className="group-data-[collapsible=icon]:size-7">
-                {activeAvatarSrc ? (
-                  <AvatarImage
-                    src={activeAvatarSrc}
-                    alt={activeAccount.display_name || activeAccount.label}
-                  />
-                ) : null}
-                <AvatarFallback>{initialsFromName(activeAccount.label)}</AvatarFallback>
-                <AccountAvatarBadge status={activeAccount.status} />
-              </Avatar>
-            ) : (
-              <Avatar className="group-data-[collapsible=icon]:size-7">
-                <AvatarFallback className="bg-sidebar-accent text-sidebar-accent-foreground">
-                  <LayersIcon aria-hidden="true" />
-                </AvatarFallback>
-              </Avatar>
-            )}
-            <div className="grid min-w-0 flex-1 text-start text-sm leading-tight group-data-[collapsible=icon]:hidden">
-              <span className="truncate font-medium">{activeAccountDisplay}</span>
-              <span className="truncate text-xs text-muted-foreground tabular-nums">
-                {sublabel}
-              </span>
-            </div>
-            <ChevronsUpDownIcon
-              className="ms-auto group-data-[collapsible=icon]:hidden"
-              aria-hidden="true"
-            />
-          </DropdownMenuTrigger>
+            </TooltipTrigger>
+            <TooltipContent
+              side="right"
+              align="center"
+              hidden={state !== "collapsed" || isMobile}
+            >
+              {activeAccountDisplay} · {sublabel}
+            </TooltipContent>
+          </Tooltip>
 
           <DropdownMenuContent
             className="min-w-60"
@@ -340,34 +353,47 @@ function SidebarUserMenu({
   navigate: (next: AppRoute) => void;
   signOut: () => Promise<void>;
 }) {
-  const { isMobile, setOpenMobile } = useSidebar();
+  const { isMobile, setOpenMobile, state } = useSidebar();
   const { t } = useI18n();
 
   return (
     <SidebarMenu>
       <SidebarMenuItem>
         <DropdownMenu>
-          <DropdownMenuTrigger
-            render={
-              <SidebarMenuButton
-                size="lg"
-                aria-label={`${t.nav.userMenuLabel}: ${displayName}`}
-                className="data-open:bg-sidebar-accent data-open:text-sidebar-accent-foreground group-data-[collapsible=icon]:justify-center"
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <DropdownMenuTrigger
+                  render={
+                    <SidebarMenuButton
+                      size="lg"
+                      aria-label={`${t.nav.userMenuLabel}: ${displayName}`}
+                      className="data-open:bg-sidebar-accent data-open:text-sidebar-accent-foreground group-data-[collapsible=icon]:justify-center"
+                    />
+                  }
+                />
+              }
+            >
+              <Avatar className="group-data-[collapsible=icon]:size-7">
+                <AvatarFallback>{initials}</AvatarFallback>
+              </Avatar>
+              <div className="grid min-w-0 flex-1 text-start text-sm leading-tight group-data-[collapsible=icon]:hidden">
+                <span className="truncate font-medium">{displayName}</span>
+                <span className="truncate text-xs text-muted-foreground">@{username}</span>
+              </div>
+              <ChevronsUpDownIcon
+                className="ms-auto group-data-[collapsible=icon]:hidden"
+                aria-hidden="true"
               />
-            }
-          >
-            <Avatar className="group-data-[collapsible=icon]:size-7">
-              <AvatarFallback>{initials}</AvatarFallback>
-            </Avatar>
-            <div className="grid min-w-0 flex-1 text-start text-sm leading-tight group-data-[collapsible=icon]:hidden">
-              <span className="truncate font-medium">{displayName}</span>
-              <span className="truncate text-xs text-muted-foreground">@{username}</span>
-            </div>
-            <ChevronsUpDownIcon
-              className="ms-auto group-data-[collapsible=icon]:hidden"
-              aria-hidden="true"
-            />
-          </DropdownMenuTrigger>
+            </TooltipTrigger>
+            <TooltipContent
+              side="right"
+              align="center"
+              hidden={state !== "collapsed" || isMobile}
+            >
+              {displayName} (@{username})
+            </TooltipContent>
+          </Tooltip>
 
           <DropdownMenuContent
             className="min-w-56"
@@ -685,6 +711,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     variant="secondary"
                     className="h-6 max-w-24 rounded-e-none"
                   />
+                  <ButtonGroupSeparator />
                   <Tooltip>
                     <TooltipTrigger
                       render={
@@ -713,7 +740,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       type="button"
                       variant="outline"
                       size="sm"
-                      className="w-8 px-0 sm:w-auto sm:px-3"
+                      className="size-8 px-0 has-data-[icon=inline-start]:ps-0 sm:w-auto sm:px-3 sm:has-data-[icon=inline-start]:ps-2"
                       aria-label={t.nav.commandPaletteAction}
                       onClick={() => handleCommandOpenChange(true)}
                     />

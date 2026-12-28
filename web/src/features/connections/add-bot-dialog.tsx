@@ -13,6 +13,7 @@ import {
 import { Button } from "@/components/ui/button";
 import {
   Field,
+  FieldContent,
   FieldDescription,
   FieldError,
   FieldGroup,
@@ -20,6 +21,7 @@ import {
   FieldTitle,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import {
   Select,
   SelectContent,
@@ -29,27 +31,34 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useI18n } from "@/i18n/context";
-import { api, type ZaloAccountDTO } from "@/lib/api";
+import { api, type ZaloAccountDTO, type ZaloBotDTO } from "@/lib/api";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
 export function AddBotDialog({
   open,
+  bot = null,
   onOpenChange,
   accounts,
-  onCreated,
+  onSaved,
   onCompositionEnd,
   blockImeEnter,
 }: {
   open: boolean;
+  bot?: ZaloBotDTO | null;
   onOpenChange: (open: boolean) => void;
   accounts: ZaloAccountDTO[];
-  onCreated: () => Promise<void>;
+  onSaved: () => Promise<void>;
   onCompositionEnd: React.CompositionEventHandler<HTMLElement>;
   blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }) {
   const { t } = useI18n();
+  const { onCompositionEnd: onFormCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const isEdit = bot !== null;
   const labelRef = React.useRef<HTMLInputElement | null>(null);
   const tokenRef = React.useRef<HTMLInputElement | null>(null);
   const ownersRef = React.useRef<HTMLInputElement | null>(null);
@@ -60,6 +69,12 @@ export function AddBotDialog({
   const [boundAccountId, setBoundAccountId] = React.useState<string | null>(null);
   const [ownerIds, setOwnerIds] = React.useState("");
   const [webhookSecret, setWebhookSecret] = React.useState("");
+  const [enabled, setEnabled] = React.useState(true);
+  const [touched, setTouched] = React.useState<{
+    label?: boolean;
+    token?: boolean;
+    owners?: boolean;
+  }>({});
   const [errors, setErrors] = React.useState<{
     label?: string;
     token?: string;
@@ -75,9 +90,31 @@ export function AddBotDialog({
       setBoundAccountId(null);
       setOwnerIds("");
       setWebhookSecret("");
+      setEnabled(true);
+      setTouched({});
       setErrors({});
+      return;
     }
-  }, [open]);
+    if (bot) {
+      setLabel(bot.label);
+      setToken("");
+      setMode(bot.mode === "webhook" ? "webhook" : "polling");
+      setBoundAccountId(bot.bound_account_id ?? null);
+      setOwnerIds(bot.owner_ids.join(", "));
+      setWebhookSecret("");
+      setEnabled(bot.enabled);
+    } else {
+      setLabel("");
+      setToken("");
+      setMode("polling");
+      setBoundAccountId(null);
+      setOwnerIds("");
+      setWebhookSecret("");
+      setEnabled(true);
+    }
+    setTouched({});
+    setErrors({});
+  }, [open, bot]);
 
   const accountColorMap = React.useMemo(
     () => new Map(accounts.map((a) => [a.id, a.color_tag])),
@@ -100,10 +137,11 @@ export function AddBotDialog({
       .filter(Boolean);
     const nextErrors: { label?: string; token?: string; owners?: string } = {};
     if (!label.trim()) nextErrors.label = t.common.fieldRequired;
-    if (!token.trim()) nextErrors.token = t.common.fieldRequired;
+    if (!isEdit && !token.trim()) nextErrors.token = t.common.fieldRequired;
     if (owners.length === 0) nextErrors.owners = t.common.fieldRequired;
 
     if (Object.keys(nextErrors).length > 0) {
+      setTouched({ label: true, token: true, owners: true });
       setErrors(nextErrors);
       if (nextErrors.label) labelRef.current?.focus();
       else if (nextErrors.token) tokenRef.current?.focus();
@@ -114,23 +152,31 @@ export function AddBotDialog({
     setErrors({});
     setSubmitting(true);
     try {
-      await api.bots.create({
-        label: label.trim(),
-        bot_token: token.trim(),
-        mode,
-        bound_account_id: boundAccountId,
-        owner_ids: owners,
-        ...(webhookSecret.trim() ? { webhook_secret: webhookSecret.trim() } : {}),
-      });
-      toast.add({ title: t.connections.botCreatedToast, type: "success" });
+      if (isEdit && bot) {
+        await api.bots.update(bot.id, {
+          label: label.trim(),
+          mode,
+          bound_account_id: boundAccountId,
+          owner_ids: owners,
+          enabled,
+          ...(mode === "webhook" && webhookSecret.trim()
+            ? { webhook_secret: webhookSecret.trim() }
+            : {}),
+        });
+        toast.add({ title: t.connections.botUpdatedToast, type: "success" });
+      } else {
+        await api.bots.create({
+          label: label.trim(),
+          bot_token: token.trim(),
+          mode,
+          bound_account_id: boundAccountId,
+          owner_ids: owners,
+          ...(webhookSecret.trim() ? { webhook_secret: webhookSecret.trim() } : {}),
+        });
+        toast.add({ title: t.connections.botCreatedToast, type: "success" });
+      }
       onOpenChange(false);
-      setLabel("");
-      setToken("");
-      setMode("polling");
-      setBoundAccountId(null);
-      setOwnerIds("");
-      setWebhookSecret("");
-      await onCreated();
+      await onSaved();
     } catch (err) {
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
@@ -149,21 +195,40 @@ export function AddBotDialog({
         if (!nextOpen) {
           setToken("");
           setWebhookSecret("");
+          setTouched({});
           setErrors({});
         }
         onOpenChange(nextOpen);
       }}
     >
-      <ResponsiveDialogContent>
+      <ResponsiveDialogContent initialFocus={labelRef}>
         <ResponsiveDialogHeader>
-          <ResponsiveDialogTitle>{t.connections.botDialogTitle}</ResponsiveDialogTitle>
+          <ResponsiveDialogTitle>
+            {isEdit ? t.connections.editBotDialogTitle : t.connections.botDialogTitle}
+          </ResponsiveDialogTitle>
           <ResponsiveDialogDescription>
-            {t.connections.botDialogDescription}
+            {isEdit ? t.connections.editBotDialogDescription : t.connections.botDialogDescription}
           </ResponsiveDialogDescription>
         </ResponsiveDialogHeader>
 
         <ResponsiveDialogBody>
-          <form id="add-bot-form" onSubmit={handleSubmit} noValidate>
+          <form
+            id="add-bot-form"
+            onCompositionEnd={onFormCompositionEnd}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Enter" &&
+                (e.metaKey || e.ctrlKey) &&
+                !isImeComposing(e) &&
+                !submitting
+              ) {
+                e.preventDefault();
+                e.currentTarget.requestSubmit();
+              }
+            }}
+            onSubmit={handleSubmit}
+            noValidate
+          >
             <FieldGroup>
               <Field
                 data-invalid={errors.label ? true : undefined}
@@ -182,6 +247,7 @@ export function AddBotDialog({
                   onKeyDown={blockImeEnter}
                   onChange={(e) => {
                     setLabel(e.target.value);
+                    setTouched((prev) => (prev.label ? prev : { ...prev, label: true }));
                     if (errors.label && e.target.value.trim()) {
                       setErrors((prev) => {
                         const next = { ...prev };
@@ -191,48 +257,53 @@ export function AddBotDialog({
                     }
                   }}
                   onBlur={() => {
-                    if (!label.trim()) {
+                    if (touched.label && !label.trim()) {
                       setErrors((prev) => ({ ...prev, label: t.common.fieldRequired }));
                     }
                   }}
                 />
                 {errors.label ? <FieldError id="bot-label-error">{errors.label}</FieldError> : null}
               </Field>
-              <Field
-                data-invalid={errors.token ? true : undefined}
-                data-disabled={submitting || undefined}
-              >
-                <FieldLabel htmlFor="bot-token">{t.connections.botTokenField}</FieldLabel>
-                <PasswordInput
-                  ref={tokenRef}
-                  id="bot-token"
-                  autoComplete="off"
-                  required
-                  disabled={submitting}
-                  inputClassName="font-mono"
-                  value={token}
-                  aria-invalid={Boolean(errors.token)}
-                  aria-describedby={errors.token ? "bot-token-error" : undefined}
-                  onCompositionEnd={onCompositionEnd}
-                  onKeyDown={blockImeEnter}
-                  onChange={(e) => {
-                    setToken(e.target.value);
-                    if (errors.token && e.target.value.trim()) {
-                      setErrors((prev) => {
-                        const next = { ...prev };
-                        delete next.token;
-                        return next;
-                      });
-                    }
-                  }}
-                  onBlur={() => {
-                    if (!token.trim()) {
-                      setErrors((prev) => ({ ...prev, token: t.common.fieldRequired }));
-                    }
-                  }}
-                />
-                {errors.token ? <FieldError id="bot-token-error">{errors.token}</FieldError> : null}
-              </Field>
+              {!isEdit ? (
+                <Field
+                  data-invalid={errors.token ? true : undefined}
+                  data-disabled={submitting || undefined}
+                >
+                  <FieldLabel htmlFor="bot-token">{t.connections.botTokenField}</FieldLabel>
+                  <PasswordInput
+                    ref={tokenRef}
+                    id="bot-token"
+                    autoComplete="off"
+                    required
+                    disabled={submitting}
+                    inputClassName="font-mono"
+                    value={token}
+                    aria-invalid={Boolean(errors.token)}
+                    aria-describedby={errors.token ? "bot-token-error" : undefined}
+                    onCompositionEnd={onCompositionEnd}
+                    onKeyDown={blockImeEnter}
+                    onChange={(e) => {
+                      setToken(e.target.value);
+                      setTouched((prev) => (prev.token ? prev : { ...prev, token: true }));
+                      if (errors.token && e.target.value.trim()) {
+                        setErrors((prev) => {
+                          const next = { ...prev };
+                          delete next.token;
+                          return next;
+                        });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (touched.token && !token.trim()) {
+                        setErrors((prev) => ({ ...prev, token: t.common.fieldRequired }));
+                      }
+                    }}
+                  />
+                  {errors.token ? (
+                    <FieldError id="bot-token-error">{errors.token}</FieldError>
+                  ) : null}
+                </Field>
+              ) : null}
               <Field
                 orientation="horizontal"
                 data-disabled={submitting || undefined}
@@ -266,7 +337,19 @@ export function AddBotDialog({
                   onValueChange={(val) => setBoundAccountId(val ?? null)}
                 >
                   <SelectTrigger id="bot-bound-acc" className="w-full">
-                    <SelectValue />
+                    <SelectValue>
+                      {(val: string | null) => {
+                        const matched = boundAccountItems.find((item) => item.value === val);
+                        return (
+                          <>
+                            {val ? <AccountColorDot colorTag={accountColorMap.get(val)} /> : null}
+                            <span className="truncate">
+                              {matched?.label ?? t.connections.botUnifiedAccount}
+                            </span>
+                          </>
+                        );
+                      }}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     <SelectGroup>
@@ -308,6 +391,7 @@ export function AddBotDialog({
                   onChange={(e) => {
                     const nextVal = e.target.value;
                     setOwnerIds(nextVal);
+                    setTouched((prev) => (prev.owners ? prev : { ...prev, owners: true }));
                     const parsed = nextVal
                       .split(",")
                       .map((s) => s.trim())
@@ -321,6 +405,7 @@ export function AddBotDialog({
                     }
                   }}
                   onBlur={() => {
+                    if (!touched.owners) return;
                     const parsed = ownerIds
                       .split(",")
                       .map((s) => s.trim())
@@ -354,14 +439,37 @@ export function AddBotDialog({
                   />
                 </Field>
               ) : null}
+              {isEdit ? (
+                <Field
+                  orientation="horizontal"
+                  data-disabled={submitting || undefined}
+                  className="items-start justify-between gap-4"
+                >
+                  <FieldContent>
+                    <FieldLabel htmlFor="bot-enabled">{t.connections.botEnabledField}</FieldLabel>
+                    <FieldDescription>{t.connections.botEnabledHint}</FieldDescription>
+                  </FieldContent>
+                  <Switch
+                    id="bot-enabled"
+                    disabled={submitting}
+                    checked={enabled}
+                    onCheckedChange={setEnabled}
+                  />
+                </Field>
+              ) : null}
             </FieldGroup>
           </form>
         </ResponsiveDialogBody>
 
         <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+          <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+            {SUBMIT_SHORTCUT_KEYS.map((key) => (
+              <Kbd key={key}>{key}</Kbd>
+            ))}
+          </KbdGroup>
           <Button type="submit" form="add-bot-form" variant="brand" disabled={submitting}>
             {submitting ? <Spinner data-icon="inline-start" /> : null}
-            <span>{t.common.create}</span>
+            <span>{isEdit ? t.common.save : t.common.create}</span>
           </Button>
         </ResponsiveDialogFooter>
       </ResponsiveDialogContent>

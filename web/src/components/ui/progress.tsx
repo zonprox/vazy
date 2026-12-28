@@ -10,6 +10,7 @@ const progressIndicatorVariants = cva("h-full forced-colors:bg-[Highlight]", {
       success: "bg-status-live",
       warning: "bg-chart-3",
       destructive: "bg-destructive",
+      muted: "bg-muted-foreground",
       "chart-1": "bg-chart-1",
       "chart-2": "bg-chart-2",
       "chart-3": "bg-chart-3",

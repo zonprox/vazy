@@ -215,9 +215,11 @@ export function RequestsTab({
       ) : null}
 
       {grouped.received.length > 0 ? (
-        <section className="flex flex-col gap-3">
+        <section className="flex flex-col gap-3" aria-labelledby="requests-received-heading">
           <div className="flex items-center gap-2">
-            <h2 className="font-heading text-base font-semibold">{t.contacts.receivedHeading}</h2>
+            <h2 id="requests-received-heading" className="font-heading text-base font-semibold">
+              {t.contacts.receivedHeading}
+            </h2>
             <Badge variant="secondary" className="tabular-nums">
               {formatNumber(grouped.received.length, locale)}
             </Badge>
@@ -293,7 +295,7 @@ export function RequestsTab({
                       </Button>
                     </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="w-52">
+                  <ContextMenuContent className="min-w-48">
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -331,9 +333,11 @@ export function RequestsTab({
       ) : null}
 
       {grouped.sent.length > 0 ? (
-        <section className="flex flex-col gap-3">
+        <section className="flex flex-col gap-3" aria-labelledby="requests-sent-heading">
           <div className="flex items-center gap-2">
-            <h2 className="font-heading text-base font-semibold">{t.contacts.sentHeading}</h2>
+            <h2 id="requests-sent-heading" className="font-heading text-base font-semibold">
+              {t.contacts.sentHeading}
+            </h2>
             <Badge variant="secondary" className="tabular-nums">
               {formatNumber(grouped.sent.length, locale)}
             </Badge>
@@ -393,7 +397,7 @@ export function RequestsTab({
                       </Button>
                     </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="w-52">
+                  <ContextMenuContent className="min-w-48">
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -424,9 +428,15 @@ export function RequestsTab({
       ) : null}
 
       {grouped.recommendations.length > 0 ? (
-        <section className="flex flex-col gap-3">
+        <section
+          className="flex flex-col gap-3"
+          aria-labelledby="requests-recommendations-heading"
+        >
           <div className="flex items-center gap-2">
-            <h2 className="font-heading text-base font-semibold">
+            <h2
+              id="requests-recommendations-heading"
+              className="font-heading text-base font-semibold"
+            >
               {t.contacts.recommendationsHeading}
             </h2>
             <Badge variant="secondary" className="tabular-nums">
@@ -503,7 +513,7 @@ export function RequestsTab({
                       </Button>
                     </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="w-52">
+                  <ContextMenuContent className="min-w-48">
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
                     </ContextMenuGroup>

@@ -21,6 +21,15 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
   Field,
   FieldError,
   FieldGroup,
@@ -34,6 +43,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatDateTime } from "@/i18n/formatters";
 import {
@@ -46,6 +56,8 @@ import { sanitizeImageSrc } from "@/lib/media-url";
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_IMAGE_MIME = new Set(["image/jpeg", "image/png", "image/webp"]);
+const DOB_START_MONTH = new Date(1920, 0);
+const DOB_END_MONTH = new Date(new Date().getFullYear(), 11);
 
 function normalizeDobForInput(raw: string): string {
   const trimmed = raw.trim();
@@ -69,6 +81,7 @@ export function ZaloProfileTab({
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
   const { locale, t } = useI18n();
+  const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const nameInputRef = React.useRef<HTMLInputElement | null>(null);
   const reqIdRef = React.useRef(0);
@@ -301,7 +314,7 @@ export function ZaloProfileTab({
       <Card variant="surface" size="sm">
         <CardHeader>
           <div className="flex min-w-0 items-center gap-4">
-            <Avatar className="size-16 shrink-0">
+            <Avatar size="2xl">
               {profileAvatarSrc ? (
                 <AvatarImage
                   src={profileAvatarSrc}
@@ -432,8 +445,8 @@ export function ZaloProfileTab({
               onValueChange={setDob}
               disabled={savingProfile}
               captionLayout="dropdown"
-              startMonth={new Date(1920, 0)}
-              endMonth={new Date(new Date().getFullYear(), 11)}
+              startMonth={DOB_START_MONTH}
+              endMonth={DOB_END_MONTH}
             />
           </Field>
         </FieldGroup>
@@ -458,6 +471,7 @@ export function ZaloProfileTab({
               id="zalo-profile-bio"
               name="bio"
               rows={3}
+              className="max-h-48 overflow-y-auto"
               disabled={savingBio}
               value={bio}
               onCompositionEnd={onCompositionEnd}
@@ -467,7 +481,7 @@ export function ZaloProfileTab({
           </Field>
         </FieldGroup>
         <div className="flex justify-end">
-          <Button type="submit" variant="outline" size="sm" disabled={savingBio}>
+          <Button type="submit" variant="brand" size="sm" disabled={savingBio}>
             {savingBio ? <Spinner data-icon="inline-start" /> : null}
             <span>{t.common.save}</span>
           </Button>
@@ -484,64 +498,97 @@ export function ZaloProfileTab({
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
               {avatars.map((item, idx) => {
                 const isReusing = reusingPhotoId === item.photo_id;
+                const avatarBusy = reusingPhotoId !== null || deletingAvatar;
                 const formattedDate = formatDateTime(item.created_at, locale);
                 const itemLabel = formattedDate || `#${idx + 1}`;
                 const itemAvatarSrc = sanitizeImageSrc(item.thumb_url || item.url);
                 return (
-                  <Card key={item.photo_id} variant="surface" size="sm">
-                    <CardHeader className="items-center text-center">
-                      <Avatar className="size-16">
-                        {itemAvatarSrc ? (
-                          <AvatarImage
-                            src={itemAvatarSrc}
-                            alt={`${t.connections.zaloSettings.avatarHistoryTitle} — ${itemLabel}`}
-                          />
-                        ) : null}
-                        <AvatarFallback>{fallbackText}</AvatarFallback>
-                      </Avatar>
-                      <CardTitle render={<h4 />} className="sr-only">
-                        {itemLabel}
-                      </CardTitle>
-                      <CardDescription className="text-xs tabular-nums">
-                        {formattedDate}
-                      </CardDescription>
-                    </CardHeader>
-                    <Separator />
-                    <CardFooter className="flex-wrap justify-center gap-1.5">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={isReusing}
-                        onClick={() => void handleReuseAvatar(item.photo_id)}
-                      >
-                        {isReusing ? (
-                          <Spinner data-icon="inline-start" />
-                        ) : (
-                          <RotateCcwIcon data-icon="inline-start" aria-hidden="true" />
-                        )}
-                        <span>{t.connections.zaloSettings.reuseAvatarAction}</span>
-                      </Button>
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              aria-label={interpolate(t.common.deleteItemAria, { name: itemLabel })}
-                              onClick={() => setDeleteTarget(item)}
+                  <ContextMenu key={item.photo_id}>
+                    <ContextMenuTrigger
+                      className="select-text"
+                      render={<Card variant="surface" size="sm" />}
+                    >
+                      <CardHeader className="items-center text-center">
+                        <Avatar size="2xl">
+                          {itemAvatarSrc ? (
+                            <AvatarImage
+                              src={itemAvatarSrc}
+                              alt={`${t.connections.zaloSettings.avatarHistoryTitle} — ${itemLabel}`}
                             />
-                          }
+                          ) : null}
+                          <AvatarFallback>{fallbackText}</AvatarFallback>
+                        </Avatar>
+                        <CardTitle render={<h4 />} className="sr-only">
+                          {itemLabel}
+                        </CardTitle>
+                        <CardDescription className="text-xs tabular-nums">
+                          {formattedDate}
+                        </CardDescription>
+                      </CardHeader>
+                      <Separator />
+                      <CardFooter className="flex-wrap justify-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={avatarBusy}
+                          onClick={() => void handleReuseAvatar(item.photo_id)}
+                        >
+                          {isReusing ? (
+                            <Spinner data-icon="inline-start" />
+                          ) : (
+                            <RotateCcwIcon data-icon="inline-start" aria-hidden="true" />
+                          )}
+                          <span>{t.connections.zaloSettings.reuseAvatarAction}</span>
+                        </Button>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                disabled={avatarBusy}
+                                aria-label={interpolate(t.common.deleteItemAria, { name: itemLabel })}
+                                onClick={() => setDeleteTarget(item)}
+                              />
+                            }
+                          >
+                            <TrashIcon aria-hidden="true" />
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {t.connections.zaloSettings.deleteAvatarAction}
+                          </TooltipContent>
+                        </Tooltip>
+                      </CardFooter>
+                    </ContextMenuTrigger>
+                    <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                      <ContextMenuGroup>
+                        <ContextMenuLabel className="truncate">{itemLabel}</ContextMenuLabel>
+                      </ContextMenuGroup>
+                      <ContextMenuSeparator />
+                      <ContextMenuGroup>
+                        <ContextMenuItem
+                          disabled={avatarBusy}
+                          onClick={() => void handleReuseAvatar(item.photo_id)}
+                        >
+                          <RotateCcwIcon aria-hidden="true" />
+                          <span>{t.connections.zaloSettings.reuseAvatarAction}</span>
+                        </ContextMenuItem>
+                      </ContextMenuGroup>
+                      <ContextMenuSeparator />
+                      <ContextMenuGroup>
+                        <ContextMenuItem
+                          variant="destructive"
+                          disabled={avatarBusy}
+                          onClick={() => runDialogAction(() => setDeleteTarget(item))}
                         >
                           <TrashIcon aria-hidden="true" />
-                        </TooltipTrigger>
-                        <TooltipContent>
-                          {t.connections.zaloSettings.deleteAvatarAction}
-                        </TooltipContent>
-                      </Tooltip>
-                    </CardFooter>
-                  </Card>
+                          <span>{t.connections.zaloSettings.deleteAvatarAction}</span>
+                        </ContextMenuItem>
+                      </ContextMenuGroup>
+                    </ContextMenuContent>
+                  </ContextMenu>
                 );
               })}
             </div>
@@ -562,6 +609,7 @@ export function ZaloProfileTab({
             : t.common.confirmDeleteTitle
         }
         description={t.common.confirmDeleteDescription}
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={deletingAvatar}
         onConfirm={confirmDeleteAvatar}
       />

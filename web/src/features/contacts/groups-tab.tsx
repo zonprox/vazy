@@ -2,7 +2,7 @@ import * as React from "react";
 import {
   CheckIcon,
   CopyIcon,
-  LinkIcon,
+  Link2Icon,
   MessageSquareIcon,
   PlusIcon,
   SearchIcon,
@@ -78,6 +78,7 @@ import {
   ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
@@ -98,6 +99,7 @@ import {
 } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { contactLabel } from "./contact-helpers";
 
 type GroupTypeFilter = "all" | "group" | "community";
@@ -190,14 +192,26 @@ function CreateGroupDialog({
 
   return (
     <ResponsiveDialog open={open} busy={submitting} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent className="sm:max-w-lg">
+      <ResponsiveDialogContent initialFocus={nameInputRef} className="sm:max-w-lg">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.inbox.newGroupTitle}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>{t.contacts.createGroupDialogDescription}</ResponsiveDialogDescription>
         </ResponsiveDialogHeader>
 
         <ResponsiveDialogBody>
-          <form id="create-group-form" onSubmit={handleSubmit} noValidate className="flex flex-col gap-5">
+          <form
+            id="create-group-form"
+            onCompositionEnd={onCompositionEnd}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !isImeComposing(e) && !submitting) {
+                e.preventDefault();
+                e.currentTarget.requestSubmit();
+              }
+            }}
+            onSubmit={handleSubmit}
+            noValidate
+            className="flex flex-col gap-5"
+          >
             <FieldGroup>
               <Field
                 data-invalid={nameError ? true : undefined}
@@ -236,6 +250,7 @@ function CreateGroupDialog({
                 <SearchInput
                   value={friendQuery}
                   onValueChange={setFriendQuery}
+                  disabled={submitting}
                   placeholder={t.contacts.searchPlaceholder}
                 />
               ) : null}
@@ -259,7 +274,7 @@ function CreateGroupDialog({
                   </EmptyHeader>
                 </Empty>
               ) : (
-                <ScrollArea className="max-h-60">
+                <ScrollArea className="max-h-60" viewportClassName="scroll-fade-y">
                   <FieldGroup className="gap-2 pe-1">
                     {filteredFriends.map((friend) => {
                       const label = contactLabel(friend);
@@ -301,6 +316,11 @@ function CreateGroupDialog({
         </ResponsiveDialogBody>
 
         <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+          <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+            {SUBMIT_SHORTCUT_KEYS.map((key) => (
+              <Kbd key={key}>{key}</Kbd>
+            ))}
+          </KbdGroup>
           <Button type="submit" form="create-group-form" variant="brand" disabled={submitting}>
             {submitting ? <Spinner data-icon="inline-start" /> : null}
             <span>{t.contacts.createGroupAction}</span>
@@ -341,9 +361,8 @@ function JoinGroupLinkDialog({
     setError(null);
   }, [open]);
 
-  const handlePreview = async (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (previewing) return;
+  const runPreview = async () => {
+    if (previewing || joining) return;
     const trimmed = link.trim();
     if (!trimmed) {
       setLinkError(t.common.fieldRequired);
@@ -362,6 +381,11 @@ function JoinGroupLinkDialog({
     } finally {
       setPreviewing(false);
     }
+  };
+
+  const handlePreview = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    await runPreview();
   };
 
   const handleJoin = async () => {
@@ -391,7 +415,7 @@ function JoinGroupLinkDialog({
 
   return (
     <ResponsiveDialog open={open} busy={joining || previewing} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent className="sm:max-w-md">
+      <ResponsiveDialogContent initialFocus={linkInputRef} className="sm:max-w-md">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.contacts.joinByLinkAction}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>{t.contacts.joinGroupDialogDescription}</ResponsiveDialogDescription>
@@ -452,13 +476,18 @@ function JoinGroupLinkDialog({
               </FieldGroup>
             </form>
 
-            {error ? <LoadErrorAlert message={error} /> : null}
+            {error ? (
+              <LoadErrorAlert
+                message={error}
+                {...(link.trim() ? { onRetry: () => void runPreview() } : {})}
+              />
+            ) : null}
 
             {preview ? (
               <Card size="sm" variant="surface">
                 <CardHeader>
                   <div className="flex items-center gap-3">
-                    <Avatar className="size-11 shrink-0">
+                    <Avatar size="xl">
                       {previewAvatar ? (
                         <AvatarImage src={previewAvatar} alt={preview.name} />
                       ) : null}
@@ -595,6 +624,7 @@ export function GroupsTab({
   }, [filteredGroups, safePage]);
 
   const handleJoinInvite = async (invite: ZaloGroupInviteDTO) => {
+    if (busyInviteId !== null) return;
     setBusyInviteId(invite.group_id);
     try {
       await zaloApi.groups.joinInvite(accountId, invite.group_id);
@@ -670,7 +700,7 @@ export function GroupsTab({
 
           <ButtonGroup>
             <Button type="button" variant="outline" size="sm" onClick={() => setJoinLinkOpen(true)}>
-              <LinkIcon data-icon="inline-start" aria-hidden="true" />
+              <Link2Icon data-icon="inline-start" aria-hidden="true" />
               <span>{t.contacts.joinByLinkAction}</span>
             </Button>
             <Button type="button" variant="brand" size="sm" onClick={() => setCreateOpen(true)}>
@@ -695,16 +725,17 @@ export function GroupsTab({
             <ItemGroup className="grid gap-3 md:grid-cols-2">
               {invites.map((invite) => {
                 const isBusy = busyInviteId === invite.group_id;
+                const anyInviteBusy = busyInviteId !== null;
                 const avatarSrc = sanitizeImageSrc(invite.avatar_url);
                 const inviteName = invite.group_name || invite.group_id;
                 return (
                   <ContextMenu key={invite.group_id}>
                     <ContextMenuTrigger
                       className="select-text"
-                      render={<Item role="listitem" variant="muted" size="sm" />}
+                      render={<Item variant="muted" size="sm" />}
                     >
                       <ItemMedia>
-                        <Avatar className="size-10 shrink-0">
+                        <Avatar size="lg">
                           {avatarSrc ? (
                             <AvatarImage src={avatarSrc} alt={invite.group_name} />
                           ) : null}
@@ -725,7 +756,7 @@ export function GroupsTab({
                         <Button
                           type="button"
                           size="sm"
-                          disabled={isBusy}
+                          disabled={anyInviteBusy}
                           onClick={() => void handleJoinInvite(invite)}
                         >
                           {isBusy ? (
@@ -742,7 +773,7 @@ export function GroupsTab({
                                 type="button"
                                 variant="ghost"
                                 size="icon-sm"
-                                disabled={isBusy}
+                                disabled={anyInviteBusy}
                                 aria-label={t.contacts.declineInviteAction}
                                 onClick={() => setConfirmDeleteInvite(invite)}
                               />
@@ -754,14 +785,14 @@ export function GroupsTab({
                         </Tooltip>
                       </ItemActions>
                     </ContextMenuTrigger>
-                    <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                    <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
                       <ContextMenuGroup>
                         <ContextMenuLabel className="truncate">{inviteName}</ContextMenuLabel>
                       </ContextMenuGroup>
                       <ContextMenuSeparator />
                       <ContextMenuGroup>
                         <ContextMenuItem
-                          disabled={isBusy}
+                          disabled={anyInviteBusy}
                           onClick={() => void handleJoinInvite(invite)}
                         >
                           <CheckIcon aria-hidden="true" />
@@ -772,7 +803,7 @@ export function GroupsTab({
                       <ContextMenuGroup>
                         <ContextMenuItem
                           variant="destructive"
-                          disabled={isBusy}
+                          disabled={anyInviteBusy}
                           onClick={() => runDialogAction(() => setConfirmDeleteInvite(invite))}
                         >
                           <TrashIcon aria-hidden="true" />
@@ -898,7 +929,7 @@ export function GroupsTab({
                     ) : null}
                   </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-44">
+                  <ContextMenuContent className="min-w-48">
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">
                         {group.name || group.group_id}
@@ -960,6 +991,7 @@ export function GroupsTab({
         }
         description={t.contacts.deleteInviteDescription}
         confirmLabel={t.contacts.declineInviteAction}
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={busyInviteId !== null}
         onConfirm={handleConfirmDeleteInvite}
       />

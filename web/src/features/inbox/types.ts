@@ -66,7 +66,24 @@ export interface MediaLightboxItem {
   rawUrl: string;
   url: string;
   title: string;
+  kind?: "image" | "video" | undefined;
   msgId?: string | undefined;
+}
+
+export function resolveThreadTitle(thread: InboxThreadDTO, myCloudTitle: string): string {
+  return thread.is_my_cloud ? myCloudTitle : thread.display_name || thread.thread_id;
+}
+
+export function isRecalledMediaUnavailable(
+  isRecalled: boolean | undefined,
+  archiveStatus: MessageAttachmentDTO["archive_status"],
+): boolean {
+  return Boolean(
+    isRecalled &&
+      (archiveStatus === "too_large" ||
+        archiveStatus === "failed" ||
+        archiveStatus === "evicted"),
+  );
 }
 
 export interface DocumentPreviewItem {

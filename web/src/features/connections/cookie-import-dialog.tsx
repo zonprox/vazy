@@ -18,11 +18,14 @@ import {
 } from "@/components/ui/collapsible";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useI18n } from "@/i18n/context";
 import { api } from "@/lib/api";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
 export function CookieImportDialog({
   open,
@@ -38,6 +41,7 @@ export function CookieImportDialog({
   blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }) {
   const { t } = useI18n();
+  const { onCompositionEnd: onFormCompositionEnd, isImeComposing } = useImeEnterGuard();
   const labelRef = React.useRef<HTMLInputElement | null>(null);
   const cookiesRef = React.useRef<HTMLTextAreaElement | null>(null);
   const imeiRef = React.useRef<HTMLInputElement | null>(null);
@@ -141,7 +145,7 @@ export function CookieImportDialog({
         onOpenChange(nextOpen);
       }}
     >
-      <ResponsiveDialogContent>
+      <ResponsiveDialogContent initialFocus={labelRef}>
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.connections.cookieDialogTitle}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>
@@ -150,7 +154,23 @@ export function CookieImportDialog({
         </ResponsiveDialogHeader>
 
         <ResponsiveDialogBody>
-          <form id="cookie-import-form" onSubmit={handleSubmit} noValidate>
+          <form
+            id="cookie-import-form"
+            onCompositionEnd={onFormCompositionEnd}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Enter" &&
+                (e.metaKey || e.ctrlKey) &&
+                !isImeComposing(e) &&
+                !submitting
+              ) {
+                e.preventDefault();
+                e.currentTarget.requestSubmit();
+              }
+            }}
+            onSubmit={handleSubmit}
+            noValidate
+          >
             <FieldGroup>
               <Field
                 data-invalid={errors.label ? true : undefined}
@@ -201,7 +221,7 @@ export function CookieImportDialog({
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
-                  className="font-mono text-xs"
+                  className="max-h-48 overflow-y-auto font-mono text-xs"
                   value={cookiesJson}
                   aria-invalid={Boolean(errors.cookiesJson)}
                   aria-describedby={errors.cookiesJson ? "cookie-json-error" : undefined}
@@ -365,6 +385,11 @@ export function CookieImportDialog({
         </ResponsiveDialogBody>
 
         <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+          <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+            {SUBMIT_SHORTCUT_KEYS.map((key) => (
+              <Kbd key={key}>{key}</Kbd>
+            ))}
+          </KbdGroup>
           <Button type="submit" form="cookie-import-form" variant="brand" disabled={submitting}>
             {submitting ? <Spinner data-icon="inline-start" /> : null}
             <span>{t.connections.importCookieAction}</span>

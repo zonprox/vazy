@@ -54,6 +54,7 @@ import {
   ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
@@ -61,6 +62,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { toast } from "@/components/ui/toast";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { matchesSearchQuery } from "@/lib/search-normalize";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import {
@@ -207,7 +209,7 @@ export function FriendDetailDialog({
           {activeContact ? (
             <div className="flex flex-col gap-5">
               <div className="flex items-center gap-3.5">
-                <Avatar size="lg" className="size-12 shrink-0">
+                <Avatar size="xl">
                   {avatarSrc ? <AvatarImage src={avatarSrc} alt={displayName} /> : null}
                   <AvatarFallback>{initialsFromName(displayName)}</AvatarFallback>
                   {activeContact.is_online ? (
@@ -318,6 +320,7 @@ export function FriendDetailDialog({
                             <TooltipTrigger
                               render={
                                 <InputGroupButton
+                                  type="button"
                                   size="icon-xs"
                                   aria-label={t.inbox.clearAliasAction}
                                   disabled={savingAlias}
@@ -367,12 +370,12 @@ export function FriendDetailDialog({
                     </EmptyHeader>
                   </Empty>
                 ) : (
-                  <ScrollArea className="max-h-48">
+                  <ScrollArea className="max-h-48" viewportClassName="scroll-fade-y">
                     <ItemGroup className="gap-1.5 pe-1">
                       {mutualGroups.map((grp) => {
                         const grpAvatar = sanitizeImageSrc(grp.avatar_url);
                         return (
-                          <Item key={grp.group_id} role="listitem" variant="muted" size="xs">
+                          <Item key={grp.group_id} variant="muted" size="xs">
                             <ItemMedia>
                               <Avatar size="sm" className="shrink-0">
                                 {grpAvatar ? <AvatarImage src={grpAvatar} alt={grp.name} /> : null}
@@ -411,21 +414,28 @@ export function FriendDetailDialog({
 export function InviteToGroupsDialog({
   accountId,
   contact,
+  initialGroups,
   onOpenChange,
 }: {
   accountId: string;
   contact: ZaloContactDTO | null;
+  initialGroups?: ZaloGroupDTO[];
   onOpenChange: (open: boolean) => void;
 }) {
   const { locale, t } = useI18n();
+  const { onCompositionEnd, blockImeEnter, isImeComposing } = useImeEnterGuard();
 
-  const [groups, setGroups] = React.useState<ZaloGroupDTO[]>([]);
+  const [groups, setGroups] = React.useState<ZaloGroupDTO[]>(initialGroups ?? []);
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(new Set());
   const [query, setQuery] = React.useState("");
   const [loading, setLoading] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
   const reqIdRef = React.useRef(0);
+  const initialGroupsRef = React.useRef(initialGroups);
+  React.useLayoutEffect(() => {
+    initialGroupsRef.current = initialGroups;
+  });
 
   const loadGroups = React.useCallback(async () => {
     const reqId = ++reqIdRef.current;
@@ -453,7 +463,14 @@ export function InviteToGroupsDialog({
     }
     setSelectedIds(new Set());
     setQuery("");
-    void loadGroups();
+    const existing = initialGroupsRef.current;
+    if (existing && existing.length > 0) {
+      setGroups(existing);
+      setLoadError(null);
+      setLoading(false);
+    } else {
+      void loadGroups();
+    }
     return () => {
       reqIdRef.current += 1;
     };
@@ -508,17 +525,23 @@ export function InviteToGroupsDialog({
           <form
             id="invite-user-groups-form"
             onSubmit={handleSubmit}
+            onCompositionEnd={onCompositionEnd}
+            onKeyDown={(e) => {
+              blockImeEnter(e);
+              if (
+                e.key === "Enter" &&
+                (e.metaKey || e.ctrlKey) &&
+                !isImeComposing(e) &&
+                selectedIds.size > 0 &&
+                !submitting
+              ) {
+                e.preventDefault();
+                e.currentTarget.requestSubmit();
+              }
+            }}
             noValidate
             className="flex flex-col gap-4"
           >
-            {groups.length > 0 ? (
-              <SearchInput
-                value={query}
-                onValueChange={setQuery}
-                placeholder={t.contacts.searchPlaceholder}
-              />
-            ) : null}
-
             {loadError ? (
               <LoadErrorAlert message={loadError} onRetry={() => void loadGroups()} />
             ) : loading ? (
@@ -533,19 +556,26 @@ export function InviteToGroupsDialog({
                   <EmptyDescription>{t.contacts.noGroupsDescription}</EmptyDescription>
                 </EmptyHeader>
               </Empty>
-            ) : filteredGroups.length === 0 ? (
-              <Empty size="sm">
-                <EmptyHeader>
-                  <EmptyMedia variant="icon">
-                    <SearchIcon aria-hidden="true" />
-                  </EmptyMedia>
-                  <EmptyTitle>{t.contacts.noMatchingGroups}</EmptyTitle>
-                </EmptyHeader>
-              </Empty>
             ) : (
-              <FieldSet>
+              <FieldSet className="gap-2">
                 <FieldLegend variant="label">{t.contacts.groupsTab}</FieldLegend>
-                <ScrollArea className="max-h-64">
+                <SearchInput
+                  value={query}
+                  disabled={submitting}
+                  onValueChange={setQuery}
+                  placeholder={t.contacts.searchPlaceholder}
+                />
+                {filteredGroups.length === 0 ? (
+                  <Empty size="sm">
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        <SearchIcon aria-hidden="true" />
+                      </EmptyMedia>
+                      <EmptyTitle>{t.contacts.noMatchingGroups}</EmptyTitle>
+                    </EmptyHeader>
+                  </Empty>
+                ) : (
+                  <ScrollArea className="max-h-60" viewportClassName="scroll-fade-y">
                   <FieldGroup className="gap-2 pe-1">
                     {filteredGroups.map((grp) => {
                       const checked = selectedIds.has(grp.group_id);
@@ -587,12 +617,18 @@ export function InviteToGroupsDialog({
                     })}
                   </FieldGroup>
                 </ScrollArea>
+                )}
               </FieldSet>
             )}
           </form>
         </ResponsiveDialogBody>
 
         <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+          <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+            {SUBMIT_SHORTCUT_KEYS.map((key) => (
+              <Kbd key={key}>{key}</Kbd>
+            ))}
+          </KbdGroup>
           <Button
             type="submit"
             form="invite-user-groups-form"

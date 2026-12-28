@@ -20,10 +20,17 @@ function Table({
     return tableEl
   }
 
+  const ariaLabel = props["aria-label"]
+  const ariaLabelledBy = props["aria-labelledby"]
+  const hasLabel = Boolean(ariaLabel || ariaLabelledBy)
+
   return (
     <div
       data-slot="table-container"
-      tabIndex={0}
+      role={hasLabel ? "region" : undefined}
+      aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledBy}
+      tabIndex={hasLabel ? 0 : undefined}
       className="relative w-full overflow-x-auto overscroll-x-contain rounded-md focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
     >
       {tableEl}

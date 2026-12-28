@@ -4,6 +4,7 @@ import {
   ArchiveIcon,
   BellRingIcon,
   CalendarClockIcon,
+  ChartColumnIcon,
   ChevronDownIcon,
   CircleCheckIcon,
   Columns3Icon,
@@ -45,10 +46,11 @@ import {
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
 import { TaskPriorityBadge, TaskStatusBadge } from "@/components/status-badges";
-import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
+import type { ChartColorToken } from "@/components/ui/chart";
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -105,6 +107,7 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -116,6 +119,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -136,6 +140,7 @@ import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { matchesSearchQuery } from "@/lib/search-normalize";
 import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
+import { chunkIds, clampProgress, taskProgressVariant } from "@/lib/task-utils";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
   formatDateTime,
@@ -150,35 +155,35 @@ import {
   type TaskPriority,
   type TaskStatus,
 } from "@/lib/api";
+import type { TaskBreakdownDatum } from "@/features/tasks/tasks-breakdown-chart";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useWorkspace } from "@/lib/workspace-context";
+
+const LazyTasksBreakdownChart = React.lazy(
+  () => import("@/features/tasks/tasks-breakdown-chart"),
+);
 
 type TaskViewMode = "board" | "table";
 
 const BOARD_STATUSES: TaskStatus[] = ["new", "in_progress", "waiting", "done", "overdue"];
+const BREAKDOWN_STATUSES: readonly TaskStatus[] = [
+  "new",
+  "in_progress",
+  "waiting",
+  "overdue",
+  "done",
+  "archived",
+];
+const BREAKDOWN_STATUS_TOKEN: Record<TaskStatus, ChartColorToken> = {
+  new: "chart-1",
+  in_progress: "brand",
+  waiting: "chart-3",
+  overdue: "destructive",
+  done: "status-live",
+  archived: "muted",
+};
 const TABLE_PAGE_SIZE = 20;
 const TASK_BULK_CHUNK_SIZE = 500;
-
-function chunkIds(ids: string[], size: number): string[][] {
-  const chunks: string[][] = [];
-  for (let i = 0; i < ids.length; i += size) {
-    chunks.push(ids.slice(i, i + size));
-  }
-  return chunks;
-}
-
-function clampProgress(value: number): number {
-  return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
-}
-
-function taskProgressVariant(
-  status: string,
-  progressPct: number,
-): React.ComponentProps<typeof Progress>["variant"] {
-  if (status === "overdue") return "destructive";
-  if (progressPct >= 100) return "success";
-  return "brand";
-}
 
 export default function TasksView() {
   const { accounts, activeAccountId, openInboxThread, subscribeEvents } = useWorkspace();
@@ -216,7 +221,10 @@ export default function TasksView() {
     "done" | "status" | "priority" | "delete" | null
   >(null);
   const bulkBusy = bulkAction !== null;
-  const suppressDialogFinalFocusRef = React.useRef(false);
+  const {
+    runDialogAction: runDeleteFromDialog,
+    menuFinalFocus: dialogFinalFocus,
+  } = useMenuDialogFocusHandoff();
   const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
   const editingIdRef = React.useRef<string | null>(null);
   const errorGenericRef = React.useRef(t.common.errorGeneric);
@@ -358,13 +366,33 @@ export default function TasksView() {
     let active = 0;
     let overdue = 0;
     let done = 0;
+    const byStatus: Record<TaskStatus, number> = {
+      new: 0,
+      in_progress: 0,
+      waiting: 0,
+      done: 0,
+      overdue: 0,
+      archived: 0,
+    };
     for (const item of tasks) {
+      byStatus[item.status] += 1;
       if (item.status === "done") done++;
       else if (item.status === "overdue") overdue++;
       else if (item.status !== "archived") active++;
     }
-    return { active, overdue, done };
+    return { active, overdue, done, byStatus };
   }, [tasks]);
+
+  const breakdownItems = React.useMemo<TaskBreakdownDatum[]>(
+    () =>
+      BREAKDOWN_STATUSES.map((status) => ({
+        key: status,
+        label: t.tasks.statuses[status],
+        count: summary.byStatus[status],
+        token: BREAKDOWN_STATUS_TOKEN[status],
+      })),
+    [summary.byStatus, t.tasks.statuses],
+  );
 
   const deferredQuery = React.useDeferredValue(query);
   const filteredTasks = React.useMemo(() => {
@@ -1214,6 +1242,44 @@ export default function TasksView() {
                     count: formatNumber(summary.done, locale),
                   })}
                 </Badge>
+                <Popover>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <PopoverTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={t.tasks.summaryBreakdownAction}
+                            />
+                          }
+                        />
+                      }
+                    >
+                      <ChartColumnIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent>{t.tasks.summaryBreakdownAction}</TooltipContent>
+                  </Tooltip>
+                  <PopoverContent align="end" className="w-80">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-medium text-foreground">
+                        {t.tasks.summaryBreakdownTitle}
+                      </span>
+                      <Badge variant="secondary" className="tabular-nums">
+                        {formatNumber(tasks.length, locale)}
+                      </Badge>
+                    </div>
+                    <React.Suspense fallback={<Skeleton className="h-44 w-full rounded-xl" />}>
+                      <LazyTasksBreakdownChart
+                        items={breakdownItems}
+                        ariaLabel={t.tasks.summaryBreakdownTitle}
+                        countLabel={t.tasks.title}
+                      />
+                    </React.Suspense>
+                  </PopoverContent>
+                </Popover>
               </div>
             ) : null}
             <ButtonGroup>
@@ -1495,6 +1561,7 @@ export default function TasksView() {
                 {archivedCount > 0 && statusFilter !== "archived" ? (
                   <Alert>
                     <ArchiveIcon aria-hidden="true" />
+                    <AlertTitle>{t.tasks.statuses.archived}</AlertTitle>
                     <AlertDescription className="tabular-nums">
                       {interpolate(t.tasks.archivedHiddenNotice, {
                         count: formatNumber(archivedCount, locale),
@@ -1513,7 +1580,11 @@ export default function TasksView() {
                   </Alert>
                 ) : null}
 
-                <ScrollArea orientation="horizontal" className="w-full">
+                <ScrollArea
+                  orientation="horizontal"
+                  className="w-full"
+                  viewportClassName="scroll-fade-x"
+                >
                   <div className="grid w-full min-w-0 grid-flow-col auto-cols-[minmax(16.5rem,1fr)] gap-4 pb-3">
                   {visibleBoardStatuses.map((colStatus) => {
                     const colTasks = tasksByStatus[colStatus];
@@ -1935,13 +2006,8 @@ export default function TasksView() {
       <ResponsiveDialog open={dialogOpen} busy={saving} onOpenChange={setDialogOpen}>
         <ResponsiveDialogContent
           className="sm:max-w-lg"
-          finalFocus={() => {
-            if (suppressDialogFinalFocusRef.current) {
-              suppressDialogFinalFocusRef.current = false;
-              return false;
-            }
-            return true;
-          }}
+          initialFocus={titleInputRef}
+          finalFocus={dialogFinalFocus}
         >
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>
@@ -2031,6 +2097,7 @@ export default function TasksView() {
                   <Textarea
                     id="task-desc"
                     rows={3}
+                    className="max-h-48 overflow-y-auto"
                     disabled={saving}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
@@ -2157,7 +2224,7 @@ export default function TasksView() {
               {editing && (editing.zalo_reminder_id || editing.source_thread_id || editing.due_at > 0) ? (
                 <Item variant="muted" size="xs">
                   {editing.zalo_reminder_id ? (
-                    <ItemMedia variant="icon" className="text-muted-foreground">
+                    <ItemMedia variant="icon" tone="muted">
                       <CalendarClockIcon aria-hidden="true" />
                     </ItemMedia>
                   ) : null}
@@ -2232,7 +2299,7 @@ export default function TasksView() {
                           const pctText = formatPercent(upd.progress_pct / 100, locale);
                           const trimmedNote = upd.note.trim();
                           return (
-                            <Item key={upd.id} role="listitem" variant="muted" size="xs">
+                            <Item key={upd.id} variant="muted" size="xs">
                               <ItemContent>
                                 <div className="flex w-full items-center justify-between gap-2">
                                   <ItemTitle>{t.tasks.authorRoles[upd.author_role]}</ItemTitle>
@@ -2265,9 +2332,11 @@ export default function TasksView() {
                 disabled={saving}
                 className="sm:me-auto"
                 onClick={() => {
-                  suppressDialogFinalFocusRef.current = true;
-                  setDialogOpen(false);
-                  setDeleteId(editing.id);
+                  const idToDelete = editing.id;
+                  runDeleteFromDialog(() => {
+                    setDialogOpen(false);
+                    setDeleteId(idToDelete);
+                  });
                 }}
               >
                 <TrashIcon data-icon="inline-start" aria-hidden="true" />
@@ -2294,6 +2363,7 @@ export default function TasksView() {
         onOpenChange={(open) => !open && setDeleteId(null)}
         title={t.common.confirmDeleteTitle}
         description={t.common.confirmDeleteDescription}
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={deleting}
         onConfirm={confirmDelete}
       />
@@ -2310,6 +2380,7 @@ export default function TasksView() {
         })}
         description={t.tasks.bulkDeleteConfirmDescription}
         confirmLabel={t.tasks.bulkDeleteAction}
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={bulkBusy}
         onConfirm={handleConfirmBulkDelete}
       />

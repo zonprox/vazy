@@ -62,6 +62,7 @@ import {
   ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import {
   Select,
   SelectContent,
@@ -74,14 +75,16 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
   zaloApi,
   type ZaloCatalogDTO,
   type ZaloProductDTO,
 } from "@/lib/api-zalo";
-import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { sanitizeImageSrc } from "@/lib/media-url";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
 const PAGE_SIZE = 10;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -107,6 +110,7 @@ export function ZaloProductsSection({
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
   const { t } = useI18n();
+  const { onCompositionEnd: onFormCompositionEnd, isImeComposing } = useImeEnterGuard();
   const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
 
   const [page, setPage] = React.useState(1);
@@ -311,7 +315,7 @@ export function ZaloProductsSection({
                 <ContextMenu key={prod.id}>
                   <ContextMenuTrigger
                     className="select-text"
-                    render={<Item role="listitem" variant="muted" size="sm" className="items-start" />}
+                    render={<Item variant="muted" size="sm" className="items-start" />}
                   >
                   {thumb ? (
                     <ItemMedia variant="image" className="size-11 rounded-xl">
@@ -324,7 +328,7 @@ export function ZaloProductsSection({
                       />
                     </ItemMedia>
                   ) : (
-                    <ItemMedia variant="icon" className="size-11 rounded-xl bg-surface text-muted-foreground">
+                    <ItemMedia variant="icon" tone="surface" shape="rounded" className="size-11">
                       <PackageIcon aria-hidden="true" />
                     </ItemMedia>
                   )}
@@ -377,7 +381,7 @@ export function ZaloProductsSection({
                     </Tooltip>
                   </ItemActions>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                  <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{prod.name}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -441,7 +445,7 @@ export function ZaloProductsSection({
         busy={saving || uploadingPhoto}
         onOpenChange={setDialogOpen}
       >
-        <ResponsiveDialogContent>
+        <ResponsiveDialogContent initialFocus={nameRef}>
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>
               {editingProduct ? t.common.edit : t.connections.zaloSettings.newProductAction}
@@ -451,7 +455,18 @@ export function ZaloProductsSection({
             </ResponsiveDialogDescription>
           </ResponsiveDialogHeader>
           <ResponsiveDialogBody>
-            <form id="zalo-product-form" onSubmit={(e) => void handleSave(e)} noValidate>
+            <form
+              id="zalo-product-form"
+              onCompositionEnd={onFormCompositionEnd}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !isImeComposing(e) && !formBusy) {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              onSubmit={(e) => void handleSave(e)}
+              noValidate
+            >
               <FieldGroup>
                 <Field
                   data-invalid={errors.catalog ? true : undefined}
@@ -486,11 +501,13 @@ export function ZaloProductsSection({
                     </SelectTrigger>
                     <SelectContent>
                       <SelectGroup>
-                        {catalogSelectItems.map((item) => (
-                          <SelectItem key={item.value ?? "__none"} value={item.value}>
-                            {item.label}
-                          </SelectItem>
-                        ))}
+                        {catalogSelectItems
+                          .filter((item): item is { value: string; label: string } => item.value !== null)
+                          .map((item) => (
+                            <SelectItem key={item.value} value={item.value}>
+                              {item.label}
+                            </SelectItem>
+                          ))}
                       </SelectGroup>
                     </SelectContent>
                   </Select>
@@ -584,6 +601,7 @@ export function ZaloProductsSection({
                     id="zalo-prod-desc"
                     disabled={formBusy}
                     rows={3}
+                    className="max-h-48 overflow-y-auto"
                     value={prodDesc}
                     onCompositionEnd={onCompositionEnd}
                     onKeyDown={blockImeEnter}
@@ -665,6 +683,11 @@ export function ZaloProductsSection({
             </form>
           </ResponsiveDialogBody>
           <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+            <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+              {SUBMIT_SHORTCUT_KEYS.map((key) => (
+                <Kbd key={key}>{key}</Kbd>
+              ))}
+            </KbdGroup>
             <Button
               type="submit"
               form="zalo-product-form"
@@ -689,6 +712,7 @@ export function ZaloProductsSection({
             : t.common.confirmDeleteTitle
         }
         description={t.common.confirmDeleteDescription}
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={deleting}
         onConfirm={confirmDelete}
       />

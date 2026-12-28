@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/questionnaire";
 import { Spinner } from "@/components/ui/spinner";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { useI18n } from "@/i18n/context";
 import type { GroupReplyPolicy, ReplyLength, ReplyTone, ScopeDTO, ThreadMode } from "@/lib/api";
 import {
@@ -127,7 +128,8 @@ export function ScopeWizardDialog({
   const [draftPrompt, setDraftPrompt] = React.useState(normalized?.custom_prompt ?? "");
   const promptSkippedRef = React.useRef(false);
   const formRef = React.useRef<HTMLFormElement | null>(null);
-  const suppressFinalFocusRef = React.useRef(false);
+  const { runDialogAction: runFullFormHandoff, menuFinalFocus: wizardFinalFocus } =
+    useMenuDialogFocusHandoff();
 
   const isOpen = normalized !== null;
   const scopeIdentity = normalized
@@ -138,7 +140,6 @@ export function ScopeWizardDialog({
     setActiveStep("mode");
     setDraftPrompt(initialCustomPrompt);
     promptSkippedRef.current = false;
-    suppressFinalFocusRef.current = false;
   }, [isOpen, scopeIdentity, initialCustomPrompt]);
 
   const buildDraftScope = React.useCallback(
@@ -213,20 +214,14 @@ export function ScopeWizardDialog({
     >
       <ResponsiveDialogContent
         className="sm:max-w-lg"
-        finalFocus={() => {
-          if (suppressFinalFocusRef.current) {
-            suppressFinalFocusRef.current = false;
-            return false;
-          }
-          return true;
-        }}
+        finalFocus={wizardFinalFocus}
       >
         <ResponsiveDialogHeader>
           <div className="flex flex-wrap items-center gap-2">
             <ResponsiveDialogTitle>{t.scopes.guidedSetupTitle}</ResponsiveDialogTitle>
             {threadLabel ? (
-              <Badge variant="secondary" className="max-w-52 truncate">
-                {threadLabel}
+              <Badge variant="secondary" className="max-w-52">
+                <span className="truncate">{threadLabel}</span>
               </Badge>
             ) : null}
           </div>
@@ -270,9 +265,8 @@ export function ScopeWizardDialog({
                   size="xs"
                   disabled={saving}
                   onClick={() => {
-                    suppressFinalFocusRef.current = true;
                     const merged = buildDraftScope(formRef.current) ?? normalized;
-                    onOpenFullForm(merged);
+                    runFullFormHandoff(() => onOpenFullForm(merged));
                   }}
                 >
                   <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
@@ -458,7 +452,12 @@ export function ScopeWizardDialog({
                     placeholder={t.scopes.wizardContextInputPlaceholder}
                     disabled={saving}
                     value={draftPrompt}
+                    onCompositionEnd={onCompositionEnd}
                     onKeyDown={(e) => {
+                      if (e.key === "Enter" && isImeComposing(e)) {
+                        e.preventDefault();
+                        return;
+                      }
                       if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
                         e.preventDefault();
                         e.stopPropagation();

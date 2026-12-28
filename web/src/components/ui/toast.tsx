@@ -146,7 +146,7 @@ function ToastIcon({ type }: { type: string | undefined }) {
 
   if (type === "info") {
     icon = (
-      <InfoIcon className="text-brand" aria-hidden="true" />
+      <InfoIcon className="text-brand-text" aria-hidden="true" />
     )
   }
 

@@ -74,7 +74,7 @@ import { ChatSettingsSection } from "@/features/settings/chat-settings-section";
 import { StorageSettingsSection } from "@/features/settings/storage-settings-section";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatDateTime } from "@/i18n/formatters";
+import { formatDateTime, toIsoDateTime } from "@/i18n/formatters";
 import {
   api,
   type AIProviderDTO,
@@ -108,10 +108,18 @@ export default function SettingsView() {
 
   const [currentPassword, setCurrentPassword] = React.useState("");
   const [newPassword, setNewPassword] = React.useState("");
+  const [passwordTouched, setPasswordTouched] = React.useState<{
+    currentPassword?: boolean;
+    newPassword?: boolean;
+  }>({});
   const [passwordErrors, setPasswordErrors] = React.useState<PasswordFieldErrors>({});
   const [updatingPassword, setUpdatingPassword] = React.useState(false);
   const currentPassRef = React.useRef<HTMLInputElement | null>(null);
   const newPassRef = React.useRef<HTMLInputElement | null>(null);
+  const errorGenericRef = React.useRef(t.common.errorGeneric);
+  React.useLayoutEffect(() => {
+    errorGenericRef.current = t.common.errorGeneric;
+  });
 
   const [logs, setLogs] = React.useState<AuditLogDTO[]>([]);
   const [auditQuery, setAuditQuery] = React.useState("");
@@ -134,13 +142,13 @@ export default function SettingsView() {
       setProviders(providerList);
     } catch (err) {
       if (providersReqIdRef.current !== reqId) return;
-      setProvidersError(err instanceof Error ? err.message : t.common.errorGeneric);
+      setProvidersError(err instanceof Error ? err.message : errorGenericRef.current);
     } finally {
       if (providersReqIdRef.current === reqId) {
         setLoadingProviders(false);
       }
     }
-  }, [t.common.errorGeneric]);
+  }, []);
 
   const loadChatSettings = React.useCallback(async () => {
     const reqId = ++chatReqIdRef.current;
@@ -152,17 +160,17 @@ export default function SettingsView() {
       if (chatRes && typeof chatRes === "object" && "settings" in chatRes && chatRes.settings) {
         setChatSettings(chatRes.settings);
       } else {
-        throw new Error(t.common.errorGeneric);
+        throw new Error(errorGenericRef.current);
       }
     } catch (err) {
       if (chatReqIdRef.current !== reqId) return;
-      setChatError(err instanceof Error ? err.message : t.common.errorGeneric);
+      setChatError(err instanceof Error ? err.message : errorGenericRef.current);
     } finally {
       if (chatReqIdRef.current === reqId) {
         setLoadingChat(false);
       }
     }
-  }, [t.common.errorGeneric]);
+  }, []);
 
   const loadAuditLogs = React.useCallback(
     async (opts?: { refresh?: boolean }) => {
@@ -179,7 +187,7 @@ export default function SettingsView() {
         setLogs(auditList);
       } catch (err) {
         if (auditReqIdRef.current !== reqId) return;
-        setAuditError(err instanceof Error ? err.message : t.common.errorGeneric);
+        setAuditError(err instanceof Error ? err.message : errorGenericRef.current);
       } finally {
         if (auditReqIdRef.current === reqId) {
           setLoadingAudit(false);
@@ -187,7 +195,7 @@ export default function SettingsView() {
         }
       }
     },
-    [t.common.errorGeneric],
+    [],
   );
 
   React.useEffect(() => {
@@ -221,6 +229,7 @@ export default function SettingsView() {
       nextErrors.newPassword = t.auth.passwordTooShort;
     }
     if (Object.keys(nextErrors).length > 0) {
+      setPasswordTouched({ currentPassword: true, newPassword: true });
       setPasswordErrors(nextErrors);
       if (nextErrors.currentPassword) currentPassRef.current?.focus();
       else if (nextErrors.newPassword) newPassRef.current?.focus();
@@ -232,6 +241,7 @@ export default function SettingsView() {
       await api.auth.changePassword(currentPassword, newPassword);
       setCurrentPassword("");
       setNewPassword("");
+      setPasswordTouched({});
       toast.add({ title: t.settings.passwordUpdatedToast, type: "success" });
       void loadAuditLogs({ refresh: true });
     } catch (err) {
@@ -255,7 +265,7 @@ export default function SettingsView() {
 
   React.useEffect(() => {
     setAuditPage(1);
-  }, [auditQuery]);
+  }, [deferredAuditQuery]);
 
   const totalAuditPages = Math.max(1, Math.ceil(filteredLogs.length / AUDIT_PAGE_SIZE));
   const safeAuditPage = Math.min(auditPage, totalAuditPages);
@@ -461,6 +471,9 @@ export default function SettingsView() {
                       onKeyDown={blockImeEnter}
                       onChange={(e) => {
                         setCurrentPassword(e.target.value);
+                        setPasswordTouched((prev) =>
+                          prev.currentPassword ? prev : { ...prev, currentPassword: true },
+                        );
                         if (passwordErrors.currentPassword && e.target.value.length > 0) {
                           setPasswordErrors((prev) => {
                             const next = { ...prev };
@@ -470,7 +483,7 @@ export default function SettingsView() {
                         }
                       }}
                       onBlur={() => {
-                        if (currentPassword.length === 0) {
+                        if (passwordTouched.currentPassword && currentPassword.length === 0) {
                           setPasswordErrors((prev) => ({
                             ...prev,
                             currentPassword: t.settings.currentPasswordRequired,
@@ -509,6 +522,9 @@ export default function SettingsView() {
                       onKeyDown={blockImeEnter}
                       onChange={(e) => {
                         setNewPassword(e.target.value);
+                        setPasswordTouched((prev) =>
+                          prev.newPassword ? prev : { ...prev, newPassword: true },
+                        );
                         if (passwordErrors.newPassword && e.target.value.length >= 12) {
                           setPasswordErrors((prev) => {
                             const next = { ...prev };
@@ -518,7 +534,7 @@ export default function SettingsView() {
                         }
                       }}
                       onBlur={() => {
-                        if (newPassword.length > 0 && newPassword.length < 12) {
+                        if (passwordTouched.newPassword && newPassword.length > 0 && newPassword.length < 12) {
                           setPasswordErrors((prev) => ({
                             ...prev,
                             newPassword: t.auth.passwordTooShort,
@@ -627,7 +643,9 @@ export default function SettingsView() {
                       <ContextMenu key={entry.id}>
                         <ContextMenuTrigger className="select-text" render={<TableRow />}>
                           <TableCell className="whitespace-nowrap tabular-nums">
-                            {formatDateTime(entry.created_at, locale)}
+                            <time dateTime={toIsoDateTime(entry.created_at)}>
+                              {formatDateTime(entry.created_at, locale)}
+                            </time>
                           </TableCell>
                           <TableCell>
                             <Badge variant="outline" className="font-mono">
@@ -637,7 +655,7 @@ export default function SettingsView() {
                           <TableCell>{entry.actor}</TableCell>
                           <TableCell>{entry.summary}</TableCell>
                         </ContextMenuTrigger>
-                        <ContextMenuContent className="w-52">
+                        <ContextMenuContent className="min-w-48">
                           <ContextMenuGroup>
                             <ContextMenuLabel className="truncate font-mono">
                               {entry.event_type}

@@ -247,7 +247,12 @@ export interface Messages {
     accountReconnectedToast: string;
     accountDisconnectedToast: string;
     botCreatedToast: string;
+    botUpdatedToast: string;
     botDeletedToast: string;
+    editBotDialogTitle: string;
+    editBotDialogDescription: string;
+    botEnabledField: string;
+    botEnabledHint: string;
     deleteBotConfirmTitle: string;
     advancedOptionsLabel: string;
     logoutAction: string;
@@ -374,6 +379,7 @@ export interface Messages {
       productPhotosLabel: string;
       createCatalogFirstHint: string;
       deleteItemConfirmTitle: string;
+      languageHint: string;
     };
   };
   contacts: {
@@ -431,6 +437,7 @@ export interface Messages {
     usernamePlaceholder: string;
     searchAction: string;
     myQrTitle: string;
+    myQrEmptyTitle: string;
     myQrDescription: string;
     noSearchResultsTitle: string;
     noSearchResultsDescription: string;
@@ -477,6 +484,7 @@ export interface Messages {
       messages: string;
       hydrating: string;
     };
+    optInTitle: string;
     optInNotice: string;
     filterAll: string;
     filterChecked: string;
@@ -796,6 +804,7 @@ export interface Messages {
     downloadAction: string;
     previewAction: string;
     previewTitleFallback: string;
+    previewNoticeTitle: string;
     previewSearchPlaceholder: string;
     previewRowsCount: string;
     previewPagesCount: string;
@@ -879,6 +888,7 @@ export interface Messages {
     bankNumberLabel: string;
     bankHolderLabel: string;
     amountLabel: string;
+    invalidAmount: string;
     transferNoteLabel: string;
     createPollTitle: string;
     pollQuestionLabel: string;
@@ -1175,6 +1185,8 @@ export interface Messages {
     summaryActive: string;
     summaryOverdue: string;
     summaryDone: string;
+    summaryBreakdownAction: string;
+    summaryBreakdownTitle: string;
     taskDialogCreateTitle: string;
     taskDialogEditTitle: string;
     taskDialogDescription: string;

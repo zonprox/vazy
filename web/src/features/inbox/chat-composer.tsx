@@ -35,6 +35,7 @@ import {
 } from "lucide-react";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { FileInput } from "@/components/file-input";
+import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SearchInput } from "@/components/search-input";
 import { AspectRatio } from "@/components/ui/aspect-ratio";
 import {
@@ -232,10 +233,14 @@ export function ChatComposer({
   const [stickerQuery, setStickerQuery] = React.useState("");
   const [stickerSuggestions, setStickerSuggestions] = React.useState<string[]>([]);
   const [loadingStickers, setLoadingStickers] = React.useState(false);
+  const [stickersError, setStickersError] = React.useState<string | null>(null);
+  const [stickerReloadTick, setStickerReloadTick] = React.useState(0);
 
   const [giphyQuery, setGiphyQuery] = React.useState("");
   const [gifs, setGifs] = React.useState<GiphyGifDTO[]>([]);
   const [loadingGifs, setLoadingGifs] = React.useState(false);
+  const [gifsError, setGifsError] = React.useState<string | null>(null);
+  const [gifReloadTick, setGifReloadTick] = React.useState(0);
   const stickerSearchTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const stickerSearchSeqRef = React.useRef(0);
   const giphySearchTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -421,6 +426,7 @@ export function ChatComposer({
 
       if (stickerCategories.length === 0) {
         setLoadingStickers(recents.length === 0);
+        setStickersError(null);
         void Promise.allSettled([
           fetchCached(`stickers:${aid}:cats`, () => zaloApi.stickers.listCategories(aid), {
             ttlMs: STICKER_SWR_TTL_MS,
@@ -446,6 +452,14 @@ export function ChatComposer({
                 );
                 if (active) setStickers(items);
               }
+            } else if (recents.length === 0) {
+              const reason = catsRes.reason;
+              setStickersError(reason instanceof Error ? reason.message : t.common.errorGeneric);
+            }
+          })
+          .catch((err) => {
+            if (active && recents.length === 0) {
+              setStickersError(err instanceof Error ? err.message : t.common.errorGeneric);
             }
           })
           .finally(() => {
@@ -454,11 +468,17 @@ export function ChatComposer({
       }
     } else if (stickerTab === "gifs" && gifs.length === 0 && !giphyQuery.trim()) {
       setLoadingGifs(true);
+      setGifsError(null);
       void fetchCached(`giphy:${aid}:trending`, () => zaloApi.giphy.trending(aid), {
         ttlMs: 5 * 60_000,
       })
         .then((list) => {
           if (active) setGifs(list);
+        })
+        .catch((err) => {
+          if (active) {
+            setGifsError(err instanceof Error ? err.message : t.common.errorGeneric);
+          }
         })
         .finally(() => {
           if (active) setLoadingGifs(false);
@@ -474,6 +494,9 @@ export function ChatComposer({
     stickerCategories.length,
     gifs.length,
     giphyQuery,
+    stickerReloadTick,
+    gifReloadTick,
+    t.common.errorGeneric,
   ]);
 
   const handleSelectStickerCategory = React.useCallback(
@@ -484,6 +507,7 @@ export function ChatComposer({
       stickerSearchSeqRef.current += 1;
       setSelectedCatKey(nextKey);
       setStickerQuery("");
+      setStickersError(null);
       if (nextKey === "recent") {
         setStickers(getRecentStickers(thread.account_id));
         setLoadingStickers(false);
@@ -507,18 +531,23 @@ export function ChatComposer({
         if (stickerSearchSeqRef.current === seq) {
           setStickers(list);
         }
+      } catch (err) {
+        if (stickerSearchSeqRef.current === seq) {
+          setStickersError(err instanceof Error ? err.message : t.common.errorGeneric);
+        }
       } finally {
         if (stickerSearchSeqRef.current === seq) {
           setLoadingStickers(false);
         }
       }
     },
-    [thread.account_id],
+    [thread.account_id, t.common.errorGeneric],
   );
 
   const handleSearchStickers = React.useCallback(
     (q: string, immediate = false) => {
       setStickerQuery(q);
+      setStickersError(null);
       if (stickerSearchTimerRef.current !== undefined) {
         clearTimeout(stickerSearchTimerRef.current);
       }
@@ -547,6 +576,10 @@ export function ChatComposer({
           if (stickerSearchSeqRef.current === seq) {
             setStickers(list);
           }
+        } catch (err) {
+          if (stickerSearchSeqRef.current === seq) {
+            setStickersError(err instanceof Error ? err.message : t.common.errorGeneric);
+          }
         } finally {
           if (stickerSearchSeqRef.current === seq) {
             setLoadingStickers(false);
@@ -561,12 +594,13 @@ export function ChatComposer({
         }, 250);
       }
     },
-    [thread.account_id, selectedCatKey, handleSelectStickerCategory],
+    [thread.account_id, selectedCatKey, handleSelectStickerCategory, t.common.errorGeneric],
   );
 
   const handleSearchGifs = React.useCallback(
     (q: string) => {
       setGiphyQuery(q);
+      setGifsError(null);
       if (giphySearchTimerRef.current !== undefined) {
         clearTimeout(giphySearchTimerRef.current);
       }
@@ -595,6 +629,11 @@ export function ChatComposer({
               setGifs(list);
             }
           })
+          .catch((err) => {
+            if (giphySearchSeqRef.current === seq) {
+              setGifsError(err instanceof Error ? err.message : t.common.errorGeneric);
+            }
+          })
           .finally(() => {
             if (giphySearchSeqRef.current === seq) {
               setLoadingGifs(false);
@@ -602,7 +641,7 @@ export function ChatComposer({
           });
       }, 250);
     },
-    [thread.account_id],
+    [thread.account_id, t.common.errorGeneric],
   );
 
   const handlePickSticker = React.useCallback(
@@ -851,9 +890,9 @@ export function ChatComposer({
         <Card
           role="region"
           aria-label={t.inbox.mentionHint}
+          variant="surface"
           size="sm"
           padding="none"
-          className="rounded-2xl shadow-xs"
         >
           <CardHeader className="px-3 pt-2.5 pb-1">
             <CardTitle className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
@@ -862,7 +901,7 @@ export function ChatComposer({
             </CardTitle>
           </CardHeader>
           <CardContent className="px-2 pb-2">
-            <ScrollArea className="max-h-40">
+            <ScrollArea className="max-h-40" viewportClassName="scroll-fade-y">
               <ItemGroup
                 role="listbox"
                 id="composer-mention-listbox"
@@ -913,9 +952,9 @@ export function ChatComposer({
         <Card
           role="region"
           aria-label={t.inbox.quickMsgHint}
+          variant="surface"
           size="sm"
           padding="none"
-          className="rounded-2xl shadow-xs"
         >
           <CardHeader className="px-3 pt-2.5 pb-1">
             <CardTitle className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
@@ -934,7 +973,7 @@ export function ChatComposer({
                 </EmptyHeader>
               </Empty>
             ) : (
-              <ScrollArea className="max-h-40">
+              <ScrollArea className="max-h-40" viewportClassName="scroll-fade-y">
                 <ItemGroup
                   role="listbox"
                   id="composer-quick-listbox"
@@ -976,7 +1015,7 @@ export function ChatComposer({
       {/* Linked Pending AI Approval Banner */}
       {linkedApproval ? (
         <Item variant="muted" size="xs">
-          <ItemMedia variant="icon" className="text-brand">
+          <ItemMedia variant="icon" tone="brand">
             <SparklesIcon aria-hidden="true" />
           </ItemMedia>
           <ItemContent className="min-w-0">
@@ -1017,7 +1056,7 @@ export function ChatComposer({
       {/* Reply Preview Bar */}
       {replyTo ? (
         <Item variant="muted" size="xs">
-          <ItemMedia variant="icon" className="text-brand">
+          <ItemMedia variant="icon" tone="brand">
             <ReplyIcon aria-hidden="true" />
           </ItemMedia>
           <ItemContent className="min-w-0">
@@ -1505,7 +1544,11 @@ export function ChatComposer({
 
                     {(recentStickers.length > 0 || stickerCategories.length > 0) &&
                     !stickerQuery ? (
-                      <ScrollArea className="w-full" orientation="horizontal">
+                      <ScrollArea
+                        className="w-full"
+                        orientation="horizontal"
+                        viewportClassName="scroll-fade-x"
+                      >
                         <ToggleGroup
                           size="sm"
                           variant="outline"
@@ -1571,6 +1614,20 @@ export function ChatComposer({
                           </AspectRatio>
                         ))}
                       </div>
+                    ) : stickersError ? (
+                      <LoadErrorAlert
+                        message={stickersError}
+                        onRetry={() => {
+                          setStickersError(null);
+                          if (stickerQuery.trim()) {
+                            handleSearchStickers(stickerQuery, true);
+                          } else if (typeof selectedCatKey === "number") {
+                            void handleSelectStickerCategory(selectedCatKey);
+                          } else {
+                            setStickerReloadTick((n) => n + 1);
+                          }
+                        }}
+                      />
                     ) : stickers.length === 0 ? (
                       <Empty size="sm">
                         <EmptyHeader>
@@ -1581,7 +1638,7 @@ export function ChatComposer({
                         </EmptyHeader>
                       </Empty>
                     ) : (
-                      <ScrollArea className="max-h-56">
+                      <ScrollArea className="max-h-56" viewportClassName="scroll-fade-y">
                         <div className="grid grid-cols-4 gap-1.5 pe-1">
                           {stickers.map((st) => {
                             const safeStickerUrl = sanitizeImageSrc(
@@ -1644,6 +1701,18 @@ export function ChatComposer({
                           </AspectRatio>
                         ))}
                       </div>
+                    ) : gifsError ? (
+                      <LoadErrorAlert
+                        message={gifsError}
+                        onRetry={() => {
+                          setGifsError(null);
+                          if (giphyQuery.trim()) {
+                            handleSearchGifs(giphyQuery);
+                          } else {
+                            setGifReloadTick((n) => n + 1);
+                          }
+                        }}
+                      />
                     ) : gifs.length === 0 ? (
                       <Empty size="sm">
                         <EmptyHeader>
@@ -1654,7 +1723,7 @@ export function ChatComposer({
                         </EmptyHeader>
                       </Empty>
                     ) : (
-                      <ScrollArea className="max-h-52">
+                      <ScrollArea className="max-h-52" viewportClassName="scroll-fade-y">
                         <div className="grid grid-cols-2 gap-1.5 pe-1">
                           {gifs.map((g) => {
                             const safeGifUrl = sanitizeImageSrc(g.preview_url || g.url);
@@ -1667,20 +1736,22 @@ export function ChatComposer({
                                   setStickerPopoverOpen(false);
                                   void onSendGif(g);
                                 }}
-                                className="h-24 overflow-clip rounded-xl p-0"
+                                className="h-auto w-full overflow-clip rounded-xl p-0"
                                 aria-label={g.title || t.inbox.gifLabel}
                               >
-                                {safeGifUrl ? (
-                                  <img
-                                    src={safeGifUrl}
-                                    alt={g.title || t.inbox.gifLabel}
-                                    width={140}
-                                    height={96}
-                                    loading="lazy"
-                                    decoding="async"
-                                    className="size-full object-cover"
-                                  />
-                                ) : null}
+                                <AspectRatio ratio="4/3" className="w-full">
+                                  {safeGifUrl ? (
+                                    <img
+                                      src={safeGifUrl}
+                                      alt={g.title || t.inbox.gifLabel}
+                                      width={140}
+                                      height={105}
+                                      loading="lazy"
+                                      decoding="async"
+                                      className="size-full object-cover"
+                                    />
+                                  ) : null}
+                                </AspectRatio>
                               </Button>
                             );
                           })}
@@ -1872,20 +1943,25 @@ export function ChatComposer({
                 }
               }}
             >
-              <SelectTrigger size="sm" aria-label={t.inbox.urgencyLabel}>
-                <FlameIcon
-                  aria-hidden="true"
-                  className={cn(
-                    urgency === 2
-                      ? "text-destructive-text"
-                      : urgency === 1
-                        ? "text-chart-3"
-                        : "text-muted-foreground",
-                  )}
-                />
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent align="start">
+              <Tooltip>
+                <TooltipTrigger
+                  render={<SelectTrigger size="sm" aria-label={t.inbox.urgencyLabel} />}
+                >
+                  <FlameIcon
+                    aria-hidden="true"
+                    className={cn(
+                      urgency === 2
+                        ? "text-destructive-text"
+                        : urgency === 1
+                          ? "text-warning-text"
+                          : "text-muted-foreground",
+                    )}
+                  />
+                  <SelectValue />
+                </TooltipTrigger>
+                <TooltipContent side="top">{t.inbox.urgencyLabel}</TooltipContent>
+              </Tooltip>
+              <SelectContent align="start" alignItemWithTrigger={false}>
                 <SelectGroup>
                   {urgencyItems.map((item) => (
                     <SelectItem key={item.value} value={item.value}>
@@ -1904,14 +1980,19 @@ export function ChatComposer({
                 if (val !== null) onTtlMsChange(Number(val));
               }}
             >
-              <SelectTrigger size="sm" aria-label={t.inbox.ttlLabel}>
-                <TimerIcon
-                  aria-hidden="true"
-                  className={cn(ttlMs > 0 ? "text-brand" : "text-muted-foreground")}
-                />
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent align="start">
+              <Tooltip>
+                <TooltipTrigger
+                  render={<SelectTrigger size="sm" aria-label={t.inbox.ttlLabel} />}
+                >
+                  <TimerIcon
+                    aria-hidden="true"
+                    className={cn(ttlMs > 0 ? "text-brand" : "text-muted-foreground")}
+                  />
+                  <SelectValue />
+                </TooltipTrigger>
+                <TooltipContent side="top">{t.inbox.ttlLabel}</TooltipContent>
+              </Tooltip>
+              <SelectContent align="start" alignItemWithTrigger={false}>
                 <SelectGroup>
                   {ttlItems.map((item) => (
                     <SelectItem key={item.value} value={item.value}>

@@ -161,9 +161,9 @@ export function ZaloDevicesTab({ accountId }: { accountId: string }) {
           <ContextMenu key={device.device_id}>
             <ContextMenuTrigger
               className="select-text"
-              render={<Item role="listitem" variant="muted" size="sm" />}
+              render={<Item variant="muted" size="sm" />}
             >
-              <ItemMedia variant="icon" className="text-muted-foreground">
+              <ItemMedia variant="icon" tone="muted">
                 <DevicePlatformIcon platform={device.platform} />
               </ItemMedia>
               <ItemContent className="min-w-0">
@@ -191,7 +191,7 @@ export function ZaloDevicesTab({ accountId }: { accountId: string }) {
                 />
               </ItemActions>
             </ContextMenuTrigger>
-            <ContextMenuContent className="w-52">
+            <ContextMenuContent className="min-w-48">
               <ContextMenuGroup>
                 <ContextMenuLabel className="truncate">{device.device_name}</ContextMenuLabel>
               </ContextMenuGroup>

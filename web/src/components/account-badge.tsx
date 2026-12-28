@@ -30,13 +30,13 @@ export function accountHasSession(acc: ZaloAccountDTO): boolean {
 
 export function AccountAvatarBadge({ status }: { status: AccountStatus }) {
   if (status === "connected") {
-    return <AvatarBadge aria-hidden="true" className="bg-status-live" />;
+    return <AvatarBadge aria-hidden="true" data-status-dot="" className="bg-status-live" />;
   }
   if (status === "rate_limited") {
-    return <AvatarBadge aria-hidden="true" className="bg-chart-3" />;
+    return <AvatarBadge aria-hidden="true" data-status-dot="" className="bg-chart-3" />;
   }
   if (isAttentionAccountStatus(status)) {
-    return <AvatarBadge aria-hidden="true" className="bg-destructive" />;
+    return <AvatarBadge aria-hidden="true" data-status-dot="" className="bg-destructive" />;
   }
   return null;
 }
@@ -98,6 +98,7 @@ export function AccountColorDot({
   return (
     <span
       aria-hidden="true"
+      data-status-dot=""
       className={cn("size-2 shrink-0 rounded-full", getAccountColorDotClass(colorTag ?? "blue"), className)}
     />
   );

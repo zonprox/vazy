@@ -2,7 +2,6 @@ import * as React from "react";
 import { CSPProvider } from "@base-ui/react/csp-provider";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
-import { Spinner } from "@/components/ui/spinner";
 import { Toaster } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { I18nProvider, useI18n } from "@/i18n/context";
@@ -83,13 +82,9 @@ class RouteErrorBoundary extends React.Component<
 }
 
 function FullScreenLoading() {
-  const { t } = useI18n();
   return (
     <div className="flex min-h-dvh items-center justify-center bg-background text-foreground">
-      <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-        <Spinner />
-        <span>{t.common.loading}</span>
-      </div>
+      <SectionLoadingSkeleton variant="inline" className="py-0" />
     </div>
   );
 }
@@ -140,7 +135,7 @@ function RouteContent() {
 
 function RootRouter() {
   const { authStatus, authLoading, authError, refreshAuth } = useWorkspace();
-  const { setLocale } = useI18n();
+  const { setLocale, t } = useI18n();
 
   const adminLocale = authStatus?.admin?.preferred_locale;
   React.useEffect(() => {
@@ -165,18 +160,22 @@ function RootRouter() {
 
   if (!authStatus || !authStatus.initialized || !authStatus.authenticated) {
     return (
-      <React.Suspense fallback={<FullScreenLoading />}>
-        <AuthViews />
-      </React.Suspense>
+      <RouteErrorBoundary resetKey="auth" fallbackMessage={t.common.errorGeneric}>
+        <React.Suspense fallback={<FullScreenLoading />}>
+          <AuthViews />
+        </React.Suspense>
+      </RouteErrorBoundary>
     );
   }
 
   return (
-    <React.Suspense fallback={<FullScreenLoading />}>
-      <AppShell>
-        <RouteContent />
-      </AppShell>
-    </React.Suspense>
+    <RouteErrorBoundary resetKey="shell" fallbackMessage={t.common.errorGeneric}>
+      <React.Suspense fallback={<FullScreenLoading />}>
+        <AppShell>
+          <RouteContent />
+        </AppShell>
+      </React.Suspense>
+    </RouteErrorBoundary>
   );
 }
 

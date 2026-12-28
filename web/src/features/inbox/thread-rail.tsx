@@ -65,7 +65,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { useVirtualList } from "@/hooks/use-virtual-list";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatNumber, formatShortTime } from "@/i18n/formatters";
+import { formatNumber, formatShortTime, toIsoDateTime } from "@/i18n/formatters";
 import type { InboxThreadDTO } from "@/lib/api";
 import type { ZaloLabelDTO } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
@@ -293,6 +293,67 @@ function ThreadActionItems({
   );
 }
 
+function formatRawThreadMessage(
+  lastMessage: string | undefined,
+  callPreviewLabel: string,
+  fallback: string,
+): string {
+  if (
+    lastMessage === "[Call]" ||
+    (lastMessage ?? "").trim().toLowerCase() === "sendbubblemessage"
+  ) {
+    return callPreviewLabel;
+  }
+  return lastMessage || fallback;
+}
+
+function ThreadMessagePreview({
+  thread,
+  typing = false,
+  preserveRecalled,
+  fallback,
+}: {
+  thread: InboxThreadDTO;
+  typing?: boolean;
+  preserveRecalled: boolean;
+  fallback: string;
+}) {
+  const { t } = useI18n();
+
+  if (typing) {
+    return <>{t.inbox.typingNotice}</>;
+  }
+  if (thread.last_message_encrypted) {
+    return (
+      <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
+        <LockIcon className="size-3 shrink-0" aria-hidden="true" />
+        <span className="truncate">{t.inbox.encryptedMessagePreview}</span>
+      </span>
+    );
+  }
+  if (thread.last_message_recalled) {
+    if (preserveRecalled) {
+      return (
+        <span className="inline-flex min-w-0 items-center gap-1">
+          <Undo2Icon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span className="shrink-0 font-medium text-muted-foreground">
+            {t.inbox.recalledPrefix}
+          </span>
+          <span className="truncate">
+            {formatRawThreadMessage(
+              thread.last_message,
+              t.inbox.callPreviewLabel,
+              t.inbox.recalledNotice,
+            )}
+          </span>
+        </span>
+      );
+    }
+    return <span className="italic text-muted-foreground">{t.inbox.recalledNotice}</span>;
+  }
+  return <>{formatRawThreadMessage(thread.last_message, t.inbox.callPreviewLabel, fallback)}</>;
+}
+
 const ThreadRow = React.memo(function ThreadRow({
   thread,
   threadKey,
@@ -405,7 +466,10 @@ const ThreadRow = React.memo(function ThreadRow({
                 />
               )}
             </ItemTitle>
-            <time className="shrink-0 text-xs text-muted-foreground tabular-nums">
+            <time
+              dateTime={toIsoDateTime(thread.last_sent_at)}
+              className="shrink-0 text-xs text-muted-foreground tabular-nums"
+            >
               {formatShortTime(thread.last_sent_at, locale)}
             </time>
           </div>
@@ -418,36 +482,12 @@ const ThreadRow = React.memo(function ThreadRow({
                 unread && !typing && "font-medium text-foreground",
               )}
             >
-              {typing ? (
-                t.inbox.typingNotice
-              ) : thread.last_message_encrypted ? (
-                <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
-                  <LockIcon className="size-3 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{t.inbox.encryptedMessagePreview}</span>
-                </span>
-              ) : thread.last_message_recalled ? (
-                preserveRecalled ? (
-                  <span className="inline-flex min-w-0 items-center gap-1">
-                    <Undo2Icon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <span className="shrink-0 font-medium text-muted-foreground">
-                      {t.inbox.recalledPrefix}
-                    </span>
-                    <span className="truncate">
-                      {thread.last_message === "[Call]" ||
-                      (thread.last_message ?? "").trim().toLowerCase() === "sendbubblemessage"
-                        ? t.inbox.callPreviewLabel
-                        : thread.last_message || t.inbox.recalledNotice}
-                    </span>
-                  </span>
-                ) : (
-                  <span className="italic text-muted-foreground">{t.inbox.recalledNotice}</span>
-                )
-              ) : thread.last_message === "[Call]" ||
-                (thread.last_message ?? "").trim().toLowerCase() === "sendbubblemessage" ? (
-                t.inbox.callPreviewLabel
-              ) : (
-                thread.last_message || "—"
-              )}
+              <ThreadMessagePreview
+                thread={thread}
+                typing={Boolean(typing)}
+                preserveRecalled={preserveRecalled}
+                fallback="—"
+              />
             </ItemDescription>
             <div className="flex shrink-0 items-center gap-1">
               {muted ? (
@@ -660,11 +700,6 @@ export const ThreadRail = React.memo(function ThreadRail({
     return { priority, other };
   }, [threads]);
 
-  const myCloudThread = React.useMemo(
-    () => threads.find((th) => th.is_my_cloud) ?? null,
-    [threads],
-  );
-
   const visibleThreads = React.useMemo(() => {
     return threads.filter((th) => {
       if (filter === "hidden") {
@@ -704,33 +739,30 @@ export const ThreadRail = React.memo(function ThreadRail({
     t.inbox.myCloudTitle,
   ]);
 
-  const showMyCloud = React.useMemo(() => {
-    if (!myCloudThread || myCloudThread.is_hidden || bucket !== "priority") return false;
-    if (filter !== "all" && filter !== "unread") return false;
-    if (filter === "unread") {
-      const isUnread = Boolean(myCloudThread.unread_marked || (myCloudThread.unread_count ?? 0) > 0);
-      if (!isUnread) return false;
-    }
-    return matchesSearchQuery(
-      deferredQuery,
-      t.inbox.myCloudTitle,
-      myCloudThread.display_name,
-      myCloudThread.account_label,
-      myCloudThread.last_message,
-    );
-  }, [myCloudThread, bucket, filter, deferredQuery, t.inbox.myCloudTitle]);
+  const myCloudShortcuts = React.useMemo(() => {
+    if (bucket !== "priority" || (filter !== "all" && filter !== "unread")) return [];
+    return visibleThreads.filter((th) => th.is_my_cloud);
+  }, [visibleThreads, bucket, filter]);
+
+  const myCloudShortcutKeys = React.useMemo(
+    () => new Set(myCloudShortcuts.map((th) => `${th.account_id}:${th.thread_id}`)),
+    [myCloudShortcuts],
+  );
 
   const pinnedThreads = React.useMemo(
     () =>
       visibleThreads
-        .filter((th) => th.is_pinned && !th.is_my_cloud)
+        .filter((th) => th.is_pinned && !myCloudShortcutKeys.has(`${th.account_id}:${th.thread_id}`))
         .sort((a, b) => (a.pin_order ?? 0) - (b.pin_order ?? 0)),
-    [visibleThreads],
+    [visibleThreads, myCloudShortcutKeys],
   );
 
   const regularThreads = React.useMemo(
-    () => visibleThreads.filter((th) => !th.is_pinned && !th.is_my_cloud),
-    [visibleThreads],
+    () =>
+      visibleThreads.filter(
+        (th) => !th.is_pinned && !myCloudShortcutKeys.has(`${th.account_id}:${th.thread_id}`),
+      ),
+    [visibleThreads, myCloudShortcutKeys],
   );
 
   const labelsByThreadKey = React.useMemo(() => {
@@ -918,7 +950,7 @@ export const ThreadRail = React.memo(function ThreadRail({
         <ToggleGroupItem value="priority" className="flex-1 gap-1.5">
           <span>{t.inbox.tabPriority}</span>
           {bucketUnreadCounts.priority > 0 ? (
-            <Badge variant="secondary" className="min-w-5 px-1.5 tabular-nums">
+            <Badge variant="secondary" className="min-w-5 tabular-nums">
               {formatNumber(bucketUnreadCounts.priority, locale)}
             </Badge>
           ) : null}
@@ -926,7 +958,7 @@ export const ThreadRail = React.memo(function ThreadRail({
         <ToggleGroupItem value="other" className="flex-1 gap-1.5">
           <span>{t.inbox.tabOther}</span>
           {bucketUnreadCounts.other > 0 ? (
-            <Badge variant="secondary" className="min-w-5 px-1.5 tabular-nums">
+            <Badge variant="secondary" className="min-w-5 tabular-nums">
               {formatNumber(bucketUnreadCounts.other, locale)}
             </Badge>
           ) : null}
@@ -980,41 +1012,35 @@ export const ThreadRail = React.memo(function ThreadRail({
             </span>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-52">
-            <DropdownMenuRadioGroup
-              value={selectedLabelKey ?? "__all"}
-              onValueChange={(next) => {
-                if (next === "__all") {
-                  onSelectLabelFilter(null);
-                  onFilterChange("all");
-                  return;
-                }
-                onSelectLabelFilter(next);
-                onFilterChange("labels");
-              }}
-            >
-              <DropdownMenuGroup>
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>{t.inbox.filterLabels}</DropdownMenuLabel>
+              <DropdownMenuRadioGroup
+                value={selectedLabelKey ?? "__all"}
+                onValueChange={(next) => {
+                  if (next === "__all") {
+                    onSelectLabelFilter(null);
+                    onFilterChange("all");
+                    return;
+                  }
+                  onSelectLabelFilter(next);
+                  onFilterChange("labels");
+                }}
+              >
                 <DropdownMenuRadioItem value="__all">{t.inbox.allLabels}</DropdownMenuRadioItem>
-              </DropdownMenuGroup>
-              {allUniqueLabels.length > 0 ? (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuGroup>
-                    {allUniqueLabels.map((entry) => (
-                      <DropdownMenuRadioItem key={entry.key} value={entry.key}>
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            "size-2 shrink-0 rounded-full",
-                            getLabelDotClass(entry.label.color),
-                          )}
-                        />
-                        <span className="truncate">{entry.label.text}</span>
-                      </DropdownMenuRadioItem>
-                    ))}
-                  </DropdownMenuGroup>
-                </>
-              ) : null}
-            </DropdownMenuRadioGroup>
+                {allUniqueLabels.map((entry) => (
+                  <DropdownMenuRadioItem key={entry.key} value={entry.key}>
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "size-2 shrink-0 rounded-full",
+                        getLabelDotClass(entry.label.color),
+                      )}
+                    />
+                    <span className="truncate">{entry.label.text}</span>
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
@@ -1022,66 +1048,48 @@ export const ThreadRail = React.memo(function ThreadRail({
       {/* Error State */}
       {error ? <LoadErrorAlert message={error} onRetry={onRetry} /> : null}
 
-      {/* My Cloud Dedicated Shortcut */}
-      {showMyCloud && myCloudThread ? (
-        <ItemButton
-          size="xs"
-          variant={
-            selectedKey === `${myCloudThread.account_id}:${myCloudThread.thread_id}`
-              ? "selected"
-              : "outline"
-          }
-          aria-current={
-            selectedKey === `${myCloudThread.account_id}:${myCloudThread.thread_id}`
-              ? "true"
-              : undefined
-          }
-          onClick={() =>
-            onSelectThread(`${myCloudThread.account_id}:${myCloudThread.thread_id}`)
-          }
-          className="min-h-11"
-        >
-          <ItemMedia>
-            <Avatar className="shrink-0">
-              <AvatarFallback className="bg-brand/12 text-brand">
-                <CloudIcon aria-hidden="true" />
-              </AvatarFallback>
-            </Avatar>
-          </ItemMedia>
-          <ItemContent className="min-w-0">
-            <div className="flex items-center justify-between gap-2">
-              <ItemTitle className="truncate">{t.inbox.myCloudTitle}</ItemTitle>
-              <AccountBadge
-                label={myCloudThread.account_label}
-                colorTag={accountColorById?.[myCloudThread.account_id]}
-              />
-            </div>
-            <ItemDescription className="line-clamp-1 text-xs">
-              {myCloudThread.last_message_encrypted ? (
-                <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
-                  <LockIcon className="size-3 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{t.inbox.encryptedMessagePreview}</span>
-                </span>
-              ) : myCloudThread.last_message_recalled ? (
-                preserveRecalled ? (
-                  <span className="inline-flex min-w-0 items-center gap-1">
-                    <Undo2Icon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <span className="shrink-0 font-medium text-muted-foreground">
-                      {t.inbox.recalledPrefix}
-                    </span>
-                    <span className="truncate">
-                      {myCloudThread.last_message || t.inbox.recalledNotice}
-                    </span>
-                  </span>
-                ) : (
-                  <span className="italic text-muted-foreground">{t.inbox.recalledNotice}</span>
-                )
-              ) : (
-                myCloudThread.last_message || t.inbox.myCloudTitle
-              )}
-            </ItemDescription>
-          </ItemContent>
-        </ItemButton>
+      {/* My Cloud Dedicated Shortcuts (all visible accounts) */}
+      {myCloudShortcuts.length > 0 ? (
+        <div className="flex flex-col gap-1.5">
+          {myCloudShortcuts.map((cloudThread) => {
+            const cloudKey = `${cloudThread.account_id}:${cloudThread.thread_id}`;
+            const isActiveCloud = selectedKey === cloudKey;
+            return (
+              <ItemButton
+                key={cloudKey}
+                size="xs"
+                variant={isActiveCloud ? "selected" : "outline"}
+                aria-current={isActiveCloud ? "true" : undefined}
+                onClick={() => onSelectThread(cloudKey)}
+                className="min-h-11"
+              >
+                <ItemMedia>
+                  <Avatar className="shrink-0">
+                    <AvatarFallback className="bg-brand/12 text-brand">
+                      <CloudIcon aria-hidden="true" />
+                    </AvatarFallback>
+                  </Avatar>
+                </ItemMedia>
+                <ItemContent className="min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <ItemTitle className="truncate">{t.inbox.myCloudTitle}</ItemTitle>
+                    <AccountBadge
+                      label={cloudThread.account_label}
+                      colorTag={accountColorById?.[cloudThread.account_id]}
+                    />
+                  </div>
+                  <ItemDescription className="line-clamp-1 text-xs">
+                    <ThreadMessagePreview
+                      thread={cloudThread}
+                      preserveRecalled={preserveRecalled}
+                      fallback={t.inbox.myCloudTitle}
+                    />
+                  </ItemDescription>
+                </ItemContent>
+              </ItemButton>
+            );
+          })}
+        </div>
       ) : null}
 
       {/* Virtualized Thread List */}
@@ -1112,7 +1120,7 @@ export const ThreadRail = React.memo(function ThreadRail({
             <EmptyDescription>{t.inbox.noCheckedThreadsDescription}</EmptyDescription>
           </EmptyHeader>
         </Empty>
-      ) : visibleThreads.length === 0 && !showMyCloud ? (
+      ) : visibleThreads.length === 0 ? (
         <Empty size="sm">
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -1137,7 +1145,11 @@ export const ThreadRail = React.memo(function ThreadRail({
           </EmptyContent>
         </Empty>
       ) : (
-        <ScrollArea viewportRef={virtual.viewportRef} className="min-h-0 flex-1 pe-1">
+        <ScrollArea
+          viewportRef={virtual.viewportRef}
+          viewportClassName="scroll-fade-y"
+          className="min-h-0 flex-1 pe-1"
+        >
           <div ref={virtual.spacerRef} className="virtual-list-spacer relative w-full pb-2">
             <div
               ref={virtual.windowRef}

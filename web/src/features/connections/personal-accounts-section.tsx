@@ -4,7 +4,7 @@ import {
   LayersIcon,
   LayoutGridIcon,
   LayoutListIcon,
-  LinkIcon,
+  Link2Icon,
   LogOutIcon,
   MoreHorizontalIcon,
   PencilIcon,
@@ -468,7 +468,7 @@ export function PersonalAccountsSection({
       <Empty>
         <EmptyHeader>
           <EmptyMedia variant="icon">
-            <LinkIcon aria-hidden="true" />
+            <Link2Icon aria-hidden="true" />
           </EmptyMedia>
           <EmptyTitle>{t.connections.noAccountsTitle}</EmptyTitle>
           <EmptyDescription>{t.connections.noAccountsDescription}</EmptyDescription>
@@ -627,7 +627,7 @@ export function PersonalAccountsSection({
                       <ContextMenuTrigger className="select-text" render={<TableRow />}>
                       <TableCell>
                         <div className="flex min-w-0 items-center gap-3">
-                          <Avatar className="size-9 shrink-0">
+                          <Avatar size="lg">
                             {avatarSrc ? (
                               <AvatarImage
                                 src={avatarSrc}
@@ -674,7 +674,7 @@ export function PersonalAccountsSection({
                                 render={
                                   <span
                                     tabIndex={0}
-                                    className="max-w-48 truncate rounded-sm text-xs text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                                    className="max-w-48 truncate rounded-sm text-xs text-destructive-text outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
                                   />
                                 }
                               >
@@ -724,7 +724,11 @@ export function PersonalAccountsSection({
                               disabled={isBusy || qrStarting}
                               onClick={() => onRestartQR(acc.id)}
                             >
-                              <QrCodeIcon data-icon="inline-start" aria-hidden="true" />
+                              {isBusy ? (
+                                <Spinner data-icon="inline-start" />
+                              ) : (
+                                <QrCodeIcon data-icon="inline-start" aria-hidden="true" />
+                              )}
                               <span>{t.connections.relinkQrAction}</span>
                             </Button>
                           ) : acc.status !== "connected" && acc.status !== "connecting" ? (
@@ -851,7 +855,9 @@ export function PersonalAccountsSection({
                           <CardTitle render={<h2 />} className="truncate">{acc.label}</CardTitle>
                         </div>
                         <CardDescription className="truncate">
-                          {acc.display_name || acc.zalo_uid || "—"}
+                          {acc.display_name && acc.zalo_uid
+                            ? `${acc.display_name} · ${acc.zalo_uid}`
+                            : acc.display_name || acc.zalo_uid || "—"}
                         </CardDescription>
                       </div>
                     </div>
@@ -926,7 +932,11 @@ export function PersonalAccountsSection({
                         disabled={isBusy || qrStarting}
                         onClick={() => onRestartQR(acc.id)}
                       >
-                        <QrCodeIcon data-icon="inline-start" aria-hidden="true" />
+                        {isBusy ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : (
+                          <QrCodeIcon data-icon="inline-start" aria-hidden="true" />
+                        )}
                         <span>{t.connections.relinkQrAction}</span>
                       </Button>
                     ) : (

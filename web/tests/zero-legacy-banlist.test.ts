@@ -104,9 +104,13 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
           /\btransition-\[[^\]]*\b(?:width|height|left|right|top|bottom|margin|padding)\b[^\]]*\]/,
       },
       {
-        name: "Non-canonical Lucide icon alias (use TrashIcon, TriangleAlertIcon, CircleAlertIcon, CircleCheckIcon, ContactRoundIcon, UsersIcon, SlidersHorizontalIcon)",
+        name: "Non-canonical Lucide icon alias (use TrashIcon, TriangleAlertIcon, CircleAlertIcon, CircleCheckIcon, ContactRoundIcon, UsersIcon, SlidersHorizontalIcon, Link2Icon)",
         pattern:
-          /\b(?:Trash2Icon|AlertTriangleIcon|AlertCircleIcon|CheckCircle2Icon|UserSquare2Icon|UsersRoundIcon|Settings2Icon)\b/,
+          /\b(?:Trash2Icon|AlertTriangleIcon|AlertCircleIcon|CheckCircle2Icon|UserSquare2Icon|UsersRoundIcon|Settings2Icon|LinkIcon)\b/,
+      },
+      {
+        name: "Deprecated Recharts <Cell> import (use Recharts 3.x Bar shape prop with <Rectangle>)",
+        pattern: /import\s*\{[^}]*\bCell\b[^}]*\}\s*from\s*["']recharts["']/,
       },
       {
         name: "Deprecated navigator.platform API (use navigator.userAgentData?.platform || navigator.userAgent)",
@@ -127,6 +131,22 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
       {
         name: "Ad-hoc py-0 override on <Card> (use canonical <Card padding=\"none\">)",
         pattern: /<Card\b[^>]*\bpy-0\b/,
+      },
+      {
+        name: "Ad-hoc p-0 override on <CardContent> (use canonical <CardContent padding=\"none\">)",
+        pattern: /<CardContent\b[^>]*\bp-0\b/,
+      },
+      {
+        name: "Ad-hoc static size-* override on <Avatar> (use canonical <Avatar size=\"sm|default|lg|xl|2xl\">)",
+        pattern: /<Avatar\b[^>]*className=["'][^"']*(?<![:\-])\bsize-\d+/,
+      },
+      {
+        name: "Ad-hoc radius/shadow override on <Card> (use Card variant prop)",
+        pattern: /<Card\b[^>]*className=["'][^"']*\b(?:rounded-|shadow-)/,
+      },
+      {
+        name: "Ad-hoc radius/horizontal-padding override on <Badge> (use Badge built-in variants)",
+        pattern: /<Badge\b[^>]*className=["'][^"']*\b(?:rounded-|px-)/,
       },
       {
         name: "Retired OpenAI model ID (use gpt-5.4-mini / gpt-5.5)",
@@ -554,6 +574,7 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
     for (const uiFile of [
       "src/components/ui/input.tsx",
       "src/components/ui/textarea.tsx",
+      "src/components/ui/questionnaire.tsx",
     ] as const) {
       const uiSrc = readFileSync(resolve(WEB_ROOT, uiFile), "utf8");
       if (!uiSrc.includes("useImeEnterGuard")) {
@@ -561,6 +582,155 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
           `web/${uiFile} [Text input primitive must integrate useImeEnterGuard() for Vietnamese Telex/VNI IME safety]`,
         );
       }
+    }
+
+    // 16. Menu radio groups must live inside a *Group wrapper, and ItemMedia must use semantic tone/shape variants
+    for (const filePath of sourceFiles) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const rel = relative(REPO_ROOT, filePath).replaceAll("\\", "/");
+      if (rel.startsWith("web/src/components/ui/")) continue;
+      const content = readFileSync(filePath, "utf8");
+
+      for (const m of content.matchAll(
+        /<(?:DropdownMenu|ContextMenu)Content\b[^>]*>\s*<(?:DropdownMenu|ContextMenu)RadioGroup\b/g,
+      )) {
+        const line = content.slice(0, m.index).split("\n").length;
+        violations.push(
+          `${rel}:${line} [Wrap MenuRadioGroup inside MenuGroup per shadcn Base UI composition rules]`,
+        );
+      }
+
+      for (const m of content.matchAll(/<ItemMedia\b([\s\S]{0,240}?)>/g)) {
+        const attrs = m[1] ?? "";
+        if (/\bclassName=[^>\n]*\b(?:bg-(?:destructive|muted|surface)|text-(?:brand|destructive|muted-foreground))\b/.test(attrs)) {
+          const line = content.slice(0, m.index).split("\n").length;
+          violations.push(
+            `${rel}:${line} [Use ItemMedia built-in tone/shape variants instead of overriding colors via className]`,
+          );
+        }
+      }
+    }
+
+    // 17. Hardened Chart primitive must stay 100% CSP-safe (zero <style> injection / zero ChartStyle)
+    const chartSrc = readFileSync(resolve(WEB_ROOT, "src/components/ui/chart.tsx"), "utf8");
+    if (/<style\b|ChartStyle\b/.test(chartSrc)) {
+      violations.push(
+        "web/src/components/ui/chart.tsx [Chart primitive must use OKLCH semantic tokens without <style> injection]",
+      );
+    }
+
+    // 18. All code blocks in feature/app code must use canonical HighlightedCodeBlock, and UI contexts must be memoized
+    for (const filePath of sourceFiles) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const rel = relative(REPO_ROOT, filePath).replaceAll("\\", "/");
+      const content = readFileSync(filePath, "utf8");
+
+      if (rel.startsWith("web/src/components/ui/")) {
+        for (const m of content.matchAll(/Context\s+value=\{\{[^}]+\}\}/g)) {
+          const line = content.slice(0, m.index).split("\n").length;
+          violations.push(
+            `${rel}:${line} [Memoize React Context value in UI primitive with React.useMemo]`,
+          );
+        }
+        continue;
+      }
+
+      if (
+        rel !== "web/src/components/highlighted-code-block.tsx" &&
+        content.includes("@/components/ui/code-block")
+      ) {
+        violations.push(
+          `${rel} [Use canonical <HighlightedCodeBlock> instead of importing @/components/ui/code-block directly]`,
+        );
+      }
+
+      // 19. Guard against ARIA, Container Query, ButtonGroup, and non-chart token regressions
+      for (const m of content.matchAll(/<ItemButton\b[^>]*\brole=["']listitem["']/g)) {
+        const line = content.slice(0, m.index).split("\n").length;
+        violations.push(
+          `${rel}:${line} [Do not pass role="listitem" onto <ItemButton>; ui/item.tsx wraps list items automatically without breaking <button> semantics]`,
+        );
+      }
+
+      for (const m of content.matchAll(/<ChartContainer\b[^>]*\brole=["']img["']/g)) {
+        const line = content.slice(0, m.index).split("\n").length;
+        violations.push(
+          `${rel}:${line} [Use role="region" on <ChartContainer> instead of role="img" so Recharts accessibilityLayer stays WCAG nested-interactive compliant]`,
+        );
+      }
+
+      for (const m of content.matchAll(/<CardHeader\b[^>]*@[^"'\s>]*\/card-header/g)) {
+        const line = content.slice(0, m.index).split("\n").length;
+        violations.push(
+          `${rel}:${line} [CardHeader cannot query its own @container/card-header; apply @.../card-header classes to a child element]`,
+        );
+      }
+
+      for (const m of content.matchAll(/<ButtonGroup\b[^>]*\bflex-wrap\b/g)) {
+        const line = content.slice(0, m.index).split("\n").length;
+        violations.push(
+          `${rel}:${line} [Do not put flex-wrap on <ButtonGroup>; use a flex-wrap div with gap-1.5 for wrapping action buttons]`,
+        );
+      }
+
+      if (!rel.includes("chart")) {
+        for (const m of content.matchAll(/\btext-chart-[1-5]\b/g)) {
+          const line = content.slice(0, m.index).split("\n").length;
+          violations.push(
+            `${rel}:${line} [Reserve text-chart-* tokens for charts; use semantic status text tokens like text-warning-text]`,
+          );
+        }
+      }
+
+      // 20. Guard against TraceLine-as-trigger, dead scrollbar-none, un-faded ScrollArea, and semantic <time> regressions
+      for (const m of content.matchAll(/render=\{\s*<TraceLine\b/g)) {
+        const line = content.slice(0, m.index).split("\n").length;
+        violations.push(
+          `${rel}:${line} [Never pass <TraceLine> to trigger render prop (rules/chat.md); wrap <TraceLine> inside a button trigger]`,
+        );
+      }
+
+      for (const m of content.matchAll(/<time\b([^>]*)>/g)) {
+        const attrs = m[1] ?? "";
+        if (!/\bdateTime=/.test(attrs)) {
+          const line = content.slice(0, m.index).split("\n").length;
+          violations.push(
+            `${rel}:${line} [<time> elements must include a machine-readable dateTime attribute]`,
+          );
+        }
+      }
+
+      for (const m of content.matchAll(/<ScrollArea\b([\s\S]{0,240}?)>/g)) {
+        const attrs = m[1] ?? "";
+        if (!/scroll-fade/.test(attrs)) {
+          const line = content.slice(0, m.index).split("\n").length;
+          violations.push(
+            `${rel}:${line} [<ScrollArea> must pass a scroll-fade* utility in viewportClassName for consistent edge fading]`,
+          );
+        }
+      }
+    }
+
+    // 21. Enforce canonical shadcn/tailwind.css `no-scrollbar` and Tailwind v4 native aspect fractions across all web/src
+    for (const filePath of sourceFiles) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const rel = relative(REPO_ROOT, filePath).replaceAll("\\", "/");
+      const content = readFileSync(filePath, "utf8");
+      for (const m of content.matchAll(/\bscrollbar-none\b/g)) {
+        const line = content.slice(0, m.index).split("\n").length;
+        violations.push(
+          `${rel}:${line} [Use canonical shadcn/tailwind.css 'no-scrollbar' utility instead of 'scrollbar-none']`,
+        );
+      }
+    }
+    const aspectRatioSrc = readFileSync(
+      resolve(WEB_ROOT, "src/components/ui/aspect-ratio.tsx"),
+      "utf8",
+    );
+    if (/\baspect-\[\d+\/\d+\]/.test(aspectRatioSrc)) {
+      violations.push(
+        "web/src/components/ui/aspect-ratio.tsx [Use Tailwind v4 native aspect-4/3 fraction utilities instead of arbitrary aspect-[...]]",
+      );
     }
 
     // 9. Global CommandPalette shortcut (Cmd/Ctrl+K) must stay mounted in AppShell

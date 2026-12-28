@@ -1,6 +1,7 @@
 import {
   BotIcon,
   CopyIcon,
+  PencilIcon,
   PlusIcon,
   TrashIcon,
   TriangleAlertIcon,
@@ -9,6 +10,7 @@ import {
 } from "lucide-react";
 import { AccountBadge } from "@/components/account-badge";
 import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
+import { HighlightedCodeBlock } from "@/components/highlighted-code-block";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { BotStatusBadge } from "@/components/status-badges";
@@ -24,14 +26,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import {
-  CodeBlock,
-  CodeBlockActions,
-  CodeBlockContent,
-  CodeBlockCopyButton,
-  CodeBlockHeader,
-  CodeBlockTitle,
-} from "@/components/ui/code-block";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -74,6 +68,7 @@ export function ZaloBotsSection({
   onRetryLoad,
   onDismissDiagnostic,
   onOpenAddBot,
+  onEditBot,
   onTestWebhook,
   onDelete,
 }: {
@@ -86,6 +81,7 @@ export function ZaloBotsSection({
   onRetryLoad: () => void;
   onDismissDiagnostic: () => void;
   onOpenAddBot: () => void;
+  onEditBot: (bot: ZaloBotDTO) => void;
   onTestWebhook: (bot: ZaloBotDTO) => void;
   onDelete: (botId: string) => void;
 }) {
@@ -100,39 +96,38 @@ export function ZaloBotsSection({
       ) : null}
 
       {webhookDiagnostic ? (
-        <CodeBlock variant={webhookDiagnostic.ok ? "default" : "destructive"}>
-          <CodeBlockHeader>
-            <CodeBlockTitle>
-              <WebhookIcon aria-hidden="true" />
-              <span>
-                {t.connections.webhookDiagnosticTitle}: {webhookDiagnostic.botLabel} (
-                {webhookDiagnostic.statusCode})
-              </span>
-            </CodeBlockTitle>
-            <CodeBlockActions>
-              <CodeBlockCopyButton value={webhookDiagnostic.diagnostic} />
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label={t.connections.dismissDiagnostic}
-                      onClick={onDismissDiagnostic}
-                    />
-                  }
-                >
-                  <XIcon aria-hidden="true" />
-                </TooltipTrigger>
-                <TooltipContent>{t.connections.dismissDiagnostic}</TooltipContent>
-              </Tooltip>
-            </CodeBlockActions>
-          </CodeBlockHeader>
-          <CodeBlockContent wrap className="max-h-64">
-            {webhookDiagnostic.diagnostic}
-          </CodeBlockContent>
-        </CodeBlock>
+        <HighlightedCodeBlock
+          code={webhookDiagnostic.diagnostic}
+          language={
+            webhookDiagnostic.diagnostic.trimStart().startsWith("{") ||
+            webhookDiagnostic.diagnostic.trimStart().startsWith("[")
+              ? "json"
+              : null
+          }
+          size="default"
+          variant={webhookDiagnostic.ok ? "default" : "destructive"}
+          titleIcon={<WebhookIcon aria-hidden="true" />}
+          title={`${t.connections.webhookDiagnosticTitle}: ${webhookDiagnostic.botLabel} (${webhookDiagnostic.statusCode})`}
+          contentClassName="max-h-64"
+          extraActions={
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={t.connections.dismissDiagnostic}
+                    onClick={onDismissDiagnostic}
+                  />
+                }
+              >
+                <XIcon aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent>{t.connections.dismissDiagnostic}</TooltipContent>
+            </Tooltip>
+          }
+        />
       ) : null}
 
       {loading && bots.length === 0 ? (
@@ -229,6 +224,16 @@ export function ZaloBotsSection({
                 <Separator />
 
                 <CardFooter className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() => onEditBot(bot)}
+                  >
+                    <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                    <span>{t.common.edit}</span>
+                  </Button>
                   {bot.mode === "webhook" ? (
                     <Button
                       type="button"
@@ -265,33 +270,36 @@ export function ZaloBotsSection({
                   </Tooltip>
                 </CardFooter>
                 </ContextMenuTrigger>
-                <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
                   <ContextMenuGroup>
                     <ContextMenuLabel className="truncate">{bot.label}</ContextMenuLabel>
                   </ContextMenuGroup>
                   <ContextMenuSeparator />
-                  {bot.mode === "webhook" || handleValue ? (
-                    <>
-                      <ContextMenuGroup>
-                        {bot.mode === "webhook" ? (
-                          <ContextMenuItem
-                            disabled={isBusy}
-                            onClick={() => onTestWebhook(bot)}
-                          >
-                            <WebhookIcon aria-hidden="true" />
-                            <span>{t.connections.testWebhook}</span>
-                          </ContextMenuItem>
-                        ) : null}
-                        {handleValue ? (
-                          <ContextMenuItem onClick={() => void copy(handleValue)}>
-                            <CopyIcon aria-hidden="true" />
-                            <span>{t.common.copy}</span>
-                          </ContextMenuItem>
-                        ) : null}
-                      </ContextMenuGroup>
-                      <ContextMenuSeparator />
-                    </>
-                  ) : null}
+                  <ContextMenuGroup>
+                    <ContextMenuItem
+                      disabled={isBusy}
+                      onClick={() => runDialogAction(() => onEditBot(bot))}
+                    >
+                      <PencilIcon aria-hidden="true" />
+                      <span>{t.common.edit}</span>
+                    </ContextMenuItem>
+                    {bot.mode === "webhook" ? (
+                      <ContextMenuItem
+                        disabled={isBusy}
+                        onClick={() => onTestWebhook(bot)}
+                      >
+                        <WebhookIcon aria-hidden="true" />
+                        <span>{t.connections.testWebhook}</span>
+                      </ContextMenuItem>
+                    ) : null}
+                    {handleValue ? (
+                      <ContextMenuItem onClick={() => void copy(handleValue)}>
+                        <CopyIcon aria-hidden="true" />
+                        <span>{t.common.copy}</span>
+                      </ContextMenuItem>
+                    ) : null}
+                  </ContextMenuGroup>
+                  <ContextMenuSeparator />
                   <ContextMenuGroup>
                     <ContextMenuItem
                       variant="destructive"

@@ -6,10 +6,10 @@ const aspectRatioVariants = cva("relative w-full overflow-clip", {
     ratio: {
       square: "aspect-square",
       video: "aspect-video",
-      "4/3": "aspect-[4/3]",
-      "3/2": "aspect-[3/2]",
-      "4/5": "aspect-[4/5]",
-      "2/1": "aspect-[2/1]",
+      "4/3": "aspect-4/3",
+      "3/2": "aspect-3/2",
+      "4/5": "aspect-4/5",
+      "2/1": "aspect-2/1",
     },
   },
   defaultVariants: {

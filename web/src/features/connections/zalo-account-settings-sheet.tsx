@@ -146,7 +146,7 @@ export function ZaloAccountSettingsSheet({
             </div>
             <Separator />
 
-            <ScrollArea className="min-h-0 flex-1">
+            <ScrollArea className="min-h-0 flex-1" viewportClassName="scroll-fade-y">
               <div className="px-6 pb-6">
                 <React.Suspense fallback={<SectionLoadingSkeleton variant="list" rows={3} />}>
                   <TabsContent value="profile" className="pt-4">

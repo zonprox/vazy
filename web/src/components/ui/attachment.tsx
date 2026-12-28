@@ -155,7 +155,10 @@ function AttachmentAction({
       data-slot="attachment-action"
       variant={variant ?? "ghost"}
       size={size}
-      className={cn(className)}
+      className={cn(
+        "group-data-[orientation=vertical]/attachment:bg-background/85 group-data-[orientation=vertical]/attachment:text-foreground group-data-[orientation=vertical]/attachment:shadow-xs group-data-[orientation=vertical]/attachment:ring-1 group-data-[orientation=vertical]/attachment:ring-border/80 group-data-[orientation=vertical]/attachment:backdrop-blur-xs group-data-[orientation=vertical]/attachment:hover:bg-background",
+        className
+      )}
       {...props}
     />
   )
@@ -188,7 +191,7 @@ function AttachmentGroup({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="attachment-group"
       className={cn(
-        "flex min-w-0 scroll-fade-x snap-x snap-mandatory scroll-px-1 scrollbar-none gap-3 overflow-x-auto overscroll-x-contain py-1 *:data-[slot=attachment]:flex-none *:data-[slot=attachment]:snap-start",
+        "flex min-w-0 scroll-fade-x snap-x snap-mandatory scroll-px-1 no-scrollbar gap-3 overflow-x-auto overscroll-x-contain py-1 *:data-[slot=attachment]:flex-none *:data-[slot=attachment]:snap-start",
         className
       )}
       {...props}

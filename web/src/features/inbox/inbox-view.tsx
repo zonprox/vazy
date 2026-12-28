@@ -16,6 +16,7 @@ import {
   RefreshCwIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
+  XIcon,
 } from "lucide-react";
 import { AccountBadge } from "@/components/account-badge";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
@@ -73,7 +74,14 @@ import {
   MessageScrollerViewport,
   useMessageScroller,
 } from "@/components/ui/message-scroller";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  Popover,
+  PopoverContent,
+  PopoverDescription,
+  PopoverHeader,
+  PopoverTitle,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import {
   ResizableHandle,
   ResizablePanel,
@@ -100,6 +108,8 @@ import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useMediaQuery } from "@/hooks/use-media-query";
+import { usePrefersReducedMotion } from "@/hooks/use-prefers-reduced-motion";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
   formatDayDivider,
@@ -136,7 +146,7 @@ import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 import { yieldToMain } from "@/lib/yield-task";
 import { ChatComposer } from "./chat-composer";
-import { CopilotDock } from "./copilot-dock";
+import { CopilotDock, type BusyApprovalState } from "./copilot-dock";
 import { RichMessageRow } from "./rich-message";
 import { ThreadRail } from "./thread-rail";
 import {
@@ -480,23 +490,6 @@ function upgradeDeliveryStatus(
   return next;
 }
 
-function useBreakpointMatches(minWidthPx: number): boolean {
-  const query = `(min-width: ${minWidthPx}px)`;
-  const [matches, setMatches] = React.useState(() =>
-    typeof window !== "undefined" ? window.matchMedia(query).matches : true,
-  );
-
-  React.useEffect(() => {
-    const mql = window.matchMedia(query);
-    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
-    setMatches(mql.matches);
-    mql.addEventListener("change", onChange);
-    return () => mql.removeEventListener("change", onChange);
-  }, [query]);
-
-  return matches;
-}
-
 export default function InboxView() {
   const {
     accounts,
@@ -509,11 +502,11 @@ export default function InboxView() {
     startAccountSync,
   } = useWorkspace();
   const accountsRef = React.useRef(accounts);
-  accountsRef.current = accounts;
   const syncProgressByAccount = useSyncProgress();
   const { locale, t } = useI18n();
-  const isDesktopSplit = useBreakpointMatches(1024);
-  const isDesktopThreePane = useBreakpointMatches(1280);
+  const isDesktopSplit = useMediaQuery("(min-width: 1024px)", true);
+  const isDesktopThreePane = useMediaQuery("(min-width: 1280px)", true);
+  const prefersReducedMotion = usePrefersReducedMotion();
   const userSelectedThreadRef = React.useRef(false);
 
   // Pane 1 State
@@ -527,7 +520,6 @@ export default function InboxView() {
   const [selectedLabelKey, setSelectedLabelKey] = React.useState<string | null>(null);
   const [labelsByAccount, setLabelsByAccount] = React.useState<Record<string, ZaloLabelDTO[]>>({});
   const labelsByAccountRef = React.useRef(labelsByAccount);
-  labelsByAccountRef.current = labelsByAccount;
   const [friendsByAccount, setFriendsByAccount] = React.useState<Record<string, ZaloContactDTO[]>>(
     {},
   );
@@ -562,7 +554,6 @@ export default function InboxView() {
   // Memory-only Hidden Chat PIN (never persisted to localStorage, sessionStorage, or DB)
   const [hiddenPin, setHiddenPin] = React.useState<string | null>(null);
   const hiddenPinRef = React.useRef<string | null>(null);
-  hiddenPinRef.current = hiddenPin;
   const [hiddenPinIntent, setHiddenPinIntent] = React.useState<HiddenPinIntent | null>(null);
   const [hiddenPinError, setHiddenPinError] = React.useState<string | null>(null);
 
@@ -571,7 +562,10 @@ export default function InboxView() {
   const [messages, setMessages] = React.useState<MessageDTO[]>([]);
   const [loadingMessages, setLoadingMessages] = React.useState(false);
   const [messagesError, setMessagesError] = React.useState<string | null>(null);
-  const [loadingHistory, setLoadingHistory] = React.useState(false);
+  const [loadingHistorySource, setLoadingHistorySource] = React.useState<
+    "older" | "cloud" | null
+  >(null);
+  const loadingHistory = loadingHistorySource !== null;
   const [hasMoreOlder, setHasMoreOlder] = React.useState(true);
   const [highlightedMsgId, setHighlightedMsgId] = React.useState<string | null>(null);
   const highlightTimerRef = React.useRef<number | undefined>(undefined);
@@ -621,7 +615,6 @@ export default function InboxView() {
     ttlMs,
     mentionSelections,
   });
-  composerStateRef.current = { draft, styleState, urgency, ttlMs, mentionSelections };
 
   // Pane 3 Info & Board State
   const [infoDrawerOpen, setInfoDrawerOpen] = React.useState(false);
@@ -637,12 +630,11 @@ export default function InboxView() {
   const [blockedMembers, setBlockedMembers] = React.useState<ZaloGroupMemberDTO[]>([]);
   const [activeScope, setActiveScope] = React.useState<ScopeDTO | null>(null);
   const activeScopeRef = React.useRef<ScopeDTO | null>(null);
-  activeScopeRef.current = activeScope;
   const [scopeError, setScopeError] = React.useState<string | null>(null);
   const scopeVersionRef = React.useRef(0);
   const [savingScopeMode, setSavingScopeMode] = React.useState(false);
   const [threadApprovals, setThreadApprovals] = React.useState<ApprovalDTO[]>([]);
-  const [busyApprovalId, setBusyApprovalId] = React.useState<string | null>(null);
+  const [busyApproval, setBusyApproval] = React.useState<BusyApprovalState>(null);
   const [editingApprovalId, setEditingApprovalId] = React.useState<string | null>(null);
   const [editingApprovalText, setEditingApprovalText] = React.useState("");
   const [linkedApproval, setLinkedApproval] = React.useState<ApprovalDTO | null>(null);
@@ -667,7 +659,6 @@ export default function InboxView() {
   });
   const [savingChatSetting, setSavingChatSetting] = React.useState(false);
   const chatSettingsRef = React.useRef<ChatSettingsDTO>(chatSettings);
-  chatSettingsRef.current = chatSettings;
 
   React.useEffect(() => {
     let active = true;
@@ -726,16 +717,61 @@ export default function InboxView() {
   const selectedAccountId = selectedThread?.account_id ?? null;
   const selectedThreadId = selectedThread?.thread_id ?? null;
   const activeThreadKeyRef = React.useRef<string | null>(null);
-  activeThreadKeyRef.current =
-    selectedAccountId && selectedThreadId ? `${selectedAccountId}:${selectedThreadId}` : null;
   const selectedThreadRef = React.useRef<InboxThreadDTO | null>(null);
-  selectedThreadRef.current = selectedThread;
   const threadsRef = React.useRef<InboxThreadDTO[]>(threads);
-  threadsRef.current = threads;
   const messagesRef = React.useRef<MessageDTO[]>(messages);
-  messagesRef.current = messages;
   const messagesOwnerKeyRef = React.useRef<string | null>(null);
   const sending = selectedKey !== null && sendingThreadKey === selectedKey;
+
+  React.useLayoutEffect(() => {
+    accountsRef.current = accounts;
+    labelsByAccountRef.current = labelsByAccount;
+    hiddenPinRef.current = hiddenPin;
+    composerStateRef.current = { draft, styleState, urgency, ttlMs, mentionSelections };
+    activeScopeRef.current = activeScope;
+    chatSettingsRef.current = chatSettings;
+    activeThreadKeyRef.current =
+      selectedAccountId && selectedThreadId ? `${selectedAccountId}:${selectedThreadId}` : null;
+    selectedThreadRef.current = selectedThread;
+    threadsRef.current = threads;
+    messagesRef.current = messages;
+  });
+
+  const patchThreadAfterSend = React.useCallback(
+    (
+      aid: string,
+      tid: string,
+      previewText: string,
+      sentAt: number | undefined,
+      takeoverUntil?: number,
+    ) => {
+      const normalizedSentAt = normalizeEpochMs(sentAt || Date.now());
+      if (typeof takeoverUntil === "number") {
+        setNowMs(Date.now());
+      }
+      React.startTransition(() => {
+        setThreads((prev) =>
+          sortThreads(
+            prev.map((th) =>
+              th.account_id === aid && th.thread_id === tid
+                ? {
+                    ...th,
+                    last_message: previewText || th.last_message,
+                    last_message_encrypted: false,
+                    last_message_recalled: false,
+                    last_sent_at: Math.max(normalizeEpochMs(th.last_sent_at), normalizedSentAt),
+                    ...(typeof takeoverUntil === "number"
+                      ? { takeover_until: takeoverUntil }
+                      : {}),
+                  }
+                : th,
+            ),
+          ),
+        );
+      });
+    },
+    [],
+  );
 
   const upsertMessageInThreadStateAndCache = React.useCallback(
     (aid: string, tid: string, msg: MessageDTO) => {
@@ -1293,7 +1329,7 @@ export default function InboxView() {
     prevThreadKeyRef.current = nextKey;
 
     historyReqIdRef.current += 1;
-    setLoadingHistory(false);
+    setLoadingHistorySource(null);
     setReplyTo(null);
     setQueuedAttachments([]);
     setGroupError(null);
@@ -1334,7 +1370,9 @@ export default function InboxView() {
     void loadMessages(selectedAccountId, selectedThreadId);
   }, [selectedAccountId, selectedThreadId, loadMessages]);
 
-  // Load Pane 3 Thread Details lazily ONLY when the drawer/panel is visible, with parallel section fetches + granular SWR cache.
+  // Load active thread canvas metadata (boards & groupDetail) immediately on thread select so Pinned Bar,
+  // @mentions, group header count, avatars, and Seen-By names work even when the Info Drawer is closed.
+  // Defer drawer-only sections (scope, contact/mutualGroups, group pending/blocked lists) until visible.
   const isDetailsPaneVisible = isDesktopThreePane || infoDrawerOpen;
   const selectedThreadType = selectedThread?.thread_type ?? "user";
   const selectedIsMyCloud = Boolean(selectedThread?.is_my_cloud);
@@ -1348,23 +1386,21 @@ export default function InboxView() {
               cachedOnly: opts?.cachedOnly ?? false,
               section: opts?.section ?? ("all" as const),
             };
-      if (!selectedAccountId || !selectedThreadId || !isDetailsPaneVisible) {
-        if (!selectedAccountId || !selectedThreadId) {
-          for (const ctrl of detailsAbortsRef.current.values()) {
-            ctrl.abort();
-          }
-          detailsAbortsRef.current.clear();
-          setBoards([]);
-          setContactDetail(null);
-          setMutualGroups([]);
-          setGroupDetail(null);
-          setGroupError(null);
-          setPendingMembers([]);
-          setBlockedMembers([]);
-          setActiveScope(null);
-          setScopeError(null);
-          setLoadingScope(false);
+      if (!selectedAccountId || !selectedThreadId) {
+        for (const ctrl of detailsAbortsRef.current.values()) {
+          ctrl.abort();
         }
+        detailsAbortsRef.current.clear();
+        setBoards([]);
+        setContactDetail(null);
+        setMutualGroups([]);
+        setGroupDetail(null);
+        setGroupError(null);
+        setPendingMembers([]);
+        setBlockedMembers([]);
+        setActiveScope(null);
+        setScopeError(null);
+        setLoadingScope(false);
         return;
       }
       const aid = selectedAccountId;
@@ -1380,12 +1416,17 @@ export default function InboxView() {
       const groupKey = `inbox:details:group:${aid}:${tid}`;
       const groupAdminKey = `inbox:details:group_admin:${aid}:${tid}`;
 
-      const wantScope = normalized.section === "all" || normalized.section === "scope";
+      const wantScope =
+        isDetailsPaneVisible && (normalized.section === "all" || normalized.section === "scope");
       const wantBoards = normalized.section === "all" || normalized.section === "boards";
       const wantContact =
-        ttype === "user" && !isCloud && (normalized.section === "all" || normalized.section === "contact");
+        isDetailsPaneVisible &&
+        ttype === "user" &&
+        !isCloud &&
+        (normalized.section === "all" || normalized.section === "contact");
       const wantGroup =
         ttype === "group" && (normalized.section === "all" || normalized.section === "group");
+      const wantGroupAdmin = isDetailsPaneVisible && wantGroup;
 
       const cachedScope = !normalized.force ? getCached<ScopeDTO>(scopeKey) : null;
       const cachedBoards = !normalized.force ? getCached<ZaloBoardItemDTO[]>(boardsKey) : null;
@@ -1452,14 +1493,15 @@ export default function InboxView() {
       const scopeFresh = !wantScope || Boolean(cachedScope?.fresh);
       const boardsFresh = !wantBoards || Boolean(cachedBoards?.fresh);
       const contactFresh = !wantContact || Boolean(cachedContact?.fresh);
-      const groupFresh = !wantGroup || Boolean(cachedGroup?.fresh);
-      if (scopeFresh && boardsFresh && contactFresh && groupFresh) {
+      const groupDetailFresh = !wantGroup || Boolean(cachedGroup?.fresh);
+      const groupAdminFresh = !wantGroupAdmin || Boolean(cachedGroupAdmin?.fresh);
+      if (scopeFresh && boardsFresh && contactFresh && groupDetailFresh && groupAdminFresh) {
         setLoadingDetails(false);
         setLoadingScope(false);
         return;
       }
 
-      if (!cachedBoards && !cachedContact && !cachedGroup) {
+      if (isDetailsPaneVisible && !cachedBoards && !cachedContact && !cachedGroup) {
         setLoadingDetails(true);
       }
 
@@ -1572,7 +1614,10 @@ export default function InboxView() {
         );
       }
 
-      if (wantGroup && (!cachedGroup?.fresh || normalized.force)) {
+      if (
+        wantGroup &&
+        (!cachedGroup?.fresh || (wantGroupAdmin && !cachedGroupAdmin?.fresh) || normalized.force)
+      ) {
         const groupCtrl = startSectionCtrl("group");
         const groupDetailOpts = buildDetailOpts(groupCtrl.signal);
         const acct = accountsRef.current.find((a) => a.id === aid);
@@ -1588,7 +1633,7 @@ export default function InboxView() {
 
         let adminStarted = false;
         const fetchGroupAdminLists = async () => {
-          if (adminStarted) return;
+          if (!wantGroupAdmin || adminStarted) return;
           adminStarted = true;
           const [pendRes, blkRes] = await Promise.allSettled([
             zaloApi.groups.listPending(aid, tid, groupDetailOpts),
@@ -1603,32 +1648,34 @@ export default function InboxView() {
         };
 
         const groupSubTasks: Promise<unknown>[] = [];
-        if (cachedGroup && checkIsAdmin(cachedGroup.data)) {
+        if (wantGroupAdmin && cachedGroup && checkIsAdmin(cachedGroup.data)) {
           groupSubTasks.push(fetchGroupAdminLists());
         }
 
-        groupSubTasks.push(
-          zaloApi.groups
-            .getDetail(aid, tid, groupDetailOpts)
-            .then(async (grpRes) => {
-              if (groupCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
-              const nextGroup = grpRes.group;
-              setCached(groupKey, nextGroup, 60_000);
-              setGroupDetail(nextGroup);
-              setGroupError(null);
-              if (checkIsAdmin(nextGroup)) {
-                await fetchGroupAdminLists();
-              } else {
-                setPendingMembers([]);
-                setBlockedMembers([]);
-              }
-            })
-            .catch((err) => {
-              if (groupCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
-              setGroupDetail(null);
-              setGroupError(err instanceof Error ? err.message : t.common.errorGeneric);
-            }),
-        );
+        if (!cachedGroup?.fresh || normalized.force) {
+          groupSubTasks.push(
+            zaloApi.groups
+              .getDetail(aid, tid, groupDetailOpts)
+              .then(async (grpRes) => {
+                if (groupCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+                const nextGroup = grpRes.group;
+                setCached(groupKey, nextGroup, 60_000);
+                setGroupDetail(nextGroup);
+                setGroupError(null);
+                if (wantGroupAdmin && checkIsAdmin(nextGroup)) {
+                  await fetchGroupAdminLists();
+                } else if (wantGroupAdmin) {
+                  setPendingMembers([]);
+                  setBlockedMembers([]);
+                }
+              })
+              .catch((err) => {
+                if (groupCtrl.signal.aborted || activeThreadKeyRef.current !== expectedKey) return;
+                setGroupDetail(null);
+                setGroupError(err instanceof Error ? err.message : t.common.errorGeneric);
+              }),
+          );
+        }
 
         tasks.push(
           Promise.allSettled(groupSubTasks).finally(() => {
@@ -1764,7 +1811,7 @@ export default function InboxView() {
     const aid = selectedAccountId;
     const tid = selectedThreadId;
     const expectedKey = aid && tid ? `${aid}:${tid}` : null;
-    setBusyApprovalId(item.id);
+    setBusyApproval({ id: item.id, action: "approve" });
     try {
       await api.approvals.approve(item.id, editedText);
       toast.add({ title: t.approvals.approvedToast, type: "success" });
@@ -1772,8 +1819,10 @@ export default function InboxView() {
         invalidateCache(`inbox:messages:${aid}:${tid}`);
       }
       if (expectedKey && activeThreadKeyRef.current === expectedKey) {
-        setEditingApprovalId((prev) => (prev === item.id ? null : prev));
-        setEditingApprovalText("");
+        setEditingApprovalId((prev) => {
+          if (prev === item.id) setEditingApprovalText("");
+          return prev === item.id ? null : prev;
+        });
         setLinkedApproval((prev) => (prev?.id === item.id ? null : prev));
         if (aid && tid) {
           void loadThreadApprovals(aid, tid);
@@ -1784,7 +1833,7 @@ export default function InboxView() {
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     } finally {
-      setBusyApprovalId((prev) => (prev === item.id ? null : prev));
+      setBusyApproval((prev) => (prev?.id === item.id ? null : prev));
     }
   };
 
@@ -1792,12 +1841,15 @@ export default function InboxView() {
     const aid = selectedAccountId;
     const tid = selectedThreadId;
     const expectedKey = aid && tid ? `${aid}:${tid}` : null;
-    setBusyApprovalId(item.id);
+    setBusyApproval({ id: item.id, action: "reject" });
     try {
       await api.approvals.reject(item.id);
       toast.add({ title: t.approvals.rejectedToast, type: "info" });
       if (expectedKey && activeThreadKeyRef.current === expectedKey) {
-        setEditingApprovalId((prev) => (prev === item.id ? null : prev));
+        setEditingApprovalId((prev) => {
+          if (prev === item.id) setEditingApprovalText("");
+          return prev === item.id ? null : prev;
+        });
         setLinkedApproval((prev) => (prev?.id === item.id ? null : prev));
         if (aid && tid) {
           void loadThreadApprovals(aid, tid);
@@ -1807,7 +1859,7 @@ export default function InboxView() {
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     } finally {
-      setBusyApprovalId((prev) => (prev === item.id ? null : prev));
+      setBusyApproval((prev) => (prev?.id === item.id ? null : prev));
     }
   };
 
@@ -3165,22 +3217,7 @@ export default function InboxView() {
     upsertMessageInThreadStateAndCache(aid, tid, optimisticMsg);
 
     const optimisticPreview = buildPreviewFromMessage(optimisticMsg);
-    React.startTransition(() => {
-      setThreads((prev) => {
-        const next = prev.map((th) =>
-          th.account_id === aid && th.thread_id === tid
-            ? {
-                ...th,
-                last_message: optimisticPreview || th.last_message,
-                last_message_encrypted: false,
-                last_message_recalled: false,
-                last_sent_at: Math.max(normalizeEpochMs(th.last_sent_at), nowSentAt),
-              }
-            : th,
-        );
-        return sortThreads(next);
-      });
-    });
+    patchThreadAfterSend(aid, tid, optimisticPreview, nowSentAt);
 
     try {
       const res = await zaloApi.inbox.sendRichMessage(aid, tid, sendReq);
@@ -3310,24 +3347,15 @@ export default function InboxView() {
         ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
       });
       upsertMessageInThreadStateAndCache(aid, tid, res.message);
-      const sentAt = normalizeEpochMs(res.message.sent_at || Date.now());
-      React.startTransition(() => {
-        setThreads((prev) =>
-          sortThreads(
-            prev.map((th) =>
-              th.account_id === aid && th.thread_id === tid
-                ? {
-                    ...th,
-                    last_message: res.message.content_text || t.inbox.stickerLabel,
-                    last_message_encrypted: false,
-                    last_message_recalled: false,
-                    last_sent_at: Math.max(normalizeEpochMs(th.last_sent_at), sentAt),
-                  }
-                : th,
-            ),
-          ),
-        );
-      });
+      patchThreadAfterSend(
+        aid,
+        tid,
+        res.message.content_text || t.inbox.stickerLabel,
+        res.message.sent_at,
+      );
+      if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+        setTtlMs(0);
+      }
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     }
@@ -3352,19 +3380,15 @@ export default function InboxView() {
         ],
       });
       upsertMessageInThreadStateAndCache(aid, tid, res.message);
-      setThreads((prev) =>
-        sortThreads(
-          prev.map((th) =>
-            th.account_id === aid && th.thread_id === tid
-              ? {
-                  ...th,
-                  last_message: res.message.content_text || t.inbox.gifLabel,
-                  last_sent_at: res.message.sent_at || Date.now(),
-                }
-              : th,
-          ),
-        ),
+      patchThreadAfterSend(
+        aid,
+        tid,
+        res.message.content_text || t.inbox.gifLabel,
+        res.message.sent_at,
       );
+      if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+        setTtlMs(0);
+      }
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     }
@@ -3384,19 +3408,15 @@ export default function InboxView() {
         ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
       });
       upsertMessageInThreadStateAndCache(aid, tid, res.message);
-      setThreads((prev) =>
-        sortThreads(
-          prev.map((th) =>
-            th.account_id === aid && th.thread_id === tid
-              ? {
-                  ...th,
-                  last_message: res.message.content_text || t.inbox.voiceLabel,
-                  last_sent_at: res.message.sent_at || Date.now(),
-                }
-              : th,
-          ),
-        ),
+      patchThreadAfterSend(
+        aid,
+        tid,
+        res.message.content_text || t.inbox.voiceLabel,
+        res.message.sent_at,
       );
+      if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+        setTtlMs(0);
+      }
     } catch (err) {
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     }
@@ -3417,7 +3437,7 @@ export default function InboxView() {
     const { account_id: aid, thread_id: tid } = selectedThread;
     const expectedKey = `${aid}:${tid}`;
     const reqId = ++historyReqIdRef.current;
-    setLoadingHistory(true);
+    setLoadingHistorySource(source);
     try {
       const oldest = messages[0];
       if (source === "older" && localHasMoreOlderRef.current && oldest) {
@@ -3474,7 +3494,7 @@ export default function InboxView() {
       }
     } finally {
       if (historyReqIdRef.current === reqId) {
-        setLoadingHistory(false);
+        setLoadingHistorySource(null);
       }
     }
   };
@@ -3531,10 +3551,7 @@ export default function InboxView() {
 
   const handleJumpToMessage = React.useCallback(
     (zaloMsgId: string) => {
-      const reducedMotion =
-        typeof window !== "undefined" &&
-        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      const behavior: ScrollBehavior = reducedMotion ? "auto" : "smooth";
+      const behavior: ScrollBehavior = prefersReducedMotion ? "auto" : "smooth";
       const groupMessageId = groupMessageIdByMsgIdRef.current.get(zaloMsgId);
       const scrolledViaApi = groupMessageId
         ? Boolean(scrollerJumpRef.current?.(groupMessageId, { align: "center", behavior }))
@@ -3568,7 +3585,7 @@ export default function InboxView() {
         setHighlightedMsgId((prev) => (prev === zaloMsgId ? null : prev));
       }, 2_000);
     },
-    [t.inbox.messageNotLoadedToast],
+    [prefersReducedMotion, t.inbox.messageNotLoadedToast],
   );
 
   const handleForwardMessage = React.useCallback((m: MessageDTO) => {
@@ -3725,9 +3742,11 @@ export default function InboxView() {
   );
 
   const aiDraftTargetRef = React.useRef<MessageDTO | null>(null);
-  aiDraftTargetRef.current = aiDraftTarget;
   const aiInstructionRef = React.useRef("");
-  aiInstructionRef.current = aiInstruction;
+  React.useLayoutEffect(() => {
+    aiDraftTargetRef.current = aiDraftTarget;
+    aiInstructionRef.current = aiInstruction;
+  });
 
   const handleRequestAiDraft = React.useCallback(
     async (opts?: { targetMsg?: MessageDTO | null; instruction?: string }) => {
@@ -3817,30 +3836,13 @@ export default function InboxView() {
       });
       upsertMessageInThreadStateAndCache(aid, tid, res.message);
       const previewText = buildPreviewFromMessage(res.message) || trimmed;
-      const sentAt = normalizeEpochMs(res.message.sent_at || Date.now());
-      if (typeof res.takeover_until === "number") {
-        setNowMs(Date.now());
-      }
-      React.startTransition(() => {
-        setThreads((prev) =>
-          sortThreads(
-            prev.map((th) =>
-              th.account_id === aid && th.thread_id === tid
-                ? {
-                    ...th,
-                    last_message: previewText,
-                    last_message_encrypted: false,
-                    last_message_recalled: false,
-                    last_sent_at: Math.max(normalizeEpochMs(th.last_sent_at), sentAt),
-                    ...(typeof res.takeover_until === "number"
-                      ? { takeover_until: res.takeover_until }
-                      : {}),
-                  }
-                : th,
-            ),
-          ),
-        );
-      });
+      patchThreadAfterSend(
+        aid,
+        tid,
+        previewText,
+        res.message.sent_at,
+        typeof res.takeover_until === "number" ? res.takeover_until : undefined,
+      );
       if (activeThreadKeyRef.current === expectedKey) {
         setAiSuggestions([]);
         setAiDraftTarget(null);
@@ -4125,19 +4127,30 @@ export default function InboxView() {
       ? Boolean(onlineByAccountUser[`${selectedThread.account_id}:${selectedThread.thread_id}`])
       : false;
 
+  const activeContactDetail =
+    selectedThread && contactDetail && contactDetail.user_id === selectedThread.thread_id
+      ? contactDetail
+      : null;
+  const activeGroupDetail =
+    selectedThread && groupDetail && groupDetail.group_id === selectedThread.thread_id
+      ? groupDetail
+      : null;
+
   const isGroupAdmin = React.useMemo(() => {
-    if (!selectedThread || selectedThread.thread_type !== "group" || !groupDetail) return false;
+    if (!selectedThread || selectedThread.thread_type !== "group" || !activeGroupDetail) {
+      return false;
+    }
     const acct = accounts.find((a) => a.id === selectedThread.account_id);
     const selfUid = acct?.zalo_uid ?? "";
     if (!selfUid) return false;
     return (
-      groupDetail.creator_uid === selfUid ||
-      (groupDetail.admin_uids ?? []).includes(selfUid) ||
-      (groupDetail.members ?? []).some(
+      activeGroupDetail.creator_uid === selfUid ||
+      (activeGroupDetail.admin_uids ?? []).includes(selfUid) ||
+      (activeGroupDetail.members ?? []).some(
         (m) => m.user_id === selfUid && (m.role === "owner" || m.role === "deputy"),
       )
     );
-  }, [selectedThread, groupDetail, accounts]);
+  }, [selectedThread, activeGroupDetail, accounts]);
 
   const memberNameById = React.useMemo(() => {
     const map: Record<string, string> = {};
@@ -4150,7 +4163,7 @@ export default function InboxView() {
         fallback: f.user_id,
       });
     }
-    for (const m of groupDetail?.members ?? []) {
+    for (const m of activeGroupDetail?.members ?? []) {
       map[m.user_id] = formatContactNameText({
         displayName: m.display_name,
         alias: m.alias,
@@ -4159,7 +4172,7 @@ export default function InboxView() {
       });
     }
     return map;
-  }, [selectedFriends, groupDetail?.members]);
+  }, [selectedFriends, activeGroupDetail?.members]);
 
   const mentionAliasByUid = React.useMemo(() => {
     const map: Record<string, string> = {};
@@ -4167,36 +4180,39 @@ export default function InboxView() {
       const alias = f.alias?.trim();
       if (alias) map[f.user_id] = alias;
     }
-    for (const m of groupDetail?.members ?? []) {
+    for (const m of activeGroupDetail?.members ?? []) {
       const alias = m.alias?.trim();
       if (alias) map[m.user_id] = alias;
     }
     if (selectedThread && selectedThread.thread_type === "user" && !selectedThread.is_my_cloud) {
-      const directAlias = contactDetail?.alias?.trim() || selectedThread.alias?.trim();
+      const directAlias = activeContactDetail?.alias?.trim() || selectedThread.alias?.trim();
       if (directAlias) map[selectedThread.thread_id] = directAlias;
     }
     return map;
-  }, [selectedFriends, groupDetail?.members, selectedThread, contactDetail?.alias]);
+  }, [selectedFriends, activeGroupDetail?.members, selectedThread, activeContactDetail?.alias]);
 
   const memberAvatarById = React.useMemo(() => {
     const map: Record<string, string> = {};
     for (const f of selectedFriends) {
       if (f.avatar_url) map[f.user_id] = f.avatar_url;
     }
-    for (const m of groupDetail?.members ?? []) {
+    for (const m of activeGroupDetail?.members ?? []) {
       if (m.avatar_url) map[m.user_id] = m.avatar_url;
     }
     if (selectedThread && selectedThread.thread_type === "user" && !selectedThread.is_my_cloud) {
-      const directAvatar = contactDetail?.avatar_url || selectedThread.avatar_url;
+      const directAvatar = activeContactDetail?.avatar_url || selectedThread.avatar_url;
       if (directAvatar) map[selectedThread.thread_id] = directAvatar;
     }
     return map;
-  }, [selectedFriends, groupDetail?.members, selectedThread, contactDetail?.avatar_url]);
+  }, [selectedFriends, activeGroupDetail?.members, selectedThread, activeContactDetail?.avatar_url]);
 
   const threadTitle = selectedThread
     ? selectedThread.is_my_cloud
       ? t.inbox.myCloudTitle
-      : contactDetail?.alias || groupDetail?.name || selectedThread.display_name || selectedThread.thread_id
+      : activeContactDetail?.alias ||
+        activeGroupDetail?.name ||
+        selectedThread.display_name ||
+        selectedThread.thread_id
     : "";
 
   const accountById = React.useMemo(
@@ -4265,7 +4281,14 @@ export default function InboxView() {
     const seen = new Set<string>();
     const items: MediaLightboxItem[] = [];
     for (const msg of messages) {
-      if (msg.is_recalled && !chatSettings.preserve_recalled) continue;
+      if (
+        msg.is_deleted_local ||
+        msg.is_encrypted ||
+        msg.msg_type === "e2ee" ||
+        (msg.is_recalled && !chatSettings.preserve_recalled)
+      ) {
+        continue;
+      }
       const msgId = msg.zalo_msg_id || msg.id;
       for (const att of msg.attachments ?? []) {
         if (att.kind !== "image") continue;
@@ -4423,9 +4446,27 @@ export default function InboxView() {
         <CardTitle render={<h2 />} className="text-sm">
           {t.inbox.infoDrawerTitle}
         </CardTitle>
+        <CardAction>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={t.common.close}
+                  onClick={() => setInfoDrawerOpen(false)}
+                />
+              }
+            >
+              <XIcon aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{t.common.close}</TooltipContent>
+          </Tooltip>
+        </CardAction>
       </CardHeader>
       <Separator />
-      <CardContent className="flex min-h-0 flex-1 flex-col overflow-clip p-0">
+      <CardContent padding="none" className="flex min-h-0 flex-1 flex-col overflow-clip">
         {infoDrawerNode}
       </CardContent>
     </Card>
@@ -4448,7 +4489,8 @@ export default function InboxView() {
             ) : (
               <>
                 {/* Thread Header */}
-                <CardHeader className="flex flex-col gap-3 py-3 @lg/card-header:flex-row @lg/card-header:items-center @lg/card-header:justify-between">
+                <CardHeader className="block py-3">
+                  <div className="flex flex-col gap-3 @lg/card-header:flex-row @lg/card-header:items-center @lg/card-header:justify-between">
                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
                     {!isDesktopSplit ? (
                       <Tooltip>
@@ -4492,10 +4534,10 @@ export default function InboxView() {
                         ) : (
                           <ContactName
                             displayName={selectedThread.display_name}
-                            alias={contactDetail?.alias || selectedThread.alias}
+                            alias={activeContactDetail?.alias || selectedThread.alias}
                             originalName={
-                              contactDetail?.original_name ||
-                              contactDetail?.zalo_name ||
+                              activeContactDetail?.original_name ||
+                              activeContactDetail?.zalo_name ||
                               selectedThread.original_name
                             }
                             fallback={selectedThread.thread_id}
@@ -4508,16 +4550,16 @@ export default function InboxView() {
                           colorTag={accountColorById[selectedThread.account_id]}
                           account={accountById[selectedThread.account_id]}
                         />
-                        {selectedThread.thread_type === "group" && groupDetail ? (
+                        {selectedThread.thread_type === "group" && activeGroupDetail ? (
                           <span>
                             {interpolate(t.inbox.membersCount, {
-                              count: formatNumber(groupDetail.total_members, locale),
+                              count: formatNumber(activeGroupDetail.total_members, locale),
                             })}
                           </span>
-                        ) : selectedOnline || contactDetail?.last_online_at ? (
+                        ) : selectedOnline || activeContactDetail?.last_online_at ? (
                           <OnlineStatusIndicator
                             online={selectedOnline}
-                            lastOnlineAt={contactDetail?.last_online_at}
+                            lastOnlineAt={activeContactDetail?.last_online_at}
                           />
                         ) : null}
                         {takeoverActive ? (
@@ -4557,12 +4599,12 @@ export default function InboxView() {
                         className="w-80 max-w-[calc(100dvw-2rem)] p-4"
                       >
                         <div className="flex flex-col gap-3">
-                          <div className="flex flex-col gap-0.5">
-                            <p className="text-sm font-medium">{t.settings.chatPrivacyTitle}</p>
-                            <p className="text-xs text-muted-foreground">
+                          <PopoverHeader>
+                            <PopoverTitle>{t.settings.chatPrivacyTitle}</PopoverTitle>
+                            <PopoverDescription className="text-xs">
                               {t.settings.chatPrivacyDescription}
-                            </p>
-                          </div>
+                            </PopoverDescription>
+                          </PopoverHeader>
                           <Separator />
                           <FieldSet>
                             <FieldLegend variant="label" className="sr-only">
@@ -4772,6 +4814,7 @@ export default function InboxView() {
                       <TooltipContent side="bottom">{t.inbox.infoDrawerToggle}</TooltipContent>
                     </Tooltip>
                   </div>
+                  </div>
                 </CardHeader>
                 <Separator />
 
@@ -4780,7 +4823,7 @@ export default function InboxView() {
                   <>
                     <div className="px-2 py-1.5">
                       <Item size="xs" variant="muted" className="py-1.5">
-                        <ItemMedia variant="icon" className="text-brand">
+                        <ItemMedia variant="icon" tone="brand">
                           <PinIcon aria-hidden="true" />
                         </ItemMedia>
                         <ItemContent className="min-w-0">
@@ -4891,7 +4934,11 @@ export default function InboxView() {
                           disabled={loadingHistory}
                           onClick={() => void handleLoadHistory("cloud")}
                         >
-                          <CloudIcon data-icon="inline-start" aria-hidden="true" />
+                          {loadingHistorySource === "cloud" ? (
+                            <Spinner data-icon="inline-start" />
+                          ) : (
+                            <CloudIcon data-icon="inline-start" aria-hidden="true" />
+                          )}
                           <span>{t.inbox.loadCloudAction}</span>
                         </Button>
                       </EmptyContent>
@@ -4915,7 +4962,7 @@ export default function InboxView() {
                                   disabled={loadingHistory}
                                   onClick={() => void handleLoadHistory("older")}
                                 >
-                                  {loadingHistory ? (
+                                  {loadingHistorySource === "older" ? (
                                     <Spinner data-icon="inline-start" />
                                   ) : (
                                     <HistoryIcon data-icon="inline-start" aria-hidden="true" />
@@ -4929,7 +4976,11 @@ export default function InboxView() {
                                   disabled={loadingHistory}
                                   onClick={() => void handleLoadHistory("cloud")}
                                 >
-                                  <CloudIcon data-icon="inline-start" aria-hidden="true" />
+                                  {loadingHistorySource === "cloud" ? (
+                                    <Spinner data-icon="inline-start" />
+                                  ) : (
+                                    <CloudIcon data-icon="inline-start" aria-hidden="true" />
+                                  )}
                                   <span>{t.inbox.loadCloudAction}</span>
                                 </Button>
                               </>
@@ -5054,7 +5105,7 @@ export default function InboxView() {
                 {/* Inline AI Copilot Dock (Pending Approvals + Selectable AI Reply Suggestions) */}
                 <CopilotDock
                   approvals={threadApprovals}
-                  busyApprovalId={busyApprovalId}
+                  busyApproval={busyApproval}
                   editingApprovalId={editingApprovalId}
                   editingApprovalText={editingApprovalText}
                   onEditingApprovalChange={(id, text) => {
@@ -5113,7 +5164,7 @@ export default function InboxView() {
                     onSendGif={handleSendGif}
                     onSendVoiceBlob={handleSendVoiceBlob}
                     onOpenModal={setComposerModal}
-                    groupMembers={groupDetail?.members ?? []}
+                    groupMembers={activeGroupDetail?.members ?? []}
                     mentionAliasByUid={mentionAliasByUid}
                     mentionSelections={mentionSelections}
                     onAddMentionSelection={(item) =>
@@ -5238,7 +5289,7 @@ export default function InboxView() {
         <Sheet open={infoDrawerOpen && Boolean(selectedThread)} onOpenChange={setInfoDrawerOpen}>
           <SheetContent
             side="right"
-            className="flex flex-col p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-md"
+            className="flex flex-col gap-0 overflow-clip p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-md"
           >
             <SheetHeader className="px-4 py-3 pe-14">
               <SheetTitle>{t.inbox.infoDrawerTitle}</SheetTitle>

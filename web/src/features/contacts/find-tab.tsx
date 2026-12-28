@@ -139,18 +139,26 @@ export function FindTab({
   React.useEffect(() => {
     searchReqIdRef.current += 1;
     setSearching(false);
+    setSendingUid(null);
     setResults([]);
     setHasSearched(false);
     setSearchError(null);
     setInputError(null);
     setGreetings({});
     setSentUids(new Set());
-    void loadPersonalQR();
+    if (account.status === "connected") {
+      void loadPersonalQR();
+    } else {
+      qrReqIdRef.current += 1;
+      setQrLoading(false);
+      setQrUrl(null);
+      setQrError(null);
+    }
     return () => {
       qrReqIdRef.current += 1;
       searchReqIdRef.current += 1;
     };
-  }, [accountId, loadPersonalQR]);
+  }, [accountId, account.status, loadPersonalQR]);
 
   const handleSearch = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -267,7 +275,7 @@ export function FindTab({
             </CardAction>
           </CardHeader>
           <CardContent>
-            <search>
+            <search aria-label={t.contacts.findTab}>
               <form id="find-contact-form" onSubmit={handleSearch} noValidate className="flex flex-col gap-4">
                 <FieldGroup>
                   {mode === "phone" ? (
@@ -350,6 +358,7 @@ export function FindTab({
                         required
                         disabled={searching}
                         rows={4}
+                        className="max-h-48 overflow-y-auto"
                         autoCorrect="off"
                         autoCapitalize="none"
                         spellCheck={false}
@@ -456,7 +465,15 @@ export function FindTab({
           </CardFooter>
         </Card>
 
-        {searchError ? <LoadErrorAlert message={searchError} /> : null}
+        {searchError ? (
+          <LoadErrorAlert
+            message={searchError}
+            onRetry={() => {
+              const form = document.getElementById("find-contact-form");
+              if (form instanceof HTMLFormElement) form.requestSubmit();
+            }}
+          />
+        ) : null}
 
         {searching ? (
           <SectionLoadingSkeleton variant="grid" rows={2} className="lg:grid-cols-2" />
@@ -556,7 +573,8 @@ export function FindTab({
                           type="button"
                           size="sm"
                           className="flex-1"
-                          disabled={isSending || isSent}
+                          disabled={sendingUid !== null || isSent}
+                          aria-label={`${isSent ? t.contacts.requestSentBadge : t.contacts.sendRequestAction} — ${name}`}
                           onClick={() => void handleSendRequest(user)}
                         >
                           {isSending ? (
@@ -576,6 +594,7 @@ export function FindTab({
                         variant={user.is_friend ? "default" : "outline"}
                         size="sm"
                         className="flex-1"
+                        aria-label={`${t.contacts.messageAction} — ${name}`}
                         onClick={() => onOpenChat(user)}
                       >
                         <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
@@ -583,7 +602,7 @@ export function FindTab({
                       </Button>
                     </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="w-52">
+                  <ContextMenuContent className="min-w-48">
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -595,7 +614,7 @@ export function FindTab({
                       </ContextMenuItem>
                       {!user.is_friend && !isSent ? (
                         <ContextMenuItem
-                          disabled={isSending}
+                          disabled={sendingUid !== null}
                           onClick={() => void handleSendRequest(user)}
                         >
                           <UserPlusIcon aria-hidden="true" />
@@ -661,7 +680,7 @@ export function FindTab({
                 <EmptyMedia variant="icon">
                   <QrCodeIcon aria-hidden="true" />
                 </EmptyMedia>
-                <EmptyTitle>{t.contacts.myQrTitle}</EmptyTitle>
+                <EmptyTitle>{t.contacts.myQrEmptyTitle}</EmptyTitle>
                 <EmptyDescription>{t.connections.statusLabels[account.status]}</EmptyDescription>
               </EmptyHeader>
             </Empty>

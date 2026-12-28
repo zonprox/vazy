@@ -1,6 +1,7 @@
 import * as React from "react";
 import { cn } from "cn";
 import {
+  CloudDownloadIcon,
   RefreshCwIcon,
   SearchIcon,
   ShieldCheckIcon,
@@ -27,7 +28,7 @@ import {
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
 import { ScopeModeBadge } from "@/components/status-badges";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -87,6 +88,7 @@ import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 import {
   ScopeReplyForm,
+  type ScopeReplyFormHandle,
   buildScopeUpdatePayload,
   normalizeScopeForEdit,
 } from "./scope-reply-form";
@@ -120,6 +122,7 @@ export default function ScopesView() {
     label: string;
   } | null>(null);
   const [saving, setSaving] = React.useState(false);
+  const scopeFormRef = React.useRef<ScopeReplyFormHandle | null>(null);
   const lastActiveModeRef = React.useRef<Map<string, Exclude<ThreadMode, "ignore">>>(new Map());
   const wsReloadTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const reqIdRef = React.useRef(0);
@@ -444,20 +447,34 @@ export default function ScopesView() {
     void handleModeChange(scope, nextMode);
   };
 
-  const persistScopeUpdate = async (nextScope: ScopeDTO): Promise<boolean> => {
+  const persistScopeUpdate = async (
+    nextScope: ScopeDTO,
+    opts?: { fromWizard?: boolean },
+  ): Promise<boolean> => {
+    let scopeToSave = nextScope;
     if (
-      nextScope.quiet_hours?.enabled &&
-      (nextScope.quiet_hours.start || "22:00") === (nextScope.quiet_hours.end || "07:00")
+      scopeToSave.quiet_hours?.enabled &&
+      (scopeToSave.quiet_hours.start || "22:00") === (scopeToSave.quiet_hours.end || "07:00")
     ) {
-      toast.add({ title: t.scopes.quietHoursSameTimeError, type: "warning" });
-      document.getElementById("scope-dialog-quiet-start")?.focus();
-      return false;
+      if (opts?.fromWizard) {
+        scopeToSave = {
+          ...scopeToSave,
+          quiet_hours: {
+            ...scopeToSave.quiet_hours,
+            enabled: false,
+          },
+        };
+      } else {
+        toast.add({ title: t.scopes.quietHoursSameTimeError, type: "warning" });
+        scopeFormRef.current?.focusQuietStart();
+        return false;
+      }
     }
     const reqAccountId = activeAccountIdRef.current;
-    const payload = buildScopeUpdatePayload(nextScope);
+    const payload = buildScopeUpdatePayload(scopeToSave);
     setSaving(true);
     try {
-      const res = await api.scopes.update(nextScope.account_id, nextScope.thread_id, payload);
+      const res = await api.scopes.update(scopeToSave.account_id, scopeToSave.thread_id, payload);
       invalidateCache("scopes:");
       if (activeAccountIdRef.current === reqAccountId) {
         setScopes((prev) =>
@@ -491,7 +508,7 @@ export default function ScopesView() {
   };
 
   const handleSaveWizard = async (nextScope: ScopeDTO) => {
-    const ok = await persistScopeUpdate(nextScope);
+    const ok = await persistScopeUpdate(nextScope, { fromWizard: true });
     if (ok) {
       setWizardTarget(null);
     }
@@ -530,7 +547,7 @@ export default function ScopesView() {
                 {syncing ? (
                   <Spinner data-icon="inline-start" />
                 ) : (
-                  <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                  <CloudDownloadIcon data-icon="inline-start" aria-hidden="true" />
                 )}
                 <span>{syncButtonLabel}</span>
               </Button>
@@ -541,8 +558,16 @@ export default function ScopesView() {
 
       <Alert>
         <ShieldCheckIcon aria-hidden="true" />
+        <AlertTitle>{t.scopes.optInTitle}</AlertTitle>
         <AlertDescription>{t.scopes.optInNotice}</AlertDescription>
       </Alert>
+
+      {loadError ? (
+        <LoadErrorAlert
+          message={loadError}
+          onRetry={() => void loadScopes(scopes.length > 0 ? { refresh: true } : undefined)}
+        />
+      ) : null}
 
       {scopes.length > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -580,13 +605,6 @@ export default function ScopesView() {
         </div>
       ) : null}
 
-      {loadError ? (
-        <LoadErrorAlert
-          message={loadError}
-          onRetry={() => void loadScopes(scopes.length > 0 ? { refresh: true } : undefined)}
-        />
-      ) : null}
-
       {initialLoading && scopes.length === 0 ? (
         <SectionLoadingSkeleton variant="table" rows={4} />
       ) : loadError && scopes.length === 0 ? null : filtered.length === 0 ? (
@@ -620,7 +638,7 @@ export default function ScopesView() {
                 {syncing ? (
                   <Spinner data-icon="inline-start" />
                 ) : (
-                  <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                  <CloudDownloadIcon data-icon="inline-start" aria-hidden="true" />
                 )}
                 <span>{syncButtonLabel}</span>
               </Button>
@@ -701,7 +719,7 @@ export default function ScopesView() {
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center gap-2.5">
-                        <Avatar className="size-8 shrink-0">
+                        <Avatar>
                           {safeAvatarUrl ? <AvatarImage src={safeAvatarUrl} alt="" /> : null}
                           <AvatarFallback>
                             {hasResolvedName ? (
@@ -968,6 +986,7 @@ export default function ScopesView() {
                 onSubmit={handleSavePersona}
               >
                 <ScopeReplyForm
+                  ref={scopeFormRef}
                   value={editing}
                   onChange={setEditing}
                   idPrefix="scope-dialog"

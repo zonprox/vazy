@@ -632,10 +632,13 @@ function SidebarMenuSkeleton({
 }: React.ComponentProps<"div"> & {
   showIcon?: boolean
 }) {
-  const [widthClass] = React.useState(() => {
-    const idx = Math.floor(Math.random() * SIDEBAR_SKELETON_WIDTH_CLASSES.length)
-    return SIDEBAR_SKELETON_WIDTH_CLASSES[idx] ?? "max-w-[75%]"
-  })
+  const id = React.useId()
+  let hash = 0
+  for (let i = 0; i < id.length; i += 1) {
+    hash = (hash * 31 + id.charCodeAt(i)) | 0
+  }
+  const idx = Math.abs(hash) % SIDEBAR_SKELETON_WIDTH_CLASSES.length
+  const widthClass = SIDEBAR_SKELETON_WIDTH_CLASSES[idx] ?? "max-w-[75%]"
 
   return (
     <div
@@ -702,7 +705,7 @@ function SidebarMenuSubButton({
     props: mergeProps<"a">(
       {
         className: cn(
-          "flex h-7 min-w-0 -translate-x-px items-center gap-2 overflow-clip rounded-xl px-3 text-sidebar-foreground outline-hidden group-data-[collapsible=icon]:hidden hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-3 focus-visible:ring-ring/30 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[size=md]:text-sm data-[size=sm]:text-xs data-active:bg-sidebar-accent data-active:text-sidebar-accent-foreground [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-sidebar-accent-foreground",
+          "relative flex h-7 min-w-0 -translate-x-px items-center gap-2 overflow-clip rounded-xl px-3 text-sidebar-foreground outline-hidden after:absolute after:-inset-y-2 after:inset-x-0 group-data-[collapsible=icon]:hidden hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-3 focus-visible:ring-ring/30 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 md:after:inset-0 data-[size=md]:text-sm data-[size=sm]:text-xs data-active:bg-sidebar-accent data-active:text-sidebar-accent-foreground [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-sidebar-accent-foreground",
           className
         ),
       },

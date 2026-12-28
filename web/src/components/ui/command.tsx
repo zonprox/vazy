@@ -79,7 +79,7 @@ function CommandInput({
   const { onCompositionEnd: trackCompositionEnd, isImeComposing } = useImeEnterGuard()
   return (
     <div data-slot="command-input-wrapper" className="p-1.5 pb-1">
-      <InputGroup className="h-9 bg-input/50">
+      <InputGroup className="bg-input/50">
         <InputGroupAddon align="inline-start">
           <SearchIcon aria-hidden="true" className="opacity-60" />
         </InputGroupAddon>
@@ -190,7 +190,7 @@ function CommandItem({
     <CommandPrimitive.Item
       data-slot="command-item"
       className={cn(
-        "group/command-item relative flex cursor-default items-center gap-2.5 rounded-2xl px-3 py-2 text-sm font-medium outline-hidden select-none in-data-[slot=dialog-content]:rounded-3xl data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-50 data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 data-[selected=true]:*:[svg]:text-accent-foreground",
+        "group/command-item relative flex min-h-11 cursor-default items-center gap-2.5 rounded-2xl px-3 py-2 text-sm font-medium outline-hidden select-none in-data-[slot=dialog-content]:rounded-3xl data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-50 data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground md:min-h-9 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 data-[selected=true]:*:[svg]:text-accent-foreground",
         className
       )}
       {...props}

@@ -1,7 +1,7 @@
 import * as React from "react";
 import {
+  CloudDownloadIcon,
   ContactRoundIcon,
-  LayersIcon,
   PlugIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -123,6 +123,7 @@ export default function ContactsView() {
   const [groupsError, setGroupsError] = React.useState<string | null>(null);
 
   // Sync & Dialogs
+  const [refreshing, setRefreshing] = React.useState(false);
   const [detailTarget, setDetailTarget] = React.useState<ZaloContactDTO | null>(null);
   const [inviteTarget, setInviteTarget] = React.useState<ZaloContactDTO | null>(null);
   const loadedTabsRef = React.useRef<Set<string>>(new Set());
@@ -131,8 +132,10 @@ export default function ContactsView() {
   const groupsReqIdRef = React.useRef(0);
 
   const activeAccountRef = React.useRef<string | null>(selectedAccountId);
+  const errorGenericRef = React.useRef(t.common.errorGeneric);
   React.useLayoutEffect(() => {
     activeAccountRef.current = selectedAccountId;
+    errorGenericRef.current = t.common.errorGeneric;
   });
 
   const accountSyncState = selectedAccountId ? syncProgressByAccount[selectedAccountId] : undefined;
@@ -209,14 +212,14 @@ export default function ContactsView() {
         );
       } catch (err) {
         if (activeAccountRef.current !== accountId || friendsReqIdRef.current !== reqId) return;
-        setFriendsError(err instanceof Error ? err.message : t.common.errorGeneric);
+        setFriendsError(err instanceof Error ? err.message : errorGenericRef.current);
       } finally {
         if (activeAccountRef.current === accountId && friendsReqIdRef.current === reqId) {
           setFriendsLoading(false);
         }
       }
     },
-    [t.common.errorGeneric],
+    [],
   );
 
   const loadRequestsData = React.useCallback(
@@ -242,14 +245,14 @@ export default function ContactsView() {
         setRequests(list);
       } catch (err) {
         if (activeAccountRef.current !== accountId || requestsReqIdRef.current !== reqId) return;
-        setRequestsError(err instanceof Error ? err.message : t.common.errorGeneric);
+        setRequestsError(err instanceof Error ? err.message : errorGenericRef.current);
       } finally {
         if (activeAccountRef.current === accountId && requestsReqIdRef.current === reqId) {
           setRequestsLoading(false);
         }
       }
     },
-    [t.common.errorGeneric],
+    [],
   );
 
   const loadGroupsData = React.useCallback(
@@ -291,28 +294,36 @@ export default function ContactsView() {
         } else {
           setInvites([]);
           const err = invitesRes.reason;
-          setGroupsError(err instanceof Error ? err.message : t.common.errorGeneric);
+          setGroupsError(err instanceof Error ? err.message : errorGenericRef.current);
         }
       } catch (err) {
         if (activeAccountRef.current !== accountId || groupsReqIdRef.current !== reqId) return;
-        setGroupsError(err instanceof Error ? err.message : t.common.errorGeneric);
+        setGroupsError(err instanceof Error ? err.message : errorGenericRef.current);
       } finally {
         if (activeAccountRef.current === accountId && groupsReqIdRef.current === reqId) {
           setGroupsLoading(false);
         }
       }
     },
-    [t.common.errorGeneric],
+    [],
   );
 
   const loadAllForAccount = React.useCallback(
     async (forceRefresh = false) => {
       if (!activeAccountRef.current) return;
-      await Promise.all([
-        loadFriendsData(forceRefresh),
-        loadRequestsData(forceRefresh),
-        loadGroupsData(forceRefresh),
-      ]);
+      loadedTabsRef.current.add("friends");
+      loadedTabsRef.current.add("requests");
+      loadedTabsRef.current.add("groups");
+      setRefreshing(true);
+      try {
+        await Promise.all([
+          loadFriendsData(forceRefresh),
+          loadRequestsData(forceRefresh),
+          loadGroupsData(forceRefresh),
+        ]);
+      } finally {
+        setRefreshing(false);
+      }
     },
     [loadFriendsData, loadRequestsData, loadGroupsData],
   );
@@ -550,8 +561,6 @@ export default function ContactsView() {
     [requests],
   );
 
-  const isRefreshing = friendsLoading || requestsLoading || groupsLoading;
-
   return (
     <div className="flex w-full min-w-0 flex-col gap-6">
       <PageHeader
@@ -573,8 +582,14 @@ export default function ContactsView() {
                   size="sm"
                   className="min-w-44"
                 >
-                  <LayersIcon aria-hidden="true" className="text-muted-foreground" />
-                  <SelectValue />
+                  <SelectValue>
+                    {() => (
+                      <>
+                        <AccountColorDot colorTag={selectedAccount.color_tag} />
+                        <span className="truncate">{selectedAccount.label}</span>
+                      </>
+                    )}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent align="end" alignItemWithTrigger={false}>
                   <SelectGroup>
@@ -593,10 +608,10 @@ export default function ContactsView() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={isRefreshing}
+                  disabled={refreshing}
                   onClick={() => void loadAllForAccount(true)}
                 >
-                  {isRefreshing ? (
+                  {refreshing ? (
                     <Spinner data-icon="inline-start" />
                   ) : (
                     <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
@@ -614,7 +629,7 @@ export default function ContactsView() {
                   {syncing ? (
                     <Spinner data-icon="inline-start" />
                   ) : (
-                    <UsersIcon data-icon="inline-start" aria-hidden="true" />
+                    <CloudDownloadIcon data-icon="inline-start" aria-hidden="true" />
                   )}
                   <span>
                     {accountSyncState && !accountSyncState.done
@@ -796,6 +811,7 @@ export default function ContactsView() {
               <InviteToGroupsDialog
                 accountId={selectedAccount.id}
                 contact={inviteTarget}
+                initialGroups={groups}
                 onOpenChange={(open) => {
                   if (!open) setInviteTarget(null);
                 }}

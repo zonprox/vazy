@@ -68,10 +68,10 @@ const inputGroupButtonVariants = cva(
   {
     variants: {
       size: {
-        xs: "relative h-6 gap-1 rounded-xl px-1.5 after:absolute after:-inset-y-2.5 after:inset-x-0 sm:after:inset-0 [&>svg:not([class*='size-'])]:size-3.5",
-        sm: "relative h-8 gap-1.5 px-2.5 after:absolute after:-inset-y-1.5 after:inset-x-0 sm:after:inset-0",
-        "icon-xs": "relative size-6 rounded-xl p-0 after:absolute after:-inset-2.5 sm:after:inset-0 has-[>svg]:p-0",
-        "icon-sm": "relative size-8 p-0 after:absolute after:-inset-1.5 sm:after:inset-0 has-[>svg]:p-0",
+        xs: "rounded-xl px-1.5 has-data-[icon=inline-end]:pe-1.5 has-data-[icon=inline-start]:ps-1.5 [&>svg:not([class*='size-'])]:size-3.5",
+        sm: "gap-1.5 px-2.5 has-data-[icon=inline-end]:pe-2 has-data-[icon=inline-start]:ps-2",
+        "icon-xs": "rounded-xl p-0 has-[>svg]:p-0",
+        "icon-sm": "p-0 has-[>svg]:p-0",
       },
     },
     defaultVariants: {
@@ -93,8 +93,8 @@ function InputGroupButton({
   return (
     <Button
       type={type}
-      data-size={size}
       variant={variant}
+      size={size}
       className={cn(inputGroupButtonVariants({ size }), className)}
       {...props}
     />

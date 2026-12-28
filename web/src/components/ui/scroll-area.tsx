@@ -4,24 +4,29 @@ import { cn } from "cn"
 
 function ScrollArea({
   className,
+  viewportClassName,
   children,
   orientation = "vertical",
   viewportRef,
   ...props
 }: ScrollAreaPrimitive.Root.Props & {
   orientation?: "vertical" | "horizontal" | "both"
+  viewportClassName?: string
   viewportRef?: React.Ref<HTMLDivElement>
 }) {
   return (
     <ScrollAreaPrimitive.Root
       data-slot="scroll-area"
-      className={cn("relative flex min-w-0 flex-col overflow-hidden", className)}
+      className={cn("relative flex min-w-0 flex-col overflow-clip", className)}
       {...props}
     >
       <ScrollAreaPrimitive.Viewport
         {...(viewportRef ? { ref: viewportRef } : {})}
         data-slot="scroll-area-viewport"
-        className="min-h-0 min-w-0 w-full flex-auto overscroll-contain rounded-[inherit] transition-[color,box-shadow] motion-reduce:transition-none outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
+        className={cn(
+          "min-h-0 min-w-0 w-full flex-auto overscroll-contain rounded-[inherit] transition-[color,box-shadow] motion-reduce:transition-none outline-none focus-visible:ring-3 focus-visible:ring-ring/30",
+          viewportClassName
+        )}
       >
         {children}
       </ScrollAreaPrimitive.Viewport>

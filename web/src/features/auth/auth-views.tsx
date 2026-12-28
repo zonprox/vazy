@@ -1,10 +1,11 @@
 import * as React from "react";
-import { RefreshCwIcon, ShieldAlertIcon, ShieldCheckIcon } from "lucide-react";
+import { ShieldAlertIcon, ShieldCheckIcon } from "lucide-react";
 import { AuthShell } from "@/components/auth-shell";
 import { BRAND_CREDIT_URL, BrandCredit } from "@/components/brand-credit";
+import { LoadErrorAlert } from "@/components/load-error-alert";
 import { PasswordInput } from "@/components/password-input";
 import { TurnstileWidget } from "@/components/turnstile-widget";
-import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import {
@@ -482,8 +483,10 @@ export function AuthViews() {
                   <FieldTitle id="auth-turnstile-label">{t.auth.turnstileLabel}</FieldTitle>
                   <div
                     ref={turnstileRef}
-                    tabIndex={-1}
+                    role="group"
+                    aria-labelledby="auth-turnstile-label"
                     aria-invalid={Boolean(turnstileError || turnstileRequired) || undefined}
+                    tabIndex={-1}
                     className="flex flex-col gap-2 outline-none"
                   >
                     <TurnstileWidget
@@ -507,26 +510,18 @@ export function AuthViews() {
                       }}
                     />
                     {turnstileError ? (
-                      <Alert variant="destructive">
-                        <ShieldAlertIcon aria-hidden="true" />
-                        <AlertTitle>{t.auth.turnstileLabel}</AlertTitle>
-                        <AlertDescription>{t.auth.turnstileError}</AlertDescription>
-                        <AlertAction>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            disabled={submitting}
-                            onClick={() => {
-                              setTurnstileError(false);
-                              setTurnstileResetKey((k) => k + 1);
-                            }}
-                          >
-                            <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
-                            <span>{t.auth.turnstileRetryAction}</span>
-                          </Button>
-                        </AlertAction>
-                      </Alert>
+                      <LoadErrorAlert
+                        title={t.auth.turnstileLabel}
+                        message={t.auth.turnstileError}
+                        icon={<ShieldAlertIcon aria-hidden="true" />}
+                        retryLabel={t.auth.turnstileRetryAction}
+                        retryDisabled={submitting}
+                        retrySize="sm"
+                        onRetry={() => {
+                          setTurnstileError(false);
+                          setTurnstileResetKey((k) => k + 1);
+                        }}
+                      />
                     ) : null}
                   </div>
                   {turnstileRequired && !turnstileError ? (

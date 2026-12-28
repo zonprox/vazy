@@ -1631,7 +1631,9 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
       }
 
       if (path === "/api/v1/inbox/threads") {
-        fullThreadsRefetchCount += 1;
+        if (!url.searchParams.has("updated_after")) {
+          fullThreadsRefetchCount += 1;
+        }
         const storedScope = scopesState.get("acc-1:t-1");
         await route.fulfill({
           status: 200,

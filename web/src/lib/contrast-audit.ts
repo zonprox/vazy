@@ -444,6 +444,25 @@ export function auditMuoiTokens(css: string): AuditReport {
 				checkPair(mode, `foreground on ${chartKey}/12 pill`, fg, compositeLinear(chartRgb, card, 0.12), 4.5);
 			}
 		}
+		for (const syntaxKey of [
+			'syntax-keyword',
+			'syntax-string',
+			'syntax-number',
+			'syntax-comment',
+			'syntax-function',
+			'syntax-type',
+			'syntax-tag',
+		] as const) {
+			const syn = tokens[syntaxKey];
+			if (syn) {
+				const synRgb = oklchToLinearSrgb(syn);
+				checkPair(mode, `${syntaxKey} on card`, synRgb, card, 4.5);
+				checkPair(mode, `${syntaxKey} on muted`, synRgb, muted, 4.5);
+				if (tokens['surface']) {
+					checkPair(mode, `${syntaxKey} on surface`, synRgb, oklchToLinearSrgb(tokens['surface']), 4.5);
+				}
+			}
+		}
 	}
 
 	return { gamutFailures, contrastFailures };

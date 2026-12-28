@@ -11,6 +11,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Field,
+  FieldContent,
+  FieldDescription,
   FieldGroup,
   FieldLabel,
   FieldLegend,
@@ -59,6 +61,10 @@ const STRANGER_PRIVACY_KEYS: readonly BooleanPrivacyKey[] = [
 
 export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
   const { t } = useI18n();
+  const accountIdRef = React.useRef(accountId);
+  React.useLayoutEffect(() => {
+    accountIdRef.current = accountId;
+  });
 
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
@@ -112,15 +118,19 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
   }, [load]);
 
   const handleToggleActiveStatus = async (checked: boolean) => {
+    if (saving || updatingActiveStatus) return;
+    const targetAccountId = accountId;
     const prev = activeStatus;
     const prevShowOnline = settings?.show_online_status;
     setActiveStatus(checked);
     setSettings((curr) => (curr ? { ...curr, show_online_status: checked } : curr));
     setUpdatingActiveStatus(true);
     try {
-      await zaloApi.account.setActiveStatus(accountId, checked);
+      await zaloApi.account.setActiveStatus(targetAccountId, checked);
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       setActiveStatus(prev);
       if (prevShowOnline !== undefined) {
         setSettings((curr) => (curr ? { ...curr, show_online_status: prevShowOnline } : curr));
@@ -130,44 +140,57 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
         type: "error",
       });
     } finally {
-      setUpdatingActiveStatus(false);
+      if (accountIdRef.current === targetAccountId) {
+        setUpdatingActiveStatus(false);
+      }
     }
   };
 
   const handleLanguageChange = async (next: "vi" | "en") => {
+    if (updatingLang) return;
+    const targetAccountId = accountId;
     const prev = zaloLang;
     setZaloLang(next);
     setUpdatingLang(true);
     try {
-      await zaloApi.account.setLanguage(accountId, next);
+      await zaloApi.account.setLanguage(targetAccountId, next);
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       setZaloLang(prev);
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setUpdatingLang(false);
+      if (accountIdRef.current === targetAccountId) {
+        setUpdatingLang(false);
+      }
     }
   };
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!settings) return;
+    if (!settings || saving || updatingActiveStatus) return;
+    const targetAccountId = accountId;
     setSaving(true);
     try {
-      const res = await zaloApi.account.updateSettings(accountId, settings);
+      const res = await zaloApi.account.updateSettings(targetAccountId, settings);
+      if (accountIdRef.current !== targetAccountId) return;
       setSettings(res.settings);
       setActiveStatus(res.settings.show_online_status);
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setSaving(false);
+      if (accountIdRef.current === targetAccountId) {
+        setSaving(false);
+      }
     }
   };
 
@@ -235,7 +258,7 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
           <FieldGroup className="gap-4">
             <Field
               orientation="horizontal"
-              data-disabled={updatingActiveStatus || undefined}
+              data-disabled={updatingActiveStatus || saving || undefined}
               className="items-center justify-between"
             >
               <FieldLabel htmlFor="zalo-active-status">
@@ -244,7 +267,7 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
               <Switch
                 id="zalo-active-status"
                 checked={activeStatus}
-                disabled={updatingActiveStatus}
+                disabled={updatingActiveStatus || saving}
                 onCheckedChange={(checked) => void handleToggleActiveStatus(checked)}
               />
             </Field>
@@ -254,11 +277,14 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
             <Field
               orientation="horizontal"
               data-disabled={updatingLang || undefined}
-              className="items-center justify-between gap-4"
+              className="items-start justify-between gap-4"
             >
-              <FieldTitle id="zalo-app-lang-label">
-                {t.connections.zaloSettings.privacy.zaloLangLabel}
-              </FieldTitle>
+              <FieldContent>
+                <FieldTitle id="zalo-app-lang-label">
+                  {t.connections.zaloSettings.privacy.zaloLangLabel}
+                </FieldTitle>
+                <FieldDescription>{t.connections.zaloSettings.languageHint}</FieldDescription>
+              </FieldContent>
               <ToggleGroup
                 size="sm"
                 variant="outline"

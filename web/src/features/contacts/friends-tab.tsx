@@ -401,36 +401,41 @@ export function FriendsTab({
                   render={<Card size="sm" />}
                 >
                 <CardHeader>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    onClick={() => onViewProfile(contact)}
-                    className="h-auto min-w-0 justify-start gap-3 p-1 text-start"
-                  >
+                  <div className="flex min-w-0 items-center gap-3">
                     <Avatar size="lg" className="shrink-0">
                       {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
                       <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
-                      {online ? <AvatarBadge aria-hidden="true" className="bg-status-live" /> : null}
+                      {online ? (
+                        <AvatarBadge aria-hidden="true" data-status-dot="" className="bg-status-live" />
+                      ) : null}
                     </Avatar>
-                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <CardTitle render={<span />} className="min-w-0 truncate text-sm">
-                        <ContactName
-                          displayName={contact.display_name}
-                          alias={contact.alias}
-                          originalName={contact.original_name}
-                          zaloName={contact.zalo_name}
-                          fallback={contact.user_id}
-                          showOriginalInline
-                          focusable={false}
-                          primaryClassName="font-medium"
-                        />
+                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <CardTitle render={<h3 />} className="min-w-0 text-sm">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => onViewProfile(contact)}
+                          className="h-auto max-w-full justify-start rounded-md px-0 py-0 text-start font-medium text-foreground hover:bg-transparent hover:underline"
+                        >
+                          <ContactName
+                            displayName={contact.display_name}
+                            alias={contact.alias}
+                            originalName={contact.original_name}
+                            zaloName={contact.zalo_name}
+                            fallback={contact.user_id}
+                            showOriginalInline
+                            focusable={false}
+                            primaryClassName="font-medium"
+                          />
+                        </Button>
                       </CardTitle>
                       <OnlineStatusIndicator
                         online={online}
                         lastOnlineAt={contact.last_online_at}
                       />
-                    </span>
-                  </Button>
+                    </div>
+                  </div>
 
                   <CardAction>
                     <DropdownMenu>
@@ -460,6 +465,10 @@ export function FriendsTab({
                         finalFocus={menuFinalFocus}
                       >
                         <DropdownMenuGroup>
+                          <DropdownMenuItem onClick={() => onOpenChat(contact)}>
+                            <MessageSquareIcon aria-hidden="true" />
+                            <span>{t.contacts.messageAction}</span>
+                          </DropdownMenuItem>
                           <DropdownMenuItem
                             onClick={() => runDialogAction(() => onViewProfile(contact))}
                           >
@@ -483,7 +492,10 @@ export function FriendsTab({
                         <DropdownMenuSeparator />
 
                         <DropdownMenuGroup>
-                          <DropdownMenuItem onClick={() => void handleToggleFeedBlock(contact)}>
+                          <DropdownMenuItem
+                            disabled={isBusy}
+                            onClick={() => void handleToggleFeedBlock(contact)}
+                          >
                             <EyeOffIcon aria-hidden="true" />
                             <span>
                               {contact.is_feed_blocked
@@ -492,13 +504,17 @@ export function FriendsTab({
                             </span>
                           </DropdownMenuItem>
                           {contact.is_blocked ? (
-                            <DropdownMenuItem onClick={() => void handleUnblock(contact)}>
+                            <DropdownMenuItem
+                              disabled={isBusy}
+                              onClick={() => void handleUnblock(contact)}
+                            >
                               <UserCheckIcon aria-hidden="true" />
                               <span>{t.inbox.unblockUserAction}</span>
                             </DropdownMenuItem>
                           ) : (
                             <DropdownMenuItem
                               variant="destructive"
+                              disabled={isBusy}
                               onClick={() =>
                                 runDialogAction(() =>
                                   setConfirmAction({ kind: "block", contact }),
@@ -511,6 +527,7 @@ export function FriendsTab({
                           )}
                           <DropdownMenuItem
                             variant="destructive"
+                            disabled={isBusy}
                             onClick={() =>
                               runDialogAction(() =>
                                 setConfirmAction({ kind: "unfriend", contact }),
@@ -580,6 +597,7 @@ export function FriendsTab({
                                 <TooltipTrigger
                                   render={
                                     <InputGroupButton
+                                      type="button"
                                       size="icon-xs"
                                       disabled={isSavingAlias}
                                       aria-label={t.inbox.saveAliasAction}
@@ -596,6 +614,7 @@ export function FriendsTab({
                                   <TooltipTrigger
                                     render={
                                       <InputGroupButton
+                                        type="button"
                                         size="icon-xs"
                                         disabled={isSavingAlias}
                                         aria-label={t.inbox.clearAliasAction}
@@ -612,6 +631,7 @@ export function FriendsTab({
                                 <TooltipTrigger
                                   render={
                                     <InputGroupButton
+                                      type="button"
                                       size="icon-xs"
                                       disabled={isSavingAlias}
                                       aria-label={t.common.cancel}
@@ -641,6 +661,7 @@ export function FriendsTab({
                     variant="outline"
                     size="sm"
                     className="flex-1"
+                    aria-label={`${t.contacts.messageAction} — ${name}`}
                     onClick={() => onOpenChat(contact)}
                   >
                     <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />

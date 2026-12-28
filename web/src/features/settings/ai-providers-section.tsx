@@ -6,6 +6,8 @@ import {
   MoreHorizontalIcon,
   PlugZapIcon,
   PlusIcon,
+  RefreshCwIcon,
+  SearchIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
   StarIcon,
@@ -19,6 +21,7 @@ import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { SearchInput } from "@/components/search-input";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Card } from "@/components/ui/card";
 import {
   ContextMenu,
@@ -60,18 +63,13 @@ import {
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AIProviderDialog } from "@/features/settings/ai-provider-dialog";
 import { isBuiltinProvider, resolveProviderType } from "@/features/settings/ai-provider-helpers";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import { api, type AIProviderDTO } from "@/lib/api";
 import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { matchesSearchQuery } from "@/lib/search-normalize";
-
-const AIProviderDialog = React.lazy(() =>
-  import("@/features/settings/ai-provider-dialog").then((m) => ({
-    default: m.AIProviderDialog,
-  })),
-);
 
 type ProviderFilter = "all" | "enabled" | "custom";
 
@@ -125,13 +123,16 @@ export function AIProvidersSection({
   const [query, setQuery] = React.useState("");
   const [page, setPage] = React.useState(1);
   const [busyIds, setBusyIds] = React.useState<Set<string>>(() => new Set());
-  const [dialogMounted, setDialogMounted] = React.useState(false);
   const [dialogState, setDialogState] = React.useState<ProviderDialogState>({
     open: false,
     mode: "create",
     provider: null,
   });
-  const [deleteTarget, setDeleteTarget] = React.useState<AIProviderDTO | null>(null);
+  const [deleteDialog, setDeleteDialog] = React.useState<{
+    open: boolean;
+    target: AIProviderDTO | null;
+  }>({ open: false, target: null });
+  const deleteTarget = deleteDialog.target;
 
   const setRowBusy = React.useCallback((id: string, busy: boolean) => {
     setBusyIds((prev) => {
@@ -143,12 +144,10 @@ export function AIProvidersSection({
   }, []);
 
   const openCreateDialog = () => {
-    setDialogMounted(true);
     setDialogState({ open: true, mode: "create", provider: null });
   };
 
   const openEditDialog = (provider: AIProviderDTO) => {
-    setDialogMounted(true);
     setDialogState({ open: true, mode: "edit", provider });
   };
 
@@ -185,7 +184,7 @@ export function AIProvidersSection({
 
   React.useEffect(() => {
     setPage(1);
-  }, [filter, query]);
+  }, [filter, deferredQuery]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PROVIDERS_PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -269,7 +268,7 @@ export function AIProvidersSection({
     setRowBusy(targetId, true);
     try {
       await api.settings.deleteProvider(targetId);
-      setDeleteTarget(null);
+      setDeleteDialog((prev) => ({ ...prev, open: false }));
       toast.add({ title: t.settings.providerDeletedToast, type: "success" });
       await onReload();
     } catch (err) {
@@ -284,40 +283,67 @@ export function AIProvidersSection({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <ToggleGroup
-          size="sm"
-          variant="outline"
-          spacing={0}
-          aria-label={t.settings.colProvider}
-          value={[filter]}
-          onValueChange={(vals) => {
-            const next = vals[0] as ProviderFilter | undefined;
-            if (next) setFilter(next);
-          }}
-        >
-          <ToggleGroupItem value="all" className="tabular-nums">
-            {interpolate(t.settings.providerFilterAll, { count: formatNumber(counts.all, locale) })}
-          </ToggleGroupItem>
-          <ToggleGroupItem value="enabled" className="tabular-nums">
-            {interpolate(t.settings.providerFilterEnabled, {
-              count: formatNumber(counts.enabled, locale),
-            })}
-          </ToggleGroupItem>
-          <ToggleGroupItem value="custom" className="tabular-nums">
-            {interpolate(t.settings.providerFilterCustom, {
-              count: formatNumber(counts.custom, locale),
-            })}
-          </ToggleGroupItem>
-        </ToggleGroup>
+      {loadError ? (
+        <LoadErrorAlert message={loadError} {...(onRetry ? { onRetry } : {})} />
+      ) : null}
 
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <SearchInput
-            value={query}
-            onValueChange={setQuery}
-            placeholder={t.settings.providerSearchPlaceholder}
-            className="flex-1 sm:w-72 sm:flex-none"
-          />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        {providers.length > 0 ? (
+          <ToggleGroup
+            size="sm"
+            variant="outline"
+            spacing={0}
+            aria-label={t.settings.colProvider}
+            value={[filter]}
+            onValueChange={(vals) => {
+              const next = vals[0] as ProviderFilter | undefined;
+              if (next) setFilter(next);
+            }}
+          >
+            <ToggleGroupItem value="all" className="tabular-nums">
+              {interpolate(t.settings.providerFilterAll, {
+                count: formatNumber(counts.all, locale),
+              })}
+            </ToggleGroupItem>
+            <ToggleGroupItem value="enabled" className="tabular-nums">
+              {interpolate(t.settings.providerFilterEnabled, {
+                count: formatNumber(counts.enabled, locale),
+              })}
+            </ToggleGroupItem>
+            <ToggleGroupItem value="custom" className="tabular-nums">
+              {interpolate(t.settings.providerFilterCustom, {
+                count: formatNumber(counts.custom, locale),
+              })}
+            </ToggleGroupItem>
+          </ToggleGroup>
+        ) : null}
+
+        <div className="ms-auto flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
+          {providers.length > 0 ? (
+            <SearchInput
+              value={query}
+              onValueChange={setQuery}
+              placeholder={t.settings.providerSearchPlaceholder}
+              className="flex-1 sm:w-72 sm:flex-none"
+            />
+          ) : null}
+
+          {onRetry ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loading}
+              onClick={onRetry}
+            >
+              {loading ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+              )}
+              <span>{t.common.refresh}</span>
+            </Button>
+          ) : null}
 
           <Button
             type="button"
@@ -330,10 +356,6 @@ export function AIProvidersSection({
           </Button>
         </div>
       </div>
-
-      {loadError ? (
-        <LoadErrorAlert message={loadError} {...(onRetry ? { onRetry } : {})} />
-      ) : null}
 
       {loading && providers.length === 0 ? (
         <SectionLoadingSkeleton variant="table" rows={4} />
@@ -357,7 +379,7 @@ export function AIProvidersSection({
         <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
-              <SparklesIcon aria-hidden="true" />
+              <SearchIcon aria-hidden="true" />
             </EmptyMedia>
             <EmptyTitle>{t.settings.noProviderMatchesTitle}</EmptyTitle>
             <EmptyDescription>{t.settings.noProviderMatchesDescription}</EmptyDescription>
@@ -439,7 +461,7 @@ export function AIProvidersSection({
                               render={
                                 <span
                                   tabIndex={0}
-                                  className="inline-flex max-w-36 items-center gap-1.5 rounded-sm font-mono text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                                  className="inline-flex max-w-36 items-center gap-1.5 rounded-sm font-mono text-xs text-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
                                 />
                               }
                             >
@@ -567,11 +589,11 @@ export function AIProvidersSection({
                       </TableCell>
 
                       <TableCell className="text-end">
-                        <div className="inline-flex items-center justify-end gap-1">
+                        <ButtonGroup className="ms-auto">
                           <Button
                             type="button"
                             variant="outline"
-                            size="sm"
+                            size="xs"
                             disabled={isBusy}
                             onClick={() => openEditDialog(provider)}
                           >
@@ -587,8 +609,8 @@ export function AIProvidersSection({
                                     render={
                                       <Button
                                         type="button"
-                                        variant="ghost"
-                                        size="icon-sm"
+                                        variant="outline"
+                                        size="icon-xs"
                                         disabled={isBusy}
                                         aria-label={interpolate(t.settings.providerActionsAria, {
                                           name: provider.display_name,
@@ -609,19 +631,21 @@ export function AIProvidersSection({
                             >
                               <DropdownMenuGroup>
                                 <DropdownMenuItem
+                                  disabled={isBusy}
                                   onClick={() => void handleTestProvider(provider)}
                                 >
                                   <PlugZapIcon aria-hidden="true" />
                                   <span>{t.settings.testConnectionAction}</span>
                                 </DropdownMenuItem>
                                 <DropdownMenuItem
+                                  disabled={isBusy}
                                   onClick={() => runDialogAction(() => openEditDialog(provider))}
                                 >
                                   <SlidersHorizontalIcon aria-hidden="true" />
                                   <span>{t.settings.configureAction}</span>
                                 </DropdownMenuItem>
                                 <DropdownMenuItem
-                                  disabled={provider.is_default}
+                                  disabled={isBusy || provider.is_default}
                                   onClick={() =>
                                     void handleQuickUpdate(provider, {
                                       is_default: true,
@@ -640,7 +664,12 @@ export function AIProvidersSection({
                                   <DropdownMenuGroup>
                                     <DropdownMenuItem
                                       variant="destructive"
-                                      onClick={() => runDialogAction(() => setDeleteTarget(provider))}
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        runDialogAction(() =>
+                                          setDeleteDialog({ open: true, target: provider }),
+                                        )
+                                      }
                                     >
                                       <TrashIcon aria-hidden="true" />
                                       <span>{t.settings.deleteProviderAction}</span>
@@ -650,7 +679,7 @@ export function AIProvidersSection({
                               ) : null}
                             </DropdownMenuContent>
                           </DropdownMenu>
-                        </div>
+                        </ButtonGroup>
                       </TableCell>
                       </ContextMenuTrigger>
                       <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
@@ -695,7 +724,11 @@ export function AIProvidersSection({
                               <ContextMenuItem
                                 variant="destructive"
                                 disabled={isBusy}
-                                onClick={() => runDialogAction(() => setDeleteTarget(provider))}
+                                onClick={() =>
+                                  runDialogAction(() =>
+                                    setDeleteDialog({ open: true, target: provider }),
+                                  )
+                                }
                               >
                                 <TrashIcon aria-hidden="true" />
                                 <span>{t.settings.deleteProviderAction}</span>
@@ -719,29 +752,25 @@ export function AIProvidersSection({
         </div>
       )}
 
-      {dialogMounted ? (
-        <React.Suspense fallback={null}>
-          <AIProviderDialog
-            open={dialogState.open}
-            mode={dialogState.mode}
-            provider={dialogState.provider}
-            onOpenChange={(open) => {
-              if (!open) {
-                setDialogState((prev) => ({ ...prev, open: false }));
-              }
-            }}
-            onSaved={onReload}
-            onCompositionEnd={onCompositionEnd}
-            blockImeEnter={blockImeEnter}
-          />
-        </React.Suspense>
-      ) : null}
+      <AIProviderDialog
+        open={dialogState.open}
+        mode={dialogState.mode}
+        provider={dialogState.provider}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDialogState((prev) => ({ ...prev, open: false }));
+          }
+        }}
+        onSaved={onReload}
+        onCompositionEnd={onCompositionEnd}
+        blockImeEnter={blockImeEnter}
+      />
 
       <ConfirmAlertDialog
-        open={deleteTarget !== null}
+        open={deleteDialog.open}
         onOpenChange={(open) => {
           if (!open && !(deleteTarget && busyIds.has(deleteTarget.id))) {
-            setDeleteTarget(null);
+            setDeleteDialog((prev) => ({ ...prev, open: false }));
           }
         }}
         title={
@@ -752,6 +781,7 @@ export function AIProvidersSection({
             : t.common.confirmDeleteTitle
         }
         description={t.settings.confirmDeleteProviderDescription}
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={deleteTarget !== null && busyIds.has(deleteTarget.id)}
         onConfirm={confirmDelete}
       />

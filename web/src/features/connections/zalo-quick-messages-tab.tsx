@@ -54,14 +54,16 @@ import {
   ItemGroup,
   ItemTitle,
 } from "@/components/ui/item";
-import { Kbd } from "@/components/ui/kbd";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
 import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { zaloApi, type ZaloQuickMessageDTO } from "@/lib/api-zalo";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
 const PAGE_SIZE = 16;
 
@@ -75,6 +77,7 @@ export function ZaloQuickMessagesTab({
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
   const { t } = useI18n();
+  const { onCompositionEnd: onFormCompositionEnd, isImeComposing } = useImeEnterGuard();
   const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
   const { copy } = useCopyToClipboard();
 
@@ -262,11 +265,13 @@ export function ZaloQuickMessagesTab({
                 <ContextMenu key={qm.id}>
                   <ContextMenuTrigger
                     className="select-text"
-                    render={<Item role="listitem" variant="muted" size="sm" className="items-start" />}
+                    render={<Item variant="muted" size="sm" className="items-start" />}
                   >
                   <ItemContent className="min-w-0">
                     <ItemTitle>
-                      <Kbd className="font-mono">{shortcutLabel}</Kbd>
+                      <Badge variant="outline" className="font-mono">
+                        {shortcutLabel}
+                      </Badge>
                       {hasMedia ? (
                         <Badge variant="secondary">{t.connections.zaloSettings.hasMediaBadge}</Badge>
                       ) : null}
@@ -311,7 +316,7 @@ export function ZaloQuickMessagesTab({
                     </Tooltip>
                   </ItemActions>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                  <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate font-mono">
                         {shortcutLabel}
@@ -353,7 +358,7 @@ export function ZaloQuickMessagesTab({
       )}
 
       <ResponsiveDialog open={dialogOpen} busy={saving} onOpenChange={setDialogOpen}>
-        <ResponsiveDialogContent>
+        <ResponsiveDialogContent initialFocus={keywordRef}>
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>
               {editing ? t.common.edit : t.connections.zaloSettings.newQuickMsgAction}
@@ -363,7 +368,23 @@ export function ZaloQuickMessagesTab({
             </ResponsiveDialogDescription>
           </ResponsiveDialogHeader>
           <ResponsiveDialogBody>
-            <form id="zalo-quick-msg-form" onSubmit={(e) => void handleSave(e)} noValidate>
+            <form
+              id="zalo-quick-msg-form"
+              onCompositionEnd={onFormCompositionEnd}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  (e.metaKey || e.ctrlKey) &&
+                  !isImeComposing(e) &&
+                  !saving
+                ) {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              onSubmit={(e) => void handleSave(e)}
+              noValidate
+            >
               <FieldGroup>
                 <Field
                   data-invalid={errors.keyword ? true : undefined}
@@ -425,6 +446,7 @@ export function ZaloQuickMessagesTab({
                     required
                     disabled={saving}
                     rows={4}
+                    className="max-h-48 overflow-y-auto"
                     value={content}
                     aria-invalid={Boolean(errors.content)}
                     aria-describedby={errors.content ? "zalo-qm-content-error" : undefined}
@@ -454,6 +476,11 @@ export function ZaloQuickMessagesTab({
             </form>
           </ResponsiveDialogBody>
           <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+            <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+              {SUBMIT_SHORTCUT_KEYS.map((key) => (
+                <Kbd key={key}>{key}</Kbd>
+              ))}
+            </KbdGroup>
             <Button type="submit" form="zalo-quick-msg-form" variant="brand" disabled={saving}>
               {saving ? <Spinner data-icon="inline-start" /> : null}
               <span>{t.common.save}</span>
@@ -473,6 +500,7 @@ export function ZaloQuickMessagesTab({
             : t.common.confirmDeleteTitle
         }
         description={t.common.confirmDeleteDescription}
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={deleting}
         onConfirm={confirmDelete}
       />

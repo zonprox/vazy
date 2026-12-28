@@ -54,9 +54,11 @@ import {
 } from "@/lib/approval-utils";
 import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
+export type BusyApprovalState = { id: string; action: "approve" | "reject" } | null;
+
 interface CopilotDockProps {
   approvals: ApprovalDTO[];
-  busyApprovalId: string | null;
+  busyApproval: BusyApprovalState;
   editingApprovalId: string | null;
   editingApprovalText: string;
   onEditingApprovalChange: (id: string | null, text: string) => void;
@@ -77,7 +79,7 @@ interface CopilotDockProps {
 
 export const CopilotDock = React.memo(function CopilotDock({
   approvals,
-  busyApprovalId,
+  busyApproval,
   editingApprovalId,
   editingApprovalText,
   onEditingApprovalChange,
@@ -189,7 +191,7 @@ export const CopilotDock = React.memo(function CopilotDock({
       </div>
 
       <CollapsibleContent className="min-w-0">
-        <ScrollArea className="max-h-52 sm:max-h-56">
+        <ScrollArea className="max-h-52 sm:max-h-56" viewportClassName="scroll-fade-y">
           <div className="flex min-w-0 flex-col gap-2 px-3 pt-0.5 pb-2 sm:px-4 sm:pb-2.5">
             {/* Section 1: Pending Copilot Approval Drafts */}
             {hasApprovals ? (
@@ -200,12 +202,13 @@ export const CopilotDock = React.memo(function CopilotDock({
                   const canLoadInComposer =
                     item.action_type === "send_reply" || item.action_type === "quote_reply";
                   const isEditing = editingApprovalId === item.id;
-                  const isBusy = busyApprovalId === item.id;
+                  const isBusy = busyApproval?.id === item.id;
+                  const isApproving = isBusy && busyApproval?.action === "approve";
+                  const isRejecting = isBusy && busyApproval?.action === "reject";
 
                   return (
                     <Item
                       key={item.id}
-                      role="listitem"
                       variant="card"
                       size="xs"
                       className="gap-1.5 sm:gap-2"
@@ -247,6 +250,7 @@ export const CopilotDock = React.memo(function CopilotDock({
                             <Textarea
                               id={`approval-edit-${item.id}`}
                               rows={2}
+                              className="max-h-36 overflow-y-auto"
                               disabled={isBusy}
                               value={editingApprovalText}
                               onCompositionEnd={onCompositionEnd}
@@ -299,7 +303,7 @@ export const CopilotDock = React.memo(function CopilotDock({
                                 disabled={isBusy || !editingApprovalText.trim()}
                                 onClick={() => onApproveDraft(item, editingApprovalText.trim())}
                               >
-                                {isBusy ? (
+                                {isApproving ? (
                                   <Spinner data-icon="inline-start" />
                                 ) : (
                                   <CheckIcon data-icon="inline-start" aria-hidden="true" />
@@ -357,7 +361,11 @@ export const CopilotDock = React.memo(function CopilotDock({
                                 disabled={isBusy}
                                 onClick={() => onRejectDraft(item)}
                               >
-                                <XIcon data-icon="inline-start" aria-hidden="true" />
+                                {isRejecting ? (
+                                  <Spinner data-icon="inline-start" />
+                                ) : (
+                                  <XIcon data-icon="inline-start" aria-hidden="true" />
+                                )}
                                 <span>{t.approvals.reject}</span>
                               </Button>
 
@@ -368,7 +376,7 @@ export const CopilotDock = React.memo(function CopilotDock({
                                 disabled={isBusy}
                                 onClick={() => onApproveDraft(item)}
                               >
-                                {isBusy ? (
+                                {isApproving ? (
                                   <Spinner data-icon="inline-start" />
                                 ) : (
                                   <CheckIcon data-icon="inline-start" aria-hidden="true" />
@@ -448,7 +456,6 @@ export const CopilotDock = React.memo(function CopilotDock({
                       return (
                         <Item
                           key={suggestion.id}
-                          role="listitem"
                           variant="card"
                           size="xs"
                           className="gap-2"
@@ -500,7 +507,7 @@ export const CopilotDock = React.memo(function CopilotDock({
                 ) : null}
 
                 {/* Refine & Regenerate Bar */}
-                <InputGroup>
+                <InputGroup data-disabled={drafting ? "true" : undefined}>
                   <InputGroupInput
                     value={instruction}
                     onChange={(e) => onInstructionChange(e.target.value)}

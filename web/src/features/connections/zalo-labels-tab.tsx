@@ -46,11 +46,20 @@ import {
   FieldTitle,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Item, ItemActions, ItemContent, ItemGroup } from "@/components/ui/item";
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemGroup,
+  ItemMedia,
+  ItemTitle,
+} from "@/components/ui/item";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
@@ -60,6 +69,7 @@ import {
   LABEL_COLOR_PALETTE,
   resolveLabelColorToken,
 } from "@/lib/label-colors";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
 const PAGE_SIZE = 16;
 
@@ -73,6 +83,7 @@ export function ZaloLabelsTab({
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
   const { locale, t } = useI18n();
+  const { onCompositionEnd: onFormCompositionEnd, isImeComposing } = useImeEnterGuard();
   const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
 
   const [loading, setLoading] = React.useState(true);
@@ -269,19 +280,26 @@ export function ZaloLabelsTab({
                 <ContextMenu key={label.id}>
                   <ContextMenuTrigger
                     className="select-text"
-                    render={<Item role="listitem" variant="muted" size="sm" />}
+                    render={<Item variant="muted" size="sm" />}
                   >
-                  <ItemContent className="min-w-0 flex-row items-center gap-2.5">
+                  <ItemMedia>
                     <span
                       aria-hidden="true"
+                      data-status-dot=""
                       className={cn("size-3 shrink-0 rounded-full", token.dotClass)}
                     />
-                    <Badge variant="outline" className={cn("max-w-52 truncate", token.badgeClass)}>
-                      {label.emoji ? `${label.emoji} ${label.text}` : label.text}
-                    </Badge>
-                    <span className="text-xs text-muted-foreground tabular-nums">
-                      {formatNumber(label.conversations.length, locale)}
-                    </span>
+                  </ItemMedia>
+                  <ItemContent className="min-w-0">
+                    <ItemTitle>
+                      <Badge variant="outline" className={cn("max-w-52", token.badgeClass)}>
+                        <span className="truncate">
+                          {label.emoji ? `${label.emoji} ${label.text}` : label.text}
+                        </span>
+                      </Badge>
+                      <span className="text-xs font-normal text-muted-foreground tabular-nums">
+                        {formatNumber(label.conversations.length, locale)}
+                      </span>
+                    </ItemTitle>
                   </ItemContent>
                   <ItemActions className="gap-1">
                     <Tooltip>
@@ -318,7 +336,7 @@ export function ZaloLabelsTab({
                     </Tooltip>
                   </ItemActions>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                  <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{label.text}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -354,7 +372,7 @@ export function ZaloLabelsTab({
       )}
 
       <ResponsiveDialog open={dialogOpen} busy={saving} onOpenChange={setDialogOpen}>
-        <ResponsiveDialogContent>
+        <ResponsiveDialogContent initialFocus={labelInputRef}>
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>
               {editingLabel ? t.common.edit : t.connections.zaloSettings.newLabelAction}
@@ -364,7 +382,23 @@ export function ZaloLabelsTab({
             </ResponsiveDialogDescription>
           </ResponsiveDialogHeader>
           <ResponsiveDialogBody>
-            <form id="zalo-label-form" onSubmit={(e) => void handleSave(e)} noValidate>
+            <form
+              id="zalo-label-form"
+              onCompositionEnd={onFormCompositionEnd}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  (e.metaKey || e.ctrlKey) &&
+                  !isImeComposing(e) &&
+                  !saving
+                ) {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              onSubmit={(e) => void handleSave(e)}
+              noValidate
+            >
               <FieldGroup>
                 <Field
                   data-invalid={labelError ? true : undefined}
@@ -432,6 +466,7 @@ export function ZaloLabelsTab({
                           >
                             <span
                               aria-hidden="true"
+                              data-status-dot=""
                               className={cn(
                                 "size-3.5 rounded-full ring-2 ring-offset-1 ring-offset-background",
                                 token.dotClass,
@@ -449,6 +484,11 @@ export function ZaloLabelsTab({
             </form>
           </ResponsiveDialogBody>
           <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+            <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+              {SUBMIT_SHORTCUT_KEYS.map((key) => (
+                <Kbd key={key}>{key}</Kbd>
+              ))}
+            </KbdGroup>
             <Button type="submit" form="zalo-label-form" variant="brand" disabled={saving}>
               {saving ? <Spinner data-icon="inline-start" /> : null}
               <span>{t.common.save}</span>
@@ -468,6 +508,7 @@ export function ZaloLabelsTab({
             : t.common.confirmDeleteTitle
         }
         description={t.common.confirmDeleteDescription}
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={deleting}
         onConfirm={confirmDelete}
       />

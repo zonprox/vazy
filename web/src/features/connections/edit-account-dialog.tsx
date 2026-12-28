@@ -21,12 +21,15 @@ import {
   FieldTitle,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useI18n } from "@/i18n/context";
 import { api, type ZaloAccountDTO } from "@/lib/api";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
 export function EditAccountDialog({
   account,
@@ -42,6 +45,7 @@ export function EditAccountDialog({
   blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }) {
   const { t } = useI18n();
+  const { onCompositionEnd: onFormCompositionEnd, isImeComposing } = useImeEnterGuard();
   const labelInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [label, setLabel] = React.useState("");
@@ -50,6 +54,7 @@ export function EditAccountDialog({
   const [clearProxy, setClearProxy] = React.useState(false);
   const [enabled, setEnabled] = React.useState(true);
   const [labelError, setLabelError] = React.useState<string | null>(null);
+  const [labelTouched, setLabelTouched] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
 
   const hasSession = account ? accountHasSession(account) : false;
@@ -62,6 +67,7 @@ export function EditAccountDialog({
     setClearProxy(false);
     setEnabled(account.enabled);
     setLabelError(null);
+    setLabelTouched(false);
   }, [account]);
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
@@ -113,7 +119,7 @@ export function EditAccountDialog({
 
   return (
     <ResponsiveDialog open={account !== null} busy={submitting} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent>
+      <ResponsiveDialogContent initialFocus={labelInputRef}>
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.connections.editDialogTitle}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>
@@ -122,7 +128,23 @@ export function EditAccountDialog({
         </ResponsiveDialogHeader>
 
         <ResponsiveDialogBody>
-          <form id="edit-account-form" onSubmit={handleSubmit} noValidate>
+          <form
+            id="edit-account-form"
+            onCompositionEnd={onFormCompositionEnd}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Enter" &&
+                (e.metaKey || e.ctrlKey) &&
+                !isImeComposing(e) &&
+                !submitting
+              ) {
+                e.preventDefault();
+                e.currentTarget.requestSubmit();
+              }
+            }}
+            onSubmit={handleSubmit}
+            noValidate
+          >
             <FieldGroup>
               <Field
                 data-invalid={labelError ? true : undefined}
@@ -141,12 +163,13 @@ export function EditAccountDialog({
                   onKeyDown={blockImeEnter}
                   onChange={(e) => {
                     setLabel(e.target.value);
+                    setLabelTouched(true);
                     if (labelError && e.target.value.trim()) {
                       setLabelError(null);
                     }
                   }}
                   onBlur={() => {
-                    if (!label.trim()) {
+                    if (labelTouched && !label.trim()) {
                       setLabelError(t.connections.accountLabelRequired);
                     }
                   }}
@@ -230,6 +253,11 @@ export function EditAccountDialog({
         </ResponsiveDialogBody>
 
         <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+          <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+            {SUBMIT_SHORTCUT_KEYS.map((key) => (
+              <Kbd key={key}>{key}</Kbd>
+            ))}
+          </KbdGroup>
           <Button type="submit" form="edit-account-form" variant="brand" disabled={submitting}>
             {submitting ? <Spinner data-icon="inline-start" /> : null}
             <span>{t.common.save}</span>

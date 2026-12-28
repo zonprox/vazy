@@ -73,6 +73,10 @@ const DEFAULT_QUIET_END = "07:00";
 
 const COOLDOWN_PRESETS = [0, 5, 15, 30, 60, 120] as const;
 
+export interface ScopeReplyFormHandle {
+  focusQuietStart: () => void;
+}
+
 export interface ScopeReplyFormProps {
   value: ScopeDTO;
   onChange: (next: ScopeDTO) => void;
@@ -80,6 +84,7 @@ export interface ScopeReplyFormProps {
   layout?: "dialog" | "drawer";
   showMode?: boolean;
   disabled?: boolean;
+  ref?: React.Ref<ScopeReplyFormHandle>;
 }
 
 export function normalizeScopeForEdit(scope: ScopeDTO): ScopeDTO {
@@ -169,8 +174,20 @@ export function ScopeReplyForm({
   layout = "dialog",
   showMode = true,
   disabled = false,
+  ref,
 }: ScopeReplyFormProps) {
   const { locale, t } = useI18n();
+  const [openSections, setOpenSections] = React.useState<string[]>(["behavior", "tasks"]);
+  const quietStartRef = React.useRef<HTMLInputElement | null>(null);
+
+  React.useImperativeHandle(ref, () => ({
+    focusQuietStart: () => {
+      setOpenSections((prev) => (prev.includes("behavior") ? prev : [...prev, "behavior"]));
+      requestAnimationFrame(() => {
+        quietStartRef.current?.focus();
+      });
+    },
+  }));
   const scope = normalizeScopeForEdit(value);
   const isGroup = scope.thread_type === "group";
   const twoColClass = layout === "dialog" ? "grid grid-cols-1 gap-4 sm:grid-cols-2" : "flex flex-col gap-3";
@@ -320,7 +337,7 @@ export function ScopeReplyForm({
                 disabled={disabled}
                 maxLength={MAX_CUSTOM_PROMPT_CHARS}
                 rows={layout === "drawer" ? 4 : 5}
-                className="min-h-24 resize-y"
+                className="min-h-24 max-h-48 overflow-y-auto"
                 placeholder={
                   isGroup
                     ? t.scopes.customPromptGroupPlaceholder
@@ -328,7 +345,7 @@ export function ScopeReplyForm({
                 }
                 onChange={(e) => update({ custom_prompt: e.target.value })}
               />
-              <InputGroupAddon align="block-end" className="justify-between border-t pt-2">
+              <InputGroupAddon align="block-end" className="justify-between pt-0">
                 <InputGroupText className="text-xs tabular-nums">
                   {interpolate(t.scopes.customPromptCounter, {
                     count: formatNumber(promptLen, locale),
@@ -491,7 +508,8 @@ export function ScopeReplyForm({
 
       <Accordion
         multiple
-        defaultValue={["behavior", "tasks"]}
+        value={openSections}
+        onValueChange={(next) => setOpenSections(next.map(String))}
       >
         {/* Auto-Reply Behavior & Guardrails */}
         <AccordionItem value="behavior">
@@ -658,6 +676,7 @@ export function ScopeReplyForm({
                           {t.scopes.quietHoursStart}
                         </FieldLabel>
                         <TimeInput
+                          ref={quietStartRef}
                           id={`${idPrefix}-quiet-start`}
                           disabled={disabled}
                           aria-invalid={quietHoursSameTime}

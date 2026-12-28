@@ -46,6 +46,7 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "@/components/ui/input-group";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
@@ -54,9 +55,11 @@ import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isBuiltinProvider, resolveProviderType } from "@/features/settings/ai-provider-helpers";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import { scoreSearchMatch } from "@/lib/search-normalize";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import {
   api,
   type AIProviderDTO,
@@ -313,6 +316,7 @@ export function AIProviderDialog({
   blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }) {
   const { locale, t } = useI18n();
+  const { onCompositionEnd: onFormCompositionEnd, isImeComposing } = useImeEnterGuard();
   const nameRef = React.useRef<HTMLInputElement | null>(null);
   const baseUrlRef = React.useRef<HTMLInputElement | null>(null);
   const apiKeyRef = React.useRef<HTMLInputElement | null>(null);
@@ -331,6 +335,12 @@ export function AIProviderDialog({
   const [enabled, setEnabled] = React.useState(true);
   const [isDefault, setIsDefault] = React.useState(false);
   const [errors, setErrors] = React.useState<FieldErrors>({});
+  const [touched, setTouched] = React.useState<{
+    displayName?: boolean;
+    baseUrl?: boolean;
+    triageModel?: boolean;
+    reasonerModel?: boolean;
+  }>({});
   const [submitting, setSubmitting] = React.useState(false);
 
   const [fetchedModels, setFetchedModels] = React.useState<AIProviderModelDTO[]>([]);
@@ -354,6 +364,7 @@ export function AIProviderDialog({
       setApiKey("");
       setClearApiKey(false);
       setErrors({});
+      setTouched({});
       setTestResult(null);
       setModelsError(null);
       setFetchingModels(false);
@@ -361,6 +372,7 @@ export function AIProviderDialog({
       return;
     }
     setErrors({});
+    setTouched({});
     setApiKey("");
     setClearApiKey(false);
     setFetchedModels([]);
@@ -632,7 +644,10 @@ export function AIProviderDialog({
 
   return (
     <ResponsiveDialog open={open} busy={submitting} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent className="sm:max-w-lg">
+      <ResponsiveDialogContent
+        className="sm:max-w-lg"
+        initialFocus={builtin ? baseUrlRef : nameRef}
+      >
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>
             {isCreate
@@ -649,7 +664,23 @@ export function AIProviderDialog({
         </ResponsiveDialogHeader>
 
         <ResponsiveDialogBody>
-          <form id="ai-provider-form" onSubmit={handleSubmit} noValidate>
+          <form
+            id="ai-provider-form"
+            onCompositionEnd={onFormCompositionEnd}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Enter" &&
+                (e.metaKey || e.ctrlKey) &&
+                !isImeComposing(e) &&
+                !submitting
+              ) {
+                e.preventDefault();
+                e.currentTarget.requestSubmit();
+              }
+            }}
+            onSubmit={handleSubmit}
+            noValidate
+          >
             <FieldGroup className="gap-4">
               {isCreate ? (
                 <Field data-disabled={submitting || undefined}>
@@ -695,10 +726,13 @@ export function AIProviderDialog({
                     onKeyDown={blockImeEnter}
                     onChange={(e) => {
                       setDisplayName(e.target.value);
+                      setTouched((prev) =>
+                        prev.displayName ? prev : { ...prev, displayName: true },
+                      );
                       if (e.target.value.trim()) clearFieldError("displayName");
                     }}
                     onBlur={() => {
-                      if (!displayName.trim()) {
+                      if (touched.displayName && !displayName.trim()) {
                         setErrors((prev) => ({
                           ...prev,
                           displayName: t.settings.providerNameRequired,
@@ -745,6 +779,7 @@ export function AIProviderDialog({
                   onKeyDown={blockImeEnter}
                   onChange={(e) => {
                     setBaseUrl(e.target.value);
+                    setTouched((prev) => (prev.baseUrl ? prev : { ...prev, baseUrl: true }));
                     setTestResult(null);
                     setModelsError(null);
                     const val = e.target.value.trim();
@@ -753,6 +788,7 @@ export function AIProviderDialog({
                     }
                   }}
                   onBlur={() => {
+                    if (!touched.baseUrl) return;
                     const val = baseUrl.trim();
                     if ((isCustomCompatible && !val) || (val && !isValidHttpUrl(val))) {
                       setErrors((prev) => ({
@@ -919,11 +955,14 @@ export function AIProviderDialog({
                     blockImeEnter={blockImeEnter}
                     onChange={(next) => {
                       setTriageModel(next);
+                      setTouched((prev) =>
+                        prev.triageModel ? prev : { ...prev, triageModel: true },
+                      );
                       setTestResult(null);
                       if (next.trim()) clearFieldError("triageModel");
                     }}
                     onBlur={() => {
-                      if (!triageModel.trim()) {
+                      if (touched.triageModel && !triageModel.trim()) {
                         setErrors((prev) => ({
                           ...prev,
                           triageModel: t.settings.modelRequired,
@@ -957,11 +996,14 @@ export function AIProviderDialog({
                     blockImeEnter={blockImeEnter}
                     onChange={(next) => {
                       setReasonerModel(next);
+                      setTouched((prev) =>
+                        prev.reasonerModel ? prev : { ...prev, reasonerModel: true },
+                      );
                       setTestResult(null);
                       if (next.trim()) clearFieldError("reasonerModel");
                     }}
                     onBlur={() => {
-                      if (!reasonerModel.trim()) {
+                      if (touched.reasonerModel && !reasonerModel.trim()) {
                         setErrors((prev) => ({
                           ...prev,
                           reasonerModel: t.settings.modelRequired,
@@ -1044,6 +1086,11 @@ export function AIProviderDialog({
         </ResponsiveDialogBody>
 
         <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+          <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+            {SUBMIT_SHORTCUT_KEYS.map((key) => (
+              <Kbd key={key}>{key}</Kbd>
+            ))}
+          </KbdGroup>
           <Button type="submit" form="ai-provider-form" variant="brand" disabled={submitting}>
             {submitting ? <Spinner data-icon="inline-start" /> : null}
             <span>{isCreate ? t.common.create : t.common.save}</span>

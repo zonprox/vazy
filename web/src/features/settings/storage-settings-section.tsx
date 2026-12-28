@@ -23,6 +23,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
+import type { ChartColorToken } from "@/components/ui/chart";
 import {
   Card,
   CardAction,
@@ -58,13 +59,6 @@ import {
   FieldLegend,
   FieldSet,
 } from "@/components/ui/field";
-import {
-  Item,
-  ItemContent,
-  ItemDescription,
-  ItemGroup,
-  ItemTitle,
-} from "@/components/ui/item";
 import { Progress } from "@/components/ui/progress";
 import {
   Select,
@@ -75,6 +69,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -93,6 +88,7 @@ import {
   formatFileSize,
   formatNumber,
   formatPercent,
+  toIsoDateTime,
 } from "@/i18n/formatters";
 import {
   api,
@@ -105,6 +101,9 @@ import {
   type StorageStatsDTO,
 } from "@/lib/api";
 import { useWorkspace } from "@/lib/workspace-context";
+import type { StorageBreakdownDatum } from "./storage-breakdown-chart";
+
+const LazyStorageBreakdownChart = React.lazy(() => import("./storage-breakdown-chart"));
 
 type SelectOption = { value: string; label: string };
 
@@ -131,13 +130,26 @@ const OVERVIEW_CATEGORY_KEYS = [
   "recalled_pinned",
 ] as const;
 
+const OVERVIEW_CATEGORY_TOKEN: Record<
+  (typeof OVERVIEW_CATEGORY_KEYS)[number],
+  ChartColorToken
+> = {
+  images: "chart-1",
+  videos: "chart-4",
+  voices: "chart-2",
+  files: "chart-3",
+  stickers: "chart-5",
+  thumbs: "muted",
+  recalled_pinned: "brand",
+};
+
 const OVERVIEW_CATEGORY_DOT_CLASS: Record<(typeof OVERVIEW_CATEGORY_KEYS)[number], string> = {
   images: "bg-chart-1",
   videos: "bg-chart-4",
   voices: "bg-chart-2",
   files: "bg-chart-3",
   stickers: "bg-chart-5",
-  thumbs: "bg-muted-foreground/60",
+  thumbs: "bg-muted-foreground",
   recalled_pinned: "bg-brand",
 };
 
@@ -150,7 +162,7 @@ const OVERVIEW_CATEGORY_PROGRESS_VARIANT: Record<
   voices: "chart-2",
   files: "chart-3",
   stickers: "chart-5",
-  thumbs: "default",
+  thumbs: "muted",
   recalled_pinned: "brand",
 };
 
@@ -215,8 +227,10 @@ export function StorageSettingsSection() {
   const [stats, setStats] = React.useState<StorageStatsDTO | null>(null);
   const [dirty, setDirty] = React.useState(false);
   const dirtyRef = React.useRef(false);
+  const errorGenericRef = React.useRef(t.common.errorGeneric);
   React.useLayoutEffect(() => {
     dirtyRef.current = dirty;
+    errorGenericRef.current = t.common.errorGeneric;
   });
   const loadReqIdRef = React.useRef(0);
   const savedSnapshotRef = React.useRef<{
@@ -262,7 +276,7 @@ export function StorageSettingsSection() {
         const res = await api.settings.getStorageSettings();
         if (loadReqIdRef.current !== reqId) return;
         if (!isStorageResponseValid(res)) {
-          throw new Error(t.common.errorGeneric);
+          throw new Error(errorGenericRef.current);
         }
         savedSnapshotRef.current = {
           settings: res.settings,
@@ -281,7 +295,7 @@ export function StorageSettingsSection() {
         }
       } catch (err) {
         if (loadReqIdRef.current !== reqId) return;
-        const message = err instanceof Error ? err.message : t.common.errorGeneric;
+        const message = err instanceof Error ? err.message : errorGenericRef.current;
         if (mode === "initial") {
           setLoadError(message);
         } else if (mode === "refresh") {
@@ -297,7 +311,7 @@ export function StorageSettingsSection() {
         }
       }
     },
-    [t.common.errorGeneric],
+    [],
   );
 
   React.useEffect(() => {
@@ -516,6 +530,20 @@ export function StorageSettingsSection() {
       return prev.filter((c) => c !== cat);
     });
   };
+
+  const overviewChartItems = React.useMemo<StorageBreakdownDatum[]>(() => {
+    const categories = stats?.media_categories ?? {};
+    return OVERVIEW_CATEGORY_KEYS.map((cat) => {
+      const usage = categories[cat] ?? { count: 0, bytes: 0 };
+      return {
+        key: cat,
+        label: categoryLabel(cat),
+        bytes: usage.bytes,
+        count: usage.count,
+        token: OVERVIEW_CATEGORY_TOKEN[cat],
+      };
+    });
+  }, [stats?.media_categories, categoryLabel]);
 
   if (loading) {
     return <SectionLoadingSkeleton variant="form" rows={3} className="max-w-4xl" />;
@@ -750,40 +778,63 @@ export function StorageSettingsSection() {
             </Card>
           </div>
 
-          <ItemGroup className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <Item role="listitem" variant="outline" size="xs">
-              <ItemContent>
-                <ItemDescription className="text-xs">{stCopy.databaseSizeLabel}</ItemDescription>
-                <ItemTitle className="text-base font-semibold tabular-nums">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <Card variant="surface" size="sm">
+              <CardHeader>
+                <CardDescription>{stCopy.databaseSizeLabel}</CardDescription>
+                <CardTitle className="text-base font-semibold tabular-nums">
                   {formatFileSize(stats.db_bytes, locale)}
-                </ItemTitle>
-              </ItemContent>
-            </Item>
-            <Item role="listitem" variant="outline" size="xs">
-              <ItemContent>
-                <ItemDescription className="text-xs">{stCopy.totalMessagesLabel}</ItemDescription>
-                <ItemTitle className="text-base font-semibold tabular-nums">
+                </CardTitle>
+              </CardHeader>
+            </Card>
+            <Card variant="surface" size="sm">
+              <CardHeader>
+                <CardDescription>{stCopy.totalMessagesLabel}</CardDescription>
+                <CardTitle className="text-base font-semibold tabular-nums">
                   {formatNumber(stats.message_count, locale)}
-                </ItemTitle>
-              </ItemContent>
-            </Item>
-            <Item role="listitem" variant="outline" size="xs">
-              <ItemContent>
-                <ItemDescription className="text-xs">{stCopy.recalledMessagesLabel}</ItemDescription>
-                <ItemTitle className="text-base font-semibold tabular-nums">
+                </CardTitle>
+              </CardHeader>
+            </Card>
+            <Card variant="surface" size="sm">
+              <CardHeader>
+                <CardDescription>{stCopy.recalledMessagesLabel}</CardDescription>
+                <CardTitle className="text-base font-semibold tabular-nums">
                   {formatNumber(stats.recalled_count, locale)}
-                </ItemTitle>
-              </ItemContent>
-            </Item>
-            <Item role="listitem" variant="outline" size="xs">
-              <ItemContent>
-                <ItemDescription className="text-xs">{stCopy.localHotCacheLabel}</ItemDescription>
-                <ItemTitle className="text-base font-semibold tabular-nums">
+                </CardTitle>
+              </CardHeader>
+            </Card>
+            <Card variant="surface" size="sm">
+              <CardHeader>
+                <CardDescription>{stCopy.localHotCacheLabel}</CardDescription>
+                <CardTitle className="text-base font-semibold tabular-nums">
                   {formatFileSize(stats.local_hot_cache_bytes, locale)}
-                </ItemTitle>
-              </ItemContent>
-            </Item>
-          </ItemGroup>
+                </CardTitle>
+              </CardHeader>
+            </Card>
+          </div>
+
+          {stats.total_media_bytes > 0 ? (
+            <Card variant="surface" size="sm">
+              <CardHeader>
+                <CardTitle render={<h3 />} className="text-sm font-medium">
+                  {stCopy.categoryColSize}
+                </CardTitle>
+                <CardAction className="text-xs text-muted-foreground tabular-nums">
+                  {formatFileSize(stats.total_media_bytes, locale)}
+                </CardAction>
+              </CardHeader>
+              <CardContent>
+                <React.Suspense fallback={<Skeleton className="h-52 w-full rounded-xl" />}>
+                  <LazyStorageBreakdownChart
+                    ariaLabel={stCopy.overviewTitle}
+                    sizeColumnLabel={stCopy.categoryColSize}
+                    countColumnLabel={stCopy.categoryColCount}
+                    items={overviewChartItems}
+                  />
+                </React.Suspense>
+              </CardContent>
+            </Card>
+          ) : null}
 
           <Card variant="surface" padding="none">
             <Table aria-labelledby="storage-overview-heading" className="density-compact">
@@ -1738,36 +1789,50 @@ export function StorageSettingsSection() {
         </CardContent>
       </Card>
 
-      <FloatingActionBar ariaLabel={stCopy.saveSettingsAction}>
-        {dirty ? (
-          <>
-            <Badge variant="warning" className="me-auto">
-              {stCopy.unsavedChangesBadge}
-            </Badge>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={saving}
-              onClick={handleDiscardChanges}
-            >
-              {t.common.discardChanges}
-            </Button>
-          </>
-        ) : null}
-        <Button
-          type="button"
-          variant="brand"
-          disabled={!dirty || saving}
-          onClick={() => void handleSaveSettings()}
-        >
-          {saving ? (
-            <Spinner data-icon="inline-start" />
-          ) : (
+      {dirty || saving ? (
+        <FloatingActionBar ariaLabel={stCopy.saveSettingsAction}>
+          {dirty ? (
+            <>
+              <Badge variant="warning" className="me-auto">
+                {stCopy.unsavedChangesBadge}
+              </Badge>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={saving}
+                onClick={handleDiscardChanges}
+              >
+                {t.common.discardChanges}
+              </Button>
+            </>
+          ) : null}
+          <Button
+            type="button"
+            variant="brand"
+            disabled={!dirty || saving}
+            onClick={() => void handleSaveSettings()}
+          >
+            {saving ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <SaveIcon data-icon="inline-start" aria-hidden="true" />
+            )}
+            <span>{saving ? stCopy.savingSettings : stCopy.saveSettingsAction}</span>
+          </Button>
+        </FloatingActionBar>
+      ) : (
+        <div className="flex justify-end">
+          <Button
+            type="button"
+            variant="brand"
+            disabled
+            onClick={() => void handleSaveSettings()}
+          >
             <SaveIcon data-icon="inline-start" aria-hidden="true" />
-          )}
-          <span>{saving ? stCopy.savingSettings : stCopy.saveSettingsAction}</span>
-        </Button>
-      </FloatingActionBar>
+            <span>{stCopy.saveSettingsAction}</span>
+          </Button>
+        </div>
+      )}
       </div>
 
       {/* 5. Recent Cleanup Runs Card */}
@@ -1813,7 +1878,9 @@ export function StorageSettingsSection() {
                         <ContextMenu key={run.id}>
                           <ContextMenuTrigger className="select-text" render={<TableRow />}>
                             <TableCell className="whitespace-nowrap tabular-nums">
-                              {formatDateTime(run.created_at, locale)}
+                              <time dateTime={toIsoDateTime(run.created_at)}>
+                                {formatDateTime(run.created_at, locale)}
+                              </time>
                             </TableCell>
                             <TableCell>
                               <Badge variant="outline">{triggerLabel(run.trigger)}</Badge>
@@ -1825,7 +1892,7 @@ export function StorageSettingsSection() {
                                     render={
                                       <span
                                         tabIndex={0}
-                                        className="block max-w-52 truncate rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                                        className="block max-w-52 truncate rounded-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
                                       />
                                     }
                                   >
@@ -1854,7 +1921,7 @@ export function StorageSettingsSection() {
                               })}
                             </TableCell>
                           </ContextMenuTrigger>
-                          <ContextMenuContent className="w-52">
+                          <ContextMenuContent className="min-w-48">
                             <ContextMenuGroup>
                               <ContextMenuLabel className="truncate tabular-nums">
                                 {formatDateTime(run.created_at, locale)}

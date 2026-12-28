@@ -85,6 +85,7 @@ export function SearchInput({
               <TooltipTrigger
                 render={
                   <InputGroupButton
+                    type="button"
                     size="icon-xs"
                     disabled={disabled}
                     aria-label={t.common.clear}

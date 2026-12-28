@@ -54,10 +54,13 @@ import {
   ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import {
@@ -66,8 +69,8 @@ import {
   type ZaloBankInfoDTO,
 } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
-import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { sanitizeImageSrc } from "@/lib/media-url";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
 const PAGE_SIZE = 10;
 
@@ -91,6 +94,7 @@ export function ZaloBanksSection({
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
   const { locale, t } = useI18n();
+  const { onCompositionEnd: onFormCompositionEnd, isImeComposing } = useImeEnterGuard();
   const { copy } = useCopyToClipboard();
   const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
 
@@ -320,10 +324,10 @@ export function ZaloBanksSection({
                 <ContextMenu key={acc.id}>
                   <ContextMenuTrigger
                     className="select-text"
-                    render={<Item role="listitem" variant="muted" size="sm" />}
+                    render={<Item variant="muted" size="sm" />}
                   >
                   <ItemMedia>
-                    <Avatar className="size-9 shrink-0">
+                    <Avatar size="lg">
                       {logoSrc ? <AvatarImage src={logoSrc} alt={bankTitle} /> : null}
                       <AvatarFallback>{initialsFromName(bankTitle)}</AvatarFallback>
                     </Avatar>
@@ -379,7 +383,7 @@ export function ZaloBanksSection({
                     </Tooltip>
                   </ItemActions>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                  <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{bankTitle}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -419,7 +423,7 @@ export function ZaloBanksSection({
       )}
 
       <ResponsiveDialog open={dialogOpen} busy={saving} onOpenChange={setDialogOpen}>
-        <ResponsiveDialogContent>
+        <ResponsiveDialogContent initialFocus={bankSelectRef}>
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>
               {editingBank ? t.common.edit : t.connections.zaloSettings.addBankAccountAction}
@@ -429,7 +433,18 @@ export function ZaloBanksSection({
             </ResponsiveDialogDescription>
           </ResponsiveDialogHeader>
           <ResponsiveDialogBody>
-            <form id="zalo-bank-form" onSubmit={(e) => void handleSave(e)} noValidate>
+            <form
+              id="zalo-bank-form"
+              onCompositionEnd={onFormCompositionEnd}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !isImeComposing(e) && !saving) {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              onSubmit={(e) => void handleSave(e)}
+              noValidate
+            >
               <FieldGroup>
                 <Field
                   data-invalid={errors.bin ? true : undefined}
@@ -561,6 +576,11 @@ export function ZaloBanksSection({
             </form>
           </ResponsiveDialogBody>
           <ResponsiveDialogFooter showCloseButton closeLabel={t.common.cancel}>
+            <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+              {SUBMIT_SHORTCUT_KEYS.map((key) => (
+                <Kbd key={key}>{key}</Kbd>
+              ))}
+            </KbdGroup>
             <Button type="submit" form="zalo-bank-form" variant="brand" disabled={saving}>
               {saving ? <Spinner data-icon="inline-start" /> : null}
               <span>{t.common.save}</span>
@@ -580,6 +600,7 @@ export function ZaloBanksSection({
             : t.common.confirmDeleteTitle
         }
         description={t.common.confirmDeleteDescription}
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={deleting}
         onConfirm={confirmDelete}
       />

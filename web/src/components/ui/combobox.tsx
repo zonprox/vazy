@@ -10,6 +10,7 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "@/components/ui/input-group"
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard"
 import { useOptionalI18n } from "@/i18n/context"
 
 const Combobox = ComboboxPrimitive.Root
@@ -278,11 +279,26 @@ function ComboboxChip({
 
 function ComboboxChipsInput({
   className,
+  onCompositionEnd,
+  onKeyDown,
   ...props
 }: ComboboxPrimitive.Input.Props) {
+  const { onCompositionEnd: trackCompositionEnd, isImeComposing } = useImeEnterGuard()
   return (
     <ComboboxPrimitive.Input
       data-slot="combobox-chip-input"
+      onCompositionEnd={(event) => {
+        trackCompositionEnd(event)
+        onCompositionEnd?.(event)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" && isImeComposing(event)) {
+          event.preventDefault()
+          event.stopPropagation()
+          return
+        }
+        onKeyDown?.(event)
+      }}
       className={cn("min-w-16 flex-1 outline-none", className)}
       {...props}
     />

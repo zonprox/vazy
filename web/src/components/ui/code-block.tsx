@@ -4,6 +4,7 @@ import { cn } from "cn"
 
 import { Button } from "@/components/ui/button"
 import { toast } from "@/components/ui/toast"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useOptionalI18n } from "@/i18n/context"
 import { CheckIcon, CopyIcon } from "lucide-react"
 
@@ -89,11 +90,14 @@ function CodeBlockCopyButton({
   variant = "ghost",
   size = "icon-xs",
   className,
+  disabled = false,
   onClick,
   ...props
 }: React.ComponentProps<typeof Button> & { value: string }) {
   const { t } = useOptionalI18n()
   const [copied, setCopied] = React.useState(false)
+  const label = copied ? t.common.copied : t.common.copy
+  const isDisabled = disabled || !value
 
   React.useEffect(() => {
     if (!copied) {
@@ -106,39 +110,50 @@ function CodeBlockCopyButton({
 
   return (
     <>
-      <Button
-        type="button"
-        data-slot="code-block-copy-button"
-        data-copied={copied || undefined}
-        variant={variant}
-        size={size}
-        aria-label={copied ? t.common.copied : t.common.copy}
-        className={cn(
-          "hover:bg-foreground/5 dark:hover:bg-foreground/10",
-          className
-        )}
-        onClick={(event) => {
-          onClick?.(event)
-          const clipboard = navigator.clipboard
-          if (!clipboard?.writeText) {
-            toast.add({ title: t.common.errorGeneric, type: "error" })
-            return
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              type="button"
+              data-slot="code-block-copy-button"
+              data-copied={copied || undefined}
+              variant={variant}
+              size={size}
+              disabled={isDisabled}
+              aria-label={label}
+              className={cn(
+                "hover:bg-foreground/5 dark:hover:bg-foreground/10",
+                className
+              )}
+              onClick={(event) => {
+                onClick?.(event)
+                if (event.defaultPrevented || !value) {
+                  return
+                }
+                const clipboard = navigator.clipboard
+                if (!clipboard?.writeText) {
+                  toast.add({ title: t.common.errorGeneric, type: "error" })
+                  return
+                }
+                clipboard
+                  .writeText(value)
+                  .then(() => setCopied(true))
+                  .catch(() => {
+                    toast.add({ title: t.common.errorGeneric, type: "error" })
+                  })
+              }}
+              {...props}
+            />
           }
-          clipboard
-            .writeText(value)
-            .then(() => setCopied(true))
-            .catch(() => {
-              toast.add({ title: t.common.errorGeneric, type: "error" })
-            })
-        }}
-        {...props}
-      >
-        {copied ? (
-          <CheckIcon aria-hidden="true" />
-        ) : (
-          <CopyIcon aria-hidden="true" />
-        )}
-      </Button>
+        >
+          {copied ? (
+            <CheckIcon aria-hidden="true" />
+          ) : (
+            <CopyIcon aria-hidden="true" />
+          )}
+        </TooltipTrigger>
+        <TooltipContent>{label}</TooltipContent>
+      </Tooltip>
       <span aria-live="polite" className="sr-only">
         {copied ? t.common.copied : ""}
       </span>

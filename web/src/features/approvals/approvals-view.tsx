@@ -18,6 +18,8 @@ import { BulkSelectionBar } from "@/components/bulk-selection-bar";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
 import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
+import { FormattedMessageContent } from "@/components/formatted-message-content";
+import { HighlightedCodeBlock } from "@/components/highlighted-code-block";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -52,12 +54,6 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
-import {
-  CodeBlock,
-  CodeBlockActions,
-  CodeBlockContent,
-  CodeBlockCopyButton,
-} from "@/components/ui/code-block";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -140,6 +136,7 @@ import {
 import { matchesSearchQuery } from "@/lib/search-normalize";
 import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
+import { chunkIds, clampProgress, taskProgressVariant } from "@/lib/task-utils";
 import { useWorkspace } from "@/lib/workspace-context";
 
 type ActionFilter = "all" | ApprovalDTO["action_type"];
@@ -147,27 +144,6 @@ type BusyAction = "approve" | "reject";
 
 const PAGE_SIZE = 12;
 const APPROVAL_BULK_CHUNK_SIZE = 200;
-
-function chunkIds(ids: string[], size: number): string[][] {
-  const chunks: string[][] = [];
-  for (let i = 0; i < ids.length; i += size) {
-    chunks.push(ids.slice(i, i + size));
-  }
-  return chunks;
-}
-
-function clampProgress(value: number): number {
-  return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
-}
-
-function taskProgressVariant(
-  status: string,
-  progressPct: number,
-): React.ComponentProps<typeof Progress>["variant"] {
-  if (status === "overdue") return "destructive";
-  if (progressPct >= 100) return "success";
-  return "brand";
-}
 
 export default function ApprovalsView() {
   const { accounts, activeAccountId, refreshPendingCount, subscribeEvents } = useWorkspace();
@@ -197,7 +173,11 @@ export default function ApprovalsView() {
   const [editDraftTouched, setEditDraftTouched] = React.useState(false);
   const [selectMode, setSelectMode] = React.useState(false);
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
-  const [bulkConfirmAction, setBulkConfirmAction] = React.useState<BulkApprovalAction | null>(null);
+  const [bulkConfirm, setBulkConfirm] = React.useState<{
+    open: boolean;
+    action: BulkApprovalAction;
+  }>({ open: false, action: "approve" });
+  const bulkConfirmAction = bulkConfirm.open ? bulkConfirm.action : null;
   const [bulkBusy, setBulkBusy] = React.useState(false);
   const { copy } = useCopyToClipboard();
 
@@ -426,7 +406,7 @@ export default function ApprovalsView() {
 
   React.useEffect(() => {
     if (selectedIds.size === 0 && !bulkBusy) {
-      setBulkConfirmAction(null);
+      setBulkConfirm((prev) => (prev.open ? { ...prev, open: false } : prev));
     }
   }, [selectedIds.size, bulkBusy]);
 
@@ -513,9 +493,23 @@ export default function ApprovalsView() {
     lastSelectedIdRef.current = null;
   };
 
+  const handleResolveError = (err: unknown) => {
+    if (err instanceof ApiError && err.status === 409) {
+      invalidateCache("approvals:");
+      toast.add({ title: t.approvals.conflictToast, type: "warning" });
+      void loadApprovals({ silent: true });
+      void refreshPendingCount();
+      return;
+    }
+    toast.add({
+      title: err instanceof Error ? err.message : t.common.errorGeneric,
+      type: "error",
+    });
+  };
+
   const handleBulkConfirm = async () => {
-    if (!bulkConfirmAction || bulkBusy || selectedIds.size === 0) return;
-    const action = bulkConfirmAction;
+    if (!bulkConfirm.open || bulkBusy || selectedIds.size === 0) return;
+    const action = bulkConfirm.action;
     const ids = [...selectedIds];
     setBulkBusy(true);
     const allSucceeded: string[] = [];
@@ -551,7 +545,7 @@ export default function ApprovalsView() {
         }
         return;
       }
-      setBulkConfirmAction(null);
+      setBulkConfirm((prev) => ({ ...prev, open: false }));
       if (allFailed.length > 0) {
         toast.add({
           title: interpolate(t.approvals.bulkPartialToast, {
@@ -578,20 +572,6 @@ export default function ApprovalsView() {
     } finally {
       setBulkBusy(false);
     }
-  };
-
-  const handleResolveError = (err: unknown) => {
-    if (err instanceof ApiError && err.status === 409) {
-      invalidateCache("approvals:");
-      toast.add({ title: t.approvals.conflictToast, type: "warning" });
-      void loadApprovals({ silent: true });
-      void refreshPendingCount();
-      return;
-    }
-    toast.add({
-      title: err instanceof Error ? err.message : t.common.errorGeneric,
-      type: "error",
-    });
   };
 
   const handleApprove = async (item: ApprovalDTO, customText?: string) => {
@@ -756,6 +736,13 @@ export default function ApprovalsView() {
         </div>
       ) : null}
 
+      {loadError ? (
+        <LoadErrorAlert
+          message={loadError}
+          onRetry={() => void loadApprovals(items.length > 0 ? { refresh: true } : undefined)}
+        />
+      ) : null}
+
       {selectMode && filteredItems.length > 0 ? (
         <BulkSelectionBar
           ariaLabel={t.approvals.selectionToolbarAria}
@@ -784,7 +771,7 @@ export default function ApprovalsView() {
                 variant="brand"
                 size="sm"
                 disabled={selectedCount === 0 || bulkBusy}
-                onClick={() => setBulkConfirmAction("approve")}
+                onClick={() => setBulkConfirm({ open: true, action: "approve" })}
               >
                 {bulkBusy && bulkConfirmAction === "approve" ? (
                   <Spinner data-icon="inline-start" />
@@ -798,7 +785,7 @@ export default function ApprovalsView() {
                 variant="outline"
                 size="sm"
                 disabled={selectedCount === 0 || bulkBusy}
-                onClick={() => setBulkConfirmAction("reject")}
+                onClick={() => setBulkConfirm({ open: true, action: "reject" })}
               >
                 {bulkBusy && bulkConfirmAction === "reject" ? (
                   <Spinner data-icon="inline-start" />
@@ -812,7 +799,7 @@ export default function ApprovalsView() {
                 variant="destructive"
                 size="sm"
                 disabled={selectedCount === 0 || bulkBusy}
-                onClick={() => setBulkConfirmAction("delete")}
+                onClick={() => setBulkConfirm({ open: true, action: "delete" })}
               >
                 {bulkBusy && bulkConfirmAction === "delete" ? (
                   <Spinner data-icon="inline-start" />
@@ -823,13 +810,6 @@ export default function ApprovalsView() {
               </Button>
             </>
           }
-        />
-      ) : null}
-
-      {loadError ? (
-        <LoadErrorAlert
-          message={loadError}
-          onRetry={() => void loadApprovals(items.length > 0 ? { refresh: true } : undefined)}
         />
       ) : null}
 
@@ -1207,28 +1187,30 @@ export default function ApprovalsView() {
                           </ItemContent>
                         </Item>
                       ) : (
-                        <CodeBlock size="sm">
-                          <CodeBlockActions>
-                            <CodeBlockCopyButton value={rawPayloadJson} />
-                          </CodeBlockActions>
-                          <CodeBlockContent wrap className="max-h-48">
-                            {rawPayloadJson}
-                          </CodeBlockContent>
-                        </CodeBlock>
+                        <HighlightedCodeBlock
+                          code={rawPayloadJson}
+                          language="json"
+                          title={null}
+                          size="sm"
+                          wrap
+                          contentClassName="max-h-48"
+                        />
                       )
                     ) : draft.trim().length > 0 ? (
                       <Bubble variant="outline" align="start" className="max-w-full">
-                        <BubbleContent className="whitespace-pre-wrap">{draft}</BubbleContent>
+                        <BubbleContent>
+                          <FormattedMessageContent text={draft} />
+                        </BubbleContent>
                       </Bubble>
                     ) : showRawPayloadFallback ? (
-                      <CodeBlock size="sm">
-                        <CodeBlockActions>
-                          <CodeBlockCopyButton value={rawPayloadJson} />
-                        </CodeBlockActions>
-                        <CodeBlockContent wrap className="max-h-48">
-                          {rawPayloadJson}
-                        </CodeBlockContent>
-                      </CodeBlock>
+                      <HighlightedCodeBlock
+                        code={rawPayloadJson}
+                        language="json"
+                        title={null}
+                        size="sm"
+                        wrap
+                        contentClassName="max-h-48"
+                      />
                     ) : null}
 
                     {pollOptions.length > 0 ? (
@@ -1248,7 +1230,7 @@ export default function ApprovalsView() {
 
                     {linkHref ? (
                       <Item variant="muted" size="xs">
-                        <ItemMedia variant="icon" className="text-muted-foreground">
+                        <ItemMedia variant="icon" tone="muted">
                           <Link2Icon aria-hidden="true" />
                         </ItemMedia>
                         <ItemContent className="min-w-0">
@@ -1393,7 +1375,7 @@ export default function ApprovalsView() {
           }
         }}
       >
-        <ResponsiveDialogContent>
+        <ResponsiveDialogContent initialFocus={editTextareaRef}>
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>{t.approvals.editDialogTitle}</ResponsiveDialogTitle>
             <ResponsiveDialogDescription>
@@ -1442,6 +1424,7 @@ export default function ApprovalsView() {
                       id="approval-edit-text"
                       required
                       rows={5}
+                      className="max-h-48 overflow-y-auto"
                       disabled={isEditBusy}
                       value={editedText}
                       aria-invalid={editDraftError}
@@ -1460,7 +1443,7 @@ export default function ApprovalsView() {
                         }
                       }}
                     />
-                    <InputGroupAddon align="block-end" className="justify-between border-t pt-2">
+                    <InputGroupAddon align="block-end" className="justify-between pt-0">
                       <InputGroupText className="text-xs tabular-nums">
                         {interpolate(t.approvals.draftCharsCount, {
                           count: formatNumber(editedText.trim().length, locale),
@@ -1498,18 +1481,18 @@ export default function ApprovalsView() {
         </ResponsiveDialogContent>
       </ResponsiveDialog>
       <ConfirmAlertDialog
-        open={bulkConfirmAction !== null}
+        open={bulkConfirm.open}
         onOpenChange={(open) => {
           if (!open && !bulkBusy) {
-            setBulkConfirmAction(null);
+            setBulkConfirm((prev) => ({ ...prev, open: false }));
           }
         }}
         title={
-          bulkConfirmAction === "approve"
+          bulkConfirm.action === "approve"
             ? interpolate(t.approvals.bulkApproveConfirmTitle, {
                 count: formatNumber(selectedCount, locale),
               })
-            : bulkConfirmAction === "reject"
+            : bulkConfirm.action === "reject"
               ? interpolate(t.approvals.bulkRejectConfirmTitle, {
                   count: formatNumber(selectedCount, locale),
                 })
@@ -1518,20 +1501,29 @@ export default function ApprovalsView() {
                 })
         }
         description={
-          bulkConfirmAction === "approve"
+          bulkConfirm.action === "approve"
             ? t.approvals.bulkApproveConfirmDescription
-            : bulkConfirmAction === "reject"
+            : bulkConfirm.action === "reject"
               ? t.approvals.bulkRejectConfirmDescription
               : t.approvals.bulkDeleteConfirmDescription
         }
         confirmLabel={
-          bulkConfirmAction === "approve"
+          bulkConfirm.action === "approve"
             ? t.approvals.bulkApproveAction
-            : bulkConfirmAction === "reject"
+            : bulkConfirm.action === "reject"
               ? t.approvals.bulkRejectAction
               : t.approvals.bulkDeleteAction
         }
-        variant={bulkConfirmAction === "approve" ? "brand" : "destructive"}
+        confirmIcon={
+          bulkConfirm.action === "approve" ? (
+            <CheckIcon data-icon="inline-start" aria-hidden="true" />
+          ) : bulkConfirm.action === "reject" ? (
+            <XIcon data-icon="inline-start" aria-hidden="true" />
+          ) : (
+            <TrashIcon data-icon="inline-start" aria-hidden="true" />
+          )
+        }
+        variant={bulkConfirm.action === "approve" ? "brand" : "destructive"}
         busy={bulkBusy}
         onConfirm={handleBulkConfirm}
       />

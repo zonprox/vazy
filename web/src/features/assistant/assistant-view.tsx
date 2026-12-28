@@ -583,7 +583,7 @@ export default function AssistantView() {
           <Card
             size="sm"
             padding="none"
-            className="min-h-[28rem] max-h-[75dvh] flex-1"
+            className="min-h-112 max-h-[75dvh] flex-1"
           >
             <CardHeader className="shrink-0 py-3">
               <div className="flex min-w-0 items-center gap-2">
@@ -602,7 +602,6 @@ export default function AssistantView() {
                     type="button"
                     variant="ghost"
                     size="sm"
-                    disabled={asking}
                     onClick={handleClearChat}
                   >
                     <RotateCcwIcon data-icon="inline-start" aria-hidden="true" />
@@ -705,12 +704,19 @@ export default function AssistantView() {
                                           <TraceCollapsibleContent>
                                             <Trace>
                                               {turn.traces.map((traceItem, idx) => (
-                                                <TraceLine key={`${turn.id}-trace-${idx}-${traceItem}`}>
-                                                  <TraceIcon>
-                                                    <WrenchIcon aria-hidden="true" />
-                                                  </TraceIcon>
-                                                  <TraceTitle>{traceItem}</TraceTitle>
-                                                </TraceLine>
+                                                <Tooltip key={`${turn.id}-trace-${idx}-${traceItem}`}>
+                                                  <TooltipTrigger type="button">
+                                                    <TraceLine>
+                                                      <TraceIcon>
+                                                        <WrenchIcon aria-hidden="true" />
+                                                      </TraceIcon>
+                                                      <TraceTitle>{traceItem}</TraceTitle>
+                                                    </TraceLine>
+                                                  </TooltipTrigger>
+                                                  <TooltipContent side="bottom" className="max-w-sm">
+                                                    {traceItem}
+                                                  </TooltipContent>
+                                                </Tooltip>
                                               ))}
                                             </Trace>
                                           </TraceCollapsibleContent>
@@ -755,6 +761,7 @@ export default function AssistantView() {
                                 </Avatar>
                               </MessageAvatar>
                               <MessageContent>
+                                <MessageHeader>{t.common.appName}</MessageHeader>
                                 <Trace>
                                   <TraceLine status="running">
                                     <TraceIcon>
@@ -959,7 +966,7 @@ export default function AssistantView() {
                             </ButtonGroup>
                           </TableCell>
                         </ContextMenuTrigger>
-                        <ContextMenuContent className="min-w-44" finalFocus={menuFinalFocus}>
+                        <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
                           <ContextMenuGroup>
                             <ContextMenuItem onClick={() => void copy(doc.title)}>
                               <CopyIcon aria-hidden="true" />
@@ -1000,7 +1007,7 @@ export default function AssistantView() {
           setNoteOpen(open);
         }}
       >
-        <ResponsiveDialogContent>
+        <ResponsiveDialogContent initialFocus={noteTitleRef}>
           <ResponsiveDialogHeader>
             <ResponsiveDialogTitle>{t.assistant.kbNoteDialogTitle}</ResponsiveDialogTitle>
             <ResponsiveDialogDescription>
@@ -1101,6 +1108,7 @@ export default function AssistantView() {
                     required
                     disabled={savingNote}
                     rows={5}
+                    className="max-h-48 overflow-y-auto"
                     value={noteContent}
                     aria-invalid={Boolean(noteErrors.content)}
                     aria-describedby={noteErrors.content ? "kb-content-error" : undefined}
@@ -1147,6 +1155,7 @@ export default function AssistantView() {
         onOpenChange={(open) => !open && setDeleteId(null)}
         title={t.common.confirmDeleteTitle}
         description={t.common.confirmDeleteDescription}
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={deleting}
         onConfirm={confirmDelete}
       />

@@ -21,6 +21,7 @@ import {
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -30,11 +31,16 @@ import {
 } from "@/components/ui/collapsible";
 import { Field, FieldError, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import type { QRStartResponse } from "@/lib/api";
+import { initialsFromName } from "@/lib/initials";
+import { sanitizeImageSrc } from "@/lib/media-url";
+import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
 export function QRLoginDialog({
   open,
@@ -78,14 +84,17 @@ export function QRLoginDialog({
   blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }) {
   const { locale, t } = useI18n();
+  const { onCompositionEnd: onFormCompositionEnd, isImeComposing } = useImeEnterGuard();
   const [advancedOpen, setAdvancedOpen] = React.useState(false);
   const [labelError, setLabelError] = React.useState<string | null>(null);
+  const [labelTouched, setLabelTouched] = React.useState(false);
   const labelInputRef = React.useRef<HTMLInputElement | null>(null);
 
   React.useEffect(() => {
     if (!open) {
       setAdvancedOpen(false);
       setLabelError(null);
+      setLabelTouched(false);
     }
   }, [open]);
 
@@ -104,6 +113,7 @@ export function QRLoginDialog({
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!qrLabel.trim()) {
+      setLabelTouched(true);
       setLabelError(t.connections.accountLabelRequired);
       labelInputRef.current?.focus();
       return;
@@ -112,19 +122,24 @@ export function QRLoginDialog({
     onStartQR(e);
   };
 
+  const scannedAvatarSrc = sanitizeImageSrc(qrSession?.avatar_url);
+
   return (
     <ResponsiveDialog
       open={open}
-      busy={qrStarting && !qrSession}
+      busy={qrStarting}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) {
           setAdvancedOpen(false);
           setLabelError(null);
+          setLabelTouched(false);
         }
         onOpenChange(nextOpen);
       }}
     >
-      <ResponsiveDialogContent>
+      <ResponsiveDialogContent
+        initialFocus={!qrSession && !qrIsRelink ? labelInputRef : undefined}
+      >
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>{t.connections.qrDialogTitle}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>
@@ -207,7 +222,14 @@ export function QRLoginDialog({
 
               {qrStatus === "waiting_confirm" && qrSession.display_name ? (
                 <Alert>
-                  <CircleCheckIcon aria-hidden="true" />
+                  {scannedAvatarSrc ? (
+                    <Avatar size="sm">
+                      <AvatarImage src={scannedAvatarSrc} alt={qrSession.display_name} />
+                      <AvatarFallback>{initialsFromName(qrSession.display_name)}</AvatarFallback>
+                    </Avatar>
+                  ) : (
+                    <CircleCheckIcon aria-hidden="true" />
+                  )}
                   <AlertTitle>{t.connections.qrWaitingConfirm}</AlertTitle>
                   <AlertDescription>
                     {interpolate(t.connections.qrWaitingConfirmNotice, {
@@ -235,7 +257,23 @@ export function QRLoginDialog({
           ) : qrIsRelink && qrStarting ? (
             <SectionLoadingSkeleton variant="media" />
           ) : (
-            <form id="qr-start-form" onSubmit={handleSubmit} noValidate>
+            <form
+              id="qr-start-form"
+              onCompositionEnd={onFormCompositionEnd}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  (e.metaKey || e.ctrlKey) &&
+                  !isImeComposing(e) &&
+                  !qrStarting
+                ) {
+                  e.preventDefault();
+                  e.currentTarget.requestSubmit();
+                }
+              }}
+              onSubmit={handleSubmit}
+              noValidate
+            >
               <FieldGroup>
                 <Field
                   data-invalid={labelError ? true : undefined}
@@ -254,10 +292,13 @@ export function QRLoginDialog({
                     onKeyDown={blockImeEnter}
                     onChange={(e) => {
                       onQrLabelChange(e.target.value);
+                      setLabelTouched(true);
                       if (labelError && e.target.value.trim()) setLabelError(null);
                     }}
                     onBlur={() => {
-                      if (!qrLabel.trim()) setLabelError(t.connections.accountLabelRequired);
+                      if (labelTouched && !qrLabel.trim()) {
+                        setLabelError(t.connections.accountLabelRequired);
+                      }
                     }}
                   />
                   {labelError ? <FieldError id="qr-label-error">{labelError}</FieldError> : null}
@@ -323,15 +364,22 @@ export function QRLoginDialog({
           closeLabel={!qrSession && !qrIsRelink ? t.common.cancel : t.common.close}
         >
           {!qrSession && !qrIsRelink ? (
-            <Button
-              type="submit"
-              form="qr-start-form"
-              variant="brand"
-              disabled={qrStarting}
-            >
-              {qrStarting ? <Spinner data-icon="inline-start" /> : null}
-              <span>{t.connections.addQrAction}</span>
-            </Button>
+            <>
+              <KbdGroup className="me-auto hidden self-center sm:inline-flex">
+                {SUBMIT_SHORTCUT_KEYS.map((key) => (
+                  <Kbd key={key}>{key}</Kbd>
+                ))}
+              </KbdGroup>
+              <Button
+                type="submit"
+                form="qr-start-form"
+                variant="brand"
+                disabled={qrStarting}
+              >
+                {qrStarting ? <Spinner data-icon="inline-start" /> : null}
+                <span>{t.connections.addQrAction}</span>
+              </Button>
+            </>
           ) : qrSession && isQrTerminal && qrStatus !== "confirmed" ? (
             <Button
               type="button"

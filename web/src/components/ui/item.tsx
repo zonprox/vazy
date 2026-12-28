@@ -107,13 +107,13 @@ function ItemButton({
   ...props
 }: ButtonPrimitive.Props & VariantProps<typeof itemVariants>) {
   const inList = React.useContext(ItemGroupContext)
-  return (
+  const button = (
     <ButtonPrimitive
       data-slot="item"
       data-variant={variant}
       data-size={size}
       type={type}
-      role={role ?? (inList ? "listitem" : undefined)}
+      role={role}
       className={cn(
         itemVariants({ variant, size }),
         "cursor-pointer text-start hover:bg-muted/70 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50",
@@ -122,6 +122,16 @@ function ItemButton({
       {...props}
     />
   )
+
+  if (inList && !role) {
+    return (
+      <div role="listitem" className="min-w-0">
+        {button}
+      </div>
+    )
+  }
+
+  return button
 }
 
 const itemMediaVariants = cva(
@@ -134,9 +144,24 @@ const itemMediaVariants = cva(
         image:
           "size-10 overflow-clip rounded-xl group-data-[size=sm]/item:size-8 group-data-[size=xs]/item:size-6 group-data-[size=xs]/item:rounded-lg [&_img]:size-full [&_img]:object-cover",
       },
+      tone: {
+        default: "",
+        muted: "text-muted-foreground",
+        brand: "text-brand",
+        surface: "bg-surface text-muted-foreground",
+        subtle: "bg-muted text-foreground",
+        destructive: "bg-destructive/15 text-destructive-text",
+      },
+      shape: {
+        default: "",
+        rounded: "rounded-xl",
+        circle: "size-8 rounded-full",
+      },
     },
     defaultVariants: {
       variant: "default",
+      tone: "default",
+      shape: "default",
     },
   }
 )
@@ -144,13 +169,17 @@ const itemMediaVariants = cva(
 function ItemMedia({
   className,
   variant = "default",
+  tone = "default",
+  shape = "default",
   ...props
 }: React.ComponentProps<"div"> & VariantProps<typeof itemMediaVariants>) {
   return (
     <div
       data-slot="item-media"
       data-variant={variant}
-      className={cn(itemMediaVariants({ variant, className }))}
+      data-tone={tone}
+      data-shape={shape}
+      className={cn(itemMediaVariants({ variant, tone, shape, className }))}
       {...props}
     />
   )

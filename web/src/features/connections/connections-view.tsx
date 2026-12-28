@@ -2,10 +2,12 @@ import * as React from "react";
 import {
   BotIcon,
   KeyRoundIcon,
+  LogOutIcon,
   PlusIcon,
   QrCodeIcon,
   RefreshCwIcon,
   SmartphoneIcon,
+  TrashIcon,
 } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { PageHeader } from "@/components/page-header";
@@ -116,6 +118,7 @@ export default function ConnectionsView() {
   // Auxiliary dialog state
   const [cookieOpen, setCookieOpen] = React.useState(false);
   const [botOpen, setBotOpen] = React.useState(false);
+  const [editBotTarget, setEditBotTarget] = React.useState<ZaloBotDTO | null>(null);
   const [webhookDiagnostic, setWebhookDiagnostic] = React.useState<WebhookDiagnostic | null>(null);
 
   React.useEffect(() => {
@@ -370,7 +373,7 @@ export default function ConnectionsView() {
     if (!open) {
       qrStartAbortRef.current?.abort();
       qrStartAbortRef.current = null;
-      if (qrSession && !qrIsRelink && !isQrTerminal) {
+      if (qrSession && !qrIsRelink && qrStatus !== "confirmed") {
         cleanupPendingQrAccount(qrSession.account_id);
       }
       setQrSession(null);
@@ -438,11 +441,14 @@ export default function ConnectionsView() {
     });
   };
 
-  const handleRestartQRForAccount = async (accountId: string) => {
+  const handleRestartQRForAccount = async (
+    accountId: string,
+    opts?: { preserveNewFlag?: boolean },
+  ) => {
     const existingAcc = accounts.find((a) => a.id === accountId);
     const fallbackLabel = existingAcc ? existingAcc.label : qrLabel;
     const fallbackColor = existingAcc ? existingAcc.color_tag || "blue" : qrColor || "blue";
-    if (existingAcc) {
+    if (existingAcc && !opts?.preserveNewFlag) {
       setQrLabel(existingAcc.label);
       setQrColor(existingAcc.color_tag || "blue");
       setQrProxy("");
@@ -451,9 +457,11 @@ export default function ConnectionsView() {
     const ctrl = new AbortController();
     qrStartAbortRef.current = ctrl;
     confirmedSessionRef.current = null;
-    setQrIsRelink(true);
-    setQrSession(null);
-    setQrStatus("idle");
+    if (!opts?.preserveNewFlag) {
+      setQrIsRelink(true);
+      setQrSession(null);
+      setQrStatus("idle");
+    }
     setQrStarting(true);
     setQrOpen(true);
     try {
@@ -471,13 +479,15 @@ export default function ConnectionsView() {
         await startNewQRSession({
           label: fallbackLabel,
           colorTag: fallbackColor,
-          proxyUrl: "",
+          proxyUrl: qrProxy,
         });
         return;
       }
-      setQrOpen(false);
-      setQrIsRelink(false);
-      resetQrFormFields();
+      if (!opts?.preserveNewFlag) {
+        setQrOpen(false);
+        setQrIsRelink(false);
+        resetQrFormFields();
+      }
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
@@ -491,8 +501,10 @@ export default function ConnectionsView() {
   };
 
   const handleRegenerateQR = async () => {
-    if (qrIsRelink && qrSession) {
-      await handleRestartQRForAccount(qrSession.account_id);
+    if (qrSession) {
+      await handleRestartQRForAccount(qrSession.account_id, {
+        preserveNewFlag: !qrIsRelink,
+      });
       return;
     }
     await startNewQRSession({
@@ -711,7 +723,14 @@ export default function ConnectionsView() {
             webhookDiagnostic={webhookDiagnostic}
             onRetryLoad={() => void loadBots()}
             onDismissDiagnostic={() => setWebhookDiagnostic(null)}
-            onOpenAddBot={() => setBotOpen(true)}
+            onOpenAddBot={() => {
+              setEditBotTarget(null);
+              setBotOpen(true);
+            }}
+            onEditBot={(bot) => {
+              setEditBotTarget(bot);
+              setBotOpen(true);
+            }}
             onTestWebhook={(bot) => void handleTestWebhook(bot)}
             onDelete={(id) => {
               const bot = bots.find((b) => b.id === id);
@@ -759,9 +778,13 @@ export default function ConnectionsView() {
         {botOpen ? (
           <AddBotDialog
             open={botOpen}
-            onOpenChange={setBotOpen}
+            bot={editBotTarget}
+            onOpenChange={(nextOpen) => {
+              setBotOpen(nextOpen);
+              if (!nextOpen) setEditBotTarget(null);
+            }}
             accounts={accounts}
-            onCreated={loadBots}
+            onSaved={loadBots}
             onCompositionEnd={onCompositionEnd}
             blockImeEnter={blockImeEnter}
           />
@@ -798,6 +821,7 @@ export default function ConnectionsView() {
         }
         description={t.connections.confirmLogoutDescription}
         confirmLabel={t.connections.logoutAction}
+        confirmIcon={<LogOutIcon data-icon="inline-start" aria-hidden="true" />}
         busy={logoutTarget ? busyIds.has(logoutTarget.id) : false}
         onConfirm={confirmLogout}
       />
@@ -821,6 +845,7 @@ export default function ConnectionsView() {
             ? t.connections.confirmDeleteAccountDescription
             : t.common.confirmDeleteDescription
         }
+        confirmIcon={<TrashIcon data-icon="inline-start" aria-hidden="true" />}
         busy={
           deleteTarget
             ? busyIds.has(

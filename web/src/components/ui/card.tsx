@@ -98,11 +98,18 @@ function CardAction({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
-function CardContent({ className, ...props }: React.ComponentProps<"div">) {
+function CardContent({
+  className,
+  padding = "default",
+  ...props
+}: React.ComponentProps<"div"> & {
+  padding?: "default" | "none"
+}) {
   return (
     <div
       data-slot="card-content"
-      className={cn("px-(--card-spacing)", className)}
+      data-padding={padding}
+      className={cn(padding === "none" ? "p-0" : "px-(--card-spacing)", className)}
       {...props}
     />
   )

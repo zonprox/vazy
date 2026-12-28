@@ -174,20 +174,18 @@ export function ResponsiveDialogBody({
   const { isMobile } = React.useContext(ResponsiveDialogContext);
   if (isMobile) {
     return (
-      <ScrollArea className="min-h-0 flex-1">
+      <ScrollArea className="min-h-0 flex-1" viewportClassName="scroll-fade-y">
         <div className={cn("px-5 py-3", className)}>{children}</div>
       </ScrollArea>
     );
   }
   return (
-    <div
-      className={cn(
-        "-mx-6 min-h-0 min-w-0 flex-1 scroll-fade-y scrollbar-thin overflow-y-auto overscroll-contain px-6 py-0.5",
-        className,
-      )}
+    <ScrollArea
+      className="-mx-6 min-h-0 flex-1"
+      viewportClassName={cn("scroll-fade-y px-6 py-0.5", className)}
     >
       {children}
-    </div>
+    </ScrollArea>
   );
 }
 
