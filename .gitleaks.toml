@@ -12,3 +12,10 @@ paths = [
   '''(?:^|/)internal/zalo/crypto/crypto\.go$''',
   '''(?:^|/)internal/zalo/crypto/crypto_test\.go$''',
 ]
+
+[[allowlists]]
+description = "Synthetic Bearer redaction test fixture in historical commit 0392e59"
+condition = "AND"
+commits = ["0392e59c859b8e313f5ad2baea76ed23c747f243"]
+regexes = ['''abcdefghijklmnop12345''']
+paths = ['''(?:^|/)internal/server/handlers_status_test\.go$''']

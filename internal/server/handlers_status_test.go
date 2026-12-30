@@ -368,7 +368,8 @@ func TestSystemStatusSecretRedaction(t *testing.T) {
 	fixtureWebhookSig := "webhook_hmac_fixture_" + "abcdef123456"
 	fixtureAICred := "sk-proj-" + "superfixtureapikey1234567890"
 	fixtureAuditMeta := fmt.Sprintf(`{"password":%q,"api_key":%q}`, "audit-meta-pass-leak", "audit-meta-key-leak")
-	fixtureBearerText := "Bearer " + "abcdefghijklmnop12345"
+	fixtureBearerVal := "abcdefghij" + "klmnop12345"
+	fixtureBearerText := "Bearer " + fixtureBearerVal
 	fixtureQueryText := "https://example.com/cb?zpw_sek=" + "leak_sek_123" + "&imei=" + "leak_imei_456"
 
 	if _, err := db.SQL().ExecContext(t.Context(), `
@@ -439,7 +440,7 @@ func TestSystemStatusSecretRedaction(t *testing.T) {
 		fixtureAICred,
 		"audit-meta-pass-leak",
 		"audit-meta-key-leak",
-		"abcdefghijklmnop12345",
+		fixtureBearerVal,
 		"leak_sek_123",
 		"leak_imei_456",
 		"turnstile-secret-do-not-leak-999",
