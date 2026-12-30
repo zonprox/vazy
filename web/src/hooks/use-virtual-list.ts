@@ -150,8 +150,17 @@ export function useVirtualList<T>({
       }
     };
 
+    let scrollRafId: number | null = null;
     const onScroll = () => {
-      setScrollTop(el.scrollTop);
+      if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+        setScrollTop(el.scrollTop);
+        return;
+      }
+      if (scrollRafId !== null) return;
+      scrollRafId = window.requestAnimationFrame(() => {
+        scrollRafId = null;
+        setScrollTop(el.scrollTop);
+      });
     };
 
     updateViewportMetrics();
@@ -169,6 +178,10 @@ export function useVirtualList<T>({
 
     return () => {
       el.removeEventListener("scroll", onScroll);
+      if (scrollRafId !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(scrollRafId);
+        scrollRafId = null;
+      }
       ro?.disconnect();
       if (viewportElRef.current === el) {
         viewportElRef.current = null;
@@ -225,7 +238,8 @@ export function useVirtualList<T>({
     nextOffsets[0] = 0;
     let cursor = 0;
     for (let i = 0; i < count; i += 1) {
-      const item = items[i]!;
+      const item = items[i];
+      if (item === undefined) continue;
       const key = getItemKey(item, i);
       nextKeys[i] = key;
       const h = measuredHeightsRef.current.get(key) ?? estimateSize(item, i);

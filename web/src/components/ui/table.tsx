@@ -4,24 +4,24 @@ import { cn } from "cn"
 function Table({
   className,
   scrollable = true,
+  "aria-label": ariaLabel,
+  "aria-labelledby": ariaLabelledBy,
   ...props
 }: React.ComponentProps<"table"> & {
   scrollable?: boolean
 }) {
-  const tableEl = (
-    <table
-      data-slot="table"
-      className={cn("w-full caption-bottom text-sm", className)}
-      {...props}
-    />
-  )
-
   if (!scrollable) {
-    return tableEl
+    return (
+      <table
+        data-slot="table"
+        aria-label={ariaLabel}
+        aria-labelledby={ariaLabelledBy}
+        className={cn("w-full caption-bottom text-sm", className)}
+        {...props}
+      />
+    )
   }
 
-  const ariaLabel = props["aria-label"]
-  const ariaLabelledBy = props["aria-labelledby"]
   const hasLabel = Boolean(ariaLabel || ariaLabelledBy)
 
   return (
@@ -33,7 +33,11 @@ function Table({
       tabIndex={hasLabel ? 0 : undefined}
       className="relative w-full overflow-x-auto overscroll-x-contain rounded-md focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
     >
-      {tableEl}
+      <table
+        data-slot="table"
+        className={cn("w-full caption-bottom text-sm", className)}
+        {...props}
+      />
     </div>
   )
 }

@@ -264,7 +264,11 @@ export function TurnstileWidget({
       const widgetId = widgetIdRef.current;
       widgetIdRef.current = null;
       if (widgetId !== null && typeof window !== "undefined") {
-        (window as TurnstileWindow).turnstile?.remove(widgetId);
+        try {
+          (window as TurnstileWindow).turnstile?.remove(widgetId);
+        } catch {
+          // Ignore stale widget removal errors from third-party script
+        }
       }
       handleTokenChange(undefined);
     };
@@ -278,8 +282,12 @@ export function TurnstileWidget({
     handleTokenChange(undefined);
     const widgetId = widgetIdRef.current;
     if (widgetId !== null && typeof window !== "undefined") {
-      (window as TurnstileWindow).turnstile?.reset(widgetId);
-      return;
+      try {
+        (window as TurnstileWindow).turnstile?.reset(widgetId);
+        return;
+      } catch {
+        widgetIdRef.current = null;
+      }
     }
     if (trimmedSiteKey.length > 0) {
       setRetryNonce((prev) => prev + 1);

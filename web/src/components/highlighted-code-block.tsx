@@ -1,4 +1,4 @@
-import type * as React from "react";
+import * as React from "react";
 import { cn } from "cn";
 
 import {
@@ -40,8 +40,12 @@ export function HighlightedCodeBlock({
   contentClassName,
 }: HighlightedCodeBlockProps) {
   const highlightedLines = useHighlightedCode(code, language);
-  const headerTitle = title ?? language ?? null;
+  const headerTitle = title === undefined ? (language ?? null) : title;
   const showHeader = Boolean(headerTitle) || Boolean(titleIcon);
+  const fallbackCode = React.useMemo(() => {
+    const lf = code.replace(/\r\n?/g, "\n");
+    return lf.endsWith("\n") ? lf.slice(0, -1) : lf;
+  }, [code]);
 
   return (
     <CodeBlock size={size} variant={variant} className={className}>
@@ -71,7 +75,7 @@ export function HighlightedCodeBlock({
           ? highlightedLines.map((line, index) => (
               <CodeBlockLine key={index}>{line}</CodeBlockLine>
             ))
-          : code}
+          : fallbackCode}
       </CodeBlockContent>
     </CodeBlock>
   );

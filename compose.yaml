@@ -38,7 +38,7 @@ services:
       VAZY_EOD_DIGEST_CRON: ${VAZY_EOD_DIGEST_CRON:-17:30}
 
   cloudflared:
-    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
     profiles:
       - webhook
     restart: unless-stopped

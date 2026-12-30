@@ -144,7 +144,7 @@ export default defineConfig({
             },
             {
               name: "vendor-chat",
-              test: /src[\\/]components[\\/]ui[\\/](?:attachment|bubble|calendar|code-block|command|marker|message|message-scroller|trace)\.tsx$/,
+              test: /src[\\/]components[\\/]ui[\\/](?:attachment|bubble|code-block|marker|message|message-scroller|trace)\.tsx$/,
               priority: 14,
             },
             {
@@ -160,6 +160,9 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    fs: {
+      strict: "extended",
+    },
     proxy: {
       "/api": {
         target: "http://127.0.0.1:8080",

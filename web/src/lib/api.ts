@@ -576,6 +576,314 @@ export interface AuditLogDTO {
   created_at: number;
 }
 
+export type ProbeAvailability = "available" | "unavailable" | "unconfigured" | "error";
+
+export interface UnavailableReasonDTO {
+  status: ProbeAvailability;
+  reason?: string;
+}
+
+export interface DeploymentStatusDTO {
+  r2_sync_configured: boolean;
+  r2_blobs_configured: boolean;
+  ai_gateway_configured: boolean;
+  turnstile_enabled: boolean;
+  setup_code_required: boolean;
+}
+
+export interface RuntimeStatusDTO {
+  collected_at: number;
+  collected_in_ms: number;
+  started_at: number;
+  uptime_seconds: number;
+  go_version: string;
+  goroutines: number;
+  memory_alloc_bytes: number;
+  memory_sys_bytes: number;
+  timezone: string;
+  active_operator_sessions: number;
+  deployment: DeploymentStatusDTO;
+}
+
+export interface LogsStatusDTO {
+  runtime_stream: UnavailableReasonDTO;
+  audit_logs: {
+    status: ProbeAvailability;
+    total_count: number;
+    recent: AuditLogDTO[];
+    reason?: string;
+  };
+  cleanup_runs: {
+    status: ProbeAvailability;
+    recent: CleanupRunRecordDTO[];
+    reason?: string;
+  };
+}
+
+export interface CacheEntryStatusDTO {
+  name: string;
+  enabled: boolean;
+  instrumented: boolean;
+  entries: number;
+  used_bytes: number;
+  max_bytes: number;
+  max_object_bytes: number;
+  ttl_seconds: number;
+  hits: number;
+  misses: number;
+  hit_rate: number | null;
+}
+
+export interface EventReplayRingStatusDTO {
+  status: ProbeAvailability;
+  capacity: number;
+  buffered_count: number;
+  latest_seq: number;
+  oldest_seq: number;
+  reason?: string;
+}
+
+export interface SQLitePoolStatusDTO {
+  open_connections: number;
+  in_use: number;
+  idle: number;
+  wait_count: number;
+  wait_duration_ms: number;
+}
+
+export interface LocalHotCacheStatusDTO {
+  status: ProbeAvailability;
+  bytes: number | null;
+  reason?: string;
+}
+
+export interface CacheStatusDTO {
+  status: ProbeAvailability;
+  caches: CacheEntryStatusDTO[];
+  event_replay_ring: EventReplayRingStatusDTO;
+  sqlite_pool: SQLitePoolStatusDTO;
+  local_hot_cache: LocalHotCacheStatusDTO;
+  reason?: string;
+}
+
+export interface BoundedQueueStatusDTO {
+  name: string;
+  status: ProbeAvailability;
+  depth: number;
+  capacity: number | null;
+  workers: number;
+  in_flight: number | null;
+  note?: string;
+  reason?: string;
+}
+
+export interface PersistedQueuesStatusDTO {
+  approvals: {
+    pending: number;
+    approved: number;
+    rejected: number;
+    expired: number;
+    failed: number;
+  };
+  tasks: {
+    new: number;
+    in_progress: number;
+    waiting: number;
+    done: number;
+    overdue: number;
+    archived: number;
+    pending_confirmations: number;
+  };
+  media_blobs: {
+    pending: number;
+    downloading: number;
+    stored: number;
+    failed: number;
+    too_large: number;
+  };
+}
+
+export interface QueueStatusDTO {
+  status: ProbeAvailability;
+  bounded_queues: BoundedQueueStatusDTO[];
+  persisted_queues: PersistedQueuesStatusDTO;
+  reason?: string;
+}
+
+export interface MediaStorageQuotaDTO {
+  status: ProbeAvailability;
+  used_bytes: number;
+  quota_bytes: number;
+  utilization_pct: number;
+  high_watermark_pct: number;
+  low_watermark_pct: number;
+  archive_enabled: boolean;
+  archive_mode: MediaArchiveMode | string;
+  reason?: string;
+}
+
+export interface R2SnapshotQuotaDTO {
+  status: ProbeAvailability;
+  db_bytes: number;
+  limit_bytes: number;
+  utilization_pct: number;
+  sync_configured: boolean;
+  reason?: string;
+}
+
+export interface AccountQuotaDTO {
+  account_id: string;
+  label: string;
+  writes_last_hour: number;
+  max_writes_per_hour: number;
+  destructive_last_hour: number;
+  max_destructive_per_hour: number;
+  bucket_tokens: number;
+  bucket_capacity: number;
+  breaker_state: string;
+  open_until: number;
+}
+
+export interface BotQuotaDTO {
+  bot_id: string;
+  label: string;
+  quota_month: string;
+  monthly_sent_count: number;
+  limit: number | null;
+  status: string;
+}
+
+export interface QuotaStatusDTO {
+  media_storage: MediaStorageQuotaDTO;
+  r2_snapshot: R2SnapshotQuotaDTO;
+  zalo_antiban_hourly: {
+    status: ProbeAvailability;
+    accounts: AccountQuotaDTO[];
+    reason?: string;
+  };
+  zalobot_monthly: {
+    status: ProbeAvailability;
+    bots: BotQuotaDTO[];
+    reason?: string;
+  };
+  ai_provider_quota: UnavailableReasonDTO;
+}
+
+export interface StatusAIProviderDTO {
+  id: AIProviderID;
+  display_name: string;
+  provider_type: AIProviderType | string;
+  triage_model: string;
+  reasoner_model: string;
+  embedding_model: string;
+  has_api_key: boolean;
+  is_default: boolean;
+  enabled: boolean;
+}
+
+export interface VectorIndexStatusDTO {
+  message_vectors: number;
+  kb_vectors: number;
+  kb_documents: number;
+}
+
+export interface TokenMetricsStatusDTO {
+  status?: ProbeAvailability;
+  usage_metering: UnavailableReasonDTO;
+  configured_providers: StatusAIProviderDTO[];
+  vector_index: VectorIndexStatusDTO;
+  reason?: string;
+}
+
+export interface DatabaseConnectionStatusDTO {
+  status: ProbeAvailability;
+  driver: string;
+  message_count: number;
+  recalled_count: number;
+  write_epoch: number;
+  reason?: string;
+}
+
+export interface RealtimeHubStatusDTO {
+  status: ProbeAvailability;
+  active_clients: number;
+  latest_seq: number;
+  ring_capacity?: number;
+  ring_count?: number;
+}
+
+export interface StatusZaloAccountDTO {
+  id: string;
+  label: string;
+  display_name: string;
+  color_tag: string;
+  status: AccountStatus;
+  enabled: boolean;
+  has_session: boolean;
+  has_proxy: boolean;
+  last_connected_at: number;
+  last_error: string;
+  breaker_state: string;
+  ws_connected: boolean;
+  sync_in_flight: boolean;
+  sync_mode: string;
+}
+
+export interface StatusZaloBotDTO {
+  id: string;
+  label: string;
+  username: string;
+  mode: "polling" | "webhook" | string;
+  bound_account_id: string | null;
+  status: string;
+  enabled: boolean;
+  webhook_configured: boolean;
+  owner_count: number;
+  last_error: string;
+}
+
+export interface ConnectionStatusDTO {
+  database: DatabaseConnectionStatusDTO;
+  realtime_hub: RealtimeHubStatusDTO;
+  zalo_accounts: {
+    status: ProbeAvailability;
+    accounts: StatusZaloAccountDTO[];
+    reason?: string;
+  };
+  zalo_bots: {
+    status: ProbeAvailability;
+    bots: StatusZaloBotDTO[];
+    reason?: string;
+  };
+}
+
+export interface LatencyProbeDTO {
+  id: string;
+  status: ProbeAvailability;
+  latency_ms: number | null;
+  reason?: string;
+}
+
+export interface PingLatencyStatusDTO {
+  probes: LatencyProbeDTO[];
+}
+
+export interface SystemStatusDTO {
+  runtime: RuntimeStatusDTO;
+  logs: LogsStatusDTO;
+  cache: CacheStatusDTO;
+  queue: QueueStatusDTO;
+  quota: QuotaStatusDTO;
+  token_metrics: TokenMetricsStatusDTO;
+  connection_status: ConnectionStatusDTO;
+  ping_latency: PingLatencyStatusDTO;
+}
+
+export interface SystemStatusResult {
+  status: SystemStatusDTO;
+  clientRoundTripMs: number;
+}
+
 export interface InboxThreadsPageResponse {
   threads: InboxThreadDTO[];
   next_cursor: string;
@@ -702,7 +1010,23 @@ function scopeQuery(accountId: string | null): string {
   return accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
 }
 
+export async function fetchSystemStatus(signal?: AbortSignal): Promise<SystemStatusResult> {
+  const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const status = await requestJSON<SystemStatusDTO>(
+    "/api/v1/system/status",
+    signal ? { signal } : {},
+  );
+  const finishedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+  return {
+    status,
+    clientRoundTripMs: Math.max(0, Math.round((finishedAt - startedAt) * 10) / 10),
+  };
+}
+
 export const api = {
+  system: {
+    status: (options?: { signal?: AbortSignal }) => fetchSystemStatus(options?.signal),
+  },
   auth: {
     status: () => requestJSON<AuthStatusResponse>("/api/v1/auth/status"),
     setupAdmin: (body: SetupAdminRequest) =>
@@ -1023,17 +1347,6 @@ export const api = {
         has_more: Boolean(data?.has_more),
       };
     },
-    sendMessage: (accountId: string, threadId: string, text: string, quoteMsgId?: string) =>
-      requestJSON<{ message: MessageDTO; takeover_until?: number }>(
-        `/api/v1/inbox/threads/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}/messages`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            text,
-            ...(quoteMsgId ? { quote_msg_id: quoteMsgId } : {}),
-          }),
-        },
-      ),
     draftReplies: (
       accountId: string,
       threadId: string,
@@ -1048,21 +1361,6 @@ export const api = {
           ...(options?.signal ? { signal: options.signal } : {}),
         },
       ),
-    getRecalledMessages: async (params?: {
-      account_id?: string;
-      thread_id?: string;
-      limit?: number;
-    }) => {
-      const qs = new URLSearchParams();
-      if (params?.account_id) qs.set("account_id", params.account_id);
-      if (params?.thread_id) qs.set("thread_id", params.thread_id);
-      if (params?.limit !== undefined) qs.set("limit", String(params.limit));
-      const query = qs.toString();
-      return unwrapList<MessageDTO>(
-        await requestJSON<unknown>(`/api/v1/inbox/recalled${query ? `?${query}` : ""}`),
-        "messages",
-      );
-    },
   },
 
   approvals: {
@@ -1175,10 +1473,14 @@ export const api = {
   },
 
   assistant: {
-    chat: (body: { account_id?: string; prompt: string }) =>
+    chat: (
+      body: { account_id?: string; prompt: string },
+      options?: { signal?: AbortSignal },
+    ) =>
       requestJSON<{ reply: string; tool_traces: string[] }>("/api/v1/assistant/chat", {
         method: "POST",
         body: JSON.stringify(body),
+        ...(options?.signal ? { signal: options.signal } : {}),
       }),
   },
 
@@ -1265,7 +1567,3 @@ export const api = {
       ),
   },
 };
-
-export const getStorageSettings = api.settings.getStorageSettings;
-export const updateStorageSettings = api.settings.updateStorageSettings;
-export const runStorageCleanup = api.settings.runStorageCleanup;

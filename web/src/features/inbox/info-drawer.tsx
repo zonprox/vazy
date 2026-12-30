@@ -36,6 +36,7 @@ import {
 import { AccountBadge } from "@/components/account-badge";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { CopyButton } from "@/components/copy-button";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { FileInput } from "@/components/file-input";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -114,7 +115,7 @@ import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff
 import { createSearchMatcher } from "@/lib/search-normalize";
 import { isPreviewableDocument } from "@/lib/doc-preview";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatDateTime, formatFileSize, formatNumber } from "@/i18n/formatters";
+import { formatFileSize, formatNumber } from "@/i18n/formatters";
 import {
   api,
   type InboxThreadDTO,
@@ -369,7 +370,8 @@ function SharedMediaTile({
         {isVideo ? (
           <Badge
             variant="secondary"
-            className="pointer-events-none absolute start-1 bottom-1 px-1.5"
+            size="compact"
+            className="pointer-events-none absolute start-1 bottom-1"
           >
             <PlayIcon aria-hidden="true" />
             <span className="sr-only">{t.inbox.videoLabel}</span>
@@ -378,7 +380,8 @@ function SharedMediaTile({
         {isRecalled ? (
           <Badge
             variant="secondary"
-            className="pointer-events-none absolute end-1 bottom-1 px-1.5"
+            size="compact"
+            className="pointer-events-none absolute end-1 bottom-1"
           >
             <Undo2Icon aria-hidden="true" />
             <span className="sr-only">{t.inbox.recalledBadge}</span>
@@ -423,12 +426,7 @@ function SharedFileAttachment({
   const rawUrl = att.url ?? "";
   const effectiveUrl = rawUrl ? (resignedUrls[rawUrl] ?? rawUrl) : "";
   const displayName = att.file_name || att.title || t.inbox.fileLabel;
-  const recalledUnavailable = Boolean(
-    isRecalled &&
-      (att.archive_status === "too_large" ||
-        att.archive_status === "failed" ||
-        att.archive_status === "evicted"),
-  );
+  const recalledUnavailable = isRecalledMediaUnavailable(isRecalled, att.archive_status);
   const canPreview = Boolean(
     rawUrl && !recalledUnavailable && isPreviewableDocument(displayName, att.mime_type),
   );
@@ -1167,7 +1165,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                         aria-label={t.connections.zaloSettings.uploadAvatarAction}
                         disabled={busyAction === "avatar"}
                         onClick={() => groupAvatarInputRef.current?.click()}
-                        className="absolute -end-1 -bottom-1 rounded-full shadow-sm"
+                        className="absolute -end-1 -bottom-1 shadow-sm"
                       />
                     }
                   >
@@ -1228,7 +1226,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
             <Toggle
               variant="outline"
               size="xs"
-              pressed={Boolean(thread.is_pinned)}
+              pressed={thread.is_pinned}
               onPressedChange={() => onPinToggle(thread)}
             >
               <PinIcon data-icon="inline-start" aria-hidden="true" />
@@ -1289,7 +1287,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
             <Toggle
               variant="outline"
               size="xs"
-              pressed={Boolean(thread.is_hidden)}
+              pressed={thread.is_hidden}
               onPressedChange={() => onHideToggle(thread)}
             >
               <EyeOffIcon data-icon="inline-start" aria-hidden="true" />
@@ -1303,9 +1301,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
         {/* Drawer Navigation Tabs */}
         <Tabs
           value={sectionTab}
-          onValueChange={(val) =>
-            setSectionTab(val as "overview" | "members" | "board" | "settings" | "ai")
-          }
+          onValueChange={(val) => setSectionTab(val)}
         >
           <TabsList className="w-full">
             <TabsTrigger value="overview">{t.inbox.drawerOverviewTab}</TabsTrigger>
@@ -1370,7 +1366,11 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                           type="submit"
                           variant="outline"
                           size="xs"
-                          disabled={savingAlias}
+                          disabled={
+                            savingAlias ||
+                            aliasDraft.trim() ===
+                              (activeContactDetail?.alias ?? thread.alias ?? "").trim()
+                          }
                         >
                           {savingAlias ? <Spinner data-icon="inline-start" /> : null}
                           <span>{t.inbox.saveAliasAction}</span>
@@ -1415,7 +1415,11 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                           variant="outline"
                           size="xs"
                           disabled={
-                            savingGroupName || !canEditGroupIdentity || !groupNameDraft.trim()
+                            savingGroupName ||
+                            !canEditGroupIdentity ||
+                            !groupNameDraft.trim() ||
+                            groupNameDraft.trim() ===
+                              (activeGroupDetail?.name ?? thread.display_name ?? "").trim()
                           }
                         >
                           {savingGroupName ? <Spinner data-icon="inline-start" /> : null}
@@ -1431,7 +1435,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
             {/* Disappearing Messages Auto-Delete TTL */}
             <form
               noValidate
-              className="flex flex-col gap-2"
+              className="flex flex-col gap-3"
               onSubmit={(e) => void handleSaveAutoDelete(e)}
             >
               <FieldGroup className="gap-2">
@@ -1468,34 +1472,34 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                   {autoDeleteDirty ? (
                     <FieldDescription>{t.scopes.unsavedChangesHint}</FieldDescription>
                   ) : null}
-                  <div className="flex items-center gap-2 pt-0.5">
-                    <Button
-                      type="submit"
-                      variant="brand"
-                      size="sm"
-                      className="flex-1"
-                      disabled={savingAutoDelete || !autoDeleteDirty}
-                    >
-                      {savingAutoDelete ? <Spinner data-icon="inline-start" /> : null}
-                      <span>{t.inbox.saveAutoDeleteAction}</span>
-                    </Button>
-                    {autoDeleteDirty ? (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={savingAutoDelete}
-                        onClick={() => {
-                          prevAutoDeleteBaselineRef.current = baselineAutoDelete;
-                          setAutoDeleteDraft(baselineAutoDelete);
-                        }}
-                      >
-                        {t.common.cancel}
-                      </Button>
-                    ) : null}
-                  </div>
                 </Field>
               </FieldGroup>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="submit"
+                  variant="brand"
+                  size="sm"
+                  className="flex-1"
+                  disabled={savingAutoDelete || !autoDeleteDirty}
+                >
+                  {savingAutoDelete ? <Spinner data-icon="inline-start" /> : null}
+                  <span>{t.inbox.saveAutoDeleteAction}</span>
+                </Button>
+                {autoDeleteDirty ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={savingAutoDelete}
+                    onClick={() => {
+                      prevAutoDeleteBaselineRef.current = baselineAutoDelete;
+                      setAutoDeleteDraft(baselineAutoDelete);
+                    }}
+                  >
+                    {t.common.cancel}
+                  </Button>
+                ) : null}
+              </div>
             </form>
 
             {/* Mutual Groups (1-1) */}
@@ -1549,7 +1553,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
             {/* Shared Media / Files / Links */}
             <Tabs
               value={sharedTab}
-              onValueChange={(val) => setSharedTab(val as "media" | "files" | "links")}
+              onValueChange={(val) => setSharedTab(val)}
             >
               <TabsList className="w-full">
                 <TabsTrigger value="media" className="flex-1">
@@ -1890,17 +1894,13 @@ export const InfoDrawer = React.memo(function InfoDrawer({
               {/* Invite Link Card */}
               <Card variant="surface" size="sm">
                 <CardHeader>
-                  <CardTitle render={<h3 />} className="text-xs font-medium">{t.inbox.inviteLinkTitle}</CardTitle>
+                  <CardTitle render={<h3 />} size="xs">{t.inbox.inviteLinkTitle}</CardTitle>
                   <CardAction>
                     <Switch
                       id="info-invite-link-switch"
                       checked={Boolean(activeGroupDetail?.invite_link_enabled)}
                       disabled={!isGroupAdmin || busyAction !== null}
-                      aria-label={
-                        activeGroupDetail?.invite_link_enabled
-                          ? t.inbox.disableLinkAction
-                          : t.inbox.enableLinkAction
-                      }
+                      aria-label={t.inbox.inviteLinkTitle}
                       onCheckedChange={async (checked) => {
                         if (busyAction !== null) return;
                         const targetThreadKey = threadKey;
@@ -2505,9 +2505,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
 
             <Tabs
               value={boardTab}
-              onValueChange={(val) =>
-                setBoardTab(val as "notes" | "polls" | "reminders" | "pinned")
-              }
+              onValueChange={(val) => setBoardTab(val)}
             >
               <TabsList className="w-full">
                 {thread.thread_type === "group" ? (
@@ -2537,8 +2535,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                           <EmptyMedia variant="icon">
                             <StickyNoteIcon aria-hidden="true" />
                           </EmptyMedia>
-                          <EmptyTitle>{t.inbox.boardTabNotes}</EmptyTitle>
-                          <EmptyDescription>{t.inbox.noBoardNotesDescription}</EmptyDescription>
+                          <EmptyTitle>{t.inbox.noBoardNotesDescription}</EmptyTitle>
                         </EmptyHeader>
                       </Empty>
                     ) : (
@@ -2551,7 +2548,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                             <ItemContent>
                               <ItemTitle>{item.title}</ItemTitle>
                               <ItemDescription className="text-xs">
-                                {formatDateTime(item.updated_at, locale)}
+                                <FormattedTimestamp value={item.updated_at} locale={locale} />
                               </ItemDescription>
                             </ItemContent>
                           </Item>
@@ -2567,8 +2564,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                           <EmptyMedia variant="icon">
                             <VoteIcon aria-hidden="true" />
                           </EmptyMedia>
-                          <EmptyTitle>{t.inbox.boardTabPolls}</EmptyTitle>
-                          <EmptyDescription>{t.inbox.noBoardPollsDescription}</EmptyDescription>
+                          <EmptyTitle>{t.inbox.noBoardPollsDescription}</EmptyTitle>
                         </EmptyHeader>
                       </Empty>
                     ) : (
@@ -2581,7 +2577,11 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                             <ItemContent>
                               <ItemTitle>{item.title}</ItemTitle>
                               <ItemDescription className="text-xs">
-                                {item.is_closed ? t.inbox.pollLockedBadge : formatDateTime(item.updated_at, locale)}
+                                {item.is_closed ? (
+                                  t.inbox.pollLockedBadge
+                                ) : (
+                                  <FormattedTimestamp value={item.updated_at} locale={locale} />
+                                )}
                               </ItemDescription>
                             </ItemContent>
                           </Item>
@@ -2599,8 +2599,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                       <EmptyMedia variant="icon">
                         <CalendarClockIcon aria-hidden="true" />
                       </EmptyMedia>
-                      <EmptyTitle>{t.inbox.boardTabReminders}</EmptyTitle>
-                      <EmptyDescription>{t.inbox.noBoardRemindersDescription}</EmptyDescription>
+                      <EmptyTitle>{t.inbox.noBoardRemindersDescription}</EmptyTitle>
                     </EmptyHeader>
                   </Empty>
                 ) : (
@@ -2616,7 +2615,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                             <ItemTitle className="truncate">{rem.title}</ItemTitle>
                             {rem.start_at > 0 ? (
                               <ItemDescription className="text-xs">
-                                {formatDateTime(rem.start_at, locale)}
+                                <FormattedTimestamp value={rem.start_at} locale={locale} />
                               </ItemDescription>
                             ) : null}
                           </ItemContent>
@@ -2696,8 +2695,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                       <EmptyMedia variant="icon">
                         <PinIcon aria-hidden="true" />
                       </EmptyMedia>
-                      <EmptyTitle>{t.inbox.boardTabPinned}</EmptyTitle>
-                      <EmptyDescription>{t.inbox.noPinnedDescription}</EmptyDescription>
+                      <EmptyTitle>{t.inbox.noPinnedDescription}</EmptyTitle>
                     </EmptyHeader>
                   </Empty>
                 ) : (
@@ -2710,7 +2708,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                         <ItemContent>
                           <ItemTitle>{item.title}</ItemTitle>
                           <ItemDescription className="text-xs">
-                            {formatDateTime(item.updated_at, locale)}
+                            <FormattedTimestamp value={item.updated_at} locale={locale} />
                           </ItemDescription>
                         </ItemContent>
                       </Item>

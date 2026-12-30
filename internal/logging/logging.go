@@ -13,13 +13,14 @@ import (
 )
 
 var (
-	sensitiveKeyPattern = regexp.MustCompile(`(?i)(token|secret|password|key|cookie|auth|credential|proxy|enk|cipher|imei|session|zpw_sek|bearer)`)
-	ansiEscapePattern   = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
-	secretURLCredRe     = regexp.MustCompile(`(https?|socks5h?)://[^/\s:@]+:[^/\s@]+@`)
-	secretBearerRe      = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}`)
-	secretBotTokenRe    = regexp.MustCompile(`/bot[0-9A-Za-z:_-]+/`)
-	secretQueryParamRe  = regexp.MustCompile(`(?i)([?&](?:imei|signkey|token|api_key|key|secret|password|zpw_sek)=)[^&\s"'<>]+`)
-	secretAPIKeyRe      = regexp.MustCompile(`\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,})\b`)
+	sensitiveKeyPattern     = regexp.MustCompile(`(?i)(token|secret|password|key|cookie|auth|credential|proxy|enk|cipher|imei|session|zpw_sek|bearer)`)
+	ansiEscapePattern       = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
+	secretURLCredRe         = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s?#@]+@`)
+	secretBearerRe          = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}`)
+	secretBotTokenRe        = regexp.MustCompile(`/bot[0-9A-Za-z:_-]+/`)
+	secretUnslashedBotTokRe = regexp.MustCompile(`\bbot[0-9]{5,}:[A-Za-z0-9_-]{8,}`)
+	secretQueryParamRe      = regexp.MustCompile(`(?i)((?:^|[\s?&;,{"'])(?:imei|signkey|token|api[-_]?key|cipher[-_]?key|key|secret|password|zpw_sek|zpw_enk)["']?\s*[:=]\s*["']?)[^\s&"'<>},;]+`)
+	secretAPIKeyRe          = regexp.MustCompile(`\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,})\b`)
 )
 
 // NewLogger creates a JSON slog.Logger writing to w at the specified minimum level,
@@ -39,9 +40,10 @@ func NewLogger(w io.Writer, level slog.Level) *slog.Logger {
 // and strips unsafe ASCII/Unicode C1 control characters so logs remain single-line and secret-free.
 func SanitizeString(s string) string {
 	cleaned := ansiEscapePattern.ReplaceAllString(s, "")
-	cleaned = secretURLCredRe.ReplaceAllString(cleaned, "$1://[REDACTED]@")
+	cleaned = secretURLCredRe.ReplaceAllString(cleaned, "${1}[REDACTED]@")
 	cleaned = secretBearerRe.ReplaceAllString(cleaned, "Bearer [REDACTED]")
 	cleaned = secretBotTokenRe.ReplaceAllString(cleaned, "/bot[REDACTED]/")
+	cleaned = secretUnslashedBotTokRe.ReplaceAllString(cleaned, "bot[REDACTED]")
 	cleaned = secretQueryParamRe.ReplaceAllString(cleaned, "${1}[REDACTED]")
 	cleaned = secretAPIKeyRe.ReplaceAllString(cleaned, "[REDACTED]")
 	var b strings.Builder

@@ -209,6 +209,45 @@ func (a *Archiver) Start(ctx context.Context) {
 	}
 }
 
+// QueueStats captures read-only queue depth, capacity, in-flight count, and worker state for Archiver.
+type QueueStats struct {
+	Running        bool
+	HighDepth      int
+	HighCapacity   int
+	NormalDepth    int
+	NormalCapacity int
+	InFlight       int
+	Workers        int
+}
+
+// QueueStats returns a read-only telemetry snapshot of the high/normal priority download queues.
+func (a *Archiver) QueueStats() QueueStats {
+	if a == nil {
+		return QueueStats{}
+	}
+	a.lifecycleMu.Lock()
+	running := a.cancel != nil
+	a.lifecycleMu.Unlock()
+
+	a.inFlightMu.Lock()
+	inFlight := len(a.inFlight)
+	a.inFlightMu.Unlock()
+
+	workers := 0
+	if running {
+		workers = a.workers
+	}
+	return QueueStats{
+		Running:        running,
+		HighDepth:      len(a.highQ),
+		HighCapacity:   cap(a.highQ),
+		NormalDepth:    len(a.normalQ),
+		NormalCapacity: cap(a.normalQ),
+		InFlight:       inFlight,
+		Workers:        workers,
+	}
+}
+
 // Stop cancels worker goroutines and waits for in-flight jobs to finish.
 func (a *Archiver) Stop(ctx context.Context) error {
 	if a == nil {

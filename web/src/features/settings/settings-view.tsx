@@ -1,6 +1,5 @@
 import * as React from "react";
 import {
-  CopyIcon,
   HardDriveIcon,
   MessageSquareIcon,
   MonitorIcon,
@@ -13,14 +12,13 @@ import {
   SparklesIcon,
   SunIcon,
 } from "lucide-react";
-import { useCopyToClipboard } from "@/components/copy-button";
+import { AuditLogsTable } from "@/components/audit-logs-table";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { PageHeader } from "@/components/page-header";
 import { PasswordInput } from "@/components/password-input";
 import { SearchInput } from "@/components/search-input";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -30,15 +28,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuGroup,
-  ContextMenuItem,
-  ContextMenuLabel,
-  ContextMenuSeparator,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
 import {
   Empty,
   EmptyContent,
@@ -58,14 +47,6 @@ import {
 } from "@/components/ui/field";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -74,7 +55,6 @@ import { ChatSettingsSection } from "@/features/settings/chat-settings-section";
 import { StorageSettingsSection } from "@/features/settings/storage-settings-section";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatDateTime, toIsoDateTime } from "@/i18n/formatters";
 import {
   api,
   type AIProviderDTO,
@@ -84,17 +64,19 @@ import {
 } from "@/lib/api";
 import { matchesSearchQuery } from "@/lib/search-normalize";
 import { type ThemePreference, useColorScheme } from "@/lib/theme";
+import { usePageShell } from "@/lib/workspace-context";
+
+type SettingsTab = "providers" | "chat" | "storage" | "appearance" | "security" | "audit";
 
 const AUDIT_PAGE_SIZE = 20;
 
 interface PasswordFieldErrors {
-  currentPassword?: string;
-  newPassword?: string;
+  currentPassword?: "currentPasswordRequired";
+  newPassword?: "passwordTooShort";
 }
 
 export default function SettingsView() {
   const { locale, setLocale, t } = useI18n();
-  const { copy } = useCopyToClipboard();
   const { preference, systemDark, setPreference } = useColorScheme();
   const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
 
@@ -105,6 +87,27 @@ export default function SettingsView() {
   const [chatSettings, setChatSettings] = React.useState<ChatSettingsDTO | null>(null);
   const [loadingChat, setLoadingChat] = React.useState(true);
   const [chatError, setChatError] = React.useState<string | null>(null);
+  const [activeTab, setActiveTab] = React.useState<SettingsTab>("providers");
+  const [storageVisited, setStorageVisited] = React.useState(false);
+
+  const activeTabLabel = React.useMemo(() => {
+    switch (activeTab) {
+      case "providers":
+        return t.settings.aiProvidersTab;
+      case "chat":
+        return t.settings.chatTab;
+      case "storage":
+        return t.settings.tabs.storage;
+      case "appearance":
+        return t.settings.appearanceTab;
+      case "security":
+        return t.settings.securityTab;
+      case "audit":
+        return t.settings.auditTab;
+    }
+  }, [activeTab, t.settings]);
+
+  usePageShell({ route: "settings", subBreadcrumb: activeTabLabel });
 
   const [currentPassword, setCurrentPassword] = React.useState("");
   const [newPassword, setNewPassword] = React.useState("");
@@ -223,10 +226,10 @@ export default function SettingsView() {
     e.preventDefault();
     const nextErrors: PasswordFieldErrors = {};
     if (currentPassword.length === 0) {
-      nextErrors.currentPassword = t.settings.currentPasswordRequired;
+      nextErrors.currentPassword = "currentPasswordRequired";
     }
     if (newPassword.length < 12) {
-      nextErrors.newPassword = t.auth.passwordTooShort;
+      nextErrors.newPassword = "passwordTooShort";
     }
     if (Object.keys(nextErrors).length > 0) {
       setPasswordTouched({ currentPassword: true, newPassword: true });
@@ -292,9 +295,12 @@ export default function SettingsView() {
       />
 
       <Tabs
-        defaultValue="providers"
+        value={activeTab}
         onValueChange={(val) => {
-          if (val === "audit") {
+          setActiveTab(val);
+          if (val === "storage") {
+            setStorageVisited(true);
+          } else if (val === "audit") {
             void loadAuditLogs({ refresh: true });
           }
         }}
@@ -352,92 +358,105 @@ export default function SettingsView() {
         </TabsContent>
 
         <TabsContent value="storage" keepMounted className="pt-4">
-          <StorageSettingsSection />
+          {storageVisited ? <StorageSettingsSection /> : null}
         </TabsContent>
 
         <TabsContent value="appearance" className="pt-4">
-          <Card className="max-w-2xl">
-            <CardHeader>
-              <CardTitle render={<h2 />}>{t.settings.appearanceSectionTitle}</CardTitle>
-              <CardDescription>{t.settings.appearanceSectionDescription}</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <FieldGroup className="gap-6">
-                <Field
-                  orientation="horizontal"
-                  className="flex-wrap items-start justify-between gap-4"
-                >
-                  <FieldContent>
-                    <FieldTitle id="settings-theme-label">{t.settings.themeFieldLabel}</FieldTitle>
-                  </FieldContent>
-                  <ToggleGroup
-                    size="sm"
-                    variant="outline"
-                    spacing={0}
-                    aria-labelledby="settings-theme-label"
-                    value={[preference]}
-                    onValueChange={(vals) => {
-                      const next = vals[0] as ThemePreference | undefined;
-                      if (next === "system" || next === "light" || next === "dark") {
-                        setPreference(next);
-                      }
-                    }}
+          <div className="grid w-full gap-6 xl:grid-cols-2 xl:items-start">
+            <Card>
+              <CardHeader>
+                <CardTitle render={<h2 />}>{t.settings.appearanceSectionTitle}</CardTitle>
+                <CardDescription>{t.settings.appearanceSectionDescription}</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <FieldGroup>
+                  <Field
+                    orientation="horizontal"
+                    className="flex-wrap items-center justify-between gap-4"
                   >
-                    <ToggleGroupItem value="system">
-                      <MonitorIcon data-icon="inline-start" aria-hidden="true" />
-                      <span>
-                        {interpolate(t.nav.themeSystemCurrent, { mode: systemModeLabel })}
-                      </span>
-                    </ToggleGroupItem>
-                    <ToggleGroupItem value="light">
-                      <SunIcon data-icon="inline-start" aria-hidden="true" />
-                      <span>{t.nav.themeLight}</span>
-                    </ToggleGroupItem>
-                    <ToggleGroupItem value="dark">
-                      <MoonIcon data-icon="inline-start" aria-hidden="true" />
-                      <span>{t.nav.themeDark}</span>
-                    </ToggleGroupItem>
-                  </ToggleGroup>
-                </Field>
+                    <FieldContent>
+                      <FieldTitle id="settings-theme-label">
+                        {t.settings.themeFieldLabel}
+                      </FieldTitle>
+                    </FieldContent>
+                    <ToggleGroup<ThemePreference>
+                      size="sm"
+                      variant="outline"
+                      spacing={0}
+                      aria-labelledby="settings-theme-label"
+                      value={[preference]}
+                      onValueChange={(vals) => {
+                        const next = vals[0];
+                        if (next) {
+                          setPreference(next);
+                        }
+                      }}
+                    >
+                      <ToggleGroupItem value="system">
+                        <MonitorIcon data-icon="inline-start" aria-hidden="true" />
+                        <span>
+                          {interpolate(t.nav.themeSystemCurrent, { mode: systemModeLabel })}
+                        </span>
+                      </ToggleGroupItem>
+                      <ToggleGroupItem value="light">
+                        <SunIcon data-icon="inline-start" aria-hidden="true" />
+                        <span>{t.nav.themeLight}</span>
+                      </ToggleGroupItem>
+                      <ToggleGroupItem value="dark">
+                        <MoonIcon data-icon="inline-start" aria-hidden="true" />
+                        <span>{t.nav.themeDark}</span>
+                      </ToggleGroupItem>
+                    </ToggleGroup>
+                  </Field>
+                </FieldGroup>
+              </CardContent>
+            </Card>
 
-                <Separator />
-
-                <Field
-                  orientation="horizontal"
-                  className="flex-wrap items-start justify-between gap-4"
-                >
-                  <FieldContent>
-                    <FieldTitle id="settings-lang-label">{t.settings.languageFieldLabel}</FieldTitle>
-                    <FieldDescription>{t.settings.languageFieldHint}</FieldDescription>
-                  </FieldContent>
-                  <ToggleGroup
-                    size="sm"
-                    variant="outline"
-                    spacing={0}
-                    aria-labelledby="settings-lang-label"
-                    value={[locale]}
-                    onValueChange={(vals) => {
-                      const next = vals[0];
-                      if (next === "en" || next === "vi") {
-                        void handleLocaleSelect(next);
-                      }
-                    }}
+            <Card>
+              <CardHeader>
+                <CardTitle render={<h2 />}>{t.settings.languageFieldLabel}</CardTitle>
+                <CardDescription>{t.settings.languageFieldHint}</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <FieldGroup>
+                  <Field
+                    orientation="horizontal"
+                    className="flex-wrap items-center justify-between gap-4"
                   >
-                    <ToggleGroupItem value="en" lang="en">
-                      {t.common.languageEn}
-                    </ToggleGroupItem>
-                    <ToggleGroupItem value="vi" lang="vi">
-                      {t.common.languageVi}
-                    </ToggleGroupItem>
-                  </ToggleGroup>
-                </Field>
-              </FieldGroup>
-            </CardContent>
-          </Card>
+                    <FieldContent>
+                      <FieldTitle id="settings-lang-label">
+                        {t.common.languageLabel}
+                      </FieldTitle>
+                    </FieldContent>
+                    <ToggleGroup<Locale>
+                      size="sm"
+                      variant="outline"
+                      spacing={0}
+                      aria-labelledby="settings-lang-label"
+                      value={[locale]}
+                      onValueChange={(vals) => {
+                        const next = vals[0];
+                        if (next) {
+                          void handleLocaleSelect(next);
+                        }
+                      }}
+                    >
+                      <ToggleGroupItem value="en" lang="en">
+                        {t.common.languageEn}
+                      </ToggleGroupItem>
+                      <ToggleGroupItem value="vi" lang="vi">
+                        {t.common.languageVi}
+                      </ToggleGroupItem>
+                    </ToggleGroup>
+                  </Field>
+                </FieldGroup>
+              </CardContent>
+            </Card>
+          </div>
         </TabsContent>
 
         <TabsContent value="security" className="pt-4">
-          <Card className="max-w-2xl">
+          <Card>
             <CardHeader>
               <CardTitle render={<h2 />}>{t.settings.passwordSectionTitle}</CardTitle>
               <CardDescription>{t.settings.passwordSectionDescription}</CardDescription>
@@ -448,7 +467,7 @@ export default function SettingsView() {
               className="flex flex-col gap-(--card-spacing)"
             >
               <CardContent>
-                <FieldGroup>
+                <FieldGroup className="grid gap-6 md:grid-cols-2">
                   <Field
                     data-invalid={passwordErrors.currentPassword ? true : undefined}
                     data-disabled={updatingPassword || undefined}
@@ -486,14 +505,14 @@ export default function SettingsView() {
                         if (passwordTouched.currentPassword && currentPassword.length === 0) {
                           setPasswordErrors((prev) => ({
                             ...prev,
-                            currentPassword: t.settings.currentPasswordRequired,
+                            currentPassword: "currentPasswordRequired",
                           }));
                         }
                       }}
                     />
                     {passwordErrors.currentPassword ? (
                       <FieldError id="sec-cur-pass-error">
-                        {passwordErrors.currentPassword}
+                        {t.settings.currentPasswordRequired}
                       </FieldError>
                     ) : null}
                   </Field>
@@ -537,7 +556,7 @@ export default function SettingsView() {
                         if (passwordTouched.newPassword && newPassword.length > 0 && newPassword.length < 12) {
                           setPasswordErrors((prev) => ({
                             ...prev,
-                            newPassword: t.auth.passwordTooShort,
+                            newPassword: "passwordTooShort",
                           }));
                         }
                       }}
@@ -546,7 +565,7 @@ export default function SettingsView() {
                       {t.settings.newPasswordHint}
                     </FieldDescription>
                     {passwordErrors.newPassword ? (
-                      <FieldError id="sec-new-pass-error">{passwordErrors.newPassword}</FieldError>
+                      <FieldError id="sec-new-pass-error">{t.auth.passwordTooShort}</FieldError>
                     ) : null}
                   </Field>
                 </FieldGroup>
@@ -569,13 +588,13 @@ export default function SettingsView() {
         </TabsContent>
 
         <TabsContent value="audit" className="flex flex-col gap-4 pt-4">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             {logs.length > 0 ? (
               <SearchInput
                 value={auditQuery}
                 onValueChange={setAuditQuery}
                 placeholder={t.settings.auditSearchPlaceholder}
-                className="w-full sm:max-w-sm"
+                className="w-full sm:w-72"
               />
             ) : null}
             <Button
@@ -628,58 +647,11 @@ export default function SettingsView() {
             </Empty>
           ) : (
             <>
-              <Card padding="none">
-                <Table aria-label={t.settings.auditTab} className="density-compact">
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>{t.settings.auditColTime}</TableHead>
-                      <TableHead>{t.settings.auditColEvent}</TableHead>
-                      <TableHead>{t.settings.auditColActor}</TableHead>
-                      <TableHead>{t.settings.auditColSummary}</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {paginatedLogs.map((entry) => (
-                      <ContextMenu key={entry.id}>
-                        <ContextMenuTrigger className="select-text" render={<TableRow />}>
-                          <TableCell className="whitespace-nowrap tabular-nums">
-                            <time dateTime={toIsoDateTime(entry.created_at)}>
-                              {formatDateTime(entry.created_at, locale)}
-                            </time>
-                          </TableCell>
-                          <TableCell>
-                            <Badge variant="outline" className="font-mono">
-                              {entry.event_type}
-                            </Badge>
-                          </TableCell>
-                          <TableCell>{entry.actor}</TableCell>
-                          <TableCell>{entry.summary}</TableCell>
-                        </ContextMenuTrigger>
-                        <ContextMenuContent className="min-w-48">
-                          <ContextMenuGroup>
-                            <ContextMenuLabel className="truncate font-mono">
-                              {entry.event_type}
-                            </ContextMenuLabel>
-                          </ContextMenuGroup>
-                          <ContextMenuSeparator />
-                          <ContextMenuGroup>
-                            <ContextMenuItem
-                              onClick={() =>
-                                void copy(
-                                  `${entry.event_type} · ${entry.actor}: ${entry.summary}`,
-                                )
-                              }
-                            >
-                              <CopyIcon aria-hidden="true" />
-                              <span>{t.common.copy}</span>
-                            </ContextMenuItem>
-                          </ContextMenuGroup>
-                        </ContextMenuContent>
-                      </ContextMenu>
-                    ))}
-                  </TableBody>
-                </Table>
-              </Card>
+              <AuditLogsTable
+                entries={paginatedLogs}
+                ariaLabel={t.settings.auditTab}
+                cardVariant="default"
+              />
               <ListPagination
                 page={safeAuditPage}
                 pageSize={AUDIT_PAGE_SIZE}

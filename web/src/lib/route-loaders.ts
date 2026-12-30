@@ -8,6 +8,7 @@ export const ROUTE_LOADERS: Record<AppRoute, () => Promise<{ default: React.Comp
   scopes: () => import("@/features/scopes/scopes-view"),
   connections: () => import("@/features/connections/connections-view"),
   assistant: () => import("@/features/assistant/assistant-view"),
+  status: () => import("@/features/status/status-view"),
   settings: () => import("@/features/settings/settings-view"),
 };
 

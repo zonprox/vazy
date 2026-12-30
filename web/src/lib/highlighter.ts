@@ -6,7 +6,7 @@ import type {
   ThemeRegistration,
 } from "shiki/core";
 
-export type SyntaxTokenRole =
+type SyntaxTokenRole =
   | "syntax-plain"
   | "syntax-keyword"
   | "syntax-string"
@@ -240,7 +240,17 @@ export function tokenRoleToClassName(role?: string): string | undefined {
   return TOKEN_ROLE_CLASS[role as SyntaxTokenRole];
 }
 
-export async function loadHighlighter(language: string) {
+export interface LoadedHighlighter {
+  highlight: (
+    code: string,
+    state?: GrammarState,
+  ) => {
+    lines: React.ReactNode[];
+    state: GrammarState | undefined;
+  };
+}
+
+export async function loadHighlighter(language: string): Promise<LoadedHighlighter | null> {
   const lang = normalizeHighlightLanguage(language);
   if (!lang) {
     return null;
@@ -295,9 +305,10 @@ export async function highlightCode(
   code: string,
   language?: string | null,
 ): Promise<React.ReactNode[] | null> {
-  if (!canHighlightCode(code, language)) return null;
+  const normalizedLang = normalizeHighlightLanguage(language);
+  if (!normalizedLang || !canHighlightCode(code, normalizedLang)) return null;
 
-  const highlighter = await loadHighlighter(language!);
+  const highlighter = await loadHighlighter(normalizedLang);
   if (!highlighter) return null;
 
   return highlighter.highlight(code).lines;

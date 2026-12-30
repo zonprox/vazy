@@ -12,6 +12,8 @@ import (
 	"vazy/internal/zalo/api"
 )
 
+const friendReqDirReceived = "received"
+
 type sqlExecer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
@@ -426,7 +428,7 @@ func (m *Manager) AcceptFriendRequest(ctx context.Context, accountID, uid string
 		return err
 	}
 	now := m.currentTime().Unix()
-	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND user_id = ? AND direction = 'received'`, accountID, uid)
+	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND user_id = ?`, accountID, uid)
 	_, _ = m.db.SQL().ExecContext(ctx, `
 		INSERT INTO zalo_contacts (account_id, user_id, is_friend, updated_at)
 		VALUES (?, ?, 1, ?)
@@ -445,7 +447,7 @@ func (m *Manager) RejectFriendRequest(ctx context.Context, accountID, uid string
 	if err := cli.RejectFriendRequest(ctx, uid); err != nil {
 		return err
 	}
-	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND user_id = ? AND direction = 'received'`, accountID, uid)
+	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND user_id = ? AND direction IN ('received', 'recommendation')`, accountID, uid)
 	m.db.MarkDirty()
 	return nil
 }
@@ -473,11 +475,21 @@ func (m *Manager) GetSentFriendRequest(ctx context.Context, accountID string) ([
 		return nil, err
 	}
 	now := m.currentTime().Unix()
-	out := make([]FriendRequestInfo, len(recs))
+	out := make([]FriendRequestInfo, 0, len(recs))
+	seen := make(map[string]int, len(recs))
 	m.withImmediateTx(ctx, func(exec sqlExecer) {
 		_, _ = exec.ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND direction = 'sent'`, accountID)
-		for i, r := range recs {
-			out[i] = toFriendRequestInfo(r)
+		for _, r := range recs {
+			if r.UID == "" {
+				continue
+			}
+			info := toFriendRequestInfo(r)
+			if idx, dup := seen[r.UID]; dup {
+				out[idx] = info
+			} else {
+				seen[r.UID] = len(out)
+				out = append(out, info)
+			}
 			created := r.CreatedAt
 			if created == 0 {
 				created = now
@@ -485,6 +497,13 @@ func (m *Manager) GetSentFriendRequest(ctx context.Context, accountID string) ([
 			_, _ = exec.ExecContext(ctx, `
 				INSERT INTO zalo_friend_requests (account_id, user_id, direction, display_name, avatar_url, message, source, is_seen, created_at, updated_at)
 				VALUES (?, ?, 'sent', ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(account_id, user_id, direction) DO UPDATE SET
+					display_name = excluded.display_name,
+					avatar_url = excluded.avatar_url,
+					message = excluded.message,
+					source = excluded.source,
+					is_seen = excluded.is_seen,
+					updated_at = excluded.updated_at
 			`, accountID, r.UID, r.DisplayName, r.AvatarURL, r.Message, r.Source, boolToInt(r.IsSeen), created, now)
 		}
 	})
@@ -502,14 +521,25 @@ func (m *Manager) GetFriendRecommendations(ctx context.Context, accountID string
 		return nil, err
 	}
 	now := m.currentTime().Unix()
-	out := make([]FriendRequestInfo, len(recs))
+	out := make([]FriendRequestInfo, 0, len(recs))
+	seen := make(map[string]int, len(recs))
 	m.withImmediateTx(ctx, func(exec sqlExecer) {
 		_, _ = exec.ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND direction IN ('received', 'recommendation')`, accountID)
-		for i, r := range recs {
-			out[i] = toFriendRequestInfo(r)
+		for _, r := range recs {
+			if r.UID == "" {
+				continue
+			}
 			dir := "recommendation"
 			if r.Type == 2 {
-				dir = "received"
+				dir = friendReqDirReceived
+			}
+			info := toFriendRequestInfo(r)
+			key := dir + ":" + r.UID
+			if idx, dup := seen[key]; dup {
+				out[idx] = info
+			} else {
+				seen[key] = len(out)
+				out = append(out, info)
 			}
 			created := r.CreatedAt
 			if created == 0 {
@@ -518,6 +548,13 @@ func (m *Manager) GetFriendRecommendations(ctx context.Context, accountID string
 			_, _ = exec.ExecContext(ctx, `
 				INSERT INTO zalo_friend_requests (account_id, user_id, direction, display_name, avatar_url, message, source, is_seen, created_at, updated_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(account_id, user_id, direction) DO UPDATE SET
+					display_name = excluded.display_name,
+					avatar_url = excluded.avatar_url,
+					message = excluded.message,
+					source = excluded.source,
+					is_seen = excluded.is_seen,
+					updated_at = excluded.updated_at
 			`, accountID, r.UID, dir, r.DisplayName, r.AvatarURL, r.Message, r.Source, boolToInt(r.IsSeen), created, now)
 		}
 	})

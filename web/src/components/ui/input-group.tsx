@@ -82,7 +82,9 @@ const inputGroupButtonVariants = cva(
 
 function InputGroupButton({
   className,
-  type = "button",
+  type,
+  render,
+  nativeButton,
   variant = "ghost",
   size = "xs",
   ...props
@@ -90,9 +92,15 @@ function InputGroupButton({
   VariantProps<typeof inputGroupButtonVariants> & {
     type?: "button" | "submit" | "reset"
   }) {
+  const resolvedType =
+    render || nativeButton === false ? type : (type ?? "button")
   return (
     <Button
-      type={type}
+      data-slot="input-group-button"
+      data-size={size}
+      type={resolvedType}
+      render={render}
+      nativeButton={nativeButton}
       variant={variant}
       size={size}
       className={cn(inputGroupButtonVariants({ size }), className)}

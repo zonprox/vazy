@@ -908,7 +908,10 @@ export function AIProviderDialog({
               ) : null}
 
               {testResult ? (
-                <Alert variant={testResult.ok ? "default" : "destructive"}>
+                <Alert
+                  variant={testResult.ok ? "default" : "destructive"}
+                  role={testResult.ok ? "status" : "alert"}
+                >
                   {testResult.ok ? (
                     <CircleCheckIcon aria-hidden="true" />
                   ) : (

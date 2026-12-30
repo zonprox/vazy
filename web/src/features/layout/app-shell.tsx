@@ -1,5 +1,7 @@
 import * as React from "react";
+import { cn } from "cn";
 import {
+  ActivityIcon,
   BotIcon,
   CheckCheckIcon,
   ChevronsUpDownIcon,
@@ -22,11 +24,10 @@ import {
 } from "lucide-react";
 import {
   AccountAvatarBadge,
-  AccountBadge,
   AccountColorDot,
   AccountHoverCardContent,
 } from "@/components/account-badge";
-import { BRAND_CREDIT_URL, BrandCredit } from "@/components/brand-credit";
+import { VazyBrandCredit } from "@/components/brand-credit";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -80,6 +81,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { VazyMark } from "@/components/vazy-brand";
+import { useMediaQuery } from "@/hooks/use-media-query";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import { api, type Locale, type ZaloAccountDTO } from "@/lib/api";
@@ -88,7 +90,12 @@ import { sanitizeImageSrc } from "@/lib/media-url";
 import { prefetchRoute } from "@/lib/route-loaders";
 import { COMMAND_SHORTCUT_KEYS, SIDEBAR_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { useColorScheme } from "@/lib/theme";
-import { type AppRoute, useSyncProgress, useWorkspace } from "@/lib/workspace-context";
+import {
+  type AppRoute,
+  usePageShellState,
+  useSyncProgress,
+  useWorkspace,
+} from "@/lib/workspace-context";
 
 const CommandPalette = React.lazy(() =>
   import("@/components/command-palette").then((m) => ({ default: m.CommandPalette })),
@@ -459,6 +466,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   } = useWorkspace();
   const { locale, setLocale, t } = useI18n();
   const { isDark, preference, setPreference, toggle: toggleTheme } = useColorScheme();
+  const isSmUp = useMediaQuery("(min-width: 40rem)", true);
+  const isMdUp = useMediaQuery("(min-width: 48rem)", true);
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [commandMounted, setCommandMounted] = React.useState(false);
   const handleCommandOpenChange = React.useCallback((next: boolean) => {
@@ -494,6 +503,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       { id: "assistant", group: "workspace", label: t.nav.assistant, icon: BotIcon },
       { id: "scopes", group: "manage", label: t.nav.scopes, icon: SlidersHorizontalIcon },
       { id: "connections", group: "manage", label: t.nav.connections, icon: PlugIcon },
+      { id: "status", group: "manage", label: t.nav.status, icon: ActivityIcon },
       { id: "settings", group: "manage", label: t.nav.settings, icon: SettingsIcon },
     ],
     [t, pendingCount],
@@ -550,6 +560,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const nextLocaleLabel = locale === "en" ? t.common.languageVi : t.common.languageEn;
   const localeButtonLabel = `${t.common.languageLabel}: ${nextLocaleLabel}`;
   const pendingApprovalsLabel = `${t.nav.approvals}: ${interpolate(t.nav.pendingBadge, { count: formatNumber(pendingCount, locale) })}`;
+  const pageShell = usePageShellState();
+  const activeShell = pageShell.route === route ? pageShell : null;
+  const activeSubBreadcrumb = activeShell?.subBreadcrumb ?? null;
+  const isViewportLockedRoute = route === "inbox" || Boolean(activeShell?.viewportLocked);
 
   return (
     <SidebarProvider>
@@ -572,12 +586,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         ) : null}
       <a
           href="#main-content"
+          data-slot="skip-link"
           className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:start-4 focus:z-50 focus:rounded-xl focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-foreground focus:shadow-md focus:ring-3 focus:ring-ring/30 focus:outline-none"
         >
           {t.common.skipToContent}
         </a>
 
-        <Sidebar variant="inset" collapsible="icon">
+        <Sidebar variant="sidebar" collapsible="icon">
           <SidebarHeader className="gap-2">
             <SidebarBrandButton label={t.common.appName} navigate={navigate} />
 
@@ -624,10 +639,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <SidebarRail />
         </Sidebar>
 
-        <SidebarInset>
+        <SidebarInset className={cn(isViewportLockedRoute && "lg:h-dvh lg:min-h-[42rem]")}>
           <header
             data-floating-chrome="header"
-            className="sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur-md sm:px-6 md:rounded-t-2xl"
+            className="sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur-md sm:px-6 lg:px-8"
           >
             <Tooltip>
               <TooltipTrigger render={<SidebarTrigger />} />
@@ -655,81 +670,68 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   </BreadcrumbButton>
                 </BreadcrumbItem>
                 <BreadcrumbSeparator className="hidden sm:inline-flex" />
-                <BreadcrumbItem className="min-w-0">
-                  <BreadcrumbPage className="truncate">
-                    {currentNav?.label}
-                  </BreadcrumbPage>
-                </BreadcrumbItem>
+                {activeSubBreadcrumb && isMdUp ? (
+                  <>
+                    <BreadcrumbItem className="min-w-0">
+                      <span className="truncate text-muted-foreground">
+                        {currentNav?.label}
+                      </span>
+                    </BreadcrumbItem>
+                    <BreadcrumbSeparator />
+                    <BreadcrumbItem className="min-w-0">
+                      <BreadcrumbPage className="truncate">
+                        {activeSubBreadcrumb}
+                      </BreadcrumbPage>
+                    </BreadcrumbItem>
+                  </>
+                ) : (
+                  <BreadcrumbItem className="min-w-0">
+                    <BreadcrumbPage className="truncate">
+                      {currentNav?.label}
+                    </BreadcrumbPage>
+                  </BreadcrumbItem>
+                )}
               </BreadcrumbList>
             </Breadcrumb>
 
             {activeAccount ? (
-              <>
-                <ButtonGroup className="hidden md:inline-flex">
-                  <HoverCard>
-                    <HoverCardTrigger
-                      render={
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="xs"
-                          className="max-w-44"
-                          onClick={() => navigate("connections")}
-                          aria-label={`${activeAccount.label} · ${t.nav.manageAccounts}`}
-                        />
-                      }
-                    >
-                      <AccountColorDot colorTag={activeAccount.color_tag} />
-                      <span className="truncate">{activeAccount.label}</span>
-                    </HoverCardTrigger>
-                    <AccountHoverCardContent account={activeAccount} />
-                  </HoverCard>
-                  <ButtonGroupSeparator />
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="icon-xs"
-                          aria-label={t.common.clearAccountFilter}
-                          onClick={() => setActiveAccountId(null)}
-                        />
-                      }
-                    >
-                      <XIcon aria-hidden="true" />
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom">{t.common.clearAccountFilter}</TooltipContent>
-                  </Tooltip>
-                </ButtonGroup>
-
-                <ButtonGroup className="max-w-32 md:hidden">
-                  <AccountBadge
-                    label={activeAccount.label}
-                    colorTag={activeAccount.color_tag}
-                    account={activeAccount}
-                    variant="secondary"
-                    className="h-6 max-w-24 rounded-e-none"
-                  />
-                  <ButtonGroupSeparator />
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="icon-xs"
-                          aria-label={t.common.clearAccountFilter}
-                          onClick={() => setActiveAccountId(null)}
-                        />
-                      }
-                    >
-                      <XIcon aria-hidden="true" />
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom">{t.common.clearAccountFilter}</TooltipContent>
-                  </Tooltip>
-                </ButtonGroup>
-              </>
+              <ButtonGroup className="max-w-36 md:max-w-52">
+                <HoverCard>
+                  <HoverCardTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="xs"
+                        className="max-w-24 md:max-w-44"
+                        onClick={() => navigate("connections")}
+                        aria-label={`${activeAccount.label} · ${t.nav.manageAccounts}`}
+                      />
+                    }
+                  >
+                    <AccountColorDot colorTag={activeAccount.color_tag} />
+                    <span className="truncate">{activeAccount.label}</span>
+                  </HoverCardTrigger>
+                  <AccountHoverCardContent account={activeAccount} />
+                </HoverCard>
+                <ButtonGroupSeparator />
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="icon-xs"
+                        aria-label={t.common.clearAccountFilter}
+                        onClick={() => setActiveAccountId(null)}
+                      />
+                    }
+                  >
+                    <XIcon aria-hidden="true" />
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">{t.common.clearAccountFilter}</TooltipContent>
+                </Tooltip>
+              </ButtonGroup>
             ) : null}
 
             <div className="ms-auto flex shrink-0 items-center gap-1 sm:gap-2">
@@ -739,20 +741,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     <Button
                       type="button"
                       variant="outline"
-                      size="sm"
-                      className="size-8 px-0 has-data-[icon=inline-start]:ps-0 sm:w-auto sm:px-3 sm:has-data-[icon=inline-start]:ps-2"
+                      size={isSmUp ? "sm" : "icon-sm"}
                       aria-label={t.nav.commandPaletteAction}
                       onClick={() => handleCommandOpenChange(true)}
                     />
                   }
                 >
-                  <SearchIcon data-icon="inline-start" aria-hidden="true" />
-                  <span className="hidden lg:inline">{t.nav.commandPaletteAction}</span>
-                  <KbdGroup className="hidden sm:inline-flex">
-                    {COMMAND_SHORTCUT_KEYS.map((key) => (
-                      <Kbd key={key}>{key}</Kbd>
-                    ))}
-                  </KbdGroup>
+                  <SearchIcon
+                    {...(isSmUp ? { "data-icon": "inline-start" } : {})}
+                    aria-hidden="true"
+                  />
+                  {isSmUp ? (
+                    <>
+                      <span className="hidden lg:inline">{t.nav.commandPaletteAction}</span>
+                      <KbdGroup>
+                        {COMMAND_SHORTCUT_KEYS.map((key) => (
+                          <Kbd key={key}>{key}</Kbd>
+                        ))}
+                      </KbdGroup>
+                    </>
+                  ) : null}
                 </TooltipTrigger>
                 <TooltipContent side="bottom">
                   <span>{t.nav.commandPaletteTitle}</span>
@@ -860,7 +868,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <main
             id="main-content"
             tabIndex={-1}
-            className="mx-auto flex w-full max-w-7xl min-w-0 flex-1 flex-col gap-6 p-4 outline-none sm:p-6"
+            className={cn(
+              "flex w-full min-w-0 flex-1 flex-col gap-6 p-4 outline-none sm:p-6 lg:px-8",
+              isViewportLockedRoute && "lg:min-h-0 lg:overflow-clip",
+            )}
           >
             {children}
           </main>
@@ -868,18 +879,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <Separator className="mt-auto" />
           <footer
             data-slot="app-shell-footer-credit"
-            className="shrink-0 px-4 py-3 text-center"
+            className="shrink-0 px-4 py-3 text-center sm:px-6 lg:px-8"
           >
-            <BrandCredit
-              layout="inline"
-              copyright={interpolate(t.common.brandCopyright, {
-                year: String(new Date().getFullYear()),
-              })}
-              prefix={t.common.brandCreditPrefix}
-              brand={t.common.brandCreditName}
-              href={BRAND_CREDIT_URL}
-              opensInNewTabLabel={t.common.opensInNewTab}
-            />
+            <VazyBrandCredit />
           </footer>
         </SidebarInset>
       </SidebarProvider>

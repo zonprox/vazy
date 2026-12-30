@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
+	"slices"
 	"testing"
 
 	"vazy/internal/zalo/crypto"
@@ -424,5 +425,47 @@ func TestWSEncryptModes0To3GoldenVectors(t *testing.T) {
 	out3, err := crypto.DecryptWSFrame(keyB64, 3, base64.StdEncoding.EncodeToString(raw3))
 	if err != nil || !bytes.Equal(out3, plain) {
 		t.Fatalf("mode 3 failed: out=%q err=%v", out3, err)
+	}
+}
+
+func TestUnmarshalWSContentCmd601ZcaJSFriendEvents(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{
+		"controls": [
+			{"content": {"act_type": "fr", "act": "req_v2", "data": "{\"toUid\":\"uid-self\",\"fromUid\":\"stranger-9\",\"src\":30,\"message\":\"Xin chao\"}", "ts": 1001}},
+			{"content": {"act_type": "fr", "act": "undo_req", "data": {"fromUid": "stranger-9", "toUid": "uid-self"}, "ts": 1002}},
+			{"content": {"act_type": "fr", "act": "reject", "data": {"fromUid": "stranger-9", "toUid": "uid-self"}, "ts": 1003}},
+			{"content": {"act_type": "fr", "act": "seen_fr_req", "data": ["u1", "u2"], "ts": 1004}},
+			{"content": {"act_type": "fr", "act": "add", "data": "\"u9\"", "ts": 1005}}
+		]
+	}`)
+	c, err := UnmarshalWSContent(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalWSContent: %v", err)
+	}
+	if len(c.Controls) != 5 {
+		t.Fatalf("got %d controls, want 5", len(c.Controls))
+	}
+
+	req := c.Controls[0]
+	if req.EventCategory != "friend_event" || req.SubType != FriendSubTypeRequest || req.ActorUID != "stranger-9" || req.TargetUID != "uid-self" || !req.RawData.IsValid() {
+		t.Fatalf("req_v2 control mismatch: %+v", req)
+	}
+	undo := c.Controls[1]
+	if undo.EventCategory != "friend_event" || undo.SubType != FriendSubTypeUndoRequest || undo.ActorUID != "stranger-9" || undo.TargetUID != "uid-self" {
+		t.Fatalf("undo_req control mismatch: %+v", undo)
+	}
+	rej := c.Controls[2]
+	if rej.EventCategory != "friend_event" || rej.SubType != FriendSubTypeRejectRequest || rej.ActorUID != "stranger-9" || rej.TargetUID != "uid-self" {
+		t.Fatalf("reject control mismatch: %+v", rej)
+	}
+	seen := c.Controls[3]
+	if seen.EventCategory != "friend_event" || seen.SubType != FriendSubTypeSeenFriendReq || !slices.Equal(seen.TargetUIDs, []string{"u1", "u2"}) {
+		t.Fatalf("seen_fr_req control mismatch: %+v", seen)
+	}
+	add := c.Controls[4]
+	if add.EventCategory != "friend_event" || add.SubType != FriendSubTypeAdd || add.TargetUID != "u9" || !add.RawData.IsValid() {
+		t.Fatalf("add control mismatch: %+v", add)
 	}
 }

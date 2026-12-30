@@ -35,6 +35,14 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { FriendsTab } from "@/features/contacts/friends-tab";
+import {
+  extractNonSelfFriendEventUids,
+  type FriendRequestAction,
+  groupFriendRequests,
+  isResolvedFriendEventSubType,
+  pruneFriendRequestsByUids,
+  removeResolvedRequest,
+} from "@/features/contacts/request-helpers";
 import { useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
 import {
@@ -44,8 +52,8 @@ import {
   type ZaloGroupInviteDTO,
   zaloApi,
 } from "@/lib/api-zalo";
-import { fetchCached, getCached, invalidateCache, setCached } from "@/lib/swr-cache";
-import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
+import { fetchCached, getCached, invalidateCache } from "@/lib/swr-cache";
+import { usePageShell, useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 
 const FindTab = React.lazy(() =>
   import("@/features/contacts/find-tab").then((m) => ({ default: m.FindTab })),
@@ -104,6 +112,21 @@ export default function ContactsView() {
 
   const [activeTab, setActiveTab] = React.useState<ContactsTabId>("friends");
 
+  const activeTabLabel = React.useMemo(() => {
+    switch (activeTab) {
+      case "friends":
+        return t.contacts.friendsTab;
+      case "requests":
+        return t.contacts.requestsTab;
+      case "find":
+        return t.contacts.findTab;
+      case "groups":
+        return t.contacts.groupsTab;
+    }
+  }, [activeTab, t.contacts]);
+
+  usePageShell({ route: "contacts", subBreadcrumb: activeTabLabel });
+
   // Friends state
   const [friends, setFriends] = React.useState<ZaloContactDTO[]>([]);
   const [onlineIds, setOnlineIds] = React.useState<Set<string>>(new Set());
@@ -126,15 +149,30 @@ export default function ContactsView() {
   const [refreshing, setRefreshing] = React.useState(false);
   const [detailTarget, setDetailTarget] = React.useState<ZaloContactDTO | null>(null);
   const [inviteTarget, setInviteTarget] = React.useState<ZaloContactDTO | null>(null);
+  const [detailMounted, setDetailMounted] = React.useState(false);
+  const [inviteMounted, setInviteMounted] = React.useState(false);
   const loadedTabsRef = React.useRef<Set<string>>(new Set());
   const friendsReqIdRef = React.useRef(0);
   const requestsReqIdRef = React.useRef(0);
   const groupsReqIdRef = React.useRef(0);
+  const friendsInFlightRef = React.useRef(0);
+  const requestsInFlightRef = React.useRef(0);
+  const groupsInFlightRef = React.useRef(0);
+
+  React.useEffect(() => {
+    if (detailTarget !== null) setDetailMounted(true);
+  }, [detailTarget]);
+
+  React.useEffect(() => {
+    if (inviteTarget !== null) setInviteMounted(true);
+  }, [inviteTarget]);
 
   const activeAccountRef = React.useRef<string | null>(selectedAccountId);
+  const selfUidRef = React.useRef<string>(selectedAccount?.zalo_uid ?? "");
   const errorGenericRef = React.useRef(t.common.errorGeneric);
   React.useLayoutEffect(() => {
     activeAccountRef.current = selectedAccountId;
+    selfUidRef.current = selectedAccount?.zalo_uid ?? "";
     errorGenericRef.current = t.common.errorGeneric;
   });
 
@@ -171,6 +209,7 @@ export default function ContactsView() {
         setFriendsLoading(true);
       }
       setFriendsError(null);
+      friendsInFlightRef.current += 1;
       try {
         const [allRes, onlineRes, closeRes] = await Promise.allSettled([
           fetchCached(
@@ -214,7 +253,11 @@ export default function ContactsView() {
         if (activeAccountRef.current !== accountId || friendsReqIdRef.current !== reqId) return;
         setFriendsError(err instanceof Error ? err.message : errorGenericRef.current);
       } finally {
-        if (activeAccountRef.current === accountId && friendsReqIdRef.current === reqId) {
+        friendsInFlightRef.current = Math.max(0, friendsInFlightRef.current - 1);
+        if (
+          activeAccountRef.current === accountId &&
+          (friendsReqIdRef.current === reqId || friendsInFlightRef.current === 0)
+        ) {
           setFriendsLoading(false);
         }
       }
@@ -236,6 +279,7 @@ export default function ContactsView() {
         setRequestsLoading(true);
       }
       setRequestsError(null);
+      requestsInFlightRef.current += 1;
       try {
         const list = await fetchCached(reqKey, () => zaloApi.contacts.listRequests(accountId), {
           ttlMs: 60_000,
@@ -247,7 +291,11 @@ export default function ContactsView() {
         if (activeAccountRef.current !== accountId || requestsReqIdRef.current !== reqId) return;
         setRequestsError(err instanceof Error ? err.message : errorGenericRef.current);
       } finally {
-        if (activeAccountRef.current === accountId && requestsReqIdRef.current === reqId) {
+        requestsInFlightRef.current = Math.max(0, requestsInFlightRef.current - 1);
+        if (
+          activeAccountRef.current === accountId &&
+          (requestsReqIdRef.current === reqId || requestsInFlightRef.current === 0)
+        ) {
           setRequestsLoading(false);
         }
       }
@@ -272,6 +320,7 @@ export default function ContactsView() {
         setGroupsLoading(true);
       }
       setGroupsError(null);
+      groupsInFlightRef.current += 1;
       try {
         const [groupsRes, invitesRes] = await Promise.allSettled([
           fetchCached(
@@ -300,7 +349,11 @@ export default function ContactsView() {
         if (activeAccountRef.current !== accountId || groupsReqIdRef.current !== reqId) return;
         setGroupsError(err instanceof Error ? err.message : errorGenericRef.current);
       } finally {
-        if (activeAccountRef.current === accountId && groupsReqIdRef.current === reqId) {
+        groupsInFlightRef.current = Math.max(0, groupsInFlightRef.current - 1);
+        if (
+          activeAccountRef.current === accountId &&
+          (groupsReqIdRef.current === reqId || groupsInFlightRef.current === 0)
+        ) {
           setGroupsLoading(false);
         }
       }
@@ -345,6 +398,8 @@ export default function ContactsView() {
     loadedTabsRef.current.clear();
 
     if (!selectedAccountId) {
+      setDetailMounted(false);
+      setInviteMounted(false);
       setFriends([]);
       setOnlineIds(new Set());
       setCloseIds(new Set());
@@ -421,51 +476,77 @@ export default function ContactsView() {
         const friendsKey = `contacts:${currentId}:friends`;
 
         if (payloadContact && payloadContact.user_id) {
+          if (isResolvedFriendEventSubType(subType)) {
+            const candidateUids = extractNonSelfFriendEventUids(
+              { ...event.payload, target_uid: payloadContact.user_id },
+              selfUidRef.current,
+            );
+            const reqKey = `contacts:${currentId}:requests`;
+            if (candidateUids.length > 0) {
+              requestsReqIdRef.current += 1;
+              invalidateCache(reqKey);
+              setRequestsLoading(false);
+              setRequests((prev) => [...pruneFriendRequestsByUids(prev, candidateUids)]);
+            }
+          }
+          invalidateCache(friendsKey);
           React.startTransition(() => {
             setFriends((prev) => {
               const exists = prev.some((c) => c.user_id === payloadContact.user_id);
-              const next = exists
+              return exists
                 ? prev.map((c) => (c.user_id === payloadContact.user_id ? payloadContact : c))
                 : [payloadContact, ...prev];
-              setCached(friendsKey, next, 60_000);
-              return next;
             });
           });
           return;
         }
+        if (subType === "request" || subType === "req_v2") {
+          invalidateCache(`contacts:${currentId}:requests`);
+          loadedTabsRef.current.add("requests");
+          void loadRequestsData(true);
+          return;
+        }
+        if (isResolvedFriendEventSubType(subType)) {
+          const candidateUids = extractNonSelfFriendEventUids(event.payload, selfUidRef.current);
+          requestsReqIdRef.current += 1;
+          invalidateCache(`contacts:${currentId}:`);
+          if (candidateUids.length > 0) {
+            setRequests((prev) => [...pruneFriendRequestsByUids(prev, candidateUids)]);
+          }
+          if (subType === "accept" || subType === "add") {
+            void loadFriendsData(true);
+          }
+          if (loadedTabsRef.current.has("requests")) {
+            void loadRequestsData(true);
+          } else {
+            setRequestsLoading(false);
+          }
+          return;
+        }
         if (subType === "remove" && targetUid) {
+          invalidateCache(friendsKey);
           React.startTransition(() => {
-            setFriends((prev) => {
-              const next = prev.filter((c) => c.user_id !== targetUid);
-              setCached(friendsKey, next, 60_000);
-              return next;
-            });
+            setFriends((prev) => prev.filter((c) => c.user_id !== targetUid));
           });
           return;
         }
         if ((subType === "block" || subType === "unblock") && targetUid) {
           const isBlocked = subType === "block";
+          invalidateCache(friendsKey);
           React.startTransition(() => {
-            setFriends((prev) => {
-              const next = prev.map((c) =>
-                c.user_id === targetUid ? { ...c, is_blocked: isBlocked } : c,
-              );
-              setCached(friendsKey, next, 60_000);
-              return next;
-            });
+            setFriends((prev) =>
+              prev.map((c) => (c.user_id === targetUid ? { ...c, is_blocked: isBlocked } : c)),
+            );
           });
           return;
         }
         if (subType === "alias" && targetUid && typeof event.payload.alias === "string") {
           const nextAlias = event.payload.alias;
+          invalidateCache(friendsKey);
           React.startTransition(() => {
-            setFriends((prev) => {
-              const next = prev.map((c) =>
-                c.user_id === targetUid ? { ...c, alias: nextAlias } : c,
-              );
-              setCached(friendsKey, next, 60_000);
-              return next;
-            });
+            setFriends((prev) =>
+              prev.map((c) => (c.user_id === targetUid ? { ...c, alias: nextAlias } : c)),
+            );
           });
           return;
         }
@@ -485,38 +566,31 @@ export default function ContactsView() {
         const groupsKey = `groups:${currentId}:list`;
 
         if (payloadGroup && payloadGroup.group_id) {
+          invalidateCache(groupsKey);
           React.startTransition(() => {
             setGroups((prev) => {
               const exists = prev.some((g) => g.group_id === payloadGroup.group_id);
-              const next = exists
+              return exists
                 ? prev.map((g) => (g.group_id === payloadGroup.group_id ? payloadGroup : g))
                 : [payloadGroup, ...prev];
-              setCached(groupsKey, next, 60_000);
-              return next;
             });
           });
           return;
         }
         if ((subType === "disperse" || subType === "leave" || subType === "kicked") && groupId) {
+          invalidateCache(groupsKey);
           React.startTransition(() => {
-            setGroups((prev) => {
-              const next = prev.filter((g) => g.group_id !== groupId);
-              setCached(groupsKey, next, 60_000);
-              return next;
-            });
+            setGroups((prev) => prev.filter((g) => g.group_id !== groupId));
           });
           return;
         }
         if (subType === "update" && groupId && typeof event.payload.name === "string") {
           const nextName = event.payload.name;
+          invalidateCache(groupsKey);
           React.startTransition(() => {
-            setGroups((prev) => {
-              const next = prev.map((g) =>
-                g.group_id === groupId ? { ...g, name: nextName } : g,
-              );
-              setCached(groupsKey, next, 60_000);
-              return next;
-            });
+            setGroups((prev) =>
+              prev.map((g) => (g.group_id === groupId ? { ...g, name: nextName } : g)),
+            );
           });
           return;
         }
@@ -556,8 +630,24 @@ export default function ContactsView() {
     [selectedAccount, openInboxThread, setActiveAccountId, navigate],
   );
 
+  const handleRequestResolved = React.useCallback(
+    (targetAccountId: string, userId: string, action: FriendRequestAction) => {
+      const reqKey = `contacts:${targetAccountId}:requests`;
+      if (action === "accept") {
+        invalidateCache(`contacts:${targetAccountId}:`);
+      } else {
+        invalidateCache(reqKey);
+      }
+      if (activeAccountRef.current !== targetAccountId) return;
+      requestsReqIdRef.current += 1;
+      setRequestsLoading(false);
+      setRequests((prev) => removeResolvedRequest(prev, userId, action));
+    },
+    [],
+  );
+
   const receivedCount = React.useMemo(
-    () => requests.filter((r) => r.direction === "received").length,
+    () => groupFriendRequests(requests).received.length,
     [requests],
   );
 
@@ -687,16 +777,7 @@ export default function ContactsView() {
 
           <Tabs
             value={activeTab}
-            onValueChange={(val) => {
-              if (
-                val === "friends" ||
-                val === "requests" ||
-                val === "find" ||
-                val === "groups"
-              ) {
-                setActiveTab(val);
-              }
-            }}
+            onValueChange={(val) => setActiveTab(val)}
           >
             <TabsList>
               <TabsTrigger value="friends">
@@ -755,8 +836,13 @@ export default function ContactsView() {
                     requests={requests}
                     loading={requestsLoading}
                     loadError={requestsError}
-                    onReload={async () => {
-                      await Promise.all([loadRequestsData(true), loadFriendsData(true)]);
+                    onRequestResolved={handleRequestResolved}
+                    onReload={async (options) => {
+                      if (options?.refreshFriends) {
+                        await Promise.all([loadRequestsData(true), loadFriendsData(true)]);
+                        return;
+                      }
+                      await loadRequestsData(true);
                     }}
                   />
                 </React.Suspense>
@@ -794,7 +880,7 @@ export default function ContactsView() {
           </Tabs>
 
           <React.Suspense fallback={null}>
-            {detailTarget !== null ? (
+            {detailMounted ? (
               <FriendDetailDialog
                 accountId={selectedAccount.id}
                 contact={detailTarget}
@@ -807,7 +893,7 @@ export default function ContactsView() {
               />
             ) : null}
 
-            {inviteTarget !== null ? (
+            {inviteMounted ? (
               <InviteToGroupsDialog
                 accountId={selectedAccount.id}
                 contact={inviteTarget}

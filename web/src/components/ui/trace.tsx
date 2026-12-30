@@ -119,7 +119,7 @@ function TraceCollapsibleTrigger({
     >
       {children}
       <TraceIcon className="transition-transform motion-reduce:transition-none group-aria-expanded/trace-collapsible-trigger:rotate-90">
-        <ChevronRightIcon aria-hidden="true" />
+        <ChevronRightIcon aria-hidden="true" className="rtl:rotate-180" />
       </TraceIcon>
     </CollapsibleTrigger>
   )

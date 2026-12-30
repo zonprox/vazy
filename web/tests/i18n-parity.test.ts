@@ -113,6 +113,7 @@ describe("Bilingual EN/VI i18n parity", () => {
       "scopes",
       "connections",
       "assistant",
+      "status",
       "settings",
     ] as const;
 

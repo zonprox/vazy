@@ -24,7 +24,7 @@ import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { OnlineStatusIndicator } from "@/components/online-status";
 import { PageHeader } from "@/components/page-header";
-import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertAction, AlertTitle } from "@/components/ui/alert";
 import { Avatar, AvatarBadge, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -143,7 +143,7 @@ import { extractApprovalPreviewText } from "@/lib/approval-utils";
 import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
-import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
+import { usePageShell, useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 import { yieldToMain } from "@/lib/yield-task";
 import { ChatComposer } from "./chat-composer";
 import { CopilotDock, type BusyApprovalState } from "./copilot-dock";
@@ -293,26 +293,40 @@ function mergeMessagesIntoList(existing: MessageDTO[], incoming: MessageDTO[]): 
   return next;
 }
 
-function buildPreviewFromMessage(msg: MessageDTO): string {
+interface PreviewLabels {
+  call: string;
+  image: string;
+  video: string;
+  voice: string;
+  sticker: string;
+  gif: string;
+  attachment: string;
+}
+
+function isCallMessageDTO(msg: MessageDTO): boolean {
+  return msg.msg_type === "call" || Boolean(msg.attachments?.some((a) => a.kind === "call"));
+}
+
+function buildPreviewFromMessage(msg: MessageDTO, labels: PreviewLabels): string {
   if (msg.is_encrypted || msg.msg_type === "e2ee") return "";
   if (msg.content_text.trim().length > 0) return msg.content_text;
   const firstAtt = msg.attachments?.[0];
   if (!firstAtt) return msg.media_extract || "";
   switch (firstAtt.kind) {
     case "call":
-      return "[Call]";
+      return `[${labels.call}]`;
     case "image":
-      return firstAtt.file_name || "[Image]";
+      return firstAtt.file_name || `[${labels.image}]`;
     case "video":
-      return firstAtt.file_name || "[Video]";
+      return firstAtt.file_name || `[${labels.video}]`;
     case "audio":
-      return "[Voice]";
+      return `[${labels.voice}]`;
     case "sticker":
-      return "[Sticker]";
+      return `[${labels.sticker}]`;
     case "gif":
-      return "[GIF]";
+      return `[${labels.gif}]`;
     default:
-      return firstAtt.title || firstAtt.file_name || "[Attachment]";
+      return firstAtt.title || firstAtt.file_name || `[${labels.attachment}]`;
   }
 }
 
@@ -636,6 +650,32 @@ export default function InboxView() {
   const [threadApprovals, setThreadApprovals] = React.useState<ApprovalDTO[]>([]);
   const [busyApproval, setBusyApproval] = React.useState<BusyApprovalState>(null);
   const [editingApprovalId, setEditingApprovalId] = React.useState<string | null>(null);
+  const editingApprovalIdRef = React.useRef<string | null>(null);
+  const previewLabels = React.useMemo<PreviewLabels>(
+    () => ({
+      call: t.inbox.callPreviewLabel,
+      image: t.inbox.imageAlt,
+      video: t.inbox.videoLabel,
+      voice: t.inbox.voiceLabel,
+      sticker: t.inbox.stickerLabel,
+      gif: t.inbox.gifLabel,
+      attachment: t.inbox.attachmentLabel,
+    }),
+    [
+      t.inbox.callPreviewLabel,
+      t.inbox.imageAlt,
+      t.inbox.videoLabel,
+      t.inbox.voiceLabel,
+      t.inbox.stickerLabel,
+      t.inbox.gifLabel,
+      t.inbox.attachmentLabel,
+    ],
+  );
+  const previewLabelsRef = React.useRef(previewLabels);
+  React.useLayoutEffect(() => {
+    editingApprovalIdRef.current = editingApprovalId;
+    previewLabelsRef.current = previewLabels;
+  });
   const [editingApprovalText, setEditingApprovalText] = React.useState("");
   const [linkedApproval, setLinkedApproval] = React.useState<ApprovalDTO | null>(null);
   const [aiSuggestions, setAiSuggestions] = React.useState<ReplySuggestionDTO[]>([]);
@@ -1819,10 +1859,10 @@ export default function InboxView() {
         invalidateCache(`inbox:messages:${aid}:${tid}`);
       }
       if (expectedKey && activeThreadKeyRef.current === expectedKey) {
-        setEditingApprovalId((prev) => {
-          if (prev === item.id) setEditingApprovalText("");
-          return prev === item.id ? null : prev;
-        });
+        if (editingApprovalIdRef.current === item.id) {
+          setEditingApprovalId(null);
+          setEditingApprovalText("");
+        }
         setLinkedApproval((prev) => (prev?.id === item.id ? null : prev));
         if (aid && tid) {
           void loadThreadApprovals(aid, tid);
@@ -1846,10 +1886,10 @@ export default function InboxView() {
       await api.approvals.reject(item.id);
       toast.add({ title: t.approvals.rejectedToast, type: "info" });
       if (expectedKey && activeThreadKeyRef.current === expectedKey) {
-        setEditingApprovalId((prev) => {
-          if (prev === item.id) setEditingApprovalText("");
-          return prev === item.id ? null : prev;
-        });
+        if (editingApprovalIdRef.current === item.id) {
+          setEditingApprovalId(null);
+          setEditingApprovalText("");
+        }
         setLinkedApproval((prev) => (prev?.id === item.id ? null : prev));
         if (aid && tid) {
           void loadThreadApprovals(aid, tid);
@@ -1932,7 +1972,7 @@ export default function InboxView() {
             void fetchSingleThread(msgAid, msgTid);
             break;
           }
-          const preview = buildPreviewFromMessage(incomingMsg);
+          const preview = buildPreviewFromMessage(incomingMsg, previewLabelsRef.current);
           React.startTransition(() => {
             setNowMs(Date.now());
             setThreads((prev) => {
@@ -2703,10 +2743,14 @@ export default function InboxView() {
       const lastGroup = section.groups[section.groups.length - 1];
       const prev = lastGroup?.[lastGroup.length - 1];
       if (
+        lastGroup &&
         prev &&
+        !isCallMessageDTO(prev) &&
+        !isCallMessageDTO(msg) &&
         prev.is_self === msg.is_self &&
         prev.is_bot_sent === msg.is_bot_sent &&
-        prev.sender_uid === msg.sender_uid
+        prev.sender_uid === msg.sender_uid &&
+        Math.abs(normalizeEpochMs(msg.sent_at) - normalizeEpochMs(prev.sent_at)) <= 5 * 60_000
       ) {
         lastGroup.push(msg);
       } else {
@@ -3216,7 +3260,7 @@ export default function InboxView() {
     }
     upsertMessageInThreadStateAndCache(aid, tid, optimisticMsg);
 
-    const optimisticPreview = buildPreviewFromMessage(optimisticMsg);
+    const optimisticPreview = buildPreviewFromMessage(optimisticMsg, previewLabels);
     patchThreadAfterSend(aid, tid, optimisticPreview, nowSentAt);
 
     try {
@@ -3503,6 +3547,7 @@ export default function InboxView() {
   const handleReplyMessage = React.useCallback((m: MessageDTO) => {
     setReplyTo(m);
     setLinkedApproval(null);
+    setComposerFocusNonce((n) => n + 1);
   }, []);
 
   const handleReactMessage = React.useCallback(
@@ -3553,22 +3598,20 @@ export default function InboxView() {
     (zaloMsgId: string) => {
       const behavior: ScrollBehavior = prefersReducedMotion ? "auto" : "smooth";
       const groupMessageId = groupMessageIdByMsgIdRef.current.get(zaloMsgId);
-      const scrolledViaApi = groupMessageId
-        ? Boolean(scrollerJumpRef.current?.(groupMessageId, { align: "center", behavior }))
-        : false;
       const el = document.getElementById(`msg-${zaloMsgId}`);
-      if (scrolledViaApi) {
+      if (el && groupMessageId && groupMessageId !== zaloMsgId) {
+        el.scrollIntoView({ behavior, block: "center" });
+      } else if (
+        groupMessageId &&
+        scrollerJumpRef.current?.(groupMessageId, { align: "center", behavior })
+      ) {
         if (groupMessageId !== zaloMsgId) {
-          if (el) {
-            el.scrollIntoView({ behavior, block: "center" });
-          } else {
-            requestAnimationFrame(() => {
-              document.getElementById(`msg-${zaloMsgId}`)?.scrollIntoView({
-                behavior,
-                block: "center",
-              });
+          requestAnimationFrame(() => {
+            document.getElementById(`msg-${zaloMsgId}`)?.scrollIntoView({
+              behavior,
+              block: "center",
             });
-          }
+          });
         }
       } else if (el) {
         el.scrollIntoView({ behavior, block: "center" });
@@ -3835,7 +3878,7 @@ export default function InboxView() {
         ...(quoteId ? { quote_msg_id: quoteId } : {}),
       });
       upsertMessageInThreadStateAndCache(aid, tid, res.message);
-      const previewText = buildPreviewFromMessage(res.message) || trimmed;
+      const previewText = buildPreviewFromMessage(res.message, previewLabels) || trimmed;
       patchThreadAfterSend(
         aid,
         tid,
@@ -3880,6 +3923,9 @@ export default function InboxView() {
     if (!targetThread || savingScopeMode) return;
     const currentMode = activeScope?.mode ?? targetThread.mode;
     if (nextMode === currentMode) return;
+    const hadScope = activeScope !== null;
+    const previousThreadMode = targetThread.mode;
+    const previousTakeoverUntil = targetThread.takeover_until;
     const baseScope = activeScope ?? buildScopeDefaults(targetThread);
     const optimistic: ScopeDTO = { ...baseScope, mode: nextMode };
     setSavingScopeMode(true);
@@ -3899,7 +3945,22 @@ export default function InboxView() {
         type: "success",
       });
     } catch (err) {
-      handleScopeSynced(baseScope);
+      if (hadScope) {
+        handleScopeSynced(baseScope);
+      } else {
+        const targetKey = `${targetThread.account_id}:${targetThread.thread_id}`;
+        if (activeThreadKeyRef.current === targetKey) {
+          scopeVersionRef.current += 1;
+          setActiveScope(null);
+        }
+        setThreads((prev) =>
+          prev.map((th) =>
+            th.account_id === targetThread.account_id && th.thread_id === targetThread.thread_id
+              ? { ...th, mode: previousThreadMode, takeover_until: previousTakeoverUntil }
+              : th,
+          ),
+        );
+      }
       toast.add({ title: err instanceof Error ? err.message : t.common.errorGeneric, type: "error" });
     } finally {
       setSavingScopeMode(false);
@@ -3909,9 +3970,10 @@ export default function InboxView() {
   // Destructive Confirmation Handler
   const handleConfirmDestructive = async (state: ConfirmActionState) => {
     switch (state.kind) {
-      case "delete_chat":
+      case "delete_chat": {
+        const deletedKey = `${state.thread.account_id}:${state.thread.thread_id}`;
         await zaloApi.conversations.deleteChat(state.thread.account_id, state.thread.thread_id);
-        setSelectedKey(null);
+        setSelectedKey((cur) => (cur === deletedKey ? null : cur));
         setThreads((prev) =>
           prev.filter(
             (th) =>
@@ -3919,6 +3981,7 @@ export default function InboxView() {
           ),
         );
         break;
+      }
       case "undo_message": {
         const { accountId: aid, threadId: tid, threadType: ttype } = state;
         await zaloApi.inbox.undoMessage(aid, state.message.zalo_msg_id || state.message.id, {
@@ -4215,6 +4278,12 @@ export default function InboxView() {
         selectedThread.thread_id
     : "";
 
+  usePageShell({
+    route: "inbox",
+    viewportLocked: true,
+    subBreadcrumb: selectedThread ? threadTitle : null,
+  });
+
   const accountById = React.useMemo(
     () => Object.fromEntries(accounts.map((a) => [a.id, a])),
     [accounts],
@@ -4425,7 +4494,7 @@ export default function InboxView() {
   const threadPaneCard = (
     <Card size="sm" className="flex min-h-0 flex-1">
       <CardHeader>
-        <CardTitle render={<h2 />} className="text-sm">
+        <CardTitle render={<h2 />}>
           {t.inbox.threadsHeading}
         </CardTitle>
         <CardAction>
@@ -4441,9 +4510,9 @@ export default function InboxView() {
   );
 
   const desktopInfoPaneCard = (
-    <Card size="sm" padding="none" className="flex min-h-0 flex-1 gap-0">
-      <CardHeader className="py-3">
-        <CardTitle render={<h2 />} className="text-sm">
+    <Card size="sm" padding="divided" className="flex min-h-0 flex-1">
+      <CardHeader>
+        <CardTitle render={<h2 />}>
           {t.inbox.infoDrawerTitle}
         </CardTitle>
         <CardAction>
@@ -4473,7 +4542,7 @@ export default function InboxView() {
   );
 
   const chatPaneCard = (
-    <Card size="sm" padding="none" className="flex min-h-0 flex-1 gap-0">
+    <Card size="sm" padding="divided" className="flex min-h-0 flex-1">
             {!selectedThread ? (
               <CardContent className="flex flex-1 items-center justify-center py-10">
                 <Empty>
@@ -4489,7 +4558,7 @@ export default function InboxView() {
             ) : (
               <>
                 {/* Thread Header */}
-                <CardHeader className="block py-3">
+                <CardHeader className="block">
                   <div className="flex flex-col gap-3 @lg/card-header:flex-row @lg/card-header:items-center @lg/card-header:justify-between">
                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
                     {!isDesktopSplit ? (
@@ -4523,12 +4592,16 @@ export default function InboxView() {
                         )}
                       </AvatarFallback>
                       {selectedOnline ? (
-                        <AvatarBadge className="bg-status-live" aria-label={t.inbox.onlineNow} />
+                        <AvatarBadge
+                          variant="live"
+                          data-status-dot=""
+                          aria-label={t.inbox.onlineNow}
+                        />
                       ) : null}
                     </Avatar>
 
                     <div className="min-w-0 flex-1">
-                      <CardTitle render={<h2 />} className="truncate text-sm">
+                      <CardTitle render={<h2 />} className="truncate">
                         {selectedThread.is_my_cloud || selectedThread.thread_type !== "user" ? (
                           threadTitle
                         ) : (
@@ -4722,22 +4795,17 @@ export default function InboxView() {
                       </PopoverContent>
                     </Popover>
                     {/* Direct AI Auto-Chat / Copilot Mode Switcher */}
-                    <Tooltip>
-                      <Select
-                        items={aiModeItems}
-                        value={currentThreadMode}
-                        disabled={savingScopeMode}
-                        onValueChange={(val) => {
-                          if (
-                            val === "ignore" ||
-                            val === "observe" ||
-                            val === "copilot" ||
-                            val === "autonomous"
-                          ) {
-                            void handleChangeThreadMode(val);
-                          }
-                        }}
-                      >
+                    <Select<ThreadMode>
+                      items={aiModeItems}
+                      value={currentThreadMode}
+                      disabled={savingScopeMode}
+                      onValueChange={(val) => {
+                        if (val) {
+                          void handleChangeThreadMode(val);
+                        }
+                      }}
+                    >
+                      <Tooltip>
                         <TooltipTrigger
                           render={
                             <SelectTrigger
@@ -4749,9 +4817,9 @@ export default function InboxView() {
                           {savingScopeMode ? (
                             <Spinner />
                           ) : currentThreadMode === "autonomous" ? (
-                            <BotIcon aria-hidden="true" className="text-brand" />
+                            <BotIcon aria-hidden="true" className="text-brand-text" />
                           ) : currentThreadMode === "copilot" ? (
-                            <SparklesIcon aria-hidden="true" className="text-brand" />
+                            <SparklesIcon aria-hidden="true" className="text-brand-text" />
                           ) : currentThreadMode === "observe" ? (
                             <EyeIcon aria-hidden="true" className="text-muted-foreground" />
                           ) : (
@@ -4759,20 +4827,20 @@ export default function InboxView() {
                           )}
                           <SelectValue />
                         </TooltipTrigger>
-                        <SelectContent align="end" alignItemWithTrigger={false}>
-                          <SelectGroup>
-                            {aiModeItems.map((item) => (
-                              <SelectItem key={item.value} value={item.value}>
-                                {item.label}
-                              </SelectItem>
-                            ))}
-                          </SelectGroup>
-                        </SelectContent>
-                      </Select>
-                      <TooltipContent side="bottom">
-                        {`${t.inbox.aiModeLabel}: ${modeLabel(currentThreadMode)}`}
-                      </TooltipContent>
-                    </Tooltip>
+                        <TooltipContent side="bottom">
+                          {`${t.inbox.aiModeLabel}: ${modeLabel(currentThreadMode)}`}
+                        </TooltipContent>
+                      </Tooltip>
+                      <SelectContent align="end" alignItemWithTrigger={false}>
+                        <SelectGroup>
+                          {aiModeItems.map((item) => (
+                            <SelectItem key={item.value} value={item.value}>
+                              {item.label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
 
                     {showPauseAiControl && !takeoverActive ? (
                       <Tooltip>
@@ -4831,7 +4899,7 @@ export default function InboxView() {
                             type="button"
                             variant="ghost"
                             size="xs"
-                            className="h-auto w-full justify-start gap-1.5 px-1 py-0.5 text-start font-normal"
+                            className="w-full justify-start gap-1.5 text-start"
                             onClick={() => {
                               if (firstPinnedJumpId) {
                                 handleJumpToMessage(firstPinnedJumpId);
@@ -4840,12 +4908,12 @@ export default function InboxView() {
                               }
                             }}
                           >
-                            <span className="shrink-0 text-xs font-medium">
+                            <span className="shrink-0 font-medium">
                               {interpolate(t.inbox.pinnedCount, {
                                 count: formatNumber(pinnedBoards.length, locale),
                               })}
                             </span>
-                            <span className="truncate text-xs text-muted-foreground">
+                            <span className="truncate font-normal text-muted-foreground">
                               {pinnedBoards[0]?.title}
                             </span>
                           </Button>
@@ -4878,11 +4946,11 @@ export default function InboxView() {
                   <div className="px-(--card-spacing) pt-3">
                     <Alert>
                       <CirclePauseIcon aria-hidden="true" />
-                      <AlertDescription>
+                      <AlertTitle>
                         {interpolate(t.inbox.aiPausedBanner, {
                           time: formatShortTime(selectedThread.takeover_until, locale),
                         })}
-                      </AlertDescription>
+                      </AlertTitle>
                       <AlertAction>
                         <Button
                           type="button"
@@ -4904,7 +4972,7 @@ export default function InboxView() {
                 ) : null}
 
                 {/* Message Canvas */}
-                <CardContent className="flex min-h-0 flex-1 flex-col overflow-clip py-3">
+                <CardContent className="flex min-h-0 flex-1 flex-col overflow-clip">
                   {messagesError ? (
                     <LoadErrorAlert
                       message={messagesError}
@@ -5089,7 +5157,7 @@ export default function InboxView() {
                     <Marker
                       role="status"
                       aria-live="polite"
-                      className="pt-1 text-xs font-medium text-brand"
+                      className="pt-1 text-xs font-medium text-brand-text"
                     >
                       <MarkerContent className="shimmer motion-reduce:shimmer-none">
                         {activeTyping.senderName
@@ -5130,7 +5198,7 @@ export default function InboxView() {
                 />
 
                 {/* Rich Composer */}
-                <CardFooter className="py-3">
+                <CardFooter>
                   <ChatComposer
                     thread={selectedThread}
                     allowMicRecording={allowMicRecording}
@@ -5166,7 +5234,6 @@ export default function InboxView() {
                     onOpenModal={setComposerModal}
                     groupMembers={activeGroupDetail?.members ?? []}
                     mentionAliasByUid={mentionAliasByUid}
-                    mentionSelections={mentionSelections}
                     onAddMentionSelection={(item) =>
                       setMentionSelections((prev) =>
                         prev.some((x) => x.uid === item.uid && x.label === item.label)
@@ -5184,7 +5251,7 @@ export default function InboxView() {
   );
 
   return (
-    <div className="flex w-full min-w-0 flex-col gap-6">
+    <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col gap-6">
       <PageHeader
         eyebrow={t.inbox.eyebrow}
         title={t.inbox.title}
@@ -5240,13 +5307,13 @@ export default function InboxView() {
       />
 
       {isDesktopSplit ? (
-        <div className="flex h-[calc(100dvh-14.75rem)] min-h-[36rem] min-w-0 gap-3">
+        <div className="flex min-h-0 min-w-0 flex-1 gap-3">
           <ResizablePanelGroup orientation="horizontal" className="min-w-0 flex-1">
             <ResizablePanel
               id="inbox-threads"
-              defaultSize="28%"
-              minSize={240}
-              maxSize="42%"
+              defaultSize="24%"
+              minSize={260}
+              maxSize="38%"
               className="flex min-h-0 flex-col"
             >
               {threadPaneCard}
@@ -5258,7 +5325,7 @@ export default function InboxView() {
             />
             <ResizablePanel
               id="inbox-chat"
-              defaultSize="72%"
+              defaultSize="76%"
               minSize={360}
               className="flex min-h-0 flex-col"
             >
@@ -5269,7 +5336,7 @@ export default function InboxView() {
             <aside
               aria-label={t.inbox.infoDrawerTitle}
               className={cn(
-                "min-h-0 w-80 shrink-0 flex-col 2xl:w-96",
+                "min-h-0 w-80 shrink-0 flex-col xl:w-88 2xl:w-96",
                 showDesktopInfoPane ? "flex" : "hidden",
               )}
             >
@@ -5279,7 +5346,7 @@ export default function InboxView() {
         </div>
       ) : (
         <div className="grid min-h-[36rem] gap-4">
-          {showThreadListPane ? threadPaneCard : null}
+          {showThreadListPane && !mobileThreadsOpen ? threadPaneCard : null}
           {showActiveChatPane ? chatPaneCard : null}
         </div>
       )}

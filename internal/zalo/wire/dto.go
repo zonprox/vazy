@@ -413,6 +413,53 @@ func (f *FlexibleInt64) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	return nil
 }
 
+// FlexibleBool unmarshals JSON booleans, 0/1 numbers, or "true"/"false"/"1"/"0" strings into bool.
+type FlexibleBool bool
+
+// UnmarshalJSONFrom decodes JSON boolean, numeric, or string values using encoding/json/v2.
+func (f *FlexibleBool) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return err
+	}
+	switch tok.Kind() {
+	case 'n':
+		*f = false
+	case 't':
+		*f = true
+	case 'f':
+		*f = false
+	case '0':
+		v, err := tok.Int()
+		if err != nil {
+			fVal, fErr := strconv.ParseFloat(tok.String(), 64)
+			if fErr != nil {
+				return fmt.Errorf("parse FlexibleBool token: %w", err)
+			}
+			*f = fVal != 0
+			return nil
+		}
+		*f = v != 0
+	case '"':
+		s := strings.TrimSpace(tok.String())
+		if s == "" {
+			*f = false
+			return nil
+		}
+		switch strings.ToLower(s) {
+		case "true", "1", "yes":
+			*f = true
+		case "false", "0", "no":
+			*f = false
+		default:
+			return fmt.Errorf("parse FlexibleBool %q: invalid boolean string", s)
+		}
+	default:
+		return fmt.Errorf("unexpected JSON token %v for FlexibleBool", tok.Kind())
+	}
+	return nil
+}
+
 // WSFrameEnvelope represents the JSON wrapper inside a Zalo WebSocket frame body.
 type WSFrameEnvelope struct {
 	ErrorCode    int            `json:"error_code"`
@@ -828,8 +875,10 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		GID          FlexibleString   `json:"gid"`
 		ActorUID     FlexibleString   `json:"actorUid"`
 		UIDFrom      FlexibleString   `json:"uidFrom"`
+		FromUID      FlexibleString   `json:"fromUid"`
 		TargetUID    FlexibleString   `json:"targetUid"`
 		UID          FlexibleString   `json:"uid"`
+		ToUID        FlexibleString   `json:"toUid"`
 		TargetUIDs   []FlexibleString `json:"targetUids"`
 		MemberUIDs   []FlexibleString `json:"memberIds"`
 		TS           FlexibleInt64    `json:"ts"`
@@ -855,8 +904,10 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		ActorUID      FlexibleString   `json:"actorUid"`
 		CreatorID     FlexibleString   `json:"creatorId"`
 		UIDFrom       FlexibleString   `json:"uidFrom"`
+		FromUID       FlexibleString   `json:"fromUid"`
 		TargetUID     FlexibleString   `json:"targetUid"`
 		UID           FlexibleString   `json:"uid"`
+		ToUID         FlexibleString   `json:"toUid"`
 		TargetUIDs    []FlexibleString `json:"targetUids"`
 		UpdateMembers []struct {
 			ID FlexibleString `json:"id"`
@@ -867,23 +918,38 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		Type    int              `json:"type"`
 		TS      FlexibleInt64    `json:"ts"`
 	}
-	if len(dataBytes) > 0 && dataBytes[0] == '{' {
-		_ = json.Unmarshal(dataBytes, &dataObj)
+	var dataArr []FlexibleString
+	var dataScalarUID FlexibleString
+	if len(dataBytes) > 0 {
+		switch dataBytes[0] {
+		case '{':
+			_ = json.Unmarshal(dataBytes, &dataObj)
+		case '[':
+			_ = json.Unmarshal(dataBytes, &dataArr)
+		default:
+			if scalar := strings.TrimSpace(string(dataBytes)); scalar != "" && !strings.EqualFold(scalar, "null") {
+				dataScalarUID = FlexibleString(scalar)
+			}
+		}
 	}
 
 	w.ActType = strings.TrimSpace(ctrl.ActType)
 	w.Act = firstNonEmptyStr(ctrl.Act, dataObj.Act)
 	w.RawContent = jsontext.Value(contentBytes)
 	if len(dataBytes) > 0 {
-		w.RawData = jsontext.Value(dataBytes)
+		if jsontext.Value(dataBytes).IsValid() {
+			w.RawData = jsontext.Value(dataBytes)
+		} else if encoded, mErr := json.Marshal(string(dataBytes)); mErr == nil {
+			w.RawData = jsontext.Value(encoded)
+		}
 	}
 
 	w.ClientFileID = firstNonEmptyFlex(ctrl.ClientFileID, firstNonEmptyFlex(dataObj.ClientFileID, dataObj.ClientIDSnake))
 	w.FileID = firstNonEmptyFlex(ctrl.FileID, firstNonEmptyFlex(dataObj.FileID, dataObj.FileIDSnake))
 	w.FileURL = firstNonEmptyStr(ctrl.FileURL, ctrl.URL, ctrl.HDUrl, ctrl.NormalUrl, dataObj.FileURL, dataObj.URL, dataObj.HDUrl, dataObj.NormalUrl)
 	w.GroupID = firstNonEmptyFlex(ctrl.GroupID, firstNonEmptyFlex(ctrl.Grid, firstNonEmptyFlex(ctrl.GID, firstNonEmptyFlex(dataObj.GroupID, firstNonEmptyFlex(dataObj.Grid, dataObj.GID)))))
-	w.ActorUID = firstNonEmptyFlex(ctrl.ActorUID, firstNonEmptyFlex(ctrl.UIDFrom, firstNonEmptyFlex(dataObj.ActorUID, firstNonEmptyFlex(dataObj.CreatorID, dataObj.UIDFrom))))
-	w.TargetUID = firstNonEmptyFlex(ctrl.TargetUID, firstNonEmptyFlex(ctrl.UID, firstNonEmptyFlex(dataObj.TargetUID, dataObj.UID)))
+	w.ActorUID = firstNonEmptyFlex(ctrl.ActorUID, firstNonEmptyFlex(ctrl.UIDFrom, firstNonEmptyFlex(ctrl.FromUID, firstNonEmptyFlex(dataObj.ActorUID, firstNonEmptyFlex(dataObj.CreatorID, firstNonEmptyFlex(dataObj.UIDFrom, dataObj.FromUID))))))
+	w.TargetUID = firstNonEmptyFlex(ctrl.TargetUID, firstNonEmptyFlex(ctrl.UID, firstNonEmptyFlex(ctrl.ToUID, firstNonEmptyFlex(dataObj.TargetUID, firstNonEmptyFlex(dataObj.UID, firstNonEmptyFlex(dataObj.ToUID, dataScalarUID))))))
 
 	ts := ctrl.TS
 	if ts == 0 {
@@ -914,6 +980,11 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	for _, um := range dataObj.UpdateMembers {
 		if um.ID != "" {
 			w.TargetUIDs = append(w.TargetUIDs, string(um.ID))
+		}
+	}
+	for _, u := range dataArr {
+		if u != "" {
+			w.TargetUIDs = append(w.TargetUIDs, string(u))
 		}
 	}
 
@@ -1081,12 +1152,16 @@ var friendEventAliasMap = map[string]string{
 	"unfriend":                 FriendSubTypeRemove,
 	FriendSubTypeRequest:       FriendSubTypeRequest,
 	"friend_request":           FriendSubTypeRequest,
+	"req_v2":                   FriendSubTypeRequest,
 	FriendSubTypeUndoRequest:   FriendSubTypeUndoRequest,
 	"undo_friend_request":      FriendSubTypeUndoRequest,
+	"undo_req":                 FriendSubTypeUndoRequest,
 	FriendSubTypeRejectRequest: FriendSubTypeRejectRequest,
 	"reject_friend_request":    FriendSubTypeRejectRequest,
+	"reject":                   FriendSubTypeRejectRequest,
 	FriendSubTypeSeenFriendReq: FriendSubTypeSeenFriendReq,
 	"seen_request":             FriendSubTypeSeenFriendReq,
+	"seen_fr_req":              FriendSubTypeSeenFriendReq,
 	FriendSubTypeBlock:         FriendSubTypeBlock,
 	"block_user":               FriendSubTypeBlock,
 	FriendSubTypeUnblock:       FriendSubTypeUnblock,

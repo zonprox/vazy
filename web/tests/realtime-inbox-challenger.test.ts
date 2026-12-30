@@ -650,10 +650,20 @@ describe("Virtual List & Inbox State Challenger Probes", () => {
     assert.equal(distHeaders, goHeaders);
     assert.match(pubHeaders, /connect-src 'self' https:\/\/challenges\.cloudflare\.com/);
     assert.equal(/\bwss:\s/.test(pubHeaders), false, "Static _headers must not allow wildcard wss:");
+    const sharedSecurity = readFileSync(
+      resolve(REPO_ROOT, "cloudflare/shared-security.ts"),
+      "utf8",
+    );
     const edgeWorker = readFileSync(resolve(REPO_ROOT, "cloudflare/edge-worker.ts"), "utf8");
     const fullWorker = readFileSync(resolve(REPO_ROOT, "cloudflare/worker.ts"), "utf8");
-    assert.match(edgeWorker, /connect-src 'self' \$\{wsOrigin\} https:\/\/challenges\.cloudflare\.com/);
-    assert.match(fullWorker, /connect-src 'self' \$\{wsOrigin\} https:\/\/challenges\.cloudflare\.com/);
+    assert.match(
+      sharedSecurity,
+      /connect-src 'self' \$\{wsOrigin\} https:\/\/challenges\.cloudflare\.com/,
+    );
+    assert.match(edgeWorker, /from "\.\/shared-security\.ts"/);
+    assert.match(edgeWorker, /withSpaSecurityHeaders\(/);
+    assert.match(fullWorker, /from "\.\/shared-security\.ts"/);
+    assert.match(fullWorker, /withSpaSecurityHeaders\(/);
 
     const { en } = await import("../src/i18n/en.ts");
     const { vi } = await import("../src/i18n/vi.ts");

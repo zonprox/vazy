@@ -24,6 +24,7 @@ export type AppRoute =
   | "scopes"
   | "connections"
   | "assistant"
+  | "status"
   | "settings";
 
 const ROUTE_PATHS: Record<AppRoute, string> = {
@@ -34,6 +35,7 @@ const ROUTE_PATHS: Record<AppRoute, string> = {
   scopes: "/scopes",
   connections: "/connections",
   assistant: "/assistant",
+  status: "/status",
   settings: "/settings",
 };
 
@@ -64,6 +66,18 @@ export interface InboxThreadTarget {
   threadId: string;
 }
 
+export interface PageShellState {
+  route: AppRoute | null;
+  subBreadcrumb: string | null;
+  viewportLocked: boolean;
+}
+
+const DEFAULT_PAGE_SHELL: PageShellState = {
+  route: null,
+  subBreadcrumb: null,
+  viewportLocked: false,
+};
+
 interface WorkspaceContextValue {
   authStatus: AuthStatusResponse | null;
   authLoading: boolean;
@@ -92,6 +106,10 @@ interface WorkspaceContextValue {
 
 const WorkspaceContext = React.createContext<WorkspaceContextValue | null>(null);
 const SyncProgressContext = React.createContext<Record<string, SyncProgressState>>({});
+const PageShellStateContext = React.createContext<PageShellState>(DEFAULT_PAGE_SHELL);
+const PageShellSetterContext = React.createContext<
+  React.Dispatch<React.SetStateAction<PageShellState>> | null
+>(null);
 
 export function WorkspaceProvider({
   initialAuthStatus = null,
@@ -115,6 +133,7 @@ export function WorkspaceProvider({
   const [syncProgressByAccount, setSyncProgressByAccount] = React.useState<
     Record<string, SyncProgressState>
   >({});
+  const [pageShell, setPageShell] = React.useState<PageShellState>(DEFAULT_PAGE_SHELL);
   const eventListenersRef = React.useRef<Set<(event: WSEventEnvelope) => void>>(new Set());
   const trackedSyncModeRef = React.useRef<Map<string, "sync" | "history">>(new Map());
   const accountsRefreshTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -756,29 +775,38 @@ export function WorkspaceProvider({
   const signOut = React.useCallback(async () => {
     clearRefreshTimers();
     trackedSyncModeRef.current.clear();
-    clearAllCache();
-    clearRecentStickers();
-    if (typeof BroadcastChannel !== "undefined") {
-      try {
-        const ch = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
-        ch.postMessage({ type: "logout" });
-        ch.close();
-      } catch {
-        // Ignore cross-tab broadcast errors
-      }
-    }
+    let logoutSucceeded = false;
     try {
       await api.auth.logout();
-    } finally {
+      logoutSucceeded = true;
+    } catch (err: unknown) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    }
+
+    if (logoutSucceeded) {
+      clearAllCache();
+      clearRecentStickers();
+      if (typeof BroadcastChannel !== "undefined") {
+        try {
+          const ch = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+          ch.postMessage({ type: "logout" });
+          ch.close();
+        } catch {
+          // Ignore cross-tab broadcast errors
+        }
+      }
       setAccounts([]);
       setActiveAccountId(null);
       setPendingCount(0);
       setSyncProgressByAccount({});
       setPendingInboxTarget(null);
       navigate("inbox", { replace: true });
-      await refreshAuth();
     }
-  }, [clearRefreshTimers, navigate, refreshAuth]);
+    await refreshAuth();
+  }, [clearRefreshTimers, navigate, refreshAuth, t.common.errorGeneric]);
 
   const allowMicRecording = Boolean(authStatus?.allow_mic_recording);
 
@@ -836,7 +864,11 @@ export function WorkspaceProvider({
   return (
     <WorkspaceContext value={value}>
       <SyncProgressContext value={syncProgressByAccount}>
-        {children}
+        <PageShellSetterContext value={setPageShell}>
+          <PageShellStateContext value={pageShell}>
+            {children}
+          </PageShellStateContext>
+        </PageShellSetterContext>
       </SyncProgressContext>
     </WorkspaceContext>
   );
@@ -852,4 +884,27 @@ export function useWorkspace(): WorkspaceContextValue {
 
 export function useSyncProgress(): Record<string, SyncProgressState> {
   return React.useContext(SyncProgressContext);
+}
+
+export function usePageShellState(): PageShellState {
+  return React.useContext(PageShellStateContext);
+}
+
+export function usePageShell(options: {
+  route: AppRoute;
+  subBreadcrumb?: string | null | undefined;
+  viewportLocked?: boolean | undefined;
+}): void {
+  const setPageShell = React.useContext(PageShellSetterContext);
+  const { route, subBreadcrumb = null, viewportLocked = false } = options;
+
+  React.useEffect(() => {
+    if (!setPageShell) return;
+    setPageShell({ route, subBreadcrumb, viewportLocked });
+    return () => {
+      setPageShell((prev) =>
+        prev.route === route ? DEFAULT_PAGE_SHELL : prev,
+      );
+    };
+  }, [setPageShell, route, subBreadcrumb, viewportLocked]);
 }

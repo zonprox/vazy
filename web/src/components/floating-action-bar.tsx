@@ -14,14 +14,13 @@ export function FloatingActionBar({
 }: FloatingActionBarProps) {
   return (
     <Item
-      variant="card"
+      variant="floating"
       size="sm"
       role="region"
       aria-label={ariaLabel}
       data-slot="floating-action-bar"
-      data-floating-chrome=""
       className={cn(
-        "sticky bottom-4 z-10 justify-end gap-2 rounded-3xl bg-popover/92 px-4 py-3 text-popover-foreground shadow-lg ring-1 ring-border/50 backdrop-blur-md backdrop-saturate-[180%] forced-colors:border-[CanvasText]",
+        "sticky bottom-[max(1rem,env(safe-area-inset-bottom))] z-10 justify-end gap-2",
         className,
       )}
       {...props}

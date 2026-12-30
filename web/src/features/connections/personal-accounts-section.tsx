@@ -24,6 +24,8 @@ import {
   accountHasSession,
   isAttentionAccountStatus,
 } from "@/components/account-badge";
+import { CopyButton } from "@/components/copy-button";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -80,7 +82,7 @@ import {
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatNumber, formatRelativeTime } from "@/i18n/formatters";
+import { formatNumber } from "@/i18n/formatters";
 import type { ZaloAccountDTO } from "@/lib/api";
 import { initialsFromName } from "@/lib/initials";
 import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
@@ -128,6 +130,7 @@ function AccountRowActionsMenu({
         <TooltipTrigger
           render={
             <DropdownMenuTrigger
+              disabled={isBusy}
               render={
                 <Button
                   type="button"
@@ -498,7 +501,7 @@ export function PersonalAccountsSection({
         />
       ) : null}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <ToggleGroup
+        <ToggleGroup<AccountFilter>
           size="sm"
           variant="outline"
           spacing={0}
@@ -506,14 +509,7 @@ export function PersonalAccountsSection({
           value={[filter]}
           onValueChange={(vals) => {
             const next = vals[0];
-            if (
-              next === "all" ||
-              next === "connected" ||
-              next === "disconnected" ||
-              next === "attention"
-            ) {
-              setFilter(next);
-            }
+            if (next) setFilter(next);
           }}
         >
           <ToggleGroupItem value="all" className="tabular-nums">
@@ -543,10 +539,10 @@ export function PersonalAccountsSection({
             value={query}
             onValueChange={setQuery}
             placeholder={t.connections.searchPlaceholder}
-            className="flex-1 sm:w-72 sm:flex-none"
+            className="w-full sm:w-72"
           />
 
-          <ToggleGroup
+          <ToggleGroup<"table" | "cards">
             size="sm"
             variant="outline"
             spacing={0}
@@ -554,9 +550,7 @@ export function PersonalAccountsSection({
             value={[viewMode]}
             onValueChange={(vals) => {
               const next = vals[0];
-              if (next === "table" || next === "cards") {
-                setViewMode(next);
-              }
+              if (next) setViewMode(next);
             }}
           >
             <ToggleGroupItem value="table" aria-label={t.connections.tableView}>
@@ -605,7 +599,8 @@ export function PersonalAccountsSection({
       ) : viewMode === "table" ? (
         <div className="flex flex-col gap-4">
           <Card padding="none">
-            <Table aria-label={t.connections.personalTab} className="density-compact">
+            <CardContent padding="none">
+              <Table aria-label={t.connections.personalTab} className="density-compact">
               <TableHeader>
                 <TableRow>
                   <TableHead>{t.connections.colAccount}</TableHead>
@@ -642,7 +637,7 @@ export function PersonalAccountsSection({
                           <div className="flex min-w-0 flex-col gap-0.5">
                             <div className="flex items-center gap-2">
                               <AccountColorDot colorTag={acc.color_tag} />
-                              <span className="max-w-44 truncate font-medium text-foreground">
+                              <span className="max-w-56 truncate font-medium text-foreground lg:max-w-80 xl:max-w-md 2xl:max-w-xl">
                                 {acc.label}
                               </span>
                               {isActiveWorkspace ? (
@@ -652,7 +647,7 @@ export function PersonalAccountsSection({
                               ) : null}
                             </div>
                             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                              <span className="max-w-40 truncate">
+                              <span className="max-w-52 truncate lg:max-w-80 xl:max-w-md 2xl:max-w-xl">
                                 {acc.display_name || acc.zalo_uid || "—"}
                               </span>
                               {acc.display_name && acc.zalo_uid ? (
@@ -660,6 +655,7 @@ export function PersonalAccountsSection({
                                   · {acc.zalo_uid}
                                 </span>
                               ) : null}
+                              {acc.zalo_uid ? <CopyButton value={acc.zalo_uid} /> : null}
                             </div>
                           </div>
                         </div>
@@ -674,7 +670,7 @@ export function PersonalAccountsSection({
                                 render={
                                   <span
                                     tabIndex={0}
-                                    className="max-w-48 truncate rounded-sm text-xs text-destructive-text outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
+                                    className="max-w-56 truncate rounded-sm text-xs text-destructive-text outline-none focus-visible:ring-3 focus-visible:ring-ring/30 lg:max-w-80 xl:max-w-md 2xl:max-w-xl"
                                   />
                                 }
                               >
@@ -709,9 +705,11 @@ export function PersonalAccountsSection({
                       </TableCell>
 
                       <TableCell className="text-muted-foreground tabular-nums">
-                        {acc.last_connected_at > 0
-                          ? formatRelativeTime(acc.last_connected_at, locale)
-                          : "—"}
+                        <FormattedTimestamp
+                          value={acc.last_connected_at}
+                          locale={locale}
+                          mode="relative"
+                        />
                       </TableCell>
 
                       <TableCell className="text-end">
@@ -814,7 +812,8 @@ export function PersonalAccountsSection({
                   );
                 })}
               </TableBody>
-            </Table>
+              </Table>
+            </CardContent>
           </Card>
           <ListPagination
             page={safePage}
@@ -825,7 +824,7 @@ export function PersonalAccountsSection({
         </div>
       ) : (
         <div className="flex flex-col gap-4">
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {paginatedAccounts.map((acc) => {
               const isBusy = busyIds.has(acc.id);
               const hasSession = accountHasSession(acc);
@@ -854,10 +853,13 @@ export function PersonalAccountsSection({
                           <AccountColorDot colorTag={acc.color_tag} />
                           <CardTitle render={<h2 />} className="truncate">{acc.label}</CardTitle>
                         </div>
-                        <CardDescription className="truncate">
-                          {acc.display_name && acc.zalo_uid
-                            ? `${acc.display_name} · ${acc.zalo_uid}`
-                            : acc.display_name || acc.zalo_uid || "—"}
+                        <CardDescription className="flex items-center gap-1 text-xs">
+                          <span className="min-w-0 truncate">
+                            {acc.display_name && acc.zalo_uid
+                              ? `${acc.display_name} · ${acc.zalo_uid}`
+                              : acc.display_name || acc.zalo_uid || "—"}
+                          </span>
+                          {acc.zalo_uid ? <CopyButton value={acc.zalo_uid} /> : null}
                         </CardDescription>
                       </div>
                     </div>
@@ -878,8 +880,8 @@ export function PersonalAccountsSection({
                     {acc.last_error && acc.status !== "paused_duplicate_session" ? (
                       <Alert variant="destructive">
                         <TriangleAlertIcon aria-hidden="true" />
-                        <AlertTitle>{t.connections.statusLabels[acc.status]}</AlertTitle>
-                        <AlertDescription className="line-clamp-3">{acc.last_error}</AlertDescription>
+                        <AlertTitle>{t.common.errorTitle}</AlertTitle>
+                        <AlertDescription className="wrap-break-word">{acc.last_error}</AlertDescription>
                       </Alert>
                     ) : null}
 
@@ -898,15 +900,15 @@ export function PersonalAccountsSection({
                           <span>{t.connections.proxyConfigured}</span>
                         </Badge>
                       ) : null}
-                      <span className="tabular-nums">
-                        {acc.last_connected_at > 0
-                          ? formatRelativeTime(acc.last_connected_at, locale)
-                          : "—"}
-                      </span>
+                      <FormattedTimestamp
+                        value={acc.last_connected_at}
+                        locale={locale}
+                        mode="relative"
+                      />
                     </div>
                   </CardContent>
 
-                  <Separator />
+                  <Separator className="mt-auto" />
 
                   <CardFooter className="flex flex-wrap items-center gap-2">
                     {acc.status === "connected" || acc.status === "connecting" ? (

@@ -3,6 +3,7 @@ import {
   ArrowDownIcon,
   ArrowUpIcon,
   BotIcon,
+  CircleAlertIcon,
   CircleCheckIcon,
   CircleDotIcon,
   CirclePauseIcon,
@@ -17,7 +18,7 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { useI18n } from "@/i18n/context";
-import type { TaskPriority, TaskStatus, ThreadMode } from "@/lib/api";
+import type { ProbeAvailability, TaskPriority, TaskStatus, ThreadMode } from "@/lib/api";
 
 export function isTaskStatus(value: string): value is TaskStatus {
   return (
@@ -214,4 +215,47 @@ export function BotStatusBadge({
       <span>{label}</span>
     </Badge>
   );
+}
+
+export function AvailabilityBadge({
+  status,
+  className,
+}: {
+  status: ProbeAvailability;
+  className?: string;
+}) {
+  const { t } = useI18n();
+  const label = t.status.availability[status];
+
+  switch (status) {
+    case "available":
+      return (
+        <Badge variant="success" data-status-indicator="" className={className}>
+          <CircleCheckIcon data-icon="inline-start" aria-hidden="true" />
+          <span>{label}</span>
+        </Badge>
+      );
+    case "unconfigured":
+      return (
+        <Badge variant="warning" data-status-indicator="" className={className}>
+          <TriangleAlertIcon data-icon="inline-start" aria-hidden="true" />
+          <span>{label}</span>
+        </Badge>
+      );
+    case "error":
+      return (
+        <Badge variant="destructive" data-status-indicator="" className={className}>
+          <CircleAlertIcon data-icon="inline-start" aria-hidden="true" />
+          <span>{label}</span>
+        </Badge>
+      );
+    case "unavailable":
+    default:
+      return (
+        <Badge variant="muted" data-status-indicator="" className={className}>
+          <CircleAlertIcon data-icon="inline-start" aria-hidden="true" />
+          <span>{label}</span>
+        </Badge>
+      );
+  }
 }

@@ -1,6 +1,7 @@
 package zalo
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -292,9 +293,73 @@ func (m *Manager) currentTime() time.Time {
 	return fn()
 }
 
+// AccountRuntimeTelemetry captures live runtime telemetry for one Personal Zalo account.
+type AccountRuntimeTelemetry struct {
+	WSConnected bool
+	Limiter     antiban.LimiterStats
+}
+
+// TelemetrySnapshot captures read-only queue and runtime telemetry for Personal Zalo accounts.
+type TelemetrySnapshot struct {
+	EventQueueDepth    int
+	EventQueueCapacity int
+	Accounts           map[string]AccountRuntimeTelemetry
+}
+
 // Events returns the unified incoming event stream across all managed accounts.
 func (m *Manager) Events() <-chan IncomingEvent {
 	return m.events
+}
+
+// EventQueueStats returns the current depth and capacity of the incoming Zalo event channel.
+func (m *Manager) EventQueueStats() (depth, capacity int) {
+	if m == nil || m.events == nil {
+		return 0, 0
+	}
+	return len(m.events), cap(m.events)
+}
+
+// TelemetrySnapshot returns a read-only telemetry snapshot of the incoming event queue
+// and all active account runtimes.
+func (m *Manager) TelemetrySnapshot(ctx context.Context) TelemetrySnapshot {
+	if m == nil {
+		return TelemetrySnapshot{Accounts: map[string]AccountRuntimeTelemetry{}}
+	}
+	depth, capacity := m.EventQueueStats()
+	if ctx != nil && ctx.Err() != nil {
+		return TelemetrySnapshot{
+			EventQueueDepth:    depth,
+			EventQueueCapacity: capacity,
+			Accounts:           map[string]AccountRuntimeTelemetry{},
+		}
+	}
+
+	m.mu.RLock()
+	runtimes := make([]*accountRuntime, 0, len(m.runtimes))
+	for _, rt := range m.runtimes {
+		runtimes = append(runtimes, rt)
+	}
+	m.mu.RUnlock()
+
+	accounts := make(map[string]AccountRuntimeTelemetry, len(runtimes))
+	for _, rt := range runtimes {
+		rt.mu.RLock()
+		id := rt.accountID
+		listener := rt.wsListener
+		limiter := rt.limiter
+		rt.mu.RUnlock()
+
+		accounts[id] = AccountRuntimeTelemetry{
+			WSConnected: listener.IsConnected(),
+			Limiter:     limiter.Stats(),
+		}
+	}
+
+	return TelemetrySnapshot{
+		EventQueueDepth:    depth,
+		EventQueueCapacity: capacity,
+		Accounts:           accounts,
+	}
 }
 
 // Start loads persisted accounts from SQLite + Vault and starts enabled runtimes.
@@ -1862,7 +1927,7 @@ func (m *Manager) handleWSEvent(ctx context.Context, rt *accountRuntime, ev ws.E
 	case ws.EventKindUploadAttachment:
 		m.handleUploadWSEvent(ctx, rt.accountID, ev)
 	case ws.EventKindFriendEvent:
-		m.handleFriendWSEvent(ctx, rt.accountID, ev)
+		m.handleFriendWSEvent(ctx, rt.accountID, selfUID, ev)
 	case ws.EventKindGroupEvent:
 		m.handleGroupWSEvent(ctx, rt.accountID, ev)
 	case ws.EventKindSyncEvent:
@@ -2191,83 +2256,146 @@ func (m *Manager) handleUploadWSEvent(ctx context.Context, accountID string, ev 
 	})
 }
 
-func (m *Manager) handleFriendWSEvent(ctx context.Context, accountID string, ev ws.Event) {
+func (m *Manager) handleFriendWSEvent(ctx context.Context, accountID, selfUID string, ev ws.Event) {
 	if ev.Control == nil {
 		return
 	}
 	c := ev.Control
-	target := string(c.TargetUID)
-	if target == "" {
-		target = string(c.ActorUID)
+	var rawFields struct {
+		FromUID wire.FlexibleString `json:"fromUid"`
+		ToUID   wire.FlexibleString `json:"toUid"`
+		Src     int                 `json:"src"`
+		Message string              `json:"message"`
+		Msg     string              `json:"msg"`
+	}
+	if rawTrim := bytes.TrimSpace(c.RawData); len(rawTrim) > 0 && rawTrim[0] == '{' {
+		_ = json.Unmarshal(rawTrim, &rawFields)
+	}
+	fromUID := string(rawFields.FromUID)
+	toUID := string(rawFields.ToUID)
+	var peer string
+	switch {
+	case fromUID != "" && fromUID != selfUID:
+		peer = fromUID
+	case toUID != "" && toUID != selfUID:
+		peer = toUID
+	case string(c.TargetUID) != "" && string(c.TargetUID) != selfUID:
+		peer = string(c.TargetUID)
+	case string(c.ActorUID) != "" && string(c.ActorUID) != selfUID:
+		peer = string(c.ActorUID)
 	}
 	now := m.currentTime().Unix()
 
+	actorUID := firstNonEmptyString(fromUID, string(c.ActorUID))
+	threadID := peer
+	eventTargetUID := peer
+	var senderName, eventText string
+
 	switch c.SubType {
 	case wire.FriendSubTypeAdd:
-		if target != "" {
+		if peer != "" {
 			_, _ = m.db.SQL().ExecContext(ctx, `
 				INSERT INTO zalo_contacts (account_id, user_id, is_friend, updated_at)
 				VALUES (?, ?, 1, ?)
 				ON CONFLICT(account_id, user_id) DO UPDATE SET is_friend = 1, updated_at = excluded.updated_at
-			`, accountID, target, now)
-			_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND user_id = ?`, accountID, target)
+			`, accountID, peer, now)
+			_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND user_id = ?`, accountID, peer)
 			m.db.MarkDirty()
 		}
 	case wire.FriendSubTypeRemove:
-		if target != "" {
-			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_contacts SET is_friend = 0, updated_at = ? WHERE account_id = ? AND user_id = ?`, now, accountID, target)
+		if peer != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_contacts SET is_friend = 0, updated_at = ? WHERE account_id = ? AND user_id = ?`, now, accountID, peer)
 			m.db.MarkDirty()
 		}
 	case wire.FriendSubTypeRequest:
-		if target != "" {
+		if peer != "" {
+			dir := friendReqDirReceived
+			if selfUID != "" && fromUID == selfUID && toUID != "" {
+				dir = "sent"
+			}
+			msg := firstNonEmptyString(rawFields.Message, rawFields.Msg)
+			eventText = msg
 			_, _ = m.db.SQL().ExecContext(ctx, `
-				INSERT INTO zalo_friend_requests (account_id, user_id, direction, created_at, updated_at)
-				VALUES (?, ?, 'received', ?, ?)
-				ON CONFLICT(account_id, user_id, direction) DO UPDATE SET updated_at = excluded.updated_at
-			`, accountID, target, now, now)
+				INSERT INTO zalo_friend_requests (account_id, user_id, direction, message, source, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(account_id, user_id, direction) DO UPDATE SET
+					message = CASE WHEN excluded.message != '' THEN excluded.message ELSE zalo_friend_requests.message END,
+					source = CASE WHEN excluded.source != 0 THEN excluded.source ELSE zalo_friend_requests.source END,
+					updated_at = excluded.updated_at
+			`, accountID, peer, dir, msg, rawFields.Src, now, now)
+			var contactName string
+			_ = m.db.SQL().QueryRowContext(ctx, `
+				SELECT COALESCE(NULLIF(display_name, ''), zalo_name)
+				FROM zalo_contacts
+				WHERE account_id = ? AND user_id = ?
+				LIMIT 1
+			`, accountID, peer).Scan(&contactName)
+			senderName = strings.TrimSpace(contactName)
 			m.db.MarkDirty()
 		}
 	case wire.FriendSubTypeUndoRequest, wire.FriendSubTypeRejectRequest:
-		if target != "" {
-			_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND user_id = ?`, accountID, target)
+		seenDel := make(map[string]struct{}, 4)
+		for _, candidate := range []string{peer, fromUID, toUID, string(c.TargetUID), string(c.ActorUID)} {
+			if candidate == "" || candidate == selfUID {
+				continue
+			}
+			if _, ok := seenDel[candidate]; ok {
+				continue
+			}
+			seenDel[candidate] = struct{}{}
+			_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_friend_requests WHERE account_id = ? AND user_id = ?`, accountID, candidate)
+		}
+		if len(seenDel) > 0 {
 			m.db.MarkDirty()
 		}
 	case wire.FriendSubTypeSeenFriendReq:
-		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_friend_requests SET is_seen = 1, updated_at = ? WHERE account_id = ? AND direction = 'received'`, now, accountID)
+		switch {
+		case len(c.TargetUIDs) > 0:
+			for _, uid := range c.TargetUIDs {
+				if uid == "" || uid == selfUID {
+					continue
+				}
+				_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_friend_requests SET is_seen = 1, updated_at = ? WHERE account_id = ? AND user_id = ? AND direction = 'received'`, now, accountID, uid)
+			}
+		case peer != "":
+			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_friend_requests SET is_seen = 1, updated_at = ? WHERE account_id = ? AND user_id = ? AND direction = 'received'`, now, accountID, peer)
+		default:
+			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_friend_requests SET is_seen = 1, updated_at = ? WHERE account_id = ? AND direction = 'received'`, now, accountID)
+		}
 		m.db.MarkDirty()
 	case wire.FriendSubTypeBlock:
-		if target != "" {
+		if peer != "" {
 			_, _ = m.db.SQL().ExecContext(ctx, `
 				INSERT INTO zalo_contacts (account_id, user_id, is_blocked, updated_at)
 				VALUES (?, ?, 1, ?)
 				ON CONFLICT(account_id, user_id) DO UPDATE SET is_blocked = 1, updated_at = excluded.updated_at
-			`, accountID, target, now)
+			`, accountID, peer, now)
 			m.db.MarkDirty()
 		}
 	case wire.FriendSubTypeUnblock:
-		if target != "" {
-			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_contacts SET is_blocked = 0, updated_at = ? WHERE account_id = ? AND user_id = ?`, now, accountID, target)
+		if peer != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_contacts SET is_blocked = 0, updated_at = ? WHERE account_id = ? AND user_id = ?`, now, accountID, peer)
 			m.db.MarkDirty()
 		}
 	case wire.FriendSubTypeBlockCall, wire.FriendSubTypeUnblockCall:
 		// Emitted to realtime listeners; call-block state is not stored separately.
 	case wire.FriendSubTypePinCreate:
-		if target != "" {
-			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_conversations SET is_pinned = 1, updated_at = ? WHERE account_id = ? AND thread_id = ?`, now, accountID, target)
+		if peer != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_conversations SET is_pinned = 1, updated_at = ? WHERE account_id = ? AND thread_id = ?`, now, accountID, peer)
 			m.db.MarkDirty()
 		}
 	case wire.FriendSubTypePinUnpin:
-		if target != "" {
-			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_conversations SET is_pinned = 0, updated_at = ? WHERE account_id = ? AND thread_id = ?`, now, accountID, target)
+		if peer != "" {
+			_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_conversations SET is_pinned = 0, updated_at = ? WHERE account_id = ? AND thread_id = ?`, now, accountID, peer)
 			m.db.MarkDirty()
 		}
 	case wire.FriendSubTypeAlias:
-		if target != "" && len(c.RawData) > 0 {
+		if peer != "" && len(c.RawData) > 0 {
 			var aliasData struct {
 				Alias string `json:"alias"`
 			}
 			if json.Unmarshal(c.RawData, &aliasData) == nil {
-				m.syncContactAlias(ctx, accountID, target, aliasData.Alias, now)
+				m.syncContactAlias(ctx, accountID, peer, aliasData.Alias, now)
 			}
 		}
 	}
@@ -2275,11 +2403,13 @@ func (m *Manager) handleFriendWSEvent(ctx context.Context, accountID string, ev 
 	m.emitEvent(ctx, IncomingEvent{
 		AccountID:   accountID,
 		Type:        EventFriendEvent,
-		ThreadID:    target,
+		ThreadID:    threadID,
 		ThreadType:  defaultThreadUser,
+		SenderName:  senderName,
+		Text:        eventText,
 		SubType:     c.SubType,
-		ActorUID:    string(c.ActorUID),
-		TargetUID:   string(c.TargetUID),
+		ActorUID:    actorUID,
+		TargetUID:   eventTargetUID,
 		TargetUIDs:  c.TargetUIDs,
 		RawPayload:  c.RawData,
 		TimestampMs: int64(c.TS),
@@ -3375,21 +3505,21 @@ func (m *Manager) handleSyncV2Event(ctx context.Context, rt *accountRuntime, sel
 
 func (m *Manager) setRuntimeStatus(ctx context.Context, rt *accountRuntime, status AccountStatus, reason string) {
 	now := m.currentTime().Unix()
+	sanitizedReason := logging.SanitizeString(reason)
 	rt.mu.Lock()
 	prevStatus := rt.status
-	if prevStatus == status && (rt.lastError == reason || status == StatusPausedDuplicateSession) {
+	if prevStatus == status && (rt.lastError == sanitizedReason || status == StatusPausedDuplicateSession) {
 		rt.mu.Unlock()
 		return
 	}
 	rt.status = status
-	rt.lastError = reason
+	rt.lastError = sanitizedReason
 	if status == StatusPausedDuplicateSession {
 		rt.enabled = false
 	}
 	rt.mu.Unlock()
 
 	if prevStatus != status {
-		sanitizedReason := logging.SanitizeString(reason)
 		switch status {
 		case StatusPausedDuplicateSession, StatusRateLimited, StatusError:
 			m.logger.Warn("zalo account status changed",
@@ -3412,9 +3542,9 @@ func (m *Manager) setRuntimeStatus(ctx context.Context, rt *accountRuntime, stat
 	case StatusConnected:
 		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET status = ?, last_error = '', last_connected_at = ?, updated_at = ? WHERE id = ?`, string(status), now, now, rt.accountID)
 	case StatusPausedDuplicateSession:
-		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET status = ?, last_error = ?, enabled = 0, updated_at = ? WHERE id = ?`, string(status), reason, now, rt.accountID)
+		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET status = ?, last_error = ?, enabled = 0, updated_at = ? WHERE id = ?`, string(status), sanitizedReason, now, rt.accountID)
 	case StatusDisconnected, StatusQRPending, StatusConnecting, StatusRateLimited, StatusError:
-		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET status = ?, last_error = ?, updated_at = ? WHERE id = ?`, string(status), reason, now, rt.accountID)
+		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE zalo_accounts SET status = ?, last_error = ?, updated_at = ? WHERE id = ?`, string(status), sanitizedReason, now, rt.accountID)
 	}
 	m.db.MarkDirty()
 
@@ -3422,7 +3552,7 @@ func (m *Manager) setRuntimeStatus(ctx context.Context, rt *accountRuntime, stat
 		AccountID:   rt.accountID,
 		Type:        EventStatusChange,
 		NewStatus:   status,
-		Reason:      reason,
+		Reason:      sanitizedReason,
 		TimestampMs: m.currentTime().UnixMilli(),
 	})
 }

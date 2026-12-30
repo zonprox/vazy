@@ -121,6 +121,7 @@ export function ZaloProductsSection({
   const [prodPrice, setProdPrice] = React.useState("");
   const [prodDesc, setProdDesc] = React.useState("");
   const [prodPhotos, setProdPhotos] = React.useState<string[]>([]);
+  const [touched, setTouched] = React.useState<{ name?: boolean; price?: boolean }>({});
   const [errors, setErrors] = React.useState<{
     catalog?: string;
     name?: string;
@@ -156,9 +157,9 @@ export function ZaloProductsSection({
     return products.slice(start, start + PAGE_SIZE);
   }, [products, safePage]);
 
-  const catalogSelectItems = React.useMemo(
+  const catalogSelectItems = React.useMemo<Array<{ value: string | null; label: string }>>(
     () => [
-      { value: null as string | null, label: t.common.selectOptionPlaceholder },
+      { value: null, label: t.common.selectOptionPlaceholder },
       ...catalogs.map((c) => ({
         value: c.id,
         label: c.name,
@@ -174,6 +175,7 @@ export function ZaloProductsSection({
     setProdPrice("");
     setProdDesc("");
     setProdPhotos([]);
+    setTouched({});
     setErrors({});
     setDialogOpen(true);
   };
@@ -185,6 +187,7 @@ export function ZaloProductsSection({
     setProdPrice(prod.price);
     setProdDesc(prod.description);
     setProdPhotos(prod.photo_urls);
+    setTouched({});
     setErrors({});
     setDialogOpen(true);
   };
@@ -381,7 +384,7 @@ export function ZaloProductsSection({
                     </Tooltip>
                   </ItemActions>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                  <ContextMenuContent finalFocus={menuFinalFocus}>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{prod.name}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -535,6 +538,7 @@ export function ZaloProductsSection({
                     onKeyDown={blockImeEnter}
                     onChange={(e) => {
                       setProdName(e.target.value);
+                      setTouched((prev) => (prev.name ? prev : { ...prev, name: true }));
                       if (errors.name && e.target.value.trim()) {
                         setErrors((prev) => {
                           const next = { ...prev };
@@ -544,7 +548,7 @@ export function ZaloProductsSection({
                       }
                     }}
                     onBlur={() => {
-                      if (!prodName.trim()) {
+                      if (touched.name && !prodName.trim()) {
                         setErrors((prev) => ({ ...prev, name: t.common.fieldRequired }));
                       }
                     }}
@@ -566,6 +570,7 @@ export function ZaloProductsSection({
                     id="zalo-prod-price"
                     required
                     disabled={formBusy}
+                    inputMode="decimal"
                     className="tabular-nums"
                     value={prodPrice}
                     aria-invalid={Boolean(errors.price)}
@@ -574,6 +579,7 @@ export function ZaloProductsSection({
                     onKeyDown={blockImeEnter}
                     onChange={(e) => {
                       setProdPrice(e.target.value);
+                      setTouched((prev) => (prev.price ? prev : { ...prev, price: true }));
                       if (errors.price && e.target.value.trim()) {
                         setErrors((prev) => {
                           const next = { ...prev };
@@ -583,7 +589,7 @@ export function ZaloProductsSection({
                       }
                     }}
                     onBlur={() => {
-                      if (!prodPrice.trim()) {
+                      if (touched.price && !prodPrice.trim()) {
                         setErrors((prev) => ({ ...prev, price: t.common.fieldRequired }));
                       }
                     }}
@@ -601,7 +607,6 @@ export function ZaloProductsSection({
                     id="zalo-prod-desc"
                     disabled={formBusy}
                     rows={3}
-                    className="max-h-48 overflow-y-auto"
                     value={prodDesc}
                     onCompositionEnd={onCompositionEnd}
                     onKeyDown={blockImeEnter}

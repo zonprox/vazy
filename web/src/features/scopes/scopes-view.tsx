@@ -33,7 +33,7 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
-import { Card } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   ContextMenu,
@@ -85,7 +85,7 @@ import {
   type ThreadMode,
 } from "@/lib/api";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
-import { useSyncProgress, useWorkspace } from "@/lib/workspace-context";
+import { usePageShell, useSyncProgress, useWorkspace } from "@/lib/workspace-context";
 import {
   ScopeReplyForm,
   type ScopeReplyFormHandle,
@@ -345,6 +345,21 @@ export default function ScopesView() {
     return { all: scopes.length, checked, direct, groups };
   }, [scopes]);
 
+  const activeFilterBreadcrumb = React.useMemo(() => {
+    switch (filter) {
+      case "checked":
+        return interpolate(t.scopes.filterChecked, { count: formatNumber(counts.checked, locale) });
+      case "user":
+        return interpolate(t.scopes.filterDirect, { count: formatNumber(counts.direct, locale) });
+      case "group":
+        return interpolate(t.scopes.filterGroups, { count: formatNumber(counts.groups, locale) });
+      default:
+        return null;
+    }
+  }, [filter, counts.checked, counts.direct, counts.groups, locale, t.scopes]);
+
+  usePageShell({ route: "scopes", subBreadcrumb: activeFilterBreadcrumb });
+
   const deferredQuery = React.useDeferredValue(query);
   const filtered = React.useMemo(() => {
     return scopes.filter((s) => {
@@ -451,24 +466,16 @@ export default function ScopesView() {
     nextScope: ScopeDTO,
     opts?: { fromWizard?: boolean },
   ): Promise<boolean> => {
-    let scopeToSave = nextScope;
+    const scopeToSave = nextScope;
     if (
       scopeToSave.quiet_hours?.enabled &&
       (scopeToSave.quiet_hours.start || "22:00") === (scopeToSave.quiet_hours.end || "07:00")
     ) {
-      if (opts?.fromWizard) {
-        scopeToSave = {
-          ...scopeToSave,
-          quiet_hours: {
-            ...scopeToSave.quiet_hours,
-            enabled: false,
-          },
-        };
-      } else {
-        toast.add({ title: t.scopes.quietHoursSameTimeError, type: "warning" });
+      toast.add({ title: t.scopes.quietHoursSameTimeError, type: "warning" });
+      if (!opts?.fromWizard) {
         scopeFormRef.current?.focusQuietStart();
-        return false;
       }
+      return false;
     }
     const reqAccountId = activeAccountIdRef.current;
     const payload = buildScopeUpdatePayload(scopeToSave);
@@ -571,14 +578,14 @@ export default function ScopesView() {
 
       {scopes.length > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <ToggleGroup
+          <ToggleGroup<ScopeFilter>
             size="sm"
             variant="outline"
             spacing={0}
             aria-label={t.scopes.colThread}
             value={[filter]}
             onValueChange={(vals) => {
-              const next = vals[0] as ScopeFilter | undefined;
+              const next = vals[0];
               if (next) setFilter(next);
             }}
           >
@@ -662,7 +669,8 @@ export default function ScopesView() {
       ) : (
         <div className="flex flex-col gap-4">
         <Card padding="none">
-          <Table aria-label={t.scopes.title} className="density-compact">
+          <CardContent padding="none">
+            <Table aria-label={t.scopes.title} className="density-compact">
             <TableHeader>
               <TableRow>
                 <TableHead className="w-12">{t.scopes.colRead}</TableHead>
@@ -731,7 +739,7 @@ export default function ScopesView() {
                             )}
                           </AvatarFallback>
                         </Avatar>
-                        <div className="max-w-36 min-w-0">
+                        <div className="max-w-56 min-w-0 lg:max-w-80 xl:max-w-md 2xl:max-w-xl">
                           <p
                             className={cn(
                               "truncate font-medium",
@@ -766,7 +774,7 @@ export default function ScopesView() {
                     </TableCell>
                     <TableCell>
                       {isChecked ? (
-                        <ToggleGroup
+                        <ToggleGroup<ThreadMode>
                           size="xs"
                           variant="outline"
                           spacing={0}
@@ -774,7 +782,7 @@ export default function ScopesView() {
                           aria-label={interpolate(t.scopes.modeAria, { name: threadLabel })}
                           value={[scope.mode]}
                           onValueChange={(vals) => {
-                            const next = vals[0] as ThreadMode | undefined;
+                            const next = vals[0];
                             if (next) void handleModeChange(scope, next);
                           }}
                         >
@@ -942,7 +950,8 @@ export default function ScopesView() {
                 );
               })}
             </TableBody>
-          </Table>
+            </Table>
+          </CardContent>
         </Card>
         <ListPagination
           page={safePage}
@@ -958,9 +967,22 @@ export default function ScopesView() {
         busy={saving}
         onOpenChange={(open) => !open && setEditing(null)}
       >
-        <ResponsiveDialogContent className="sm:max-w-xl">
+        <ResponsiveDialogContent
+          className="sm:max-w-xl"
+          initialFocus={() => {
+            scopeFormRef.current?.focusPrimary();
+            return false;
+          }}
+        >
           <ResponsiveDialogHeader>
-            <ResponsiveDialogTitle>{t.scopes.personaDialogTitle}</ResponsiveDialogTitle>
+            <div className="flex flex-wrap items-center gap-2">
+              <ResponsiveDialogTitle>{t.scopes.personaDialogTitle}</ResponsiveDialogTitle>
+              {editing ? (
+                <Badge variant="secondary" className="max-w-52">
+                  <span className="truncate">{editing.display_name || editing.thread_id}</span>
+                </Badge>
+              ) : null}
+            </div>
             <ResponsiveDialogDescription>
               {t.scopes.personaDialogDescription}
             </ResponsiveDialogDescription>

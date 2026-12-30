@@ -65,24 +65,22 @@ export function ChatSettingsSection({
   };
 
   if (loading && !settings) {
-    return <SectionLoadingSkeleton variant="form" rows={2} className="max-w-2xl" />;
+    return <SectionLoadingSkeleton variant="split" rows={2} />;
   }
 
   if (!settings) {
     return (
-      <div className="max-w-2xl">
-        <LoadErrorAlert
-          message={error || t.common.errorGeneric}
-          {...(onRetry ? { onRetry } : {})}
-        />
-      </div>
+      <LoadErrorAlert
+        message={error || t.common.errorGeneric}
+        {...(onRetry ? { onRetry } : {})}
+      />
     );
   }
 
   const isSaving = savingKey !== null;
 
   return (
-    <div className="flex max-w-2xl flex-col gap-6">
+    <div className="grid w-full gap-6 xl:grid-cols-2 xl:items-start">
       <Card>
         <CardHeader>
           <CardTitle render={<h2 />}>{t.settings.chatPrivacyTitle}</CardTitle>

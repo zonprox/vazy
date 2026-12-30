@@ -250,7 +250,7 @@ test.describe("Vazy Full-Stack Real Binary E2E Acceptance", () => {
       .analyze();
     expect(axeInbox.violations).toEqual([]);
 
-    // 8. Navigate across all 8 workspace routes against the real Go backend.
+    // 8. Navigate across all 9 workspace routes against the real Go backend.
     const navigateTo = async (label: string, expectedHeading: string) => {
       const trigger = page.locator('[data-sidebar="trigger"]');
       const mobileSheet = page.locator('[data-mobile="true"]');
@@ -274,8 +274,14 @@ test.describe("Vazy Full-Stack Real Binary E2E Acceptance", () => {
     await navigateTo("Scopes", "Scopes & Personas");
     await navigateTo("Connections", "Connections");
     await navigateTo("Assistant", "Assistant & Knowledge");
+    await navigateTo("System status", "System status");
 
     await navigateTo("Settings", "Settings");
+    if (!testInfo.project.name.includes("mobile")) {
+      const mainBox = await page.locator("main#main-content").boundingBox();
+      expect(mainBox).not.toBeNull();
+      expect(mainBox?.width ?? 0).toBeGreaterThanOrEqual(1100);
+    }
     await expect(page.getByRole("table")).toBeVisible();
     await expect(page.getByText("Google Gemini")).toBeVisible();
     await expect(page.getByText("OpenAI", { exact: true }).first()).toBeVisible();

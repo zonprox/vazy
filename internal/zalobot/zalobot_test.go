@@ -606,3 +606,61 @@ func TestSanitizeBotDescriptionUTF8SafeTruncation(t *testing.T) {
 		t.Fatalf("UTF-8 rune boundary broken: len=%d", len(trimmed))
 	}
 }
+
+func TestSendMessageParseModeOmitsTextStyles(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var rawBodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(body, &m)
+		mu.Lock()
+		rawBodies = append(rawBodies, m)
+		mu.Unlock()
+		out, _ := json.Marshal(map[string]any{
+			"ok":     true,
+			"result": Message{MessageID: "msg-1", Chat: Chat{ID: "owner-1"}, Text: "hi"},
+		})
+		_, _ = w.Write(out)
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, srv.Client())
+	ctx := t.Context()
+	token := "12345:secret"
+	styles := []TextStyle{{Offset: 0, Length: 2, Style: "bold"}}
+
+	if _, err := client.SendMessage(ctx, token, SendMessageRequest{
+		ChatID:     "owner-1",
+		Text:       "Hi",
+		ParseMode:  "markdown",
+		TextStyles: styles,
+	}); err != nil {
+		t.Fatalf("SendMessage(markdown + styles): %v", err)
+	}
+
+	if _, err := client.SendMessage(ctx, token, SendMessageRequest{
+		ChatID:     "owner-1",
+		Text:       "Hi",
+		TextStyles: styles,
+	}); err != nil {
+		t.Fatalf("SendMessage(styles only): %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(rawBodies) != 2 {
+		t.Fatalf("got %d requests, want 2", len(rawBodies))
+	}
+	if rawBodies[0]["parse_mode"] != "markdown" {
+		t.Fatalf("first request parse_mode = %#v, want markdown", rawBodies[0]["parse_mode"])
+	}
+	if _, hasStyles := rawBodies[0]["text_styles"]; hasStyles {
+		t.Fatalf("parse_mode must omit text_styles from JSON body, got %#v", rawBodies[0])
+	}
+	if _, hasStyles := rawBodies[1]["text_styles"]; !hasStyles {
+		t.Fatalf("expected text_styles when parse_mode is empty, got %#v", rawBodies[1])
+	}
+}

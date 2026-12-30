@@ -7,6 +7,7 @@ import {
   PlusIcon,
   SearchIcon,
   TrashIcon,
+  TriangleAlertIcon,
   UsersIcon,
 } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
@@ -24,6 +25,7 @@ import {
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
 import { SearchInput } from "@/components/search-input";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -124,6 +126,7 @@ function CreateGroupDialog({
   const nameInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [name, setName] = React.useState("");
+  const [nameTouched, setNameTouched] = React.useState(false);
   const [nameError, setNameError] = React.useState<string | null>(null);
   const [friendQuery, setFriendQuery] = React.useState("");
   const [selectedUids, setSelectedUids] = React.useState<Set<string>>(new Set());
@@ -132,6 +135,7 @@ function CreateGroupDialog({
   React.useEffect(() => {
     if (!open) return;
     setName("");
+    setNameTouched(false);
     setNameError(null);
     setFriendQuery("");
     setSelectedUids(new Set());
@@ -232,10 +236,11 @@ function CreateGroupDialog({
                   }}
                   onChange={(e) => {
                     setName(e.target.value);
+                    setNameTouched(true);
                     if (nameError && e.target.value.trim()) setNameError(null);
                   }}
                   onBlur={() => {
-                    if (!name.trim()) setNameError(t.common.fieldRequired);
+                    if (nameTouched && !name.trim()) setNameError(t.common.fieldRequired);
                   }}
                 />
                 {nameError ? (
@@ -347,18 +352,22 @@ function JoinGroupLinkDialog({
   const linkInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [link, setLink] = React.useState("");
+  const [linkTouched, setLinkTouched] = React.useState(false);
   const [linkError, setLinkError] = React.useState<string | null>(null);
   const [preview, setPreview] = React.useState<ZaloGroupLinkPreviewDTO | null>(null);
   const [previewing, setPreviewing] = React.useState(false);
   const [joining, setJoining] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
+  const [previewError, setPreviewError] = React.useState<string | null>(null);
+  const [joinError, setJoinError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (!open) return;
     setLink("");
+    setLinkTouched(false);
     setLinkError(null);
     setPreview(null);
-    setError(null);
+    setPreviewError(null);
+    setJoinError(null);
   }, [open]);
 
   const runPreview = async () => {
@@ -371,13 +380,14 @@ function JoinGroupLinkDialog({
     }
     setLinkError(null);
     setPreviewing(true);
-    setError(null);
+    setPreviewError(null);
+    setJoinError(null);
     try {
       const info = await zaloApi.groups.previewLink(accountId, trimmed);
       setPreview(info);
     } catch (err) {
       setPreview(null);
-      setError(err instanceof Error ? err.message : t.common.errorGeneric);
+      setPreviewError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
       setPreviewing(false);
     }
@@ -398,14 +408,14 @@ function JoinGroupLinkDialog({
     }
     setLinkError(null);
     setJoining(true);
-    setError(null);
+    setJoinError(null);
     try {
       await zaloApi.groups.joinLink(accountId, trimmed);
       toast.add({ title: t.contacts.groupJoinedToast, type: "success" });
       onOpenChange(false);
       await onJoined();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.errorGeneric);
+      setJoinError(err instanceof Error ? err.message : t.common.errorGeneric);
     } finally {
       setJoining(false);
     }
@@ -451,12 +461,14 @@ function JoinGroupLinkDialog({
                       }}
                       onChange={(e) => {
                         setLink(e.target.value);
+                        setLinkTouched(true);
                         if (linkError && e.target.value.trim()) setLinkError(null);
                         setPreview(null);
-                        setError(null);
+                        setPreviewError(null);
+                        setJoinError(null);
                       }}
                       onBlur={() => {
-                        if (!link.trim()) setLinkError(t.common.fieldRequired);
+                        if (linkTouched && !link.trim()) setLinkError(t.common.fieldRequired);
                       }}
                     />
                     <InputGroupAddon align="inline-end">
@@ -476,11 +488,19 @@ function JoinGroupLinkDialog({
               </FieldGroup>
             </form>
 
-            {error ? (
+            {previewError ? (
               <LoadErrorAlert
-                message={error}
+                message={previewError}
                 {...(link.trim() ? { onRetry: () => void runPreview() } : {})}
               />
+            ) : null}
+
+            {joinError ? (
+              <Alert variant="destructive">
+                <TriangleAlertIcon aria-hidden="true" />
+                <AlertTitle>{t.common.errorTitle}</AlertTitle>
+                <AlertDescription className="wrap-break-word">{joinError}</AlertDescription>
+              </Alert>
             ) : null}
 
             {preview ? (
@@ -495,7 +515,7 @@ function JoinGroupLinkDialog({
                     </Avatar>
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <CardTitle render={<h3 />} className="truncate text-sm">
+                        <CardTitle render={<h3 />} className="truncate">
                           {preview.name}
                         </CardTitle>
                         {preview.is_member ? (
@@ -660,9 +680,9 @@ export function GroupsTab({
   };
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <ToggleGroup
+        <ToggleGroup<"all" | "group" | "community">
           size="sm"
           variant="outline"
           spacing={0}
@@ -670,9 +690,7 @@ export function GroupsTab({
           value={[typeFilter]}
           onValueChange={(vals) => {
             const next = vals[0];
-            if (next === "all" || next === "group" || next === "community") {
-              setTypeFilter(next);
-            }
+            if (next) setTypeFilter(next);
           }}
         >
           <ToggleGroupItem value="all" className="tabular-nums">
@@ -714,7 +732,7 @@ export function GroupsTab({
       {invites.length > 0 ? (
         <Card>
           <CardHeader>
-            <CardTitle render={<h2 />} className="flex items-center gap-2 text-base">
+            <CardTitle render={<h2 />} className="flex items-center gap-2">
               <span>{t.contacts.invitesHeading}</span>
               <Badge variant="secondary" className="tabular-nums">
                 {formatNumber(invites.length, locale)}
@@ -722,7 +740,7 @@ export function GroupsTab({
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <ItemGroup className="grid gap-3 md:grid-cols-2">
+            <ItemGroup className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
               {invites.map((invite) => {
                 const isBusy = busyInviteId === invite.group_id;
                 const anyInviteBusy = busyInviteId !== null;
@@ -757,6 +775,7 @@ export function GroupsTab({
                           type="button"
                           size="sm"
                           disabled={anyInviteBusy}
+                          aria-label={`${t.contacts.acceptInviteAction} — ${inviteName}`}
                           onClick={() => void handleJoinInvite(invite)}
                         >
                           {isBusy ? (
@@ -774,7 +793,7 @@ export function GroupsTab({
                                 variant="ghost"
                                 size="icon-sm"
                                 disabled={anyInviteBusy}
-                                aria-label={t.contacts.declineInviteAction}
+                                aria-label={`${t.contacts.declineInviteAction} — ${inviteName}`}
                                 onClick={() => setConfirmDeleteInvite(invite)}
                               />
                             }
@@ -785,7 +804,7 @@ export function GroupsTab({
                         </Tooltip>
                       </ItemActions>
                     </ContextMenuTrigger>
-                    <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                    <ContextMenuContent finalFocus={menuFinalFocus}>
                       <ContextMenuGroup>
                         <ContextMenuLabel className="truncate">{inviteName}</ContextMenuLabel>
                       </ContextMenuGroup>
@@ -860,10 +879,12 @@ export function GroupsTab({
         </Empty>
       ) : (
         <div className="flex flex-col gap-4">
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          <h2 className="sr-only">{t.contacts.groupsTab}</h2>
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {paginatedGroups.map((group) => {
               const avatarSrc = sanitizeImageSrc(group.avatar_url);
               const isCommunity = group.group_type === 2;
+              const groupLabel = group.name || group.group_id;
 
               return (
                 <ContextMenu key={group.group_id}>
@@ -874,13 +895,13 @@ export function GroupsTab({
                   <CardHeader>
                     <div className="flex items-start gap-3">
                       <Avatar size="lg" className="shrink-0">
-                        {avatarSrc ? <AvatarImage src={avatarSrc} alt={group.name} /> : null}
-                        <AvatarFallback>{initialsFromName(group.name)}</AvatarFallback>
+                        {avatarSrc ? <AvatarImage src={avatarSrc} alt={groupLabel} /> : null}
+                        <AvatarFallback>{initialsFromName(groupLabel)}</AvatarFallback>
                       </Avatar>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <CardTitle render={<h3 />} className="truncate text-sm">
-                            {group.name || group.group_id}
+                          <CardTitle render={<h3 />} className="truncate">
+                            {groupLabel}
                           </CardTitle>
                           {isCommunity ? (
                             <Badge variant="secondary">{t.contacts.communityBadge}</Badge>
@@ -901,11 +922,9 @@ export function GroupsTab({
                         {group.description}
                       </p>
                     </CardContent>
-                  ) : (
-                    <div className="flex-1" />
-                  )}
+                  ) : null}
 
-                  <Separator />
+                  <Separator className="mt-auto" />
 
                   <CardFooter className="flex flex-wrap items-center gap-2">
                     <Button
@@ -913,6 +932,7 @@ export function GroupsTab({
                       variant="outline"
                       size="sm"
                       className="flex-1"
+                      aria-label={`${t.contacts.messageAction} — ${groupLabel}`}
                       onClick={() => onOpenGroupChat(group)}
                     >
                       <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
@@ -929,10 +949,10 @@ export function GroupsTab({
                     ) : null}
                   </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-48">
+                  <ContextMenuContent>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">
-                        {group.name || group.group_id}
+                        {groupLabel}
                       </ContextMenuLabel>
                     </ContextMenuGroup>
                     <ContextMenuSeparator />

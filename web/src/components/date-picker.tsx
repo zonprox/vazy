@@ -73,14 +73,13 @@ export function DatePicker({
         <Button
           id={id}
           type="button"
-          variant="outline"
+          variant="input"
+          size="input"
           disabled={disabled}
+          data-placeholder={!selected || undefined}
           aria-invalid={invalid || undefined}
           aria-describedby={describedBy}
-          className={cn(
-            "h-11 min-w-0 flex-1 justify-start font-normal tabular-nums md:h-9",
-            !selected && "text-muted-foreground",
-          )}
+          className="min-w-0 flex-1 justify-start tabular-nums"
         />
       }
     >
@@ -143,9 +142,8 @@ export function DatePicker({
             render={
               <Button
                 type="button"
-                variant="outline"
-                size="icon"
-                className="size-11 md:size-9"
+                variant="input"
+                size="icon-input"
                 aria-label={t.common.clearDate}
                 onClick={() => onValueChange("")}
               />
@@ -190,12 +188,23 @@ export function DateTimePicker({
   const timeInputId = React.useId();
 
   const parsed = React.useMemo(() => parseLocalDateTimeValue(value), [value]);
+  const [month, setMonth] = React.useState<Date>(() => parsed?.date ?? new Date());
   const calendarLocale = locale === "vi" ? vi : enUS;
   const currentTime = parsed?.time ?? defaultTime;
   const displayLabel = parsed
     ? formatDateTime(parsed.date.getTime(), locale)
     : (placeholder ?? t.common.pickDateTime);
   const showClear = clearable && Boolean(parsed) && !disabled;
+
+  const handleOpenChange = React.useCallback(
+    (nextOpen: boolean) => {
+      if (nextOpen) {
+        setMonth(parsed?.date ?? new Date());
+      }
+      setOpen(nextOpen);
+    },
+    [parsed?.date],
+  );
 
   const commitDateAndTime = (date: Date, time: string) => {
     const safeTime = /^\d{2}:\d{2}$/.test(time) ? time : defaultTime;
@@ -208,14 +217,13 @@ export function DateTimePicker({
         <Button
           id={id}
           type="button"
-          variant="outline"
+          variant="input"
+          size="input"
           disabled={disabled}
+          data-placeholder={!parsed || undefined}
           aria-invalid={invalid || undefined}
           aria-describedby={describedBy}
-          className={cn(
-            "h-11 min-w-0 flex-1 justify-start font-normal tabular-nums md:h-9",
-            !parsed && "text-muted-foreground",
-          )}
+          className="min-w-0 flex-1 justify-start tabular-nums"
         />
       }
     >
@@ -226,16 +234,18 @@ export function DateTimePicker({
 
   return (
     <ButtonGroup className={cn("w-full", className)}>
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={open} onOpenChange={handleOpenChange}>
         {triggerButton}
         <PopoverContent align="start" className="w-auto p-0">
           <Calendar
             mode="single"
             locale={calendarLocale}
-            defaultMonth={parsed?.date ?? new Date()}
+            month={month}
+            onMonthChange={setMonth}
             {...(parsed?.date ? { selected: parsed.date } : {})}
             onSelect={(day) => {
               if (!day) return;
+              setMonth(day);
               commitDateAndTime(day, currentTime);
             }}
           />
@@ -267,6 +277,7 @@ export function DateTimePicker({
                 size="xs"
                 onClick={() => {
                   const now = new Date();
+                  setMonth(now);
                   commitDateAndTime(
                     now,
                     parsed?.time ?? `${pad2(now.getHours())}:${pad2(now.getMinutes())}`,
@@ -303,9 +314,8 @@ export function DateTimePicker({
             render={
               <Button
                 type="button"
-                variant="outline"
-                size="icon"
-                className="size-11 md:size-9"
+                variant="input"
+                size="icon-input"
                 aria-label={t.common.clearDate}
                 onClick={() => onValueChange("")}
               />

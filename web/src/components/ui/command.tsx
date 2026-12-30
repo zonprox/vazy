@@ -100,7 +100,7 @@ function CommandInput({
             onKeyDown?.(event)
           }}
           className={cn(
-            "flex-1 bg-transparent pe-3 text-sm outline-hidden placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50",
+            "flex-1 bg-transparent pe-3 text-base outline-hidden placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 md:text-sm",
             className
           )}
           {...props}

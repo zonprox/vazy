@@ -310,7 +310,7 @@ export function FriendsTab({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <ToggleGroup
+        <ToggleGroup<"all" | "online" | "close">
           size="sm"
           variant="outline"
           spacing={0}
@@ -318,9 +318,7 @@ export function FriendsTab({
           value={[filter]}
           onValueChange={(vals) => {
             const next = vals[0];
-            if (next === "all" || next === "online" || next === "close") {
-              setFilter(next);
-            }
+            if (next) setFilter(next);
           }}
         >
           <ToggleGroupItem value="all" className="tabular-nums">
@@ -383,7 +381,8 @@ export function FriendsTab({
         </Empty>
       ) : (
         <div className="flex flex-col gap-4">
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+        <h2 className="sr-only">{t.contacts.friendsTab}</h2>
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
           {paginatedFriends.map((contact) => {
             const name = contactLabel(contact);
             const online = isContactOnline(contact);
@@ -406,17 +405,17 @@ export function FriendsTab({
                       {avatarSrc ? <AvatarImage src={avatarSrc} alt={name} /> : null}
                       <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
                       {online ? (
-                        <AvatarBadge aria-hidden="true" data-status-dot="" className="bg-status-live" />
+                        <AvatarBadge aria-hidden="true" data-status-dot="" variant="live" />
                       ) : null}
                     </Avatar>
                     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <CardTitle render={<h3 />} className="min-w-0 text-sm">
+                      <CardTitle render={<h3 />} className="min-w-0">
                         <Button
                           type="button"
-                          variant="ghost"
+                          variant="link"
                           size="xs"
                           onClick={() => onViewProfile(contact)}
-                          className="h-auto max-w-full justify-start rounded-md px-0 py-0 text-start font-medium text-foreground hover:bg-transparent hover:underline"
+                          className="h-auto max-w-full justify-start p-0 text-start font-medium"
                         >
                           <ContactName
                             displayName={contact.display_name}
@@ -443,6 +442,7 @@ export function FriendsTab({
                         <TooltipTrigger
                           render={
                             <DropdownMenuTrigger
+                              disabled={isBusy}
                               render={
                                 <Button
                                   type="button"
@@ -461,7 +461,6 @@ export function FriendsTab({
                       </Tooltip>
                       <DropdownMenuContent
                         align="end"
-                        className="min-w-48"
                         finalFocus={menuFinalFocus}
                       >
                         <DropdownMenuGroup>
@@ -649,11 +648,9 @@ export function FriendsTab({
                       </FieldGroup>
                     ) : null}
                   </CardContent>
-                ) : (
-                  <div className="flex-1" />
-                )}
+                ) : null}
 
-                <Separator />
+                <Separator className="mt-auto" />
 
                 <CardFooter className="flex flex-wrap items-center gap-2">
                   <Button
@@ -679,7 +676,7 @@ export function FriendsTab({
                   </Button>
                 </CardFooter>
                 </ContextMenuTrigger>
-                <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                <ContextMenuContent finalFocus={menuFinalFocus}>
                   <ContextMenuGroup>
                     <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
                   </ContextMenuGroup>
@@ -788,6 +785,13 @@ export function FriendsTab({
           confirmAction?.kind === "block"
             ? t.inbox.blockUserAction
             : t.contacts.removeFriendAction
+        }
+        confirmIcon={
+          confirmAction?.kind === "block" ? (
+            <ShieldBanIcon data-icon="inline-start" aria-hidden="true" />
+          ) : (
+            <UserMinusIcon data-icon="inline-start" aria-hidden="true" />
+          )
         }
         busy={confirmBusy}
         onConfirm={handleConfirmedAction}

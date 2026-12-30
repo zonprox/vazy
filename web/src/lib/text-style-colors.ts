@@ -22,7 +22,7 @@ export const TEXT_STYLE_COLOR_OPTIONS = [
   { id: "orange", wireCode: "c_f27806", textClass: "text-warning-text", swatchClass: "bg-chart-3" },
   { id: "yellow", wireCode: "c_f7b503", textClass: "text-warning-text underline decoration-chart-3 decoration-2 underline-offset-2", swatchClass: "bg-chart-3/70 ring-1 ring-inset ring-chart-3" },
   { id: "green", wireCode: "c_15a85f", textClass: "text-status-live-text", swatchClass: "bg-status-live" },
-  { id: "blue", wireCode: "c_0068ff", textClass: "text-brand", swatchClass: "bg-brand" },
+  { id: "blue", wireCode: "c_0068ff", textClass: "text-brand-text", swatchClass: "bg-brand" },
   { id: "violet", wireCode: "c_7b5cf5", textClass: "text-chart-4", swatchClass: "bg-chart-4" },
   { id: "pink", wireCode: "c_e84c88", textClass: "text-chart-5", swatchClass: "bg-chart-5" },
   { id: "gray", wireCode: "c_7589a3", textClass: "text-muted-foreground", swatchClass: "bg-muted-foreground" },
@@ -54,8 +54,8 @@ const WIRE_TO_INCOMING_COLOR_CLASS: Record<string, string> = {
   c_f27806: "text-warning-text",
   c_f7b503: "text-warning-text underline decoration-chart-3 decoration-2 underline-offset-2",
   c_15a85f: "text-status-live-text",
-  c_0068ff: "text-brand",
-  c_3989ff: "text-brand",
+  c_0068ff: "text-brand-text",
+  c_3989ff: "text-brand-text",
   c_7b5cf5: "text-chart-4",
   c_e84c88: "text-chart-5",
   c_7589a3: "text-muted-foreground",
@@ -63,7 +63,7 @@ const WIRE_TO_INCOMING_COLOR_CLASS: Record<string, string> = {
   orange: "text-warning-text",
   yellow: "text-warning-text underline decoration-chart-3 decoration-2 underline-offset-2",
   green: "text-status-live-text",
-  blue: "text-brand",
+  blue: "text-brand-text",
   violet: "text-chart-4",
   pink: "text-chart-5",
   gray: "text-muted-foreground",
@@ -116,7 +116,7 @@ export function resolveTextStyleClass(rawStyle: string, isSelf = false): string 
       classes.push(
         isSelf
           ? "underline decoration-brand decoration-2 underline-offset-2"
-          : "text-brand",
+          : "text-brand-text",
       );
     }
   }

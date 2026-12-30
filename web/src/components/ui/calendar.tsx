@@ -10,6 +10,29 @@ import {
 import { Button, buttonVariants } from "@/components/ui/button"
 import { ChevronLeftIcon, ChevronRightIcon, ChevronDownIcon } from "lucide-react"
 
+const shortMonthFormatters = new Map<string, Intl.DateTimeFormat>()
+const dayDateFormatters = new Map<string, Intl.DateTimeFormat>()
+
+function formatShortMonth(date: Date, localeCode?: string): string {
+  const key = localeCode ?? "default"
+  let fmt = shortMonthFormatters.get(key)
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(localeCode, { month: "short" })
+    shortMonthFormatters.set(key, fmt)
+  }
+  return fmt.format(date)
+}
+
+function formatDayAttribute(date: Date, localeCode?: string): string {
+  const key = localeCode ?? "default"
+  let fmt = dayDateFormatters.get(key)
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(localeCode)
+    dayDateFormatters.set(key, fmt)
+  }
+  return fmt.format(date)
+}
+
 function CalendarRoot({
   className,
   rootRef,
@@ -86,7 +109,7 @@ function Calendar({
     <DayPicker
       showOutsideDays={showOutsideDays}
       className={cn(
-        "group/calendar bg-background p-3 [--cell-radius:var(--radius-4xl)] [--cell-size:--spacing(8)] in-data-[slot=card-content]:bg-transparent in-data-[slot=popover-content]:bg-transparent",
+        "group/calendar bg-background p-3 [--cell-radius:var(--radius-4xl)] [--cell-size:--spacing(10)] md:[--cell-size:--spacing(8)] in-data-[slot=card-content]:bg-transparent in-data-[slot=popover-content]:bg-transparent",
         String.raw`rtl:**:[.rdp-button\_next>svg]:rotate-180`,
         String.raw`rtl:**:[.rdp-button\_previous>svg]:rotate-180`,
         className
@@ -94,8 +117,7 @@ function Calendar({
       captionLayout={captionLayout}
       locale={locale}
       formatters={{
-        formatMonthDropdown: (date) =>
-          date.toLocaleString(locale?.code, { month: "short" }),
+        formatMonthDropdown: (date) => formatShortMonth(date, locale?.code),
         ...formatters,
       }}
       classNames={{
@@ -220,7 +242,7 @@ function CalendarDayButton({
       type="button"
       variant="ghost"
       size="icon"
-      data-day={day.date.toLocaleDateString(locale?.code)}
+      data-day={formatDayAttribute(day.date, locale?.code)}
       data-selected-single={
         modifiers.selected &&
         !modifiers.range_start &&

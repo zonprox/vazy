@@ -34,6 +34,7 @@ import {
   Share2Icon,
   ShieldAlertIcon,
   ShieldCheckIcon,
+  ShieldIcon,
   SmilePlusIcon,
   SparklesIcon,
   StickyNoteIcon,
@@ -46,8 +47,9 @@ import {
 } from "lucide-react";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { FormattedMessageContent } from "@/components/formatted-message-content";
-import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertAction, AlertTitle } from "@/components/ui/alert";
 import { AspectRatio } from "@/components/ui/aspect-ratio";
 import {
   Attachment,
@@ -80,6 +82,9 @@ import {
   ContextMenuGroup,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import {
@@ -140,8 +145,6 @@ import {
   formatFileSize,
   formatMediaDuration,
   formatNumber,
-  formatShortTime,
-  toIsoDateTime,
 } from "@/i18n/formatters";
 import type {
   MessageAttachmentDTO,
@@ -269,18 +272,24 @@ function renderStyledSegments(
     const mentionClass = matchedMention
       ? isSelf
         ? "rounded-md bg-primary-foreground/15 px-1 font-medium underline decoration-primary-foreground/40 underline-offset-2"
-        : "rounded-md bg-brand/12 px-1 font-medium text-brand"
+        : "rounded-md bg-brand/12 px-1 font-medium text-brand-text"
       : "";
+
+    const contentNode = matchedMention ? (
+      slice
+    ) : (
+      <FormattedMessageContent text={slice} />
+    );
 
     const combined = cn(...activeStyles, mentionClass);
     if (combined) {
       nodes.push(
         <span key={`${start}-${end}`} className={combined}>
-          {slice}
+          {contentNode}
         </span>,
       );
     } else {
-      nodes.push(<React.Fragment key={`${start}-${end}`}>{slice}</React.Fragment>);
+      nodes.push(<React.Fragment key={`${start}-${end}`}>{contentNode}</React.Fragment>);
     }
   }
   return nodes;
@@ -637,8 +646,8 @@ function ResignableAudioPlayer({
   return (
     <Card variant="surface" size="sm" className="w-full max-w-xs">
       <CardHeader>
-        <CardTitle className="flex items-center gap-1.5 text-xs">
-          <MicIcon aria-hidden="true" className="shrink-0 text-brand" />
+        <CardTitle size="xs" className="flex items-center gap-1.5">
+          <MicIcon aria-hidden="true" className="shrink-0 text-brand-text" />
           <span className="truncate">{att.file_name || t.inbox.voiceLabel}</span>
         </CardTitle>
         {att.duration_ms ? (
@@ -716,7 +725,7 @@ function LinkPreviewCard({
         </div>
       ) : null}
       <CardHeader className="select-text">
-        <CardTitle className="line-clamp-2 text-sm">
+        <CardTitle className="line-clamp-2">
           {att.title || href || t.inbox.linkPreviewLabel}
         </CardTitle>
         {att.description ? (
@@ -761,9 +770,9 @@ function LinkPreviewCard({
             {scanning ? (
               <Spinner data-icon="inline-start" />
             ) : (
-              <ShieldCheckIcon data-icon="inline-start" aria-hidden="true" />
+              <ShieldIcon data-icon="inline-start" aria-hidden="true" />
             )}
-            <span>{scanning ? t.inbox.checkingLink : t.inbox.linkSafeBadge}</span>
+            <span>{scanning ? t.inbox.checkingLink : t.inbox.inspectLinkAction}</span>
           </Button>
         )}
 
@@ -935,8 +944,8 @@ function InteractivePollCard({
   return (
     <Card variant="surface" size="sm" className="w-full max-w-sm">
       <CardHeader className="select-text">
-        <CardTitle className="flex items-center gap-2 text-sm">
-          <VoteIcon aria-hidden="true" className="shrink-0 text-brand" />
+        <CardTitle className="flex items-center gap-2">
+          <VoteIcon aria-hidden="true" className="shrink-0 text-brand-text" />
           <span className="min-w-0">{pollState.question}</span>
         </CardTitle>
         <CardDescription className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
@@ -979,11 +988,11 @@ function InteractivePollCard({
               className="flex-col flex-nowrap items-stretch gap-1.5"
             >
               <div className="flex w-full items-center justify-between gap-2 text-xs font-medium">
-                <span className="flex min-w-0 items-center gap-1.5 select-text">
+                <span className="flex min-w-0 items-center gap-1.5">
                   {isVotingThis ? (
                     <Spinner className="shrink-0" />
                   ) : opt.voted ? (
-                    <CircleCheckIcon aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
+                    <CircleCheckIcon aria-hidden="true" className="shrink-0 text-brand-text" />
                   ) : null}
                   <span className="truncate">{opt.content}</span>
                 </span>
@@ -1155,7 +1164,6 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   const otherAttachments = attachments.filter((a) => a.kind !== "image" && a.kind !== "call");
   const fileAttachments = otherAttachments.filter((a) => a.kind === "file");
   const nonFileOtherAttachments = otherAttachments.filter((a) => a.kind !== "file");
-  const hasBelowMedia = images.length > 0 || otherAttachments.length > 0;
   const safeSenderAvatar = sanitizeImageSrc(senderAvatarUrl);
   const senderDisplayName = formatContactNameText({
     displayName: message.sender_name,
@@ -1195,7 +1203,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
       case "delivered":
         return <CheckCheckIcon aria-hidden="true" className="size-3" />;
       case "seen":
-        return <CheckCheckIcon aria-hidden="true" className="size-3 text-brand" />;
+        return <CheckCheckIcon aria-hidden="true" className="size-3 text-brand-text" />;
       case "failed":
         return <TriangleAlertIcon aria-hidden="true" className="size-3 text-destructive-text" />;
       default:
@@ -1324,7 +1332,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                     href={href}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="truncate rounded-sm underline underline-offset-2 outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
+                    className="min-w-0 truncate underline underline-offset-4 outline-none focus-visible:rounded-sm focus-visible:ring-3 focus-visible:ring-ring/30"
                   >
                     {att.title || href}
                   </a>
@@ -1384,12 +1392,12 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           <Card key={key} variant="surface" size="sm" className="w-full max-w-xs">
             <CardHeader className="select-text">
               <CardDescription className="text-xs">{t.inbox.vietQrTitle}</CardDescription>
-              <CardTitle className="flex items-center gap-2 text-sm">
-                <LandmarkIcon aria-hidden="true" className="shrink-0 text-brand" />
+              <CardTitle className="flex items-center gap-2">
+                <LandmarkIcon aria-hidden="true" className="shrink-0 text-brand-text" />
                 <span className="truncate">{bankName}</span>
               </CardTitle>
             </CardHeader>
-            <CardContent className="flex select-text flex-col gap-1 text-xs">
+            <CardContent className="flex select-text flex-col gap-1">
               {bankNum ? (
                 <Item variant="muted" size="xs" className="py-1.5">
                   <ItemContent>
@@ -1400,13 +1408,13 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   </ItemActions>
                 </Item>
               ) : null}
-              {holder ? <p className="font-medium">{holder}</p> : null}
+              {holder ? <p className="text-xs font-medium">{holder}</p> : null}
               {amount > 0 ? (
-                <p className="font-semibold text-brand tabular-nums">
+                <p className="text-xs font-semibold text-brand-text tabular-nums">
                   {formatNumber(amount, locale)} VND
                 </p>
               ) : null}
-              {note ? <p className="text-muted-foreground">{note}</p> : null}
+              {note ? <p className="text-xs text-muted-foreground">{note}</p> : null}
             </CardContent>
           </Card>
         );
@@ -1426,13 +1434,13 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         return (
           <Card key={key} variant="surface" size="sm" className="w-full max-w-xs">
             <CardHeader className="select-text">
-              <CardTitle className="flex items-center gap-2 text-sm">
+              <CardTitle className="flex items-center gap-2">
                 <StickyNoteIcon aria-hidden="true" className="shrink-0 text-warning-text" />
                 <span>{t.inbox.noteLabel}</span>
               </CardTitle>
             </CardHeader>
-            <CardContent className="select-text text-xs">
-              <p className="whitespace-pre-wrap">{att.title || att.description || message.content_text}</p>
+            <CardContent className="select-text">
+              <p className="text-xs whitespace-pre-wrap">{att.title || att.description || message.content_text}</p>
             </CardContent>
           </Card>
         );
@@ -1440,16 +1448,18 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         return (
           <Card key={key} variant="surface" size="sm" className="w-full max-w-xs">
             <CardHeader className="select-text">
-              <CardTitle className="flex items-center gap-2 text-sm">
-                <CalendarClockIcon aria-hidden="true" className="shrink-0 text-brand" />
+              <CardTitle className="flex items-center gap-2">
+                <CalendarClockIcon aria-hidden="true" className="shrink-0 text-brand-text" />
                 <span>{att.title || t.inbox.reminderLabel}</span>
               </CardTitle>
             </CardHeader>
             {typeof att.payload?.start_at === "number" ? (
-              <CardContent className="select-text text-xs text-muted-foreground">
-                <time dateTime={toIsoDateTime(att.payload.start_at)}>
-                  {formatDateTime(att.payload.start_at, locale)}
-                </time>
+              <CardContent className="select-text">
+                <FormattedTimestamp
+                  value={att.payload.start_at}
+                  locale={locale}
+                  className="text-xs text-muted-foreground"
+                />
               </CardContent>
             ) : null}
           </Card>
@@ -1546,39 +1556,48 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   };
 
   const renderMenuItems = (mode: "context" | "dropdown") => {
+    const contentAvailable =
+      !isEncrypted && !message.is_deleted_local && (!message.is_recalled || showPreservedRecall);
     const allowPin = !message.is_deleted_local && !message.is_recalled;
-    const allowUndo = message.is_self && !message.is_recalled;
-    const allowDeleteForAll = message.is_self && !message.is_recalled;
+    const allowUndo = message.is_self && !message.is_recalled && !message.is_deleted_local;
+    const allowDeleteForMe = !message.is_deleted_local;
+    const allowDeleteForAll = message.is_self && !message.is_recalled && !message.is_deleted_local;
     const allowReactions = !message.is_recalled && !isEncrypted && !message.is_deleted_local;
+    const hasDestructiveActions = allowUndo || allowDeleteForMe || allowDeleteForAll;
 
     if (mode === "context") {
       return (
         <>
           {allowReactions ? (
             <>
-              <ContextMenuGroup
-                aria-label={t.inbox.reactAction}
-                className="flex flex-row items-center justify-between gap-0.5 px-1 py-1"
-              >
-                {ZALO_QUICK_REACTIONS.map((rx) => {
-                  const reactionLabel = getReactionLabel(rx, t);
-                  return (
-                    <ContextMenuItem
-                      key={rx.code}
-                      aria-label={reactionLabel}
-                      title={reactionLabel}
-                      className="flex size-11 min-h-11 items-center justify-center rounded-xl p-0 md:size-8 md:min-h-8"
-                      onClick={() => {
-                        onReact(message, rx.code);
-                        setContextMenuOpen(false);
-                      }}
-                    >
-                      <span aria-hidden="true" className="text-base">
-                        {rx.glyph}
-                      </span>
-                    </ContextMenuItem>
-                  );
-                })}
+              <ContextMenuGroup>
+                <ContextMenuSub>
+                  <ContextMenuSubTrigger>
+                    <SmilePlusIcon aria-hidden="true" />
+                    <span>{t.inbox.reactAction}</span>
+                  </ContextMenuSubTrigger>
+                  <ContextMenuSubContent>
+                    <ContextMenuGroup>
+                      {ZALO_QUICK_REACTIONS.map((rx) => {
+                        const reactionLabel = getReactionLabel(rx, t);
+                        return (
+                          <ContextMenuItem
+                            key={rx.code}
+                            onClick={() => {
+                              onReact(message, rx.code);
+                              setContextMenuOpen(false);
+                            }}
+                          >
+                            <span aria-hidden="true" className="text-base leading-none">
+                              {rx.glyph}
+                            </span>
+                            <span>{reactionLabel}</span>
+                          </ContextMenuItem>
+                        );
+                      })}
+                    </ContextMenuGroup>
+                  </ContextMenuSubContent>
+                </ContextMenuSub>
               </ContextMenuGroup>
               <ContextMenuSeparator />
             </>
@@ -1588,20 +1607,20 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               <ReplyIcon aria-hidden="true" />
               <span>{t.inbox.replyAction}</span>
             </ContextMenuItem>
-            {!isEncrypted ? (
+            {contentAvailable ? (
               <ContextMenuItem onClick={() => runDialogAction(() => onForward(message))}>
                 <ForwardIcon aria-hidden="true" />
                 <span>{t.inbox.forwardAction}</span>
               </ContextMenuItem>
             ) : null}
-            {!isEncrypted && message.content_text ? (
+            {contentAvailable && message.content_text ? (
               <ContextMenuItem onClick={() => void handleCopyText()}>
                 <CopyIcon aria-hidden="true" />
                 <span>{t.inbox.copyTextAction}</span>
               </ContextMenuItem>
             ) : null}
           </ContextMenuGroup>
-          {!isEncrypted ? (
+          {contentAvailable ? (
             <>
               <ContextMenuSeparator />
               <ContextMenuGroup>
@@ -1634,31 +1653,37 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               </ContextMenuGroup>
             </>
           ) : null}
-          <ContextMenuSeparator />
-          <ContextMenuGroup>
-            {allowUndo ? (
-              <ContextMenuItem onClick={() => runDialogAction(() => onUndo(message))}>
-                <Undo2Icon aria-hidden="true" />
-                <span>{t.inbox.undoAction}</span>
-              </ContextMenuItem>
-            ) : null}
-            <ContextMenuItem
-              variant="destructive"
-              onClick={() => runDialogAction(() => onDelete(message, true))}
-            >
-              <TrashIcon aria-hidden="true" />
-              <span>{t.inbox.deleteForMeAction}</span>
-            </ContextMenuItem>
-            {allowDeleteForAll ? (
-              <ContextMenuItem
-                variant="destructive"
-                onClick={() => runDialogAction(() => onDelete(message, false))}
-              >
-                <TrashIcon aria-hidden="true" />
-                <span>{t.inbox.deleteForAllAction}</span>
-              </ContextMenuItem>
-            ) : null}
-          </ContextMenuGroup>
+          {hasDestructiveActions ? (
+            <>
+              <ContextMenuSeparator />
+              <ContextMenuGroup>
+                {allowUndo ? (
+                  <ContextMenuItem onClick={() => runDialogAction(() => onUndo(message))}>
+                    <Undo2Icon aria-hidden="true" />
+                    <span>{t.inbox.undoAction}</span>
+                  </ContextMenuItem>
+                ) : null}
+                {allowDeleteForMe ? (
+                  <ContextMenuItem
+                    variant="destructive"
+                    onClick={() => runDialogAction(() => onDelete(message, true))}
+                  >
+                    <TrashIcon aria-hidden="true" />
+                    <span>{t.inbox.deleteForMeAction}</span>
+                  </ContextMenuItem>
+                ) : null}
+                {allowDeleteForAll ? (
+                  <ContextMenuItem
+                    variant="destructive"
+                    onClick={() => runDialogAction(() => onDelete(message, false))}
+                  >
+                    <TrashIcon aria-hidden="true" />
+                    <span>{t.inbox.deleteForAllAction}</span>
+                  </ContextMenuItem>
+                ) : null}
+              </ContextMenuGroup>
+            </>
+          ) : null}
         </>
       );
     }
@@ -1670,20 +1695,20 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             <ReplyIcon aria-hidden="true" />
             <span>{t.inbox.replyAction}</span>
           </DropdownMenuItem>
-          {!isEncrypted ? (
+          {contentAvailable ? (
             <DropdownMenuItem onClick={() => runDialogAction(() => onForward(message))}>
               <ForwardIcon aria-hidden="true" />
               <span>{t.inbox.forwardAction}</span>
             </DropdownMenuItem>
           ) : null}
-          {!isEncrypted && message.content_text ? (
+          {contentAvailable && message.content_text ? (
             <DropdownMenuItem onClick={() => void handleCopyText()}>
               <CopyIcon aria-hidden="true" />
               <span>{t.inbox.copyTextAction}</span>
             </DropdownMenuItem>
           ) : null}
         </DropdownMenuGroup>
-        {!isEncrypted ? (
+        {contentAvailable ? (
           <>
             <DropdownMenuSeparator />
             <DropdownMenuGroup>
@@ -1714,31 +1739,37 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             </DropdownMenuGroup>
           </>
         ) : null}
-        <DropdownMenuSeparator />
-        <DropdownMenuGroup>
-          {allowUndo ? (
-            <DropdownMenuItem onClick={() => runDialogAction(() => onUndo(message))}>
-              <Undo2Icon aria-hidden="true" />
-              <span>{t.inbox.undoAction}</span>
-            </DropdownMenuItem>
-          ) : null}
-          <DropdownMenuItem
-            variant="destructive"
-            onClick={() => runDialogAction(() => onDelete(message, true))}
-          >
-            <TrashIcon aria-hidden="true" />
-            <span>{t.inbox.deleteForMeAction}</span>
-          </DropdownMenuItem>
-          {allowDeleteForAll ? (
-            <DropdownMenuItem
-              variant="destructive"
-              onClick={() => runDialogAction(() => onDelete(message, false))}
-            >
-              <TrashIcon aria-hidden="true" />
-              <span>{t.inbox.deleteForAllAction}</span>
-            </DropdownMenuItem>
-          ) : null}
-        </DropdownMenuGroup>
+        {hasDestructiveActions ? (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              {allowUndo ? (
+                <DropdownMenuItem onClick={() => runDialogAction(() => onUndo(message))}>
+                  <Undo2Icon aria-hidden="true" />
+                  <span>{t.inbox.undoAction}</span>
+                </DropdownMenuItem>
+              ) : null}
+              {allowDeleteForMe ? (
+                <DropdownMenuItem
+                  variant="destructive"
+                  onClick={() => runDialogAction(() => onDelete(message, true))}
+                >
+                  <TrashIcon aria-hidden="true" />
+                  <span>{t.inbox.deleteForMeAction}</span>
+                </DropdownMenuItem>
+              ) : null}
+              {allowDeleteForAll ? (
+                <DropdownMenuItem
+                  variant="destructive"
+                  onClick={() => runDialogAction(() => onDelete(message, false))}
+                >
+                  <TrashIcon aria-hidden="true" />
+                  <span>{t.inbox.deleteForAllAction}</span>
+                </DropdownMenuItem>
+              ) : null}
+            </DropdownMenuGroup>
+          </>
+        ) : null}
       </>
     );
   };
@@ -1758,7 +1789,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   pressed={rx.by_self}
                   aria-label={`${reactionLabel} (${formatNumber(rx.count, locale)})`}
                   onPressedChange={() => onReact(message, rx.by_self ? "NONE" : rx.r_icon)}
-                  className="gap-1 rounded-full"
+                  className="gap-0.5 rounded-full px-1.5"
                 />
               }
             >
@@ -1837,7 +1868,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                 {effectivePinned ? (
                   <PinIcon
                     role="img"
-                    className="size-3 shrink-0 text-brand"
+                    className="size-3 shrink-0 text-brand-text"
                     aria-label={t.inbox.pinnedBadge}
                   />
                 ) : null}
@@ -1857,9 +1888,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   </>
                 ) : null}
                 <span aria-hidden="true">·</span>
-                <time dateTime={toIsoDateTime(message.sent_at)}>
-                  {formatShortTime(message.sent_at, locale)}
-                </time>
+                <FormattedTimestamp value={message.sent_at} locale={locale} mode="time" />
               </ItemDescription>
             </ItemContent>
           </Item>
@@ -1940,7 +1969,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                             />
                           }
                         >
-                          <span className="text-base">{rx.glyph}</span>
+                          <span aria-hidden="true" className="text-base">{rx.glyph}</span>
                         </TooltipTrigger>
                         <TooltipContent>{rxLabel}</TooltipContent>
                       </Tooltip>
@@ -1961,7 +1990,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
                 <Separator />
 
-                <ToggleGroup
+                <ToggleGroup<"all" | "love" | "happy" | "funny" | "sad" | "surprise" | "other">
                   size="sm"
                   variant="outline"
                   spacing={1}
@@ -1970,15 +1999,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   value={[reactionCat]}
                   onValueChange={(vals) => {
                     const next = vals[0];
-                    if (
-                      next === "all" ||
-                      next === "love" ||
-                      next === "happy" ||
-                      next === "funny" ||
-                      next === "sad" ||
-                      next === "surprise" ||
-                      next === "other"
-                    ) {
+                    if (next) {
                       setReactionCat(next);
                     }
                   }}
@@ -2012,7 +2033,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                               />
                             }
                           >
-                            <span className="text-base">{rx.glyph}</span>
+                            <span aria-hidden="true" className="text-base">{rx.glyph}</span>
                           </TooltipTrigger>
                           <TooltipContent>{reactionLabel}</TooltipContent>
                         </Tooltip>
@@ -2211,7 +2232,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   effectiveIsSelf ? "flex-row-reverse" : "flex-row",
                 )}
               >
-                <Bubble variant="muted" align={align} className="max-w-[min(80%,42rem)]">
+                <Bubble variant="muted" align={align} className="max-w-[min(85%,52rem)]">
                   <BubbleContent>
                     <span className="text-muted-foreground italic">
                       {message.is_recalled ? t.inbox.recalledNotice : t.inbox.deletedNotice}
@@ -2227,7 +2248,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   effectiveIsSelf ? "flex-row-reverse" : "flex-row",
                 )}
               >
-                <Bubble variant="muted" align={align} className="max-w-[min(80%,42rem)]">
+                <Bubble variant="muted" align={align} className="max-w-[min(85%,52rem)]">
                   <BubbleContent>
                     <div className="flex items-start gap-2.5 text-muted-foreground">
                       <LockIcon className="mt-0.5 shrink-0" aria-hidden="true" />
@@ -2252,9 +2273,8 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                 <BubbleGroup
                   variant={showPreservedRecall ? "dashed" : "default"}
                   className={cn(
-                    "max-w-[min(80%,42rem)] gap-1.5",
+                    "max-w-[min(85%,52rem)] gap-1.5",
                     effectiveIsSelf ? "items-end" : "items-start",
-                    hasReactions && !hasBelowMedia && "mb-4",
                   )}
                 >
                   {/* Call Bubble (Known Direction) */}
@@ -2300,12 +2320,8 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                     <Bubble
                       variant={effectiveIsSelf ? "default" : "secondary"}
                       align={align}
-                      className={cn(
-                        "max-w-full",
-                        hasReactions && hasBelowMedia && "mb-5",
-                        effectivePinned &&
-                          "*:data-[slot=bubble-content]:ring-1 *:data-[slot=bubble-content]:ring-brand/40",
-                      )}
+                      pinned={effectivePinned}
+                      className="max-w-full"
                     >
                       <BubbleContent className="select-text whitespace-pre-wrap">
                         {renderStyledSegments(
@@ -2352,7 +2368,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                                     variant="secondary"
                                     size="xs"
                                     aria-label={`${t.inbox.reactAction} (+${formatNumber(reactions.length - 4, locale)})`}
-                                    className="h-6 rounded-full px-1.5 tabular-nums"
+                                    className="tabular-nums"
                                   />
                                 }
                               >
@@ -2465,11 +2481,9 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             )}
 
             {message.is_self && message.delivery_status === "failed" ? (
-              <Alert variant="destructive" className="max-w-sm py-2">
+              <Alert variant="destructive" className="max-w-sm">
                 <TriangleAlertIcon aria-hidden="true" />
-                <AlertDescription className="text-xs">
-                  {t.inbox.sendFailedNotice}
-                </AlertDescription>
+                <AlertTitle>{t.inbox.sendFailedNotice}</AlertTitle>
                 {onRetryFailed || onDiscardFailed ? (
                   <AlertAction>
                     <ButtonGroup>
@@ -2503,9 +2517,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
 
             {isLastInGroup ? (
               <MessageFooter className="gap-1.5">
-                <time dateTime={toIsoDateTime(message.sent_at)}>
-                  {formatShortTime(message.sent_at, locale)}
-                </time>
+                <FormattedTimestamp value={message.sent_at} locale={locale} mode="time" />
                 {message.is_self && message.delivery_status ? (
                   <span className="inline-flex items-center gap-1">
                     {renderDeliveryIcon()}

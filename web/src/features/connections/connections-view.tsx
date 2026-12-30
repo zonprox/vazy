@@ -32,7 +32,7 @@ import {
   type ZaloAccountDTO,
   type ZaloBotDTO,
 } from "@/lib/api";
-import { useWorkspace } from "@/lib/workspace-context";
+import { usePageShell, useWorkspace } from "@/lib/workspace-context";
 
 const AddBotDialog = React.lazy(() =>
   import("@/features/connections/add-bot-dialog").then((m) => ({ default: m.AddBotDialog })),
@@ -71,6 +71,11 @@ export default function ConnectionsView() {
   const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
 
   const [activeTab, setActiveTab] = React.useState<"personal" | "bots">("personal");
+
+  usePageShell({
+    route: "connections",
+    subBreadcrumb: activeTab === "personal" ? t.connections.personalTab : t.connections.botsTab,
+  });
   const [refreshing, setRefreshing] = React.useState(false);
   const [bots, setBots] = React.useState<ZaloBotDTO[]>([]);
   const [botsLoading, setBotsLoading] = React.useState(true);
@@ -118,6 +123,27 @@ export default function ConnectionsView() {
   // Auxiliary dialog state
   const [cookieOpen, setCookieOpen] = React.useState(false);
   const [botOpen, setBotOpen] = React.useState(false);
+  const [qrMounted, setQrMounted] = React.useState(false);
+  const [cookieMounted, setCookieMounted] = React.useState(false);
+  const [botMounted, setBotMounted] = React.useState(false);
+  const [editMounted, setEditMounted] = React.useState(false);
+  const [settingsMounted, setSettingsMounted] = React.useState(false);
+
+  React.useEffect(() => {
+    if (qrOpen) setQrMounted(true);
+  }, [qrOpen]);
+  React.useEffect(() => {
+    if (cookieOpen) setCookieMounted(true);
+  }, [cookieOpen]);
+  React.useEffect(() => {
+    if (botOpen) setBotMounted(true);
+  }, [botOpen]);
+  React.useEffect(() => {
+    if (editTarget !== null) setEditMounted(true);
+  }, [editTarget]);
+  React.useEffect(() => {
+    if (settingsTarget !== null) setSettingsMounted(true);
+  }, [settingsTarget]);
   const [editBotTarget, setEditBotTarget] = React.useState<ZaloBotDTO | null>(null);
   const [webhookDiagnostic, setWebhookDiagnostic] = React.useState<WebhookDiagnostic | null>(null);
 
@@ -640,9 +666,7 @@ export default function ConnectionsView() {
 
       <Tabs
         value={activeTab}
-        onValueChange={(val) => {
-          if (val === "personal" || val === "bots") setActiveTab(val);
-        }}
+        onValueChange={(val) => setActiveTab(val)}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <TabsList>
@@ -684,7 +708,15 @@ export default function ConnectionsView() {
                 </Button>
               </ButtonGroup>
             ) : (
-              <Button type="button" variant="brand" size="sm" onClick={() => setBotOpen(true)}>
+              <Button
+                type="button"
+                variant="brand"
+                size="sm"
+                onClick={() => {
+                  setEditBotTarget(null);
+                  setBotOpen(true);
+                }}
+              >
                 <PlusIcon data-icon="inline-start" aria-hidden="true" />
                 <span>{t.connections.addBotAction}</span>
               </Button>
@@ -741,7 +773,7 @@ export default function ConnectionsView() {
       </Tabs>
 
       <React.Suspense fallback={null}>
-        {qrOpen ? (
+        {qrMounted ? (
           <QRLoginDialog
             open={qrOpen}
             onOpenChange={handleQrDialogOpenChange}
@@ -765,7 +797,7 @@ export default function ConnectionsView() {
           />
         ) : null}
 
-        {cookieOpen ? (
+        {cookieMounted ? (
           <CookieImportDialog
             open={cookieOpen}
             onOpenChange={setCookieOpen}
@@ -775,7 +807,7 @@ export default function ConnectionsView() {
           />
         ) : null}
 
-        {botOpen ? (
+        {botMounted ? (
           <AddBotDialog
             open={botOpen}
             bot={editBotTarget}
@@ -790,7 +822,7 @@ export default function ConnectionsView() {
           />
         ) : null}
 
-        {editTarget !== null ? (
+        {editMounted ? (
           <EditAccountDialog
             account={editTarget}
             onOpenChange={(open) => !open && setEditTarget(null)}
@@ -800,9 +832,13 @@ export default function ConnectionsView() {
           />
         ) : null}
 
-        {settingsTarget !== null ? (
+        {settingsMounted ? (
           <ZaloAccountSettingsSheet
-            account={accounts.find((a) => a.id === settingsTarget.id) ?? settingsTarget}
+            account={
+              settingsTarget
+                ? (accounts.find((a) => a.id === settingsTarget.id) ?? settingsTarget)
+                : null
+            }
             onOpenChange={(open) => !open && setSettingsTarget(null)}
             onAccountUpdated={refreshAccounts}
             onCompositionEnd={onCompositionEnd}

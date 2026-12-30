@@ -42,11 +42,12 @@ export function BulkSelectionBar({
 }: BulkSelectionBarProps) {
   return (
     <Item
-      variant="card"
+      variant="floating"
       size="sm"
       role="region"
       aria-label={ariaLabel}
-      className={cn("justify-between gap-3", className)}
+      data-slot="bulk-selection-bar"
+      className={cn("sticky top-16 z-10 justify-between gap-3", className)}
     >
       <div className="flex flex-wrap items-center gap-2.5">
         <Checkbox

@@ -2545,3 +2545,281 @@ func TestDeleteAccountPurgesFTSAndVectorVirtualTables(t *testing.T) {
 		t.Fatalf("virtual table cleanup mismatch: ftsDel=%d ftsKeep=%d mvTotal=%d kbTotal=%d", ftsDel, ftsKeep, mvTotal, kbTotal)
 	}
 }
+
+func TestManagerFriendRequestWSAndDeduplication(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db, err := storage.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	vault, err := storage.NewVault(db, testMasterKey())
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	mgr, err := NewManager(db, vault, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	const (
+		acctID  = "acct-fr-1"
+		selfUID = "uid-self"
+	)
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, created_at, updated_at)
+		VALUES (?, ?, 'Personal', 'imei-fr', 'UA', 'connected', ?, ?)
+	`, acctID, selfUID, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_contacts (account_id, user_id, display_name, zalo_name, is_friend, updated_at)
+		VALUES (?, 'stranger-9', 'Minh Stranger', 'Minh', 0, ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("seed contact: %v", err)
+	}
+
+	// 1. WS fr req_v2 stores 'received' for stranger-9 (not selfUID) with message/source and emits IncomingEvent.
+	contentReq, err := wire.UnmarshalWSContent([]byte(`{
+		"controls": [{
+			"content": {
+				"act_type": "fr",
+				"act": "req_v2",
+				"data": "{\"toUid\":\"uid-self\",\"fromUid\":\"stranger-9\",\"src\":30,\"message\":\"Xin chao\"}",
+				"ts": 1700001000
+			}
+		}]
+	}`))
+	if err != nil || len(contentReq.Controls) != 1 {
+		t.Fatalf("UnmarshalWSContent req_v2: (%d, %v)", len(contentReq.Controls), err)
+	}
+	mgr.handleFriendWSEvent(ctx, acctID, selfUID, ws.Event{
+		Kind:    ws.EventKindFriendEvent,
+		Control: &contentReq.Controls[0],
+	})
+
+	evReq := <-mgr.Events()
+	if evReq.Type != EventFriendEvent || evReq.SubType != wire.FriendSubTypeRequest ||
+		evReq.ThreadID != "stranger-9" || evReq.TargetUID != "stranger-9" || evReq.ActorUID != "stranger-9" ||
+		evReq.Text != "Xin chao" || evReq.SenderName != "Minh Stranger" {
+		t.Fatalf("unexpected req_v2 IncomingEvent: %+v", evReq)
+	}
+
+	var dir, msg string
+	var src, isSeen int
+	if err := db.SQL().QueryRowContext(ctx, `
+		SELECT direction, message, source, is_seen
+		FROM zalo_friend_requests
+		WHERE account_id = ? AND user_id = 'stranger-9'
+	`, acctID).Scan(&dir, &msg, &src, &isSeen); err != nil {
+		t.Fatalf("query received row: %v", err)
+	}
+	if dir != "received" || msg != "Xin chao" || src != 30 || isSeen != 0 {
+		t.Fatalf("unexpected received row: dir=%q msg=%q src=%d isSeen=%d", dir, msg, src, isSeen)
+	}
+
+	var selfRowCount int
+	_ = db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM zalo_friend_requests WHERE account_id = ? AND user_id = ?`, acctID, selfUID).Scan(&selfRowCount)
+	if selfRowCount != 0 {
+		t.Fatalf("selfUID must not be inserted into zalo_friend_requests, got %d rows", selfRowCount)
+	}
+
+	// 2. WS fr seen_fr_req updates is_seen = 1.
+	contentSeen, err := wire.UnmarshalWSContent([]byte(`{
+		"controls": [{
+			"content": {"act_type": "fr", "act": "seen_fr_req", "data": ["stranger-9"], "ts": 1700001001}
+		}]
+	}`))
+	if err != nil || len(contentSeen.Controls) != 1 {
+		t.Fatalf("UnmarshalWSContent seen_fr_req: %v", err)
+	}
+	mgr.handleFriendWSEvent(ctx, acctID, selfUID, ws.Event{
+		Kind:    ws.EventKindFriendEvent,
+		Control: &contentSeen.Controls[0],
+	})
+	<-mgr.Events()
+	_ = db.SQL().QueryRowContext(ctx, `SELECT is_seen FROM zalo_friend_requests WHERE account_id = ? AND user_id = 'stranger-9'`, acctID).Scan(&isSeen)
+	if isSeen != 1 {
+		t.Fatalf("expected is_seen = 1 after seen_fr_req, got %d", isSeen)
+	}
+
+	// 3. WS fr undo_req removes row and emits ThreadID/TargetUID = stranger-9.
+	contentUndo, err := wire.UnmarshalWSContent([]byte(`{
+		"controls": [{
+			"content": {"act_type": "fr", "act": "undo_req", "data": {"fromUid": "stranger-9", "toUid": "uid-self"}, "ts": 1700001002}
+		}]
+	}`))
+	if err != nil || len(contentUndo.Controls) != 1 {
+		t.Fatalf("UnmarshalWSContent undo_req: %v", err)
+	}
+	mgr.handleFriendWSEvent(ctx, acctID, selfUID, ws.Event{
+		Kind:    ws.EventKindFriendEvent,
+		Control: &contentUndo.Controls[0],
+	})
+	evUndo := <-mgr.Events()
+	if evUndo.SubType != wire.FriendSubTypeUndoRequest || evUndo.ThreadID != "stranger-9" || evUndo.TargetUID != "stranger-9" {
+		t.Fatalf("unexpected undo_req IncomingEvent: %+v", evUndo)
+	}
+	var remCount int
+	_ = db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM zalo_friend_requests WHERE account_id = ? AND user_id = 'stranger-9'`, acctID).Scan(&remCount)
+	if remCount != 0 {
+		t.Fatalf("expected row deleted after undo_req, got %d", remCount)
+	}
+
+	// 4. Re-insert via req_v2 then WS fr reject removes row and emits ThreadID/TargetUID = stranger-9.
+	mgr.handleFriendWSEvent(ctx, acctID, selfUID, ws.Event{
+		Kind:    ws.EventKindFriendEvent,
+		Control: &contentReq.Controls[0],
+	})
+	<-mgr.Events()
+	contentReject, err := wire.UnmarshalWSContent([]byte(`{
+		"controls": [{
+			"content": {"act_type": "fr", "act": "reject", "data": {"fromUid": "stranger-9", "toUid": "uid-self"}, "ts": 1700001003}
+		}]
+	}`))
+	if err != nil || len(contentReject.Controls) != 1 {
+		t.Fatalf("UnmarshalWSContent reject: %v", err)
+	}
+	mgr.handleFriendWSEvent(ctx, acctID, selfUID, ws.Event{
+		Kind:    ws.EventKindFriendEvent,
+		Control: &contentReject.Controls[0],
+	})
+	evReject := <-mgr.Events()
+	if evReject.SubType != wire.FriendSubTypeRejectRequest || evReject.ThreadID != "stranger-9" || evReject.TargetUID != "stranger-9" {
+		t.Fatalf("unexpected reject IncomingEvent: %+v", evReject)
+	}
+	_ = db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM zalo_friend_requests WHERE account_id = ? AND user_id = 'stranger-9'`, acctID).Scan(&remCount)
+	if remCount != 0 {
+		t.Fatalf("expected row deleted after reject, got %d", remCount)
+	}
+
+	// 5. GetSentFriendRequest & GetFriendRecommendations deduplicate duplicate user_ids cleanly,
+	//    and AcceptFriendRequest clears both 'received' and 'recommendation' rows and marks is_friend=1.
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		respond := func(data any) {
+			raw, _ := json.Marshal(data)
+			enc, _ := crypto.EncryptSessionPayload(zpwEnk, raw)
+			env, _ := json.Marshal(map[string]any{"error_code": 0, "error_message": "", "data": enc})
+			_, _ = w.Write(env)
+		}
+		switch r.URL.Path {
+		case "/api/friend/requested/list":
+			respond(map[string]any{
+				"list": []map[string]any{
+					{"userId": "sent-1", "displayName": "Sent First", "fReqInfo": map[string]any{"message": "M1", "src": 30, "time": 100}},
+					{"userId": "sent-1", "displayName": "Sent Updated", "fReqInfo": map[string]any{"message": "M2", "src": 30, "time": 200}},
+				},
+			})
+		case "/api/friend/recommendsv2/list":
+			respond(map[string]any{
+				"recommItems": []map[string]any{
+					{"recommItemType": 1, "dataInfo": map[string]any{"userId": "in-1", "displayName": "In 1", "recommType": 2, "recommInfo": map[string]any{"message": "Hi 1"}}},
+					{"recommItemType": 1, "dataInfo": map[string]any{"userId": "in-1", "displayName": "In 1 Dup", "recommType": 2, "recommInfo": map[string]any{"message": "Hi 2"}}},
+					{"recommItemType": 1, "dataInfo": map[string]any{"userId": "in-1", "displayName": "Rec 1", "recommType": 1}},
+				},
+			})
+		case "/api/friend/accept":
+			respond(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	lim := antiban.NewLimiter(antiban.Config{
+		Capacity:         100,
+		RefillPerSecond:  100,
+		FailureThreshold: 5,
+		OpenCooldown:     time.Minute,
+		MaxWritesPerHour: 100,
+	})
+	cli, err := api.NewClient(srv.Client(), lim, auth.PersistedSession{
+		UID:      selfUID,
+		IMEI:     "imei-fr",
+		ZpwEnk:   zpwEnk,
+		Language: "vi",
+		ServiceMapV3: map[string][]string{
+			"friend": {srv.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	mgr.mu.Lock()
+	mgr.runtimes[acctID] = &accountRuntime{
+		accountID: acctID,
+		zaloUID:   selfUID,
+		status:    StatusConnected,
+		apiClient: cli,
+	}
+	mgr.mu.Unlock()
+
+	sentReqs, err := mgr.GetSentFriendRequest(ctx, acctID)
+	if err != nil || len(sentReqs) != 1 || sentReqs[0].DisplayName != "Sent Updated" {
+		t.Fatalf("GetSentFriendRequest = (%+v, %v), want 1 deduplicated item", sentReqs, err)
+	}
+	recReqs, err := mgr.GetFriendRecommendations(ctx, acctID)
+	if err != nil || len(recReqs) != 2 {
+		t.Fatalf("GetFriendRecommendations = (%+v, %v), want 2 items (1 received + 1 recommendation)", recReqs, err)
+	}
+
+	if err := mgr.AcceptFriendRequest(ctx, acctID, "in-1"); err != nil {
+		t.Fatalf("AcceptFriendRequest: %v", err)
+	}
+	var inLeft, isFriend int
+	_ = db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM zalo_friend_requests WHERE account_id = ? AND user_id = 'in-1'`, acctID).Scan(&inLeft)
+	_ = db.SQL().QueryRowContext(ctx, `SELECT is_friend FROM zalo_contacts WHERE account_id = ? AND user_id = 'in-1'`, acctID).Scan(&isFriend)
+	if inLeft != 0 || isFriend != 1 {
+		t.Fatalf("AcceptFriendRequest DB state mismatch: inLeft=%d isFriend=%d", inLeft, isFriend)
+	}
+
+	// 6. WS fr add/remove with {fromUid: peer, toUid: selfUID} must target peer and never mutate selfUID.
+	contentAdd, err := wire.UnmarshalWSContent([]byte(`{
+		"controls": [{
+			"content": {"act_type": "fr", "act": "add", "data": {"fromUid": "peer-42", "toUid": "uid-self"}, "ts": 1700001004}
+		}]
+	}`))
+	if err != nil || len(contentAdd.Controls) != 1 {
+		t.Fatalf("UnmarshalWSContent add: (%d, %v)", len(contentAdd.Controls), err)
+	}
+	mgr.handleFriendWSEvent(ctx, acctID, selfUID, ws.Event{
+		Kind:    ws.EventKindFriendEvent,
+		Control: &contentAdd.Controls[0],
+	})
+	evAdd := <-mgr.Events()
+	if evAdd.SubType != wire.FriendSubTypeAdd || evAdd.ThreadID != "peer-42" || evAdd.TargetUID != "peer-42" {
+		t.Fatalf("unexpected add IncomingEvent: %+v", evAdd)
+	}
+	var peerFriend, selfContactCount int
+	_ = db.SQL().QueryRowContext(ctx, `SELECT is_friend FROM zalo_contacts WHERE account_id = ? AND user_id = 'peer-42'`, acctID).Scan(&peerFriend)
+	_ = db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM zalo_contacts WHERE account_id = ? AND user_id = ?`, acctID, selfUID).Scan(&selfContactCount)
+	if peerFriend != 1 || selfContactCount != 0 {
+		t.Fatalf("WS add DB state mismatch: peerFriend=%d selfContactCount=%d", peerFriend, selfContactCount)
+	}
+
+	contentRemove, err := wire.UnmarshalWSContent([]byte(`{
+		"controls": [{
+			"content": {"act_type": "fr", "act": "remove", "data": {"fromUid": "peer-42", "toUid": "uid-self"}, "ts": 1700001005}
+		}]
+	}`))
+	if err != nil || len(contentRemove.Controls) != 1 {
+		t.Fatalf("UnmarshalWSContent remove: (%d, %v)", len(contentRemove.Controls), err)
+	}
+	mgr.handleFriendWSEvent(ctx, acctID, selfUID, ws.Event{
+		Kind:    ws.EventKindFriendEvent,
+		Control: &contentRemove.Controls[0],
+	})
+	evRemove := <-mgr.Events()
+	if evRemove.SubType != wire.FriendSubTypeRemove || evRemove.ThreadID != "peer-42" || evRemove.TargetUID != "peer-42" {
+		t.Fatalf("unexpected remove IncomingEvent: %+v", evRemove)
+	}
+	_ = db.SQL().QueryRowContext(ctx, `SELECT is_friend FROM zalo_contacts WHERE account_id = ? AND user_id = 'peer-42'`, acctID).Scan(&peerFriend)
+	if peerFriend != 0 {
+		t.Fatalf("expected peer-42 is_friend=0 after remove, got %d", peerFriend)
+	}
+}

@@ -250,7 +250,7 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
     <div className="flex flex-col gap-6">
       <Card variant="surface" size="sm">
         <CardHeader>
-          <CardTitle render={<h3 />} className="text-sm">
+          <CardTitle render={<h3 />}>
             {t.connections.zaloSettings.privacy.quickControlsTitle}
           </CardTitle>
         </CardHeader>
@@ -285,7 +285,7 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
                 </FieldTitle>
                 <FieldDescription>{t.connections.zaloSettings.languageHint}</FieldDescription>
               </FieldContent>
-              <ToggleGroup
+              <ToggleGroup<"vi" | "en">
                 size="sm"
                 variant="outline"
                 spacing={0}
@@ -294,7 +294,7 @@ export function ZaloPrivacyTab({ accountId }: { accountId: string }) {
                 value={zaloLang ? [zaloLang] : []}
                 onValueChange={(vals) => {
                   const next = vals[0];
-                  if (next === "vi" || next === "en") {
+                  if (next) {
                     void handleLanguageChange(next);
                   }
                 }}

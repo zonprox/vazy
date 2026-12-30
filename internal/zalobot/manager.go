@@ -127,6 +127,20 @@ func (m *BotManager) SetStatusCallback(fn func(botID string, status BotStatus, r
 	m.mu.Unlock()
 }
 
+// WebhookQueueStats returns the current depth, capacity, worker count, and running state of the webhook queue.
+func (m *BotManager) WebhookQueueStats() (depth, capacity, workers int, running bool) {
+	if m == nil {
+		return 0, 0, 0, false
+	}
+	m.mu.RLock()
+	running = m.runCancel != nil
+	m.mu.RUnlock()
+	if running {
+		workers = webhookWorkerCount
+	}
+	return len(m.webhookQueue), cap(m.webhookQueue), workers, running
+}
+
 // Start loads persisted bots from SQLite + Vault, starts webhook queue workers,
 // and starts polling bots.
 func (m *BotManager) Start(ctx context.Context) error {

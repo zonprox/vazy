@@ -38,6 +38,7 @@ import {
   ItemHeader,
 } from "@/components/ui/item";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
+import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
@@ -103,12 +104,20 @@ export const CopilotDock = React.memo(function CopilotDock({
 
   const hasApprovals = approvals.length > 0;
   const hasSuggestionsSection = drafting || suggestions.length > 0;
+  const prevApprovalsCountRef = React.useRef(approvals.length);
 
   React.useEffect(() => {
-    if (drafting || suggestions.length > 0 || editingApprovalId !== null) {
+    const prevCount = prevApprovalsCountRef.current;
+    prevApprovalsCountRef.current = approvals.length;
+    if (
+      (prevCount === 0 && approvals.length > 0) ||
+      drafting ||
+      suggestions.length > 0 ||
+      editingApprovalId !== null
+    ) {
       setExpanded(true);
     }
-  }, [drafting, suggestions.length, editingApprovalId]);
+  }, [approvals.length, drafting, suggestions.length, editingApprovalId]);
 
   if (!hasApprovals && !hasSuggestionsSection) {
     return null;
@@ -124,23 +133,27 @@ export const CopilotDock = React.memo(function CopilotDock({
     >
       {/* Pinned Dock Header Bar */}
       <div className="flex min-w-0 items-center justify-between gap-2 px-4 py-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <SparklesIcon className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
-          <span className="truncate text-xs font-medium text-foreground">{headerTitle}</span>
-          {hasApprovals ? (
-            <Badge variant="secondary" className="tabular-nums">
-              {interpolate(t.inbox.pendingDraftsCount, {
-                count: formatNumber(approvals.length, locale),
-              })}
-            </Badge>
-          ) : !drafting && suggestions.length > 0 ? (
-            <Badge variant="secondary" className="tabular-nums">
-              {interpolate(t.inbox.aiSuggestionsCount, {
-                count: formatNumber(suggestions.length, locale),
-              })}
-            </Badge>
-          ) : null}
-        </div>
+        <Marker className="w-auto min-w-0 gap-1.5 text-xs font-medium text-foreground">
+          <MarkerIcon className="text-brand-text">
+            <SparklesIcon aria-hidden="true" />
+          </MarkerIcon>
+          <MarkerContent className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="truncate">{headerTitle}</span>
+            {hasApprovals ? (
+              <Badge variant="secondary" className="tabular-nums">
+                {interpolate(t.inbox.pendingDraftsCount, {
+                  count: formatNumber(approvals.length, locale),
+                })}
+              </Badge>
+            ) : !drafting && suggestions.length > 0 ? (
+              <Badge variant="secondary" className="tabular-nums">
+                {interpolate(t.inbox.aiSuggestionsCount, {
+                  count: formatNumber(suggestions.length, locale),
+                })}
+              </Badge>
+            ) : null}
+          </MarkerContent>
+        </Marker>
 
         <div className="flex shrink-0 items-center gap-1">
           {hasSuggestionsSection && !hasApprovals ? (
@@ -250,11 +263,16 @@ export const CopilotDock = React.memo(function CopilotDock({
                             <Textarea
                               id={`approval-edit-${item.id}`}
                               rows={2}
-                              className="max-h-36 overflow-y-auto"
+                              className="max-h-36"
                               disabled={isBusy}
                               value={editingApprovalText}
                               onCompositionEnd={onCompositionEnd}
                               onKeyDown={(e) => {
+                                if (e.key === "Escape" && !isImeComposing(e) && !isBusy) {
+                                  e.preventDefault();
+                                  onEditingApprovalChange(null, "");
+                                  return;
+                                }
                                 if (
                                   e.key === "Enter" &&
                                   (e.metaKey || e.ctrlKey) &&
@@ -400,17 +418,21 @@ export const CopilotDock = React.memo(function CopilotDock({
               <div className="flex min-w-0 flex-col gap-2">
                 {hasApprovals ? (
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-foreground">
-                      <SparklesIcon className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
-                      <span className="truncate">{t.inbox.aiSuggestionsTitle}</span>
-                      {!drafting && suggestions.length > 0 ? (
-                        <Badge variant="secondary" className="tabular-nums">
-                          {interpolate(t.inbox.aiSuggestionsCount, {
-                            count: formatNumber(suggestions.length, locale),
-                          })}
-                        </Badge>
-                      ) : null}
-                    </div>
+                    <Marker className="w-auto min-w-0 gap-1.5 text-xs font-medium text-foreground">
+                      <MarkerIcon className="text-brand-text">
+                        <SparklesIcon aria-hidden="true" />
+                      </MarkerIcon>
+                      <MarkerContent className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate">{t.inbox.aiSuggestionsTitle}</span>
+                        {!drafting && suggestions.length > 0 ? (
+                          <Badge variant="secondary" className="tabular-nums">
+                            {interpolate(t.inbox.aiSuggestionsCount, {
+                              count: formatNumber(suggestions.length, locale),
+                            })}
+                          </Badge>
+                        ) : null}
+                      </MarkerContent>
+                    </Marker>
 
                     <Tooltip>
                       <TooltipTrigger

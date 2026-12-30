@@ -144,15 +144,22 @@ function AttachmentActions({
 
 function AttachmentAction({
   className,
-  type = "button",
+  type,
   variant,
   size = "icon-xs",
+  render,
+  nativeButton,
   ...props
 }: React.ComponentProps<typeof Button>) {
+  const resolvedType =
+    render || nativeButton === false ? type : (type ?? "button")
   return (
     <Button
-      type={type}
+      type={resolvedType}
+      render={render}
+      nativeButton={nativeButton}
       data-slot="attachment-action"
+      data-floating-chrome=""
       variant={variant ?? "ghost"}
       size={size}
       className={cn(

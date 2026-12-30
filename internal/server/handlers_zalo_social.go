@@ -330,6 +330,92 @@ func (s *Server) handleSearchFriends(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{keyUsers: out})
 }
 
+const (
+	dirReceived          = "received"
+	dirSent              = "sent"
+	dirRecommendation    = "recommendation"
+	keyRequestType       = "type"
+	errCodeInvalidUserID = "invalid_user_id"
+	errMsgUserIDRequired = "user_id is required"
+)
+
+type persistedFriendReqRow struct {
+	uid         string
+	direction   string
+	displayName string
+	avatarURL   string
+	message     string
+	source      int
+	isSeen      bool
+	createdAt   int64
+}
+
+func (s *Server) loadPersistedFriendRequests(ctx context.Context, accountID string) (received, sent, recs []persistedFriendReqRow) {
+	rows, err := s.db.SQL().QueryContext(ctx, `
+		SELECT user_id, direction, display_name, avatar_url, message, source, is_seen, created_at
+		FROM zalo_friend_requests
+		WHERE account_id = ?
+		ORDER BY CASE direction WHEN 'received' THEN 0 WHEN 'sent' THEN 1 ELSE 2 END, updated_at DESC
+		LIMIT 200
+	`, accountID)
+	if err != nil {
+		s.logger.Warn("query persisted friend requests failed", paramAccountID, accountID, "error", err)
+		return nil, nil, nil
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var row persistedFriendReqRow
+		var isSeen int
+		if scanErr := rows.Scan(
+			&row.uid, &row.direction, &row.displayName, &row.avatarURL,
+			&row.message, &row.source, &isSeen, &row.createdAt,
+		); scanErr != nil {
+			continue
+		}
+		row.uid = strings.TrimSpace(row.uid)
+		if row.uid == "" {
+			continue
+		}
+		row.isSeen = isSeen == 1
+		switch row.direction {
+		case dirReceived:
+			received = append(received, row)
+		case dirSent:
+			sent = append(sent, row)
+		case dirRecommendation:
+			recs = append(recs, row)
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		s.logger.Warn("iterate persisted friend requests failed", paramAccountID, accountID, "error", rowsErr)
+	}
+	return received, sent, recs
+}
+
+func (s *Server) friendRequestDTO(accountID, uid, direction string, reqType int, displayName, avatarURL, message string, source int, isSeen bool, createdAt int64) map[string]any {
+	return map[string]any{
+		paramAccountID: accountID,
+		keyUserID:      uid,
+		keyDirection:   direction,
+		keyRequestType: reqType,
+		keyDisplayName: displayName,
+		keyAvatarURL:   s.signMediaURL(accountID, avatarURL, false),
+		keyMessage:     message,
+		keySource:      source,
+		keyIsSeen:      isSeen,
+		keyCreatedAt:   createdAt,
+	}
+}
+
+func firstNonNilErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleListFriendRequests(w http.ResponseWriter, r *http.Request) {
 	if s.zaloMgr == nil {
 		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
@@ -341,72 +427,118 @@ func (s *Server) handleListFriendRequests(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	sent, _ := s.zaloMgr.GetSentFriendRequest(r.Context(), accountID)
-	recs, _ := s.zaloMgr.GetFriendRecommendations(r.Context(), accountID)
+	sent, sentErr := s.zaloMgr.GetSentFriendRequest(r.Context(), accountID)
+	if sentErr != nil {
+		s.logger.Warn("fetch sent friend requests failed", paramAccountID, accountID, "error", sentErr)
+	}
+	recs, recsErr := s.zaloMgr.GetFriendRecommendations(r.Context(), accountID)
+	if recsErr != nil {
+		s.logger.Warn("fetch friend recommendations failed", paramAccountID, accountID, "error", recsErr)
+	}
 
-	out := make([]map[string]any, 0, len(sent)+len(recs))
-	seen := make(map[string]struct{})
+	var dbReceived, dbSent, dbRecs []persistedFriendReqRow
+	if recsErr != nil || sentErr != nil {
+		dbReceived, dbSent, dbRecs = s.loadPersistedFriendRequests(r.Context(), accountID)
+	}
+	hasRecsFallback := len(dbReceived) > 0 || len(dbRecs) > 0
+	if recsErr != nil && !hasRecsFallback {
+		s.writeZaloDomainError(w, "friend_requests_failed", recsErr)
+		return
+	}
 
-	rows, err := s.db.SQL().QueryContext(r.Context(), `
-		SELECT user_id, direction, display_name, avatar_url, message, source, is_seen, created_at
-		FROM zalo_friend_requests
-		WHERE account_id = ? AND direction = 'received'
-		ORDER BY updated_at DESC LIMIT 100
-	`, accountID)
-	if err == nil {
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var uid, dir, name, avatar, msg string
-			var source, isSeen int
-			var createdAt int64
-			if rows.Scan(&uid, &dir, &name, &avatar, &msg, &source, &isSeen, &createdAt) == nil {
-				seen[dir+":"+uid] = struct{}{}
-				out = append(out, map[string]any{
-					paramAccountID: accountID,
-					keyUserID:      uid,
-					keyDirection:   dir,
-					keyDisplayName: name,
-					keyAvatarURL:   s.signMediaURL(accountID, avatar, false),
-					keyMessage:     msg,
-					keySource:      source,
-					keyIsSeen:      isSeen == 1,
-					keyCreatedAt:   createdAt,
-				})
+	out := make([]map[string]any, 0, len(sent)+len(recs)+len(dbReceived)+len(dbSent)+len(dbRecs))
+	receivedUIDs := make(map[string]struct{})
+	sentUIDs := make(map[string]struct{})
+	recUIDs := make(map[string]struct{})
+
+	if recsErr == nil {
+		for _, it := range recs {
+			uid := strings.TrimSpace(it.UID)
+			if uid == "" || it.Type != 2 {
+				continue
 			}
+			if _, dup := receivedUIDs[uid]; dup {
+				continue
+			}
+			receivedUIDs[uid] = struct{}{}
+			out = append(out, s.friendRequestDTO(accountID, uid, dirReceived, 2, it.DisplayName, it.AvatarURL, it.Message, it.Source, it.IsSeen, it.CreatedAt))
+		}
+	} else {
+		s.logger.Warn("serving persisted received friend requests after upstream failure", paramAccountID, accountID, "count", len(dbReceived))
+		for _, row := range dbReceived {
+			if _, dup := receivedUIDs[row.uid]; dup {
+				continue
+			}
+			receivedUIDs[row.uid] = struct{}{}
+			out = append(out, s.friendRequestDTO(accountID, row.uid, dirReceived, 2, row.displayName, row.avatarURL, row.message, row.source, row.isSeen, row.createdAt))
 		}
 	}
 
-	for _, it := range sent {
-		if _, dup := seen["sent:"+it.UID]; dup {
-			continue
+	if sentErr == nil {
+		for _, it := range sent {
+			uid := strings.TrimSpace(it.UID)
+			if uid == "" {
+				continue
+			}
+			if _, dup := sentUIDs[uid]; dup {
+				continue
+			}
+			sentUIDs[uid] = struct{}{}
+			out = append(out, s.friendRequestDTO(accountID, uid, dirSent, 0, it.DisplayName, it.AvatarURL, it.Message, it.Source, it.IsSeen, it.CreatedAt))
 		}
-		out = append(out, map[string]any{
-			paramAccountID: accountID,
-			keyUserID:      it.UID,
-			keyDirection:   "sent",
-			keyDisplayName: it.DisplayName,
-			keyAvatarURL:   s.signMediaURL(accountID, it.AvatarURL, false),
-			keyMessage:     it.Message,
-			keySource:      it.Source,
-			keyIsSeen:      it.IsSeen,
-			keyCreatedAt:   it.CreatedAt,
-		})
+	} else if len(dbSent) > 0 {
+		s.logger.Warn("serving persisted sent friend requests after upstream failure", paramAccountID, accountID, "count", len(dbSent))
+		for _, row := range dbSent {
+			if _, dup := sentUIDs[row.uid]; dup {
+				continue
+			}
+			sentUIDs[row.uid] = struct{}{}
+			out = append(out, s.friendRequestDTO(accountID, row.uid, dirSent, 0, row.displayName, row.avatarURL, row.message, row.source, row.isSeen, row.createdAt))
+		}
 	}
-	for _, it := range recs {
-		if _, dup := seen["recommendation:"+it.UID]; dup {
-			continue
+
+	if recsErr == nil {
+		for _, it := range recs {
+			uid := strings.TrimSpace(it.UID)
+			if uid == "" || it.Type == 2 {
+				continue
+			}
+			if _, inRecv := receivedUIDs[uid]; inRecv {
+				continue
+			}
+			if _, inSent := sentUIDs[uid]; inSent {
+				continue
+			}
+			if _, dup := recUIDs[uid]; dup {
+				continue
+			}
+			recUIDs[uid] = struct{}{}
+			reqType := it.Type
+			if reqType == 0 {
+				reqType = 1
+			}
+			out = append(out, s.friendRequestDTO(accountID, uid, dirRecommendation, reqType, it.DisplayName, it.AvatarURL, it.Message, it.Source, it.IsSeen, it.CreatedAt))
 		}
-		out = append(out, map[string]any{
-			paramAccountID: accountID,
-			keyUserID:      it.UID,
-			keyDirection:   "recommendation",
-			keyDisplayName: it.DisplayName,
-			keyAvatarURL:   s.signMediaURL(accountID, it.AvatarURL, false),
-			keyMessage:     it.Message,
-			keySource:      it.Source,
-			keyIsSeen:      it.IsSeen,
-			keyCreatedAt:   it.CreatedAt,
-		})
+	} else if len(dbRecs) > 0 {
+		s.logger.Warn("serving persisted recommendation friend requests after upstream failure", paramAccountID, accountID, "count", len(dbRecs))
+		for _, row := range dbRecs {
+			if _, inRecv := receivedUIDs[row.uid]; inRecv {
+				continue
+			}
+			if _, inSent := sentUIDs[row.uid]; inSent {
+				continue
+			}
+			if _, dup := recUIDs[row.uid]; dup {
+				continue
+			}
+			recUIDs[row.uid] = struct{}{}
+			out = append(out, s.friendRequestDTO(accountID, row.uid, dirRecommendation, 1, row.displayName, row.avatarURL, row.message, row.source, row.isSeen, row.createdAt))
+		}
+	}
+
+	if len(out) == 0 && (recsErr != nil || sentErr != nil) {
+		s.writeZaloDomainError(w, "friend_requests_failed", firstNonNilErr(recsErr, sentErr))
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"requests": out})
 }
@@ -429,15 +561,16 @@ func (s *Server) handleSendFriendRequest(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if strings.TrimSpace(req.UserID) == "" {
-		writeError(w, http.StatusBadRequest, "invalid_user_id", "user_id is required")
+	uid := strings.TrimSpace(req.UserID)
+	if uid == "" {
+		writeError(w, http.StatusBadRequest, errCodeInvalidUserID, errMsgUserIDRequired)
 		return
 	}
-	if err := s.zaloMgr.SendFriendRequest(r.Context(), accountID, req.UserID, req.Message); err != nil {
+	if err := s.zaloMgr.SendFriendRequest(r.Context(), accountID, uid, req.Message); err != nil {
 		s.writeZaloDomainError(w, "send_friend_request_failed", err)
 		return
 	}
-	s.broadcastFriendEvent(accountID, req.UserID, "request_sent")
+	s.broadcastFriendEvent(accountID, uid, "request_sent")
 	writeJSON(w, http.StatusCreated, map[string]bool{"ok": true})
 }
 
@@ -448,6 +581,10 @@ func (s *Server) handleAcceptFriendRequest(w http.ResponseWriter, r *http.Reques
 	}
 	accountID := strings.TrimSpace(r.PathValue("id"))
 	uid := strings.TrimSpace(r.PathValue("uid"))
+	if uid == "" {
+		writeError(w, http.StatusBadRequest, errCodeInvalidUserID, errMsgUserIDRequired)
+		return
+	}
 	if !s.accountExists(r.Context(), accountID) {
 		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
 		return
@@ -467,6 +604,10 @@ func (s *Server) handleRejectFriendRequest(w http.ResponseWriter, r *http.Reques
 	}
 	accountID := strings.TrimSpace(r.PathValue("id"))
 	uid := strings.TrimSpace(r.PathValue("uid"))
+	if uid == "" {
+		writeError(w, http.StatusBadRequest, errCodeInvalidUserID, errMsgUserIDRequired)
+		return
+	}
 	if !s.accountExists(r.Context(), accountID) {
 		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
 		return
@@ -486,6 +627,10 @@ func (s *Server) handleUndoFriendRequest(w http.ResponseWriter, r *http.Request)
 	}
 	accountID := strings.TrimSpace(r.PathValue("id"))
 	uid := strings.TrimSpace(r.PathValue("uid"))
+	if uid == "" {
+		writeError(w, http.StatusBadRequest, errCodeInvalidUserID, errMsgUserIDRequired)
+		return
+	}
 	if !s.accountExists(r.Context(), accountID) {
 		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
 		return

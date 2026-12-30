@@ -326,11 +326,11 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
           }
         }
 
-        // 6. No descendant [&_[data-slot=...]] slot overrides in feature/app code (use proper variants)
-        for (const m of content.matchAll(/\[&_\[data-slot=[^\]]+\]\]/g)) {
+        // 6. No descendant [&_[data-slot=...]] or child *:data-[slot=...] slot overrides in feature/app code (use proper variants)
+        for (const m of content.matchAll(/(?:\[&_\[data-slot=[^\]]+\]\]|\*:data-\[slot=[^\]]+\])/g)) {
           const line = content.slice(0, m.index).split("\n").length;
           violations.push(
-            `${rel}:${line} [Descendant data-slot override ${m[0]} — promote a proper variant on the UI primitive instead]`,
+            `${rel}:${line} [Slot override ${m[0]} — promote a proper variant on the UI primitive instead]`,
           );
         }
 
@@ -532,13 +532,21 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
     for (const uiFile of [
       "src/components/ui/attachment.tsx",
       "src/components/ui/carousel.tsx",
+      "src/components/ui/input-group.tsx",
       "src/components/ui/item.tsx",
-      "src/components/ui/breadcrumb.tsx",
     ] as const) {
       const uiSrc = readFileSync(resolve(WEB_ROOT, uiFile), "utf8");
-      if (!uiSrc.includes('type = "button"')) {
+      if (!uiSrc.includes('type ?? "button"')) {
         violations.push(
-          `web/${uiFile} [UI action button helpers must default type = "button" to avoid unintended form submission]`,
+          `web/${uiFile} [Render-capable UI button helpers must default type via (type ?? "button") when native, omitting type when render/nativeButton={false} is used]`,
+        );
+      }
+    }
+    {
+      const breadcrumbSrc = readFileSync(resolve(WEB_ROOT, "src/components/ui/breadcrumb.tsx"), "utf8");
+      if (!breadcrumbSrc.includes('type = "button"')) {
+        violations.push(
+          'web/src/components/ui/breadcrumb.tsx [BreadcrumbButton must default type = "button" to avoid unintended form submission]',
         );
       }
     }
@@ -552,6 +560,7 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
       "src/components/ui/hover-card.tsx",
       "src/components/ui/dialog.tsx",
       "src/components/ui/alert-dialog.tsx",
+      "src/components/ui/accordion.tsx",
     ] as const) {
       const uiSrc = readFileSync(resolve(WEB_ROOT, uiFile), "utf8");
       if (!uiSrc.includes("data-instant:animate-none")) {
@@ -753,6 +762,490 @@ describe("Vazy Zero-Legacy Ban List & Hardened Web Standards", () => {
       );
     }
 
+    // 22. Enforce cross-view AlertTitle, EmptyMedia, canonical status badges, cached Intl formatters, and WCAG AA brand text tokens
+    for (const filePath of sourceFiles) {
+      const rel = relative(REPO_ROOT, filePath).replaceAll("\\", "/");
+      const content = readFileSync(filePath, "utf8");
+      if (rel.startsWith("web/src/features/")) {
+        if (filePath.endsWith(".tsx")) {
+          for (const m of content.matchAll(/<Alert\b[^>]*>([\s\S]*?)<\/Alert>/g)) {
+            if (!m[1]?.includes("<AlertTitle")) {
+              const line = content.slice(0, m.index).split("\n").length;
+              violations.push(
+                `${rel}:${line} [<Alert> in feature views must include <AlertTitle> for consistent visual hierarchy and a11y]`,
+              );
+            }
+          }
+          for (const m of content.matchAll(/<Empty\b[^>]*>([\s\S]*?)<\/Empty>/g)) {
+            if (!m[1]?.includes("<EmptyMedia")) {
+              const line = content.slice(0, m.index).split("\n").length;
+              violations.push(
+                `${rel}:${line} [<Empty> in feature views must include <EmptyMedia variant="icon"> for consistent empty-state anatomy]`,
+              );
+            }
+          }
+        }
+        for (const m of content.matchAll(/\bnew\s+Intl\./g)) {
+          const line = content.slice(0, m.index).split("\n").length;
+          violations.push(
+            `${rel}:${line} [Move uncached 'new Intl.*' formatter construction into web/src/i18n/formatters.ts]`,
+          );
+        }
+        for (const m of content.matchAll(
+          /\bfunction\s+(AccountStatusBadge|AvailabilityBadge|BotStatusBadge|ScopeModeBadge|TaskStatusBadge|TaskPriorityBadge)\b/g,
+        )) {
+          const line = content.slice(0, m.index).split("\n").length;
+          violations.push(
+            `${rel}:${line} [Duplicate local '${m[1]}' — import the canonical badge from @/components/account-badge or @/components/status-badges]`,
+          );
+        }
+      }
+    }
+
+    for (const filePath of sourceFiles) {
+      const rel = relative(REPO_ROOT, filePath).replaceAll("\\", "/");
+      const content = readFileSync(filePath, "utf8");
+      if (/\btext-brand\b(?!-)/.test(content)) {
+        const idx = content.search(/\btext-brand\b(?!-)/);
+        const line = content.slice(0, idx).split("\n").length;
+        violations.push(
+          `${rel}:${line} [Use WCAG 2.2 AA 'text-brand-text' instead of 'text-brand' for foreground text/icons]`,
+        );
+      }
+      if (!rel.startsWith("web/src/components/ui/") && filePath.endsWith(".tsx")) {
+        for (const m of content.matchAll(/<Card\b[^>]*>\s*<(Table|AspectRatio)\b/g)) {
+          const line = content.slice(0, m.index).split("\n").length;
+          violations.push(
+            `${rel}:${line} [Wrap <${m[1]}> inside <CardContent padding="none"> for full shadcn Card composition]`,
+          );
+        }
+      }
+    }
+
+    // 23. Enforce full-view admin body layout and synchronized shared shadcn components
+    const mainTagMatch = appShellSrc.match(/<main\b[^>]*>/);
+    if (!mainTagMatch || /\b(?:max-w-|mx-auto)\b/.test(mainTagMatch[0])) {
+      violations.push(
+        "web/src/features/layout/app-shell.tsx [Admin <main> body must remain full-view without fixed max-w-* or mx-auto clamping]",
+      );
+    }
+    if (/<Sidebar\b[^>]*\bvariant="inset"/.test(appShellSrc)) {
+      violations.push(
+        "web/src/features/layout/app-shell.tsx [Use full-view <Sidebar variant=\"sidebar\"> instead of boxed inset margins]",
+      );
+    }
+
+    for (const fullViewRel of [
+      "src/features/approvals/approvals-view.tsx",
+      "src/features/assistant/assistant-view.tsx",
+      "src/features/connections/connections-view.tsx",
+      "src/features/connections/personal-accounts-section.tsx",
+      "src/features/connections/zalo-bots-section.tsx",
+      "src/features/contacts/contacts-view.tsx",
+      "src/features/contacts/find-tab.tsx",
+      "src/features/contacts/friends-tab.tsx",
+      "src/features/contacts/groups-tab.tsx",
+      "src/features/contacts/requests-tab.tsx",
+      "src/features/inbox/inbox-view.tsx",
+      "src/features/scopes/scopes-view.tsx",
+      "src/features/settings/settings-view.tsx",
+      "src/features/settings/ai-providers-section.tsx",
+      "src/features/settings/chat-settings-section.tsx",
+      "src/features/settings/storage-settings-section.tsx",
+      "src/features/status/status-view.tsx",
+      "src/features/tasks/tasks-view.tsx",
+    ]) {
+      const src = readFileSync(resolve(WEB_ROOT, fullViewRel), "utf8");
+      for (const m of src.matchAll(/\bmax-w-[2-7]xl\b/g)) {
+        const line = src.slice(0, m.index).split("\n").length;
+        const lineText = src.split("\n")[line - 1] ?? "";
+        // Modal/Sheet/Dialog containers legitimately cap dialog widths
+        if (/(?:DialogContent|SheetContent|DrawerContent)/.test(lineText)) continue;
+        violations.push(
+          `web/${fullViewRel}:${line} [Avoid fixed '${m[0]}' width clamping on admin page sections — keep body full-view]`,
+        );
+      }
+    }
+
+    const assistantViewSrc = readFileSync(
+      resolve(WEB_ROOT, "src/features/assistant/assistant-view.tsx"),
+      "utf8",
+    );
+    if (/h-\[calc\(100dvh-/.test(assistantViewSrc)) {
+      violations.push(
+        "web/src/features/assistant/assistant-view.tsx [Use AppShell viewportLocked flex fill instead of brittle h-[calc(100dvh-...)] magic height]",
+      );
+    }
+
+    // 24. Multi-line JSX opening-tag enforcement (catches overrides that span multiple lines)
+    function extractOpeningTags(
+      src: string,
+      tagNames: readonly string[],
+    ): Array<{ tag: string; line: number; attrs: string }> {
+      const out: Array<{ tag: string; line: number; attrs: string }> = [];
+      const pat = new RegExp(`<(${tagNames.join("|")})\\b`, "g");
+      for (const m of src.matchAll(pat)) {
+        const tag = m[1];
+        if (!tag || m.index === undefined) continue;
+        let i = m.index + m[0].length;
+        let brace = 0;
+        let quote: string | null = null;
+        while (i < src.length) {
+          const ch = src[i];
+          if (quote) {
+            if (ch === "\\") {
+              i += 2;
+              continue;
+            }
+            if (ch === quote) quote = null;
+          } else if (ch === '"' || ch === "'" || ch === "`") {
+            quote = ch;
+          } else if (ch === "{") {
+            brace += 1;
+          } else if (ch === "}") {
+            brace -= 1;
+          } else if (ch === ">" && brace === 0) {
+            const line = src.slice(0, m.index).split("\n").length;
+            out.push({ tag, line, attrs: src.slice(m.index + m[0].length, i) });
+            break;
+          }
+          i += 1;
+        }
+      }
+      return out;
+    }
+
+    for (const filePath of sourceFiles) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const rel = relative(REPO_ROOT, filePath).replaceAll("\\", "/");
+      const content = readFileSync(filePath, "utf8");
+      const isUi = rel.startsWith("web/src/components/ui/");
+
+      if (isUi) {
+        for (const m of content.matchAll(/function\s+(AttachmentAction|CarouselPrevious|CarouselNext|InputGroupButton|ItemButton)\s*\(([\s\S]{0,400}?)\)/g)) {
+          if (/\btype\s*=\s*["']button["']/.test(m[2] ?? "")) {
+            const line = content.slice(0, m.index).split("\n").length;
+            violations.push(
+              `${rel}:${line} [${m[1]} must not unconditionally default type="button" when render/nativeButton={false} can render a non-button element]`,
+            );
+          }
+        }
+        continue;
+      }
+
+      for (const { tag, line, attrs } of extractOpeningTags(content, [
+        "AvatarBadge",
+        "Badge",
+        "Button",
+        "Card",
+        "CardHeader",
+        "CardTitle",
+        "CardContent",
+        "CardFooter",
+        "HoverCardTrigger",
+        "TooltipTrigger",
+      ])) {
+        const clsMatch = attrs.match(/className=(?:"([^"]*)"|\{([\s\S]*?)\})/);
+        const cls = clsMatch ? `${clsMatch[1] ?? ""} ${clsMatch[2] ?? ""}` : "";
+        if (tag === "AvatarBadge" && /\bbg-/.test(cls)) {
+          violations.push(
+            `${rel}:${line} [Use canonical <AvatarBadge variant="live|warning|destructive"> instead of className bg-* override]`,
+          );
+        }
+        if (tag === "Badge" && /\b(?:rounded-|px-)/.test(cls)) {
+          violations.push(
+            `${rel}:${line} [Use canonical <Badge variant=... size="compact"> instead of ad-hoc rounded-/px- override]`,
+          );
+        }
+        if (tag === "Button" && /\bhas-data-\[icon=/.test(cls)) {
+          violations.push(
+            `${rel}:${line} [Use canonical <Button size=...> variants instead of overriding internal has-data-[icon=...] padding]`,
+          );
+        }
+        if (tag === "Card" && /\b(?:py-0|p-0|rounded-|shadow-)/.test(cls)) {
+          violations.push(
+            `${rel}:${line} [Use canonical <Card variant=... padding="none"> instead of ad-hoc py-0/rounded-/shadow- override]`,
+          );
+        }
+        if (tag === "CardHeader" && /\bpy-\d/.test(cls)) {
+          violations.push(
+            `${rel}:${line} [Use canonical <Card padding="divided"> instead of ad-hoc py-* override on CardHeader]`,
+          );
+        }
+        if (tag === "CardTitle" && /\btext-(?:xs|sm|base|lg)\b/.test(cls)) {
+          violations.push(
+            `${rel}:${line} [Use canonical <CardTitle size="default|xs|label"> (or <Card size="sm">) instead of overriding font size via className]`,
+          );
+        }
+        if (tag === "CardContent" && /\b(?:p-0|text-(?:xs|sm|muted-foreground|foreground))\b/.test(cls)) {
+          violations.push(
+            `${rel}:${line} [Keep <CardContent> className layout-only; use padding="none" and inner typography elements]`,
+          );
+        }
+        if (tag === "CardFooter" && /\b(?:border-t|py-\d)\b/.test(cls)) {
+          violations.push(
+            `${rel}:${line} [Use canonical <Separator /> and <Card padding="divided"> instead of ad-hoc border-t/py-* overrides on CardFooter]`,
+          );
+        }
+        if (
+          (tag === "TooltipTrigger" || tag === "HoverCardTrigger") &&
+          /render=\{\s*<(?:time|Badge|span|div)\b/.test(attrs) &&
+          !/\btabIndex=/.test(attrs)
+        ) {
+          violations.push(
+            `${rel}:${line} [Non-button <${tag} render=...> must set tabIndex for keyboard accessibility]`,
+          );
+        }
+      }
+    }
+
+    const storageSettingsSrc = readFileSync(
+      resolve(WEB_ROOT, "src/features/settings/storage-settings-section.tsx"),
+      "utf8",
+    );
+    if (/<Field\b[^>]*\bmax-w-xs\b/.test(storageSettingsSrc)) {
+      violations.push(
+        "web/src/features/settings/storage-settings-section.tsx [Avoid fixed max-w-xs clamping on full-view storage settings fields]",
+      );
+    }
+
+    for (const sharedAuditRel of [
+      "src/features/settings/settings-view.tsx",
+      "src/features/status/status-view.tsx",
+    ]) {
+      const src = readFileSync(resolve(WEB_ROOT, sharedAuditRel), "utf8");
+      if (!src.includes("AuditLogsTable")) {
+        violations.push(
+          `web/${sharedAuditRel} [Use canonical shared <AuditLogsTable /> instead of duplicating audit log table markup]`,
+        );
+      }
+    }
+
+    for (const sharedCleanupRel of [
+      "src/features/settings/storage-settings-section.tsx",
+      "src/features/status/status-view.tsx",
+    ]) {
+      const src = readFileSync(resolve(WEB_ROOT, sharedCleanupRel), "utf8");
+      if (!src.includes("CleanupRunsTable")) {
+        violations.push(
+          `web/${sharedCleanupRel} [Use canonical shared <CleanupRunsTable /> instead of duplicating cleanup runs table markup]`,
+        );
+      }
+    }
+
+    for (const sharedCopyRowRel of [
+      "src/components/audit-logs-table.tsx",
+      "src/components/cleanup-runs-table.tsx",
+      "src/features/settings/storage-settings-section.tsx",
+      "src/features/status/status-view.tsx",
+    ]) {
+      const src = readFileSync(resolve(WEB_ROOT, sharedCopyRowRel), "utf8");
+      if (!src.includes("CopyableTableRow")) {
+        violations.push(
+          `web/${sharedCopyRowRel} [Use canonical shared <CopyableTableRow /> instead of duplicating copyable ContextMenu table rows]`,
+        );
+      }
+    }
+
+    for (const creditRel of [
+      "src/features/layout/app-shell.tsx",
+      "src/features/auth/auth-views.tsx",
+    ]) {
+      const src = readFileSync(resolve(WEB_ROOT, creditRel), "utf8");
+      if (!src.includes("VazyBrandCredit")) {
+        violations.push(
+          `web/${creditRel} [Use canonical shared <VazyBrandCredit /> instead of duplicating BrandCredit wiring]`,
+        );
+      }
+    }
+
+    for (const viewRel of [
+      "src/features/approvals/approvals-view.tsx",
+      "src/features/assistant/assistant-view.tsx",
+      "src/features/connections/connections-view.tsx",
+      "src/features/contacts/contacts-view.tsx",
+      "src/features/inbox/inbox-view.tsx",
+      "src/features/scopes/scopes-view.tsx",
+      "src/features/settings/settings-view.tsx",
+      "src/features/status/status-view.tsx",
+      "src/features/tasks/tasks-view.tsx",
+    ]) {
+      const src = readFileSync(resolve(WEB_ROOT, viewRel), "utf8");
+      if (!src.includes("usePageShell")) {
+        violations.push(
+          `web/${viewRel} [All 9 admin workspace views must synchronize breadcrumb/layout state via usePageShell()]`,
+        );
+      }
+    }
+
+    const qrFrameSrc = readFileSync(resolve(WEB_ROOT, "src/components/qr-code-frame.tsx"), "utf8");
+    if (!qrFrameSrc.includes("@/components/ui/card")) {
+      violations.push(
+        "web/src/components/qr-code-frame.tsx [Use shadcn <Card> instead of custom bordered wrapper div]",
+      );
+    }
+
+    // 25. Base UI 1.10 generic primitives, react-resizable-panels 4.28, Sheet export parity, canonical Skeletons & persistent PageHeader
+    const toggleGroupUiSrc = readFileSync(resolve(WEB_ROOT, "src/components/ui/toggle-group.tsx"), "utf8");
+    if (!/function\s+ToggleGroup<Value\b/.test(toggleGroupUiSrc)) {
+      violations.push(
+        "web/src/components/ui/toggle-group.tsx [Preserve Base UI 1.10 generic <Value> parameter on ToggleGroup]",
+      );
+    }
+    const radioGroupUiSrc = readFileSync(resolve(WEB_ROOT, "src/components/ui/radio-group.tsx"), "utf8");
+    if (!/function\s+RadioGroup<Value\b/.test(radioGroupUiSrc)) {
+      violations.push(
+        "web/src/components/ui/radio-group.tsx [Preserve Base UI 1.10 generic <Value> parameter on RadioGroup]",
+      );
+    }
+    const resizableUiSrc = readFileSync(resolve(WEB_ROOT, "src/components/ui/resizable.tsx"), "utf8");
+    if (
+      !resizableUiSrc.includes("data-resizing:select-none") ||
+      !resizableUiSrc.includes("data-[separator=active]:bg-ring") ||
+      /\bafter:left-/.test(resizableUiSrc)
+    ) {
+      violations.push(
+        "web/src/components/ui/resizable.tsx [Adopt react-resizable-panels 4.28 data-resizing/data-separator states and logical positioning]",
+      );
+    }
+    const sheetUiSrc = readFileSync(resolve(WEB_ROOT, "src/components/ui/sheet.tsx"), "utf8");
+    if (!/export\s*\{[\s\S]*\bSheetPortal\b[\s\S]*\bSheetOverlay\b[\s\S]*\}/.test(sheetUiSrc)) {
+      violations.push(
+        "web/src/components/ui/sheet.tsx [Export SheetPortal and SheetOverlay for full @shadcn/sheet parity]",
+      );
+    }
+    for (const filePath of sourceFiles) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const rel = relative(REPO_ROOT, filePath).replaceAll("\\", "/");
+      if (!rel.startsWith("web/src/features/")) continue;
+      const content = readFileSync(filePath, "utf8");
+      if (/<Skeleton\b/.test(content)) {
+        violations.push(
+          `${rel} [Use canonical <SectionLoadingSkeleton /> instead of raw <Skeleton> in feature views]`,
+        );
+      }
+    }
+    const statusViewSrc = readFileSync(resolve(WEB_ROOT, "src/features/status/status-view.tsx"), "utf8");
+    if ((statusViewSrc.match(/<PageHeader\b/g) ?? []).length !== 1) {
+      violations.push(
+        "web/src/features/status/status-view.tsx [Keep a single persistent <PageHeader> across loading, error, and loaded states]",
+      );
+    }
+    const viteCfgSrc = readFileSync(resolve(WEB_ROOT, "vite.config.ts"), "utf8");
+    if (!/strict:\s*["']extended["']/.test(viteCfgSrc)) {
+      violations.push(
+        'web/vite.config.ts [Enable Vite 8.4 hardened server.fs.strict: "extended"]',
+      );
+    }
+
+    // 26. React 19.3 ref types, Base UI 1.10 Accordion/Slider generics, cached Intl calendar formatting, canonical FormattedTimestamp & aligned full-view shell chrome
+    const accordionUiSrc = readFileSync(resolve(WEB_ROOT, "src/components/ui/accordion.tsx"), "utf8");
+    if (!/function\s+Accordion<Value\b/.test(accordionUiSrc)) {
+      violations.push(
+        "web/src/components/ui/accordion.tsx [Preserve Base UI 1.10 generic <Value> parameter on Accordion]",
+      );
+    }
+    const sliderUiSrc = readFileSync(resolve(WEB_ROOT, "src/components/ui/slider.tsx"), "utf8");
+    if (!/function\s+Slider<[\s\S]*?Value\b/.test(sliderUiSrc)) {
+      violations.push(
+        "web/src/components/ui/slider.tsx [Preserve Base UI 1.10 generic <Value> parameter on Slider]",
+      );
+    }
+    const cardUiSrc = readFileSync(resolve(WEB_ROOT, "src/components/ui/card.tsx"), "utf8");
+    if (!cardUiSrc.includes("[&_svg]:shrink-0")) {
+      violations.push(
+        "web/src/components/ui/card.tsx [Preserve [&_svg]:shrink-0 on CardTitle so leading icons never compress when titles truncate]",
+      );
+    }
+    const headerTagMatch = appShellSrc.match(/<header\b[^>]*>/);
+    const footerTagMatch = appShellSrc.match(/<footer\b[^>]*>/);
+    if (!headerTagMatch || !/\blg:px-8\b/.test(headerTagMatch[0])) {
+      violations.push(
+        "web/src/features/layout/app-shell.tsx [Align <header> horizontal padding (lg:px-8) with full-view <main>]",
+      );
+    }
+    if (!footerTagMatch || !/\blg:px-8\b/.test(footerTagMatch[0])) {
+      violations.push(
+        "web/src/features/layout/app-shell.tsx [Align <footer> horizontal padding (lg:px-8) with full-view <main>]",
+      );
+    }
+    for (const filePath of sourceFiles) {
+      const rel = relative(REPO_ROOT, filePath).replaceAll("\\", "/");
+      const content = readFileSync(filePath, "utf8");
+      if (/\b(?:MutableRefObject|LegacyRef|ComponentPropsWithoutRef|ElementRef)\b/.test(content)) {
+        violations.push(
+          `${rel} [Deprecated React 18 ref/prop helper type — use React 19 RefObject / ComponentProps]`,
+        );
+      }
+      if (/\.toLocale(?:Date|Time)?String\(/.test(content)) {
+        violations.push(
+          `${rel} [Use cached Intl.DateTimeFormat instead of uncached Date.prototype.toLocale*String()]`,
+        );
+      }
+      if (
+        filePath.endsWith(".tsx") &&
+        rel !== "web/src/components/copyable-table-row.tsx" &&
+        /<time\b/.test(content)
+      ) {
+        violations.push(
+          `${rel} [Use canonical <FormattedTimestamp /> instead of raw <time> markup]`,
+        );
+      }
+    }
+
+    // 27. Generic Tabs<Value>, FieldGroup form wrappers, full-view RouteErrorBoundary, unified SectionLoadingSkeleton & 4-col card grid rhythm
+    const tabsUiSrc = readFileSync(resolve(WEB_ROOT, "src/components/ui/tabs.tsx"), "utf8");
+    if (!/function\s+Tabs<Value\b/.test(tabsUiSrc)) {
+      violations.push(
+        "web/src/components/ui/tabs.tsx [Preserve generic <Value> parameter on Tabs for strict onValueChange typing]",
+      );
+    }
+    const appSrc = readFileSync(resolve(WEB_ROOT, "src/App.tsx"), "utf8");
+    const routeBoundaryBlock = appSrc.match(/class RouteErrorBoundary[\s\S]*?function FullScreenLoading/);
+    if (!routeBoundaryBlock || /\b(?:max-w-|mx-auto)\b/.test(routeBoundaryBlock[0])) {
+      violations.push(
+        "web/src/App.tsx [RouteErrorBoundary inside AppShell must span full-view width without max-w-* or mx-auto]",
+      );
+    }
+    for (const filePath of sourceFiles) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const rel = relative(REPO_ROOT, filePath).replaceAll("\\", "/");
+      if (rel.startsWith("web/src/components/ui/")) continue;
+      const content = readFileSync(filePath, "utf8");
+      const lines = content.split("\n");
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i] ?? "";
+        if (/<div\b[^>]*className=[^>]*\b(?:grid|flex-col)\b/.test(line)) {
+          const nextWindow = lines.slice(i + 1, i + 4).join("\n");
+          if (/<Field(?:\s|>)/.test(nextWindow)) {
+            violations.push(
+              `${rel}:${i + 1} [Wrap <Field> controls in <FieldGroup> instead of a raw <div> (shadcn forms.md)]`,
+            );
+          }
+        }
+        if (/\b2xl:grid-cols-4\b/.test(line) && /\bgap-3\b/.test(line)) {
+          violations.push(
+            `${rel}:${i + 1} [Use synchronized gap-4 on top-level 4-column admin grids]`,
+          );
+        }
+        if (/onValueChange=\{\([^)]*\)\s*=>[\s\S]{0,80}\bas\s+["'(A-Z]/.test(lines.slice(i, i + 3).join(" "))) {
+          violations.push(
+            `${rel}:${i + 1} [Eliminate unsafe \`as\` cast in onValueChange — rely on generic shadcn primitive typing]`,
+          );
+        }
+      }
+      if (/<SectionLoadingSkeleton\b[^>]*grid-cols-/.test(content)) {
+        violations.push(
+          `${rel} [Use canonical SectionLoadingSkeleton variant ("split" / "overview") instead of overriding grid-cols-* classes]`,
+        );
+      }
+      if (/<SectionLoadingSkeleton\b[^>]*\/>\s*\n\s*<SectionLoadingSkeleton\b/.test(content)) {
+        violations.push(
+          `${rel} [Do not mount adjacent sibling SectionLoadingSkeletons (duplicate role="status" regions); use variant="overview"]`,
+        );
+      }
+    }
+
     assert.deepEqual(violations, [], `Shadcn & Muoi invariant violations:\n${violations.join("\n")}`);
   });
 
@@ -851,6 +1344,20 @@ describe("Cloudflare & Container Boundary Invariants (SPEC.md §10)", () => {
     assert.match(compose, /cap_drop:\s*\n\s*-\s*ALL/);
     assert.match(compose, /no-new-privileges:true/);
     assert.match(compose, /127\.0\.0\.1:\$\{VAZY_PORT:-8080\}:8080/);
+
+    // Every pinned @sha256: digest in Dockerfile and compose.yaml must be a valid 64-hex-char SHA-256 digest
+    for (const [label, src] of [
+      ["Dockerfile", dockerfile],
+      ["compose.yaml", compose],
+    ] as const) {
+      for (const m of src.matchAll(/@sha256:([0-9a-fA-F]+)/g)) {
+        assert.equal(
+          m[1]?.length,
+          64,
+          `${label} contains invalid truncated SHA-256 digest (${m[1]?.length ?? 0} hex chars): sha256:${m[1]}`,
+        );
+      }
+    }
   });
 
   it("executes cloudflare/edge-worker.ts runtime routing, 404 asset guard, and strict headers", async () => {

@@ -66,10 +66,14 @@ export function ZaloAccountSettingsSheet({
 }) {
   const { t } = useI18n();
   const [activeTab, setActiveTab] = React.useState<SettingsTab>("profile");
+  const [visitedTabs, setVisitedTabs] = React.useState<Set<SettingsTab>>(
+    () => new Set<SettingsTab>(["profile"]),
+  );
 
   React.useEffect(() => {
     if (account) {
       setActiveTab("profile");
+      setVisitedTabs(new Set<SettingsTab>(["profile"]));
     }
   }, [account?.id]);
 
@@ -77,7 +81,7 @@ export function ZaloAccountSettingsSheet({
     <Sheet open={account !== null} onOpenChange={onOpenChange}>
       <SheetContent
         side="right"
-        className="flex flex-col gap-0 overflow-clip p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-2xl"
+        className="flex flex-col gap-0 overflow-clip p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-3xl"
       >
         <SheetHeader className="px-6 py-4 pe-14">
           <SheetTitle>{t.connections.zaloSettings.title}</SheetTitle>
@@ -103,16 +107,13 @@ export function ZaloAccountSettingsSheet({
           <Tabs
             value={activeTab}
             onValueChange={(val) => {
-              if (
-                val === "profile" ||
-                val === "privacy" ||
-                val === "devices" ||
-                val === "labels" ||
-                val === "quick_messages" ||
-                val === "business"
-              ) {
-                setActiveTab(val);
-              }
+              setActiveTab(val);
+              setVisitedTabs((prev) => {
+                if (prev.has(val)) return prev;
+                const next = new Set(prev);
+                next.add(val);
+                return next;
+              });
             }}
             className="flex min-h-0 flex-1 flex-col gap-0"
           >
@@ -149,8 +150,8 @@ export function ZaloAccountSettingsSheet({
             <ScrollArea className="min-h-0 flex-1" viewportClassName="scroll-fade-y">
               <div className="px-6 pb-6">
                 <React.Suspense fallback={<SectionLoadingSkeleton variant="list" rows={3} />}>
-                  <TabsContent value="profile" className="pt-4">
-                    {activeTab === "profile" ? (
+                  <TabsContent value="profile" keepMounted className="pt-4">
+                    {visitedTabs.has("profile") ? (
                       <ZaloProfileTab
                         accountId={account.id}
                         onAccountUpdated={onAccountUpdated}
@@ -160,16 +161,20 @@ export function ZaloAccountSettingsSheet({
                     ) : null}
                   </TabsContent>
 
-                  <TabsContent value="privacy" className="pt-4">
-                    {activeTab === "privacy" ? <ZaloPrivacyTab accountId={account.id} /> : null}
+                  <TabsContent value="privacy" keepMounted className="pt-4">
+                    {visitedTabs.has("privacy") ? (
+                      <ZaloPrivacyTab accountId={account.id} />
+                    ) : null}
                   </TabsContent>
 
-                  <TabsContent value="devices" className="pt-4">
-                    {activeTab === "devices" ? <ZaloDevicesTab accountId={account.id} /> : null}
+                  <TabsContent value="devices" keepMounted className="pt-4">
+                    {visitedTabs.has("devices") ? (
+                      <ZaloDevicesTab accountId={account.id} />
+                    ) : null}
                   </TabsContent>
 
-                  <TabsContent value="labels" className="pt-4">
-                    {activeTab === "labels" ? (
+                  <TabsContent value="labels" keepMounted className="pt-4">
+                    {visitedTabs.has("labels") ? (
                       <ZaloLabelsTab
                         accountId={account.id}
                         onCompositionEnd={onCompositionEnd}
@@ -178,8 +183,8 @@ export function ZaloAccountSettingsSheet({
                     ) : null}
                   </TabsContent>
 
-                  <TabsContent value="quick_messages" className="pt-4">
-                    {activeTab === "quick_messages" ? (
+                  <TabsContent value="quick_messages" keepMounted className="pt-4">
+                    {visitedTabs.has("quick_messages") ? (
                       <ZaloQuickMessagesTab
                         accountId={account.id}
                         onCompositionEnd={onCompositionEnd}
@@ -188,8 +193,8 @@ export function ZaloAccountSettingsSheet({
                     ) : null}
                   </TabsContent>
 
-                  <TabsContent value="business" className="pt-4">
-                    {activeTab === "business" ? (
+                  <TabsContent value="business" keepMounted className="pt-4">
+                    {visitedTabs.has("business") ? (
                       <ZaloBusinessTab
                         accountId={account.id}
                         onCompositionEnd={onCompositionEnd}

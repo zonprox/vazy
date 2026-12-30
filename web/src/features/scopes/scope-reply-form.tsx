@@ -40,6 +40,7 @@ import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber, formatPercent } from "@/i18n/formatters";
 import type {
@@ -74,6 +75,7 @@ const DEFAULT_QUIET_END = "07:00";
 const COOLDOWN_PRESETS = [0, 5, 15, 30, 60, 120] as const;
 
 export interface ScopeReplyFormHandle {
+  focusPrimary: () => void;
   focusQuietStart: () => void;
 }
 
@@ -178,17 +180,31 @@ export function ScopeReplyForm({
 }: ScopeReplyFormProps) {
   const { locale, t } = useI18n();
   const [openSections, setOpenSections] = React.useState<string[]>(["behavior", "tasks"]);
+  const modeTriggerRef = React.useRef<HTMLButtonElement | null>(null);
+  const customPromptRef = React.useRef<HTMLTextAreaElement | null>(null);
   const quietStartRef = React.useRef<HTMLInputElement | null>(null);
 
-  React.useImperativeHandle(ref, () => ({
-    focusQuietStart: () => {
-      setOpenSections((prev) => (prev.includes("behavior") ? prev : [...prev, "behavior"]));
-      requestAnimationFrame(() => {
-        quietStartRef.current?.focus();
-      });
-    },
-  }));
+  React.useImperativeHandle(
+    ref,
+    () => ({
+      focusPrimary: () => {
+        if (modeTriggerRef.current) {
+          modeTriggerRef.current.focus();
+        } else {
+          customPromptRef.current?.focus();
+        }
+      },
+      focusQuietStart: () => {
+        setOpenSections((prev) => (prev.includes("behavior") ? prev : [...prev, "behavior"]));
+        requestAnimationFrame(() => {
+          quietStartRef.current?.focus();
+        });
+      },
+    }),
+    [],
+  );
   const scope = normalizeScopeForEdit(value);
+  const { onCompositionEnd, blockImeEnter } = useImeEnterGuard();
   const isGroup = scope.thread_type === "group";
   const twoColClass = layout === "dialog" ? "grid grid-cols-1 gap-4 sm:grid-cols-2" : "flex flex-col gap-3";
 
@@ -280,7 +296,7 @@ export function ScopeReplyForm({
   const normalizedQuietStart = quietStart || DEFAULT_QUIET_START;
   const normalizedQuietEnd = quietEnd || DEFAULT_QUIET_END;
   const quietHoursSameTime =
-    quietEnabled && quietStart !== "" && quietEnd !== "" && quietStart === quietEnd;
+    quietEnabled && normalizedQuietStart === normalizedQuietEnd;
   const promptLen = scope.custom_prompt.length;
   const taskAutoDisabled = disabled || !scope.allow_auto_task;
 
@@ -293,15 +309,15 @@ export function ScopeReplyForm({
       {showMode ? (
         <Field data-disabled={disabled || undefined}>
           <FieldLabel htmlFor={`${idPrefix}-mode`}>{t.scopes.colMode}</FieldLabel>
-          <Select
+          <Select<ThreadMode>
             items={modeItems}
             value={scope.mode}
             disabled={disabled}
             onValueChange={(v) => {
-              if (v) update({ mode: v as ThreadMode });
+              if (v) update({ mode: v });
             }}
           >
-            <SelectTrigger id={`${idPrefix}-mode`} className="w-full">
+            <SelectTrigger ref={modeTriggerRef} id={`${idPrefix}-mode`} className="w-full">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -332,17 +348,20 @@ export function ScopeReplyForm({
             </FieldLabel>
             <InputGroup data-disabled={disabled ? "true" : undefined}>
               <InputGroupTextarea
+                ref={customPromptRef}
                 id={`${idPrefix}-custom-prompt`}
                 value={scope.custom_prompt}
                 disabled={disabled}
                 maxLength={MAX_CUSTOM_PROMPT_CHARS}
                 rows={layout === "drawer" ? 4 : 5}
-                className="min-h-24 max-h-48 overflow-y-auto"
+                className="min-h-24"
                 placeholder={
                   isGroup
                     ? t.scopes.customPromptGroupPlaceholder
                     : t.scopes.customPromptUserPlaceholder
                 }
+                onCompositionEnd={onCompositionEnd}
+                onKeyDown={blockImeEnter}
                 onChange={(e) => update({ custom_prompt: e.target.value })}
               />
               <InputGroupAddon align="block-end" className="justify-between pt-0">
@@ -375,7 +394,7 @@ export function ScopeReplyForm({
       <FieldSet>
         <FieldLegend variant="label">{t.scopes.replyStyleSection}</FieldLegend>
         <FieldGroup className="gap-3">
-          <div className={twoColClass}>
+          <FieldGroup className={twoColClass}>
             <Field data-disabled={disabled || undefined}>
               <FieldLabel htmlFor={`${idPrefix}-role`}>{t.scopes.relationRoleField}</FieldLabel>
               <Select
@@ -423,15 +442,15 @@ export function ScopeReplyForm({
                 </SelectContent>
               </Select>
             </Field>
-          </div>
+          </FieldGroup>
 
           <Field data-disabled={disabled || undefined}>
             <FieldLabel htmlFor={`${idPrefix}-tone`}>{t.scopes.replyToneField}</FieldLabel>
-            <Select
+            <Select<ReplyTone>
               items={toneItems}
               value={scope.reply_tone}
               disabled={disabled}
-              onValueChange={(v) => v && update({ reply_tone: v as ReplyTone })}
+              onValueChange={(v) => v && update({ reply_tone: v })}
             >
               <SelectTrigger id={`${idPrefix}-tone`} className="w-full">
                 <SelectValue />
@@ -448,12 +467,12 @@ export function ScopeReplyForm({
             </Select>
           </Field>
 
-          <div className={twoColClass}>
+          <FieldGroup className={twoColClass}>
             <Field data-disabled={disabled || undefined}>
               <FieldTitle id={`${idPrefix}-language-label`}>
                 {t.scopes.replyLanguageField}
               </FieldTitle>
-              <ToggleGroup
+              <ToggleGroup<ReplyLanguage>
                 size="sm"
                 variant="outline"
                 spacing={0}
@@ -463,8 +482,8 @@ export function ScopeReplyForm({
                 value={[scope.reply_language]}
                 onValueChange={(vals) => {
                   const next = vals[0];
-                  if (next === "auto" || next === "vi" || next === "en") {
-                    update({ reply_language: next as ReplyLanguage });
+                  if (next) {
+                    update({ reply_language: next });
                   }
                 }}
               >
@@ -478,7 +497,7 @@ export function ScopeReplyForm({
 
             <Field data-disabled={disabled || undefined}>
               <FieldTitle id={`${idPrefix}-length-label`}>{t.scopes.replyLengthField}</FieldTitle>
-              <ToggleGroup
+              <ToggleGroup<ReplyLength>
                 size="sm"
                 variant="outline"
                 spacing={0}
@@ -488,8 +507,8 @@ export function ScopeReplyForm({
                 value={[scope.reply_length]}
                 onValueChange={(vals) => {
                   const next = vals[0];
-                  if (next === "short" || next === "medium" || next === "detailed") {
-                    update({ reply_length: next as ReplyLength });
+                  if (next) {
+                    update({ reply_length: next });
                   }
                 }}
               >
@@ -500,16 +519,16 @@ export function ScopeReplyForm({
                 ))}
               </ToggleGroup>
             </Field>
-          </div>
+          </FieldGroup>
         </FieldGroup>
       </FieldSet>
 
       <Separator />
 
-      <Accordion
+      <Accordion<string>
         multiple
         value={openSections}
-        onValueChange={(next) => setOpenSections(next.map(String))}
+        onValueChange={setOpenSections}
       >
         {/* Auto-Reply Behavior & Guardrails */}
         <AccordionItem value="behavior">
@@ -525,12 +544,12 @@ export function ScopeReplyForm({
                     <FieldLabel htmlFor={`${idPrefix}-group-policy`}>
                       {t.scopes.groupReplyPolicyField}
                     </FieldLabel>
-                    <Select
+                    <Select<GroupReplyPolicy>
                       items={groupPolicyItems}
                       value={scope.group_reply_policy}
                       disabled={disabled}
                       onValueChange={(v) =>
-                        v && update({ group_reply_policy: v as GroupReplyPolicy })
+                        v && update({ group_reply_policy: v })
                       }
                     >
                       <SelectTrigger id={`${idPrefix}-group-policy`} className="w-full">
@@ -567,6 +586,7 @@ export function ScopeReplyForm({
                     step={5}
                     disabled={disabled}
                     value={Math.round(scope.confidence_threshold * 100)}
+                    getAriaValueText={(_formatted, val) => formatPercent(val / 100, locale)}
                     onValueChange={(val) => {
                       const pct = Array.isArray(val) ? (val[0] ?? 85) : val;
                       update({ confidence_threshold: pct / 100 });
@@ -666,8 +686,8 @@ export function ScopeReplyForm({
                 </Field>
 
                 {quietEnabled ? (
-                  <div className="flex flex-col gap-2">
-                    <div className="grid grid-cols-2 gap-3">
+                  <FieldGroup className="gap-2">
+                    <FieldGroup className="grid grid-cols-2 gap-3">
                       <Field
                         data-invalid={quietHoursSameTime || undefined}
                         data-disabled={disabled || undefined}
@@ -755,13 +775,13 @@ export function ScopeReplyForm({
                           }}
                         />
                       </Field>
-                    </div>
+                    </FieldGroup>
                     {quietHoursSameTime ? (
                       <FieldError id={`${idPrefix}-quiet-error`}>
                         {t.scopes.quietHoursSameTimeError}
                       </FieldError>
                     ) : null}
-                  </div>
+                  </FieldGroup>
                 ) : null}
               </FieldGroup>
             </FieldSet>
@@ -779,7 +799,7 @@ export function ScopeReplyForm({
               <FieldGroup className="gap-3">
                 <Field
                   orientation="horizontal"
-                  className="items-center justify-between"
+                  className="justify-between"
                   data-disabled={disabled || undefined}
                 >
                   <FieldLabel htmlFor={`${idPrefix}-auto-task`}>
@@ -794,13 +814,16 @@ export function ScopeReplyForm({
                 </Field>
 
                 <FieldSet className="gap-2.5" disabled={taskAutoDisabled}>
-                  <FieldLegend variant="label">{t.scopes.taskCreationModeField}</FieldLegend>
-                  <RadioGroup
+                  <FieldLegend id={`${idPrefix}-task-creation-legend`} variant="label">
+                    {t.scopes.taskCreationModeField}
+                  </FieldLegend>
+                  <RadioGroup<TaskCreationMode>
+                    aria-labelledby={`${idPrefix}-task-creation-legend`}
                     value={scope.task_creation_mode}
                     disabled={taskAutoDisabled}
                     onValueChange={(val) => {
                       if (val === "auto" || val === "confirm") {
-                        update({ task_creation_mode: val as TaskCreationMode });
+                        update({ task_creation_mode: val });
                       }
                     }}
                     className={cn("gap-2", layout === "dialog" && "sm:grid-cols-2")}
@@ -813,7 +836,6 @@ export function ScopeReplyForm({
                       <Field
                         orientation="horizontal"
                         data-disabled={taskAutoDisabled || undefined}
-                        className="items-center"
                       >
                         <RadioGroupItem
                           id={`${idPrefix}-task-creation-auto`}
@@ -832,7 +854,6 @@ export function ScopeReplyForm({
                       <Field
                         orientation="horizontal"
                         data-disabled={taskAutoDisabled || undefined}
-                        className="items-center"
                       >
                         <RadioGroupItem
                           id={`${idPrefix}-task-creation-confirm`}
@@ -853,13 +874,16 @@ export function ScopeReplyForm({
 
                 {scope.task_creation_mode === "confirm" ? (
                   <FieldSet className="gap-2.5" disabled={taskAutoDisabled}>
-                    <FieldLegend variant="label">{t.scopes.taskConfirmByField}</FieldLegend>
-                    <RadioGroup
+                    <FieldLegend id={`${idPrefix}-task-confirm-legend`} variant="label">
+                      {t.scopes.taskConfirmByField}
+                    </FieldLegend>
+                    <RadioGroup<TaskConfirmBy>
+                      aria-labelledby={`${idPrefix}-task-confirm-legend`}
                       value={scope.task_confirm_by ?? "assignee"}
                       disabled={taskAutoDisabled}
                       onValueChange={(val) => {
                         if (val === "requester" || val === "assignee") {
-                          update({ task_confirm_by: val as TaskConfirmBy });
+                          update({ task_confirm_by: val });
                         }
                       }}
                       className={cn("gap-2", layout === "dialog" && "sm:grid-cols-2")}
@@ -872,7 +896,6 @@ export function ScopeReplyForm({
                         <Field
                           orientation="horizontal"
                           data-disabled={taskAutoDisabled || undefined}
-                          className="items-center"
                         >
                           <RadioGroupItem
                             id={`${idPrefix}-task-confirm-requester`}
@@ -891,7 +914,6 @@ export function ScopeReplyForm({
                         <Field
                           orientation="horizontal"
                           data-disabled={taskAutoDisabled || undefined}
-                          className="items-center"
                         >
                           <RadioGroupItem
                             id={`${idPrefix}-task-confirm-assignee`}

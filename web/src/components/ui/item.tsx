@@ -57,6 +57,8 @@ const itemVariants = cva(
         muted: "border-transparent bg-muted/50",
         surface: "border-border/75 bg-surface",
         card: "border-border/80 bg-card shadow-xs",
+        floating:
+          "rounded-3xl border-transparent bg-popover/92 text-popover-foreground shadow-lg ring-1 ring-foreground/5 backdrop-blur-md backdrop-saturate-[180%] forced-colors:border-[CanvasText] dark:ring-foreground/10",
         selected: "border-brand/50 bg-muted/50",
       },
       size: {
@@ -85,6 +87,7 @@ function Item({
     props: mergeProps<"div">(
       {
         role: inList ? "listitem" : undefined,
+        ...(variant === "floating" ? { "data-floating-chrome": "" } : {}),
         className: cn(itemVariants({ variant, size, className })),
       },
       props
@@ -102,17 +105,23 @@ function ItemButton({
   className,
   variant = "default",
   size = "default",
-  type = "button",
+  type,
+  render,
+  nativeButton,
   role,
   ...props
 }: ButtonPrimitive.Props & VariantProps<typeof itemVariants>) {
   const inList = React.useContext(ItemGroupContext)
+  const resolvedType =
+    render || nativeButton === false ? type : (type ?? "button")
   const button = (
     <ButtonPrimitive
       data-slot="item"
       data-variant={variant}
       data-size={size}
-      type={type}
+      type={resolvedType}
+      render={render}
+      nativeButton={nativeButton}
       role={role}
       className={cn(
         itemVariants({ variant, size }),
@@ -147,7 +156,7 @@ const itemMediaVariants = cva(
       tone: {
         default: "",
         muted: "text-muted-foreground",
-        brand: "text-brand",
+        brand: "text-brand-text",
         surface: "bg-surface text-muted-foreground",
         subtle: "bg-muted text-foreground",
         destructive: "bg-destructive/15 text-destructive-text",
@@ -216,7 +225,7 @@ function ItemDescription({ className, ...props }: React.ComponentProps<"p">) {
     <p
       data-slot="item-description"
       className={cn(
-        "line-clamp-2 text-start text-sm font-normal text-muted-foreground [&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-brand",
+        "line-clamp-2 text-start text-sm font-normal text-muted-foreground [&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-brand-text",
         className
       )}
       {...props}

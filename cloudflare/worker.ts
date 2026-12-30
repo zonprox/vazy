@@ -1,4 +1,12 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import {
+  hasNonCanonicalRequestPath,
+  isAllowMicRecording,
+  isBackendOriginPath as isBackendPath,
+  isMissingStaticAssetPath,
+  withErrorSecurityHeaders,
+  withSpaSecurityHeaders,
+} from "./shared-security.ts";
 
 const KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000;
 const INACTIVITY_TIMEOUT_MS = 600_000;
@@ -9,7 +17,6 @@ const MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024;
 const MAX_BLOB_BYTES = 512 * 1024 * 1024;
 const SNAPSHOT_KEY = "snapshots/vazy.db.enc";
 const BLOB_KEY_REGEX = /^blobs\/(?:sticker|[0-9a-f]{32})\/[0-9a-f]{2}\/[0-9a-f]{64}\.vzb$/;
-const FILE_EXTENSION_RE = /\/[^/]+\.[a-z0-9]{1,16}$/i;
 
 function hasUnsafePathChars(value: string): boolean {
   return (
@@ -17,30 +24,6 @@ function hasUnsafePathChars(value: string): boolean {
     value.includes("..") ||
     value.includes("\\") ||
     value.includes("\0")
-  );
-}
-
-function hasNonCanonicalRequestPath(rawUrl: string): boolean {
-  const pathPart = rawUrl.split("?")[0] ?? rawUrl;
-  const protoIdx = pathPart.indexOf("://");
-  const slashIdx = protoIdx >= 0 ? pathPart.indexOf("/", protoIdx + 3) : 0;
-  const afterHost = slashIdx >= 0 ? pathPart.slice(slashIdx) : "";
-  return (
-    afterHost.includes("//") ||
-    afterHost.includes("\\") ||
-    afterHost.includes("\0") ||
-    /%(?:2f|5c|00|2e)/i.test(afterHost)
-  );
-}
-
-function isBackendPath(pathname: string): boolean {
-  return (
-    pathname === "/api" ||
-    pathname.startsWith("/api/") ||
-    pathname === "/webhooks" ||
-    pathname.startsWith("/webhooks/") ||
-    pathname === "/healthz" ||
-    pathname.startsWith("/healthz/")
   );
 }
 
@@ -139,100 +122,12 @@ function parseStrictContentLength(raw: string | null): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
-function buildCsp(url: URL): string {
-  const wsProto = url.protocol === "https:" ? "wss:" : "ws:";
-  const wsOrigin = `${wsProto}//${url.host}`;
-  return [
-    "default-src 'self'",
-    "script-src 'self' https://challenges.cloudflare.com",
-    "script-src-elem 'self' https://challenges.cloudflare.com",
-    "style-src 'self'",
-    "style-src-elem 'self'",
-    "img-src 'self' data: blob:",
-    "media-src 'self' blob:",
-    "font-src 'self'",
-    `connect-src 'self' ${wsOrigin} https://challenges.cloudflare.com`,
-    "frame-src https://challenges.cloudflare.com",
-    "object-src 'none'",
-    "base-uri 'none'",
-    "form-action 'self'",
-    "frame-ancestors 'none'",
-    "require-trusted-types-for 'script'",
-    "trusted-types vazy-turnstile",
-  ].join("; ");
-}
-
-function isMissingStaticAssetPath(pathname: string): boolean {
-  return pathname.startsWith("/assets/") || FILE_EXTENSION_RE.test(pathname);
-}
-
-function withErrorSecurityHeaders(
-  url: URL,
-  response: Response,
-): Response {
-  const headers = new Headers(response.headers);
-  headers.set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
-  if (url.protocol === "https:") {
-    headers.set(
-      "Strict-Transport-Security",
-      "max-age=31536000; includeSubDomains; preload",
-    );
-  }
-  headers.set("X-Frame-Options", "DENY");
-  headers.set("X-Content-Type-Options", "nosniff");
-  headers.set("Cross-Origin-Opener-Policy", "same-origin");
-  headers.set("Cross-Origin-Resource-Policy", "same-origin");
-  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
-  headers.set("Permissions-Policy", "camera=(), geolocation=(), microphone=()");
-  headers.set("Vary", "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Origin");
-  headers.set("Cache-Control", "no-store");
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
-}
-
-function isAllowMicRecording(raw: string | undefined): boolean {
-  const norm = (raw ?? "").trim().toLowerCase();
-  return norm === "true" || norm === "1";
-}
-
 function withSecurityHeaders(
   url: URL,
   response: Response,
   env: Cloudflare.Env,
 ): Response {
-  const headers = new Headers(response.headers);
-  const allowMicRecording = isAllowMicRecording(env.VAZY_ALLOW_MIC_RECORDING);
-  headers.set("Content-Security-Policy", buildCsp(url));
-  if (url.protocol === "https:") {
-    headers.set(
-      "Strict-Transport-Security",
-      "max-age=31536000; includeSubDomains; preload",
-    );
-  }
-  headers.set("X-Frame-Options", "DENY");
-  headers.set("X-Content-Type-Options", "nosniff");
-  headers.set("Cross-Origin-Opener-Policy", "same-origin");
-  headers.set("Cross-Origin-Resource-Policy", "same-origin");
-  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
-  headers.set(
-    "Permissions-Policy",
-    allowMicRecording
-      ? "camera=(), geolocation=(), microphone=(self)"
-      : "camera=(), geolocation=(), microphone=()",
-  );
-  headers.set("Vary", "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Origin, Accept-Encoding");
-  headers.set(
-    "Cache-Control",
-    response.ok ? "no-cache" : "no-store",
-  );
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+  return withSpaSecurityHeaders(url, response, env.VAZY_ALLOW_MIC_RECORDING);
 }
 
 async function waitForContainerReady(
@@ -453,7 +348,19 @@ export class R2StateGateway extends WorkerEntrypoint<Cloudflare.Env> {
             ? { offset: parsed.start, length: parsed.end - parsed.start + 1 }
             : { offset: parsed.start };
 
-      const obj = await this.env.VAZY_STATE.get(key, { range: r2Range });
+      let obj: R2ObjectBody | null;
+      try {
+        obj = await this.env.VAZY_STATE.get(key, { range: r2Range });
+      } catch {
+        const head = await this.env.VAZY_STATE.head(key);
+        if (!head) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return new Response("Range Not Satisfiable", {
+          status: 416,
+          headers: { "Content-Range": `bytes */${head.size}` },
+        });
+      }
       if (!obj) {
         return new Response("Not Found", { status: 404 });
       }

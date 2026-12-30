@@ -231,6 +231,7 @@ export interface ZaloFriendRequestDTO {
   account_id: string;
   user_id: string;
   direction: "received" | "sent" | "recommendation";
+  type?: number;
   display_name: string;
   avatar_url: string;
   message: string;

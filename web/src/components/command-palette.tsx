@@ -1,5 +1,6 @@
 import * as React from "react";
 import {
+  ActivityIcon,
   BotIcon,
   CheckCheckIcon,
   ContactRoundIcon,
@@ -86,6 +87,7 @@ export function CommandPalette({
     { id: "assistant", label: t.nav.assistant, icon: BotIcon },
     { id: "scopes", label: t.nav.scopes, icon: SlidersHorizontalIcon },
     { id: "connections", label: t.nav.connections, icon: PlugIcon },
+    { id: "status", label: t.nav.status, icon: ActivityIcon },
     { id: "settings", label: t.nav.settings, icon: SettingsIcon },
   ];
 

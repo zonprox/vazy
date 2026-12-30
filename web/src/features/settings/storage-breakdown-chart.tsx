@@ -31,7 +31,7 @@ export interface StorageBreakdownDatum {
   token: ChartColorToken;
 }
 
-export interface StorageBreakdownChartProps {
+interface StorageBreakdownChartProps {
   items: readonly StorageBreakdownDatum[];
   ariaLabel: string;
   sizeColumnLabel: string;

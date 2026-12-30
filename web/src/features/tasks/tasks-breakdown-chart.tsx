@@ -1,5 +1,4 @@
 import * as React from "react";
-import { cn } from "cn";
 import {
   Bar,
   BarChart,
@@ -17,7 +16,6 @@ import {
   ChartTooltip,
   ChartTooltipContent,
   chartTokenColor,
-  chartTokenSwatchClass,
 } from "@/components/ui/chart";
 import { usePrefersReducedMotion } from "@/hooks/use-prefers-reduced-motion";
 import { useI18n } from "@/i18n/context";
@@ -30,10 +28,9 @@ export interface TaskBreakdownDatum {
   token: ChartColorToken;
 }
 
-export interface TasksBreakdownChartProps {
+interface TasksBreakdownChartProps {
   items: readonly TaskBreakdownDatum[];
   ariaLabel: string;
-  countLabel: string;
 }
 
 function TaskBarShape(props: BarShapeProps) {
@@ -56,7 +53,6 @@ function TaskBarShape(props: BarShapeProps) {
 export default function TasksBreakdownChart({
   items,
   ariaLabel,
-  countLabel,
 }: TasksBreakdownChartProps) {
   const { locale } = useI18n();
   const prefersReducedMotion = usePrefersReducedMotion();
@@ -67,12 +63,7 @@ export default function TasksBreakdownChart({
   );
 
   const chartConfig = React.useMemo<ChartConfig>(() => {
-    const cfg: ChartConfig = {
-      count: {
-        label: countLabel,
-        token: "chart-1",
-      },
-    };
+    const cfg: ChartConfig = {};
     for (const item of visibleItems) {
       cfg[item.key] = {
         label: item.label,
@@ -80,7 +71,7 @@ export default function TasksBreakdownChart({
       };
     }
     return cfg;
-  }, [countLabel, visibleItems]);
+  }, [visibleItems]);
 
   if (visibleItems.length === 0) {
     return null;
@@ -112,37 +103,11 @@ export default function TasksBreakdownChart({
           dataKey="label"
           tickLine={false}
           axisLine={false}
-          width={96}
+          width={112}
         />
         <ChartTooltip
           cursor={false}
-          content={
-            <ChartTooltipContent
-              hideLabel
-              nameKey="key"
-              formatter={(value, _name, item) => {
-                const payload = item.payload as TaskBreakdownDatum | undefined;
-                const countNum = typeof value === "number" ? value : Number(value ?? 0);
-                return (
-                  <div className="flex flex-1 items-center justify-between gap-4">
-                    <span className="flex items-center gap-1.5 font-medium text-foreground">
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "size-2.5 shrink-0 rounded-[2px]",
-                          chartTokenSwatchClass(payload?.token ?? "chart-1"),
-                        )}
-                      />
-                      <span>{payload?.label ?? ""}</span>
-                    </span>
-                    <span className="font-mono font-medium text-foreground tabular-nums">
-                      {formatNumber(countNum, locale)}
-                    </span>
-                  </div>
-                );
-              }}
-            />
-          }
+          content={<ChartTooltipContent hideLabel nameKey="key" />}
         />
         <Bar
           dataKey="count"

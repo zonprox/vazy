@@ -59,6 +59,12 @@ export function CookieImportDialog({
     imei?: string;
     userAgent?: string;
   }>({});
+  const [touched, setTouched] = React.useState<{
+    label?: boolean;
+    cookiesJson?: boolean;
+    imei?: boolean;
+    userAgent?: boolean;
+  }>({});
   const [submitting, setSubmitting] = React.useState(false);
 
   React.useEffect(() => {
@@ -70,6 +76,7 @@ export function CookieImportDialog({
       setProxy("");
       setAdvancedOpen(false);
       setErrors({});
+      setTouched({});
     }
   }, [open]);
 
@@ -189,6 +196,7 @@ export function CookieImportDialog({
                   onKeyDown={blockImeEnter}
                   onChange={(e) => {
                     setLabel(e.target.value);
+                    setTouched((prev) => (prev.label ? prev : { ...prev, label: true }));
                     if (errors.label && e.target.value.trim()) {
                       setErrors((prev) => {
                         const next = { ...prev };
@@ -198,7 +206,7 @@ export function CookieImportDialog({
                     }
                   }}
                   onBlur={() => {
-                    if (!label.trim()) {
+                    if (touched.label && !label.trim()) {
                       setErrors((prev) => ({ ...prev, label: t.connections.accountLabelRequired }));
                     }
                   }}
@@ -221,13 +229,16 @@ export function CookieImportDialog({
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
-                  className="max-h-48 overflow-y-auto font-mono text-xs"
+                  className="font-mono text-xs"
                   value={cookiesJson}
                   aria-invalid={Boolean(errors.cookiesJson)}
                   aria-describedby={errors.cookiesJson ? "cookie-json-error" : undefined}
                   onChange={(e) => {
                     const nextVal = e.target.value;
                     setCookiesJson(nextVal);
+                    setTouched((prev) =>
+                      prev.cookiesJson ? prev : { ...prev, cookiesJson: true },
+                    );
                     if (errors.cookiesJson && nextVal.trim()) {
                       try {
                         const parsed: unknown = JSON.parse(nextVal.trim());
@@ -244,6 +255,7 @@ export function CookieImportDialog({
                     }
                   }}
                   onBlur={() => {
+                    if (!touched.cookiesJson) return;
                     const trimmed = cookiesJson.trim();
                     if (!trimmed) {
                       setErrors((prev) => ({ ...prev, cookiesJson: t.common.fieldRequired }));
@@ -273,6 +285,7 @@ export function CookieImportDialog({
                   id="cookie-imei"
                   required
                   disabled={submitting}
+                  autoComplete="off"
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
@@ -284,6 +297,7 @@ export function CookieImportDialog({
                   onKeyDown={blockImeEnter}
                   onChange={(e) => {
                     setImei(e.target.value);
+                    setTouched((prev) => (prev.imei ? prev : { ...prev, imei: true }));
                     if (errors.imei && e.target.value.trim()) {
                       setErrors((prev) => {
                         const next = { ...prev };
@@ -293,7 +307,7 @@ export function CookieImportDialog({
                     }
                   }}
                   onBlur={() => {
-                    if (!imei.trim()) {
+                    if (touched.imei && !imei.trim()) {
                       setErrors((prev) => ({ ...prev, imei: t.common.fieldRequired }));
                     }
                   }}
@@ -310,6 +324,7 @@ export function CookieImportDialog({
                   id="cookie-ua"
                   required
                   disabled={submitting}
+                  autoComplete="off"
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
@@ -320,6 +335,7 @@ export function CookieImportDialog({
                   onKeyDown={blockImeEnter}
                   onChange={(e) => {
                     setUserAgent(e.target.value);
+                    setTouched((prev) => (prev.userAgent ? prev : { ...prev, userAgent: true }));
                     if (errors.userAgent && e.target.value.trim()) {
                       setErrors((prev) => {
                         const next = { ...prev };
@@ -329,7 +345,7 @@ export function CookieImportDialog({
                     }
                   }}
                   onBlur={() => {
-                    if (!userAgent.trim()) {
+                    if (touched.userAgent && !userAgent.trim()) {
                       setErrors((prev) => ({ ...prev, userAgent: t.common.fieldRequired }));
                     }
                   }}
@@ -346,7 +362,7 @@ export function CookieImportDialog({
                       variant="ghost"
                       size="sm"
                       disabled={submitting}
-                      className="w-full justify-between px-2"
+                      className="w-full justify-between"
                     />
                   }
                 >
@@ -367,6 +383,8 @@ export function CookieImportDialog({
                       <Input
                         id="cookie-proxy"
                         disabled={submitting}
+                        inputMode="url"
+                        autoComplete="off"
                         autoCorrect="off"
                         autoCapitalize="none"
                         spellCheck={false}

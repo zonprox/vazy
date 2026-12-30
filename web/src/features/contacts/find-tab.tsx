@@ -11,7 +11,7 @@ import {
   UserPlusIcon,
   XIcon,
 } from "lucide-react";
-import { useCopyToClipboard } from "@/components/copy-button";
+import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { QrCodeFrame } from "@/components/qr-code-frame";
@@ -94,6 +94,7 @@ export function FindTab({
   const [sendingUid, setSendingUid] = React.useState<string | null>(null);
   const [sentUids, setSentUids] = React.useState<Set<string>>(new Set());
 
+  const formRef = React.useRef<HTMLFormElement | null>(null);
   const phoneInputRef = React.useRef<HTMLInputElement | null>(null);
   const batchInputRef = React.useRef<HTMLTextAreaElement | null>(null);
   const usernameInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -241,15 +242,15 @@ export function FindTab({
   };
 
   return (
-    <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
+    <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem] xl:grid-cols-[minmax(0,1fr)_26rem]">
       <div className="flex min-w-0 flex-col gap-4">
         <Card>
           <CardHeader>
-            <CardTitle render={<h2 />} className="text-base">
+            <CardTitle render={<h2 />}>
               {t.contacts.findTab}
             </CardTitle>
             <CardAction>
-              <ToggleGroup
+              <ToggleGroup<"phone" | "batch" | "username">
                 size="sm"
                 variant="outline"
                 spacing={0}
@@ -257,7 +258,7 @@ export function FindTab({
                 value={[mode]}
                 onValueChange={(vals) => {
                   const next = vals[0];
-                  if (next === "phone" || next === "batch" || next === "username") {
+                  if (next) {
                     searchReqIdRef.current += 1;
                     setSearching(false);
                     setMode(next);
@@ -276,7 +277,7 @@ export function FindTab({
           </CardHeader>
           <CardContent>
             <search aria-label={t.contacts.findTab}>
-              <form id="find-contact-form" onSubmit={handleSearch} noValidate className="flex flex-col gap-4">
+              <form ref={formRef} id="find-contact-form" onSubmit={handleSearch} noValidate className="flex flex-col gap-4">
                 <FieldGroup>
                   {mode === "phone" ? (
                     <Field
@@ -358,7 +359,6 @@ export function FindTab({
                         required
                         disabled={searching}
                         rows={4}
-                        className="max-h-48 overflow-y-auto"
                         autoCorrect="off"
                         autoCapitalize="none"
                         spellCheck={false}
@@ -469,14 +469,13 @@ export function FindTab({
           <LoadErrorAlert
             message={searchError}
             onRetry={() => {
-              const form = document.getElementById("find-contact-form");
-              if (form instanceof HTMLFormElement) form.requestSubmit();
+              formRef.current?.requestSubmit();
             }}
           />
         ) : null}
 
         {searching ? (
-          <SectionLoadingSkeleton variant="grid" rows={2} className="lg:grid-cols-2" />
+          <SectionLoadingSkeleton variant="grid" rows={4} />
         ) : hasSearched && results.length === 0 && !searchError ? (
           <Empty>
             <EmptyHeader>
@@ -488,7 +487,7 @@ export function FindTab({
             </EmptyHeader>
           </Empty>
         ) : results.length > 0 ? (
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {results.map((user) => {
               const name = contactLabel(user);
               const avatarSrc = sanitizeImageSrc(user.avatar_url);
@@ -496,6 +495,9 @@ export function FindTab({
               const isSent = sentUids.has(user.user_id);
               const greeting = greetings[user.user_id] ?? "";
               const greetingInputId = `find-greeting-${user.user_id}`;
+
+              const copyValue =
+                user.phone_number || (user.username ? `@${user.username}` : name);
 
               return (
                 <ContextMenu key={user.user_id}>
@@ -508,19 +510,24 @@ export function FindTab({
                         </Avatar>
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
+                            <CardTitle render={<h3 />} className="truncate">{name}</CardTitle>
                             {user.is_friend ? (
                               <Badge variant="secondary">{t.contacts.friendsTab}</Badge>
                             ) : null}
                           </div>
-                          <CardDescription className="flex flex-wrap items-center gap-2 text-xs">
-                            {user.username ? <span className="font-mono">@{user.username}</span> : null}
-                            {user.phone_number ? (
-                              <span className="font-mono tabular-nums">{user.phone_number}</span>
-                            ) : null}
-                          </CardDescription>
+                          {user.username || user.phone_number ? (
+                            <CardDescription className="flex flex-wrap items-center gap-2 text-xs">
+                              {user.username ? <span className="font-mono">@{user.username}</span> : null}
+                              {user.phone_number ? (
+                                <span className="font-mono tabular-nums">{user.phone_number}</span>
+                              ) : null}
+                            </CardDescription>
+                          ) : null}
                         </div>
                       </div>
+                      <CardAction>
+                        <CopyButton value={copyValue} />
+                      </CardAction>
                     </CardHeader>
 
                     {user.bio_status || (!user.is_friend && !isSent) ? (
@@ -561,16 +568,15 @@ export function FindTab({
                           </FieldGroup>
                         ) : null}
                       </CardContent>
-                    ) : (
-                      <div className="flex-1" />
-                    )}
+                    ) : null}
 
-                    <Separator />
+                    <Separator className="mt-auto" />
 
                     <CardFooter className="flex flex-wrap items-center gap-2">
                       {!user.is_friend ? (
                         <Button
                           type="button"
+                          variant="secondary"
                           size="sm"
                           className="flex-1"
                           disabled={sendingUid !== null || isSent}
@@ -591,7 +597,7 @@ export function FindTab({
                       ) : null}
                       <Button
                         type="button"
-                        variant={user.is_friend ? "default" : "outline"}
+                        variant="outline"
                         size="sm"
                         className="flex-1"
                         aria-label={`${t.contacts.messageAction} — ${name}`}
@@ -602,7 +608,7 @@ export function FindTab({
                       </Button>
                     </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-48">
+                  <ContextMenuContent>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -640,7 +646,7 @@ export function FindTab({
 
       <Card className="h-fit">
         <CardHeader>
-          <CardTitle render={<h2 />} className="text-base">
+          <CardTitle render={<h2 />}>
             {t.contacts.myQrTitle}
           </CardTitle>
           <CardDescription>{t.contacts.myQrDescription}</CardDescription>

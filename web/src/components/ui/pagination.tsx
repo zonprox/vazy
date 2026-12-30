@@ -104,10 +104,13 @@ function PaginationPrevious({
     <PaginationButton
       aria-label={ariaLabel ?? t.common.previousPage}
       size="sm"
-      className={cn("size-8 px-0 sm:w-auto sm:px-3", className)}
+      className={cn(
+        "size-8 px-0 max-sm:has-data-[icon=inline-start]:ps-0 sm:w-auto sm:px-3",
+        className
+      )}
       {...props}
     >
-      <ChevronLeftIcon data-icon="inline-start" aria-hidden="true" />
+      <ChevronLeftIcon data-icon="inline-start" aria-hidden="true" className="rtl:rotate-180" />
       <span className="hidden sm:inline">{text ?? t.common.previous}</span>
     </PaginationButton>
   )
@@ -124,11 +127,14 @@ function PaginationNext({
     <PaginationButton
       aria-label={ariaLabel ?? t.common.nextPage}
       size="sm"
-      className={cn("size-8 px-0 sm:w-auto sm:px-3", className)}
+      className={cn(
+        "size-8 px-0 max-sm:has-data-[icon=inline-end]:pe-0 sm:w-auto sm:px-3",
+        className
+      )}
       {...props}
     >
       <span className="hidden sm:inline">{text ?? t.common.next}</span>
-      <ChevronRightIcon data-icon="inline-end" aria-hidden="true" />
+      <ChevronRightIcon data-icon="inline-end" aria-hidden="true" className="rtl:rotate-180" />
     </PaginationButton>
   )
 }

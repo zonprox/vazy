@@ -48,8 +48,10 @@ function Carousel({
   plugins,
   className,
   children,
+  "aria-roledescription": ariaRoleDescription,
   ...props
 }: React.ComponentProps<"div"> & CarouselProps) {
+  const { t } = useOptionalI18n()
   const [carouselRef, api] = useEmblaCarousel(
     {
       ...opts,
@@ -83,7 +85,7 @@ function Carousel({
       const target = event.target instanceof HTMLElement ? event.target : null
       if (
         target?.closest(
-          'input, textarea, select, [contenteditable="true"], [contenteditable=""]'
+          'input, textarea, select, video, audio, [contenteditable="true"], [contenteditable=""]'
         )
       ) {
         return
@@ -155,7 +157,7 @@ function Carousel({
         onKeyDownCapture={handleKeyDown}
         className={cn("relative", className)}
         role="region"
-        aria-roledescription="carousel"
+        aria-roledescription={ariaRoleDescription ?? t.common.carouselRoleDescription}
         data-slot="carousel"
         {...props}
       >
@@ -186,13 +188,18 @@ function CarouselContent({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
-function CarouselItem({ className, ...props }: React.ComponentProps<"div">) {
+function CarouselItem({
+  className,
+  "aria-roledescription": ariaRoleDescription,
+  ...props
+}: React.ComponentProps<"div">) {
   const { orientation } = useCarousel()
+  const { t } = useOptionalI18n()
 
   return (
     <div
       role="group"
-      aria-roledescription="slide"
+      aria-roledescription={ariaRoleDescription ?? t.common.slideRoleDescription}
       data-slot="carousel-item"
       className={cn(
         "min-w-0 shrink-0 grow-0 basis-full",
@@ -206,7 +213,9 @@ function CarouselItem({ className, ...props }: React.ComponentProps<"div">) {
 
 function CarouselPrevious({
   className,
-  type = "button",
+  type,
+  render,
+  nativeButton,
   variant = "outline",
   size = "icon-sm",
   label,
@@ -214,10 +223,14 @@ function CarouselPrevious({
 }: React.ComponentProps<typeof Button> & { label?: string | undefined }) {
   const { orientation, scrollPrev, canScrollPrev } = useCarousel()
   const { t } = useOptionalI18n()
+  const resolvedType =
+    render || nativeButton === false ? type : (type ?? "button")
 
   return (
     <Button
-      type={type}
+      type={resolvedType}
+      render={render}
+      nativeButton={nativeButton}
       data-slot="carousel-previous"
       variant={variant}
       size={size}
@@ -232,7 +245,7 @@ function CarouselPrevious({
       onClick={scrollPrev}
       {...props}
     >
-      <ChevronLeftIcon aria-hidden="true" />
+      <ChevronLeftIcon aria-hidden="true" className="rtl:rotate-180" />
       <span className="sr-only">{label ?? t.common.previous}</span>
     </Button>
   )
@@ -240,7 +253,9 @@ function CarouselPrevious({
 
 function CarouselNext({
   className,
-  type = "button",
+  type,
+  render,
+  nativeButton,
   variant = "outline",
   size = "icon-sm",
   label,
@@ -248,10 +263,14 @@ function CarouselNext({
 }: React.ComponentProps<typeof Button> & { label?: string | undefined }) {
   const { orientation, scrollNext, canScrollNext } = useCarousel()
   const { t } = useOptionalI18n()
+  const resolvedType =
+    render || nativeButton === false ? type : (type ?? "button")
 
   return (
     <Button
-      type={type}
+      type={resolvedType}
+      render={render}
+      nativeButton={nativeButton}
       data-slot="carousel-next"
       variant={variant}
       size={size}
@@ -266,7 +285,7 @@ function CarouselNext({
       onClick={scrollNext}
       {...props}
     >
-      <ChevronRightIcon aria-hidden="true" />
+      <ChevronRightIcon aria-hidden="true" className="rtl:rotate-180" />
       <span className="sr-only">{label ?? t.common.next}</span>
     </Button>
   )

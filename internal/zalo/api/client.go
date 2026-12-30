@@ -500,8 +500,9 @@ func (c *Client) executeAndUnwrap(req *http.Request, serviceKey, path, zpwEnk st
 	})
 	if err != nil {
 		if apiErr, ok := errors.AsType[*wire.APIError](err); ok {
-			if apiErr.Code == -69 || apiErr.Code == 216 {
-				// -69 ("no more cloud messages") and 216 ("user not found") are non-rate-limit domain sentinels.
+			if apiErr.Code == -69 || apiErr.Code == 216 || (apiErr.Code == 112 && path == "/api/friend/requested/list") {
+				// -69 ("no more cloud messages"), 216 ("user not found"), and 112 on /api/friend/requested/list
+				// ("no sent friend requests") are non-rate-limit domain sentinels.
 				c.limiter.RecordSuccess()
 				markRecorded()
 				return nil, fmt.Errorf("zalo %s%s (svc=%s): %w", host, path, serviceKey, err)

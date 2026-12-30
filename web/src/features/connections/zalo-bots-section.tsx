@@ -149,14 +149,10 @@ export function ZaloBotsSection({
           </EmptyContent>
         </Empty>
       ) : (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
           {bots.map((bot) => {
             const isBusy = busyIds.has(bot.id);
             const boundAcc = accounts.find((a) => a.id === bot.bound_account_id);
-            const statusText =
-              t.connections.botStatuses[
-                bot.status as keyof typeof t.connections.botStatuses
-              ] ?? bot.status;
             const handleValue = bot.username ? `@${bot.username}` : bot.bot_zalo_id;
             return (
               <ContextMenu key={bot.id}>
@@ -215,13 +211,13 @@ export function ZaloBotsSection({
                   {bot.last_error ? (
                     <Alert variant="destructive">
                       <TriangleAlertIcon aria-hidden="true" />
-                      <AlertTitle>{statusText}</AlertTitle>
-                      <AlertDescription>{bot.last_error}</AlertDescription>
+                      <AlertTitle>{t.common.errorTitle}</AlertTitle>
+                      <AlertDescription className="wrap-break-word">{bot.last_error}</AlertDescription>
                     </Alert>
                   ) : null}
                 </CardContent>
 
-                <Separator />
+                <Separator className="mt-auto" />
 
                 <CardFooter className="flex flex-wrap gap-2">
                   <Button
@@ -270,7 +266,7 @@ export function ZaloBotsSection({
                   </Tooltip>
                 </CardFooter>
                 </ContextMenuTrigger>
-                <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                <ContextMenuContent finalFocus={menuFinalFocus}>
                   <ContextMenuGroup>
                     <ContextMenuLabel className="truncate">{bot.label}</ContextMenuLabel>
                   </ContextMenuGroup>

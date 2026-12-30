@@ -1,6 +1,7 @@
 import { cn } from "cn";
-import { CircleCheckIcon, ShieldIcon, TriangleAlertIcon, UnplugIcon } from "lucide-react";
+import { CircleCheckIcon, RadioIcon, ShieldIcon, TriangleAlertIcon, UnplugIcon } from "lucide-react";
 import { Avatar, AvatarBadge, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { Badge } from "@/components/ui/badge";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -9,7 +10,6 @@ import {
   getAccountColorDotClass,
 } from "@/features/connections/account-colors";
 import { useI18n } from "@/i18n/context";
-import { formatRelativeTime } from "@/i18n/formatters";
 import type { AccountStatus, ZaloAccountDTO } from "@/lib/api";
 import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
@@ -30,13 +30,13 @@ export function accountHasSession(acc: ZaloAccountDTO): boolean {
 
 export function AccountAvatarBadge({ status }: { status: AccountStatus }) {
   if (status === "connected") {
-    return <AvatarBadge aria-hidden="true" data-status-dot="" className="bg-status-live" />;
+    return <AvatarBadge aria-hidden="true" data-status-dot="" variant="live" />;
   }
   if (status === "rate_limited") {
-    return <AvatarBadge aria-hidden="true" data-status-dot="" className="bg-chart-3" />;
+    return <AvatarBadge aria-hidden="true" data-status-dot="" variant="warning" />;
   }
   if (isAttentionAccountStatus(status)) {
-    return <AvatarBadge aria-hidden="true" data-status-dot="" className="bg-destructive" />;
+    return <AvatarBadge aria-hidden="true" data-status-dot="" variant="destructive" />;
   }
   return null;
 }
@@ -78,8 +78,13 @@ export function AccountHoverCardContent({
             ) : null}
           </div>
           {account.last_connected_at > 0 ? (
-            <p className="pt-0.5 text-xs text-muted-foreground tabular-nums">
-              {formatRelativeTime(account.last_connected_at, locale)}
+            <p className="pt-0.5 text-xs text-muted-foreground">
+              <FormattedTimestamp
+                value={account.last_connected_at}
+                locale={locale}
+                mode="relative"
+                tooltip={false}
+              />
             </p>
           ) : null}
         </div>
@@ -127,7 +132,7 @@ export function AccountBadge({
             <Badge
               variant={variant}
               tabIndex={0}
-              className={cn("max-w-44 cursor-default outline-none", className)}
+              className={cn("max-w-44 cursor-default", className)}
             />
           }
         >
@@ -151,33 +156,56 @@ export function AccountBadge({
   );
 }
 
-export function AccountStatusBadge({ status }: { status: AccountStatus }) {
+export function AccountStatusBadge({
+  status,
+  className,
+}: {
+  status: AccountStatus;
+  className?: string;
+}) {
   const { t } = useI18n();
   const label = t.connections.statusLabels[status] ?? status;
-  const isConnected = status === "connected";
-  const isRateLimited = status === "rate_limited";
-  const isAlert = isAttentionAccountStatus(status);
 
-  const variant = isConnected
-    ? "success"
-    : isRateLimited
-      ? "warning"
-      : isAlert
-        ? "destructive"
-        : "outline";
-
-  return (
-    <Badge variant={variant} data-status-indicator="">
-      {isConnected ? (
-        <CircleCheckIcon data-icon="inline-start" aria-hidden="true" />
-      ) : isAlert ? (
-        <TriangleAlertIcon data-icon="inline-start" aria-hidden="true" />
-      ) : (
-        <UnplugIcon data-icon="inline-start" aria-hidden="true" />
-      )}
-      <span>{label}</span>
-    </Badge>
-  );
+  switch (status) {
+    case "connected":
+      return (
+        <Badge variant="success" data-status-indicator="" className={className}>
+          <CircleCheckIcon data-icon="inline-start" aria-hidden="true" />
+          <span>{label}</span>
+        </Badge>
+      );
+    case "connecting":
+    case "qr_pending":
+      return (
+        <Badge variant="brand" data-status-indicator="" className={className}>
+          <RadioIcon data-icon="inline-start" aria-hidden="true" />
+          <span>{label}</span>
+        </Badge>
+      );
+    case "rate_limited":
+      return (
+        <Badge variant="warning" data-status-indicator="" className={className}>
+          <TriangleAlertIcon data-icon="inline-start" aria-hidden="true" />
+          <span>{label}</span>
+        </Badge>
+      );
+    case "paused_duplicate_session":
+    case "error":
+      return (
+        <Badge variant="destructive" data-status-indicator="" className={className}>
+          <TriangleAlertIcon data-icon="inline-start" aria-hidden="true" />
+          <span>{label}</span>
+        </Badge>
+      );
+    case "disconnected":
+    default:
+      return (
+        <Badge variant="outline" data-status-indicator="" className={className}>
+          <UnplugIcon data-icon="inline-start" aria-hidden="true" />
+          <span>{label}</span>
+        </Badge>
+      );
+  }
 }
 
 export function AccountColorPicker({
@@ -209,10 +237,7 @@ export function AccountColorPicker({
     >
       {ACCOUNT_COLOR_SWATCHES.map((swatch) => (
         <ToggleGroupItem key={swatch.value} value={swatch.value}>
-          <span
-            aria-hidden="true"
-            className={cn("size-2.5 shrink-0 rounded-full", swatch.dotClass)}
-          />
+          <AccountColorDot colorTag={swatch.value} className="size-2.5" />
           <span>{t.connections.colors[swatch.value]}</span>
         </ToggleGroupItem>
       ))}

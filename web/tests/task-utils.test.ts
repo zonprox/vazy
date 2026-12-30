@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { chunkIds, clampProgress, taskProgressVariant } from "../src/lib/task-utils.ts";
+import { formatDuration, selectPluralCategory } from "../src/i18n/formatters.ts";
+import {
+  chunkIds,
+  clampProgress,
+  taskProgressVariant,
+  usageProgressVariant,
+} from "../src/lib/task-utils.ts";
 
 describe("shared task and batch utilities", () => {
   it("chunks ID lists safely across empty, exact, and partial batches", () => {
@@ -26,5 +32,20 @@ describe("shared task and batch utilities", () => {
     assert.equal(taskProgressVariant("overdue", 100), "destructive");
     assert.equal(taskProgressVariant("done", 100), "success");
     assert.equal(taskProgressVariant("in_progress", 50), "brand");
+
+    assert.equal(usageProgressVariant(40), "brand");
+    assert.equal(usageProgressVariant(70), "warning");
+    assert.equal(usageProgressVariant(90), "destructive");
+    assert.equal(usageProgressVariant(65, { warningAt: 60, destructiveAt: 85 }), "warning");
+    assert.equal(usageProgressVariant(85, { warningAt: 60, destructiveAt: 85 }), "destructive");
+  });
+
+  it("formats durations and plural categories using cached locale Intl helpers", () => {
+    assert.ok(formatDuration(0, "en").length > 0);
+    assert.ok(formatDuration(90_061, "en").length > 0);
+    assert.ok(formatDuration(90_061, "vi").length > 0);
+    assert.equal(formatDuration(Number.NaN, "en"), formatDuration(0, "en"));
+    assert.equal(selectPluralCategory(1, "en"), "one");
+    assert.equal(selectPluralCategory(2, "en"), "other");
   });
 });

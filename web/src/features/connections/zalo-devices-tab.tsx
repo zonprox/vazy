@@ -7,6 +7,7 @@ import {
   SmartphoneIcon,
 } from "lucide-react";
 import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { Badge } from "@/components/ui/badge";
@@ -39,7 +40,6 @@ import {
 } from "@/components/ui/item";
 import { Spinner } from "@/components/ui/spinner";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatRelativeTime } from "@/i18n/formatters";
 import { zaloApi, type ZaloLinkedDeviceDTO } from "@/lib/api-zalo";
 
 function DevicePlatformIcon({ platform }: { platform: string }) {
@@ -176,11 +176,22 @@ export function ZaloDevicesTab({ accountId }: { accountId: string }) {
                   ) : null}
                 </ItemTitle>
                 <ItemDescription className="text-xs tabular-nums">
-                  {device.last_active_at > 0
-                    ? `${device.platform} · ${interpolate(t.connections.zaloSettings.deviceLastActive, {
-                        time: formatRelativeTime(device.last_active_at, locale),
-                      })}`
-                    : device.platform}
+                  {device.last_active_at > 0 ? (
+                    <>
+                      <span>{device.platform}</span>
+                      {" · "}
+                      <FormattedTimestamp
+                        value={device.last_active_at}
+                        locale={locale}
+                        mode="relative"
+                        formatLabel={(time) =>
+                          interpolate(t.connections.zaloSettings.deviceLastActive, { time })
+                        }
+                      />
+                    </>
+                  ) : (
+                    device.platform
+                  )}
                 </ItemDescription>
               </ItemContent>
               <ItemActions>
@@ -191,7 +202,7 @@ export function ZaloDevicesTab({ accountId }: { accountId: string }) {
                 />
               </ItemActions>
             </ContextMenuTrigger>
-            <ContextMenuContent className="min-w-48">
+            <ContextMenuContent>
               <ContextMenuGroup>
                 <ContextMenuLabel className="truncate">{device.device_name}</ContextMenuLabel>
               </ContextMenuGroup>

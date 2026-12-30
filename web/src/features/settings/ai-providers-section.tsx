@@ -22,7 +22,7 @@ import { SearchInput } from "@/components/search-input";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
-import { Card } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -289,14 +289,14 @@ export function AIProvidersSection({
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         {providers.length > 0 ? (
-          <ToggleGroup
+          <ToggleGroup<ProviderFilter>
             size="sm"
             variant="outline"
             spacing={0}
             aria-label={t.settings.colProvider}
             value={[filter]}
             onValueChange={(vals) => {
-              const next = vals[0] as ProviderFilter | undefined;
+              const next = vals[0];
               if (next) setFilter(next);
             }}
           >
@@ -324,7 +324,7 @@ export function AIProvidersSection({
               value={query}
               onValueChange={setQuery}
               placeholder={t.settings.providerSearchPlaceholder}
-              className="flex-1 sm:w-72 sm:flex-none"
+              className="w-full sm:w-72"
             />
           ) : null}
 
@@ -412,7 +412,8 @@ export function AIProvidersSection({
       ) : (
         <div className="flex flex-col gap-4">
           <Card padding="none">
-            <Table aria-label={t.settings.aiProvidersTab} className="density-compact">
+            <CardContent padding="none">
+              <Table aria-label={t.settings.aiProvidersTab} className="density-compact">
               <TableHeader>
                 <TableRow>
                   <TableHead>{t.settings.colProvider}</TableHead>
@@ -438,7 +439,7 @@ export function AIProvidersSection({
                       <TableCell>
                         <div className="flex flex-col gap-1">
                           <div className="flex items-center gap-2">
-                            <span className="max-w-44 truncate font-medium text-foreground">
+                            <span className="max-w-56 truncate font-medium text-foreground lg:max-w-80 xl:max-w-md 2xl:max-w-xl">
                               {provider.display_name}
                             </span>
                             {provider.is_default ? (
@@ -461,7 +462,7 @@ export function AIProvidersSection({
                               render={
                                 <span
                                   tabIndex={0}
-                                  className="inline-flex max-w-36 items-center gap-1.5 rounded-sm font-mono text-xs text-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
+                                  className="inline-flex max-w-52 items-center gap-1.5 rounded-sm font-mono text-xs text-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/30 lg:max-w-80 xl:max-w-md 2xl:max-w-xl"
                                 />
                               }
                             >
@@ -484,7 +485,7 @@ export function AIProvidersSection({
 
                       <TableCell>
                         <div className="flex items-center gap-1.5 text-xs">
-                          <span className="max-w-36 truncate font-mono text-foreground">
+                          <span className="max-w-52 truncate font-mono text-foreground lg:max-w-80 xl:max-w-md 2xl:max-w-xl">
                             {provider.reasoner_model || "—"}
                           </span>
                           {provider.triage_model || provider.embedding_model ? (
@@ -682,7 +683,7 @@ export function AIProvidersSection({
                         </ButtonGroup>
                       </TableCell>
                       </ContextMenuTrigger>
-                      <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                      <ContextMenuContent finalFocus={menuFinalFocus}>
                         <ContextMenuGroup>
                           <ContextMenuLabel className="truncate">
                             {provider.display_name}
@@ -741,7 +742,8 @@ export function AIProvidersSection({
                   );
                 })}
               </TableBody>
-            </Table>
+              </Table>
+            </CardContent>
           </Card>
           <ListPagination
             page={safePage}

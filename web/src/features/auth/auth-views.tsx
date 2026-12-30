@@ -1,7 +1,7 @@
 import * as React from "react";
 import { ShieldAlertIcon, ShieldCheckIcon } from "lucide-react";
 import { AuthShell } from "@/components/auth-shell";
-import { BRAND_CREDIT_URL, BrandCredit } from "@/components/brand-credit";
+import { VazyBrandCredit } from "@/components/brand-credit";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { PasswordInput } from "@/components/password-input";
 import { TurnstileWidget } from "@/components/turnstile-widget";
@@ -22,7 +22,7 @@ import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { VazyMark } from "@/components/vazy-brand";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
-import { interpolate, useI18n } from "@/i18n/context";
+import { useI18n } from "@/i18n/context";
 import { ApiError, api, type Locale } from "@/lib/api";
 import { useColorScheme } from "@/lib/theme";
 import { useWorkspace } from "@/lib/workspace-context";
@@ -243,18 +243,7 @@ export function AuthViews() {
         label: t.common.switchThemeLabel,
         onClick: toggleTheme,
       }}
-      footer={
-        <BrandCredit
-          layout="inline"
-          copyright={interpolate(t.common.brandCopyright, {
-            year: String(new Date().getFullYear()),
-          })}
-          prefix={t.common.brandCreditPrefix}
-          brand={t.common.brandCreditName}
-          href={BRAND_CREDIT_URL}
-          opensInNewTabLabel={t.common.opensInNewTab}
-        />
-      }
+      footer={<VazyBrandCredit />}
     >
       <Card>
         <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-(--card-spacing)">
@@ -448,7 +437,7 @@ export function AuthViews() {
                   className="justify-between"
                 >
                   <FieldTitle id="auth-locale-label">{t.auth.localeLabel}</FieldTitle>
-                  <ToggleGroup
+                  <ToggleGroup<Locale>
                     size="sm"
                     variant="outline"
                     spacing={0}
@@ -457,7 +446,7 @@ export function AuthViews() {
                     value={[preferredLocale]}
                     onValueChange={(vals) => {
                       const next = vals[0];
-                      if (next === "en" || next === "vi") {
+                      if (next) {
                         setPreferredLocale(next);
                         setLocale(next);
                       }
@@ -483,8 +472,6 @@ export function AuthViews() {
                   <FieldTitle id="auth-turnstile-label">{t.auth.turnstileLabel}</FieldTitle>
                   <div
                     ref={turnstileRef}
-                    role="group"
-                    aria-labelledby="auth-turnstile-label"
                     aria-invalid={Boolean(turnstileError || turnstileRequired) || undefined}
                     tabIndex={-1}
                     className="flex flex-col gap-2 outline-none"

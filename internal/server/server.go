@@ -98,6 +98,7 @@ type Server struct {
 	mediaArchiver *mediaarchive.Archiver
 	storageSvc    *storage.StorageService
 	cacheRegistry storage.CacheRegistry
+	startedAt     time.Time
 
 	qrMu       sync.RWMutex
 	qrSessions map[string]qrSessionState
@@ -204,6 +205,7 @@ func New(deps Dependencies) (*Server, error) {
 		mediaArchiver:         deps.MediaArchiver,
 		storageSvc:            deps.StorageService,
 		cacheRegistry:         deps.CacheRegistry,
+		startedAt:             time.Now(),
 		qrSessions:            make(map[string]qrSessionState),
 		uploadSlots:           make(map[string]chan struct{}),
 		globalUploadSem:       make(chan struct{}, maxConcurrentUploadsGlobal),
@@ -391,6 +393,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/settings/storage", s.authedMutationAPI(s.handleUpdateStorageSettings))
 	s.mux.HandleFunc("POST /api/v1/settings/storage/cleanup", s.authedMutationAPI(s.handleCleanupStorage))
 	s.mux.HandleFunc("GET /api/v1/audit-logs", s.authedAPI(s.handleListAuditLogs))
+	s.mux.HandleFunc("GET /api/v1/system/status", s.authedAPI(s.handleGetSystemStatus))
 
 	// Connections Hub: Personal Zalo Accounts
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts", s.authedAPI(s.handleListZaloAccounts))

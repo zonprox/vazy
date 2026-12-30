@@ -24,6 +24,7 @@ const TasksView = React.lazy(ROUTE_LOADERS.tasks);
 const ScopesView = React.lazy(ROUTE_LOADERS.scopes);
 const ConnectionsView = React.lazy(ROUTE_LOADERS.connections);
 const AssistantView = React.lazy(ROUTE_LOADERS.assistant);
+const StatusView = React.lazy(ROUTE_LOADERS.status);
 const SettingsView = React.lazy(ROUTE_LOADERS.settings);
 
 interface RouteErrorBoundaryProps {
@@ -69,7 +70,7 @@ class RouteErrorBoundary extends React.Component<
   override render() {
     if (this.state.error !== null) {
       return (
-        <div className="mx-auto w-full max-w-md py-12">
+        <div className="flex w-full min-w-0 flex-col gap-6 py-4">
           <LoadErrorAlert
             message={this.state.error.message || this.props.fallbackMessage}
             onRetry={this.handleRetry}
@@ -119,6 +120,8 @@ function RouteContent() {
         return <ConnectionsView />;
       case "assistant":
         return <AssistantView />;
+      case "status":
+        return <StatusView />;
       case "settings":
         return <SettingsView />;
     }

@@ -321,6 +321,58 @@ func (a *Agent) StopContext(flushCtx context.Context, flushPending bool) {
 	a.wg.Wait()
 }
 
+// AgentTelemetry captures read-only queue and bucket telemetry for Agent.
+type AgentTelemetry struct {
+	CoalescerRunning  bool
+	CoalescerBuckets  int
+	CoalescerCapacity int
+	RecallBuckets     int
+	EmbedRunning      bool
+	EmbedDepth        int
+	EmbedCapacity     int
+	EmbedWorkers      int
+}
+
+// TelemetrySnapshot returns a read-only telemetry snapshot of coalescer, recall-notify, and embedding queues.
+func (a *Agent) TelemetrySnapshot() AgentTelemetry {
+	if a == nil {
+		return AgentTelemetry{}
+	}
+	a.mu.Lock()
+	running := a.runCancel != nil
+	coalescer := a.coalescer
+	embedCh := a.embedCh
+	a.mu.Unlock()
+
+	coalescerBuckets, coalescerCap := 0, maxCoalesceBuckets
+	if coalescer != nil {
+		coalescerBuckets, coalescerCap = coalescer.BucketStats()
+	}
+
+	a.recallMu.Lock()
+	recallBuckets := len(a.recallBuckets)
+	a.recallMu.Unlock()
+
+	embedRunning := embedCh != nil
+	embedDepth := 0
+	embedWorkers := 0
+	if embedRunning {
+		embedDepth = len(embedCh)
+		embedWorkers = embedWorkerCount
+	}
+
+	return AgentTelemetry{
+		CoalescerRunning:  running,
+		CoalescerBuckets:  coalescerBuckets,
+		CoalescerCapacity: coalescerCap,
+		RecallBuckets:     recallBuckets,
+		EmbedRunning:      embedRunning,
+		EmbedDepth:        embedDepth,
+		EmbedCapacity:     embedQueueCapacity,
+		EmbedWorkers:      embedWorkers,
+	}
+}
+
 // HandleZaloEvent processes a single incoming Personal Zalo event through Stage 1 (Policy & Storage)
 // and feeds contact messages into the Coalescer.
 func (a *Agent) HandleZaloEvent(ctx context.Context, ev zalo.IncomingEvent) error {

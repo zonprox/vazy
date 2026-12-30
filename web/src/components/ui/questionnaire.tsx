@@ -4,6 +4,7 @@ import { cn } from "cn"
 import { CheckIcon } from "lucide-react"
 
 import { buttonVariants, type Button } from "@/components/ui/button"
+import { InputGroupTextarea } from "@/components/ui/input-group"
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard"
 import { interpolate, useOptionalI18n } from "@/i18n/context"
 
@@ -226,6 +227,108 @@ function QuestionnaireInput({
   )
 }
 
+function QuestionnaireTextarea({
+  className,
+  rows = 4,
+  maxLength,
+  placeholder,
+  disabled,
+  value,
+  defaultValue,
+  onChange,
+  onCompositionEnd,
+  onKeyDown,
+  "aria-label": ariaLabel,
+  "aria-labelledby": ariaLabelledBy,
+  "aria-describedby": ariaDescribedBy,
+  id,
+}: {
+  className?: string
+  rows?: number
+  maxLength?: number
+  placeholder?: string
+  disabled?: boolean
+  value?: string
+  defaultValue?: string
+  onChange?: React.ChangeEventHandler<HTMLTextAreaElement>
+  onCompositionEnd?: React.CompositionEventHandler<HTMLTextAreaElement>
+  onKeyDown?: React.KeyboardEventHandler<HTMLTextAreaElement>
+  "aria-label"?: string
+  "aria-labelledby"?: string
+  "aria-describedby"?: string
+  id?: string
+}) {
+  const { onCompositionEnd: trackCompositionEnd, isImeComposing } = useImeEnterGuard()
+  return (
+    <QuestionnairePrimitive.Input
+      {...(value !== undefined ? { value } : {})}
+      {...(defaultValue !== undefined ? { defaultValue } : {})}
+      {...(disabled !== undefined ? { disabled } : {})}
+      render={(rawProps) => {
+        const {
+          type: _ignoredType,
+          onChange: primitiveOnChange,
+          ref: primitiveRef,
+          ...rest
+        } = rawProps as React.ComponentPropsWithRef<"input">
+        return (
+          <InputGroupTextarea
+            ref={(node) => {
+              if (typeof primitiveRef === "function") {
+                primitiveRef(node as unknown as HTMLInputElement | null)
+              } else if (primitiveRef && "current" in primitiveRef) {
+                ;(
+                  primitiveRef as React.RefObject<HTMLInputElement | null>
+                ).current = node as unknown as HTMLInputElement | null
+              }
+            }}
+            id={id ?? rest.id}
+            name={rest.name}
+            form={rest.form}
+            rows={rows}
+            maxLength={maxLength}
+            placeholder={placeholder}
+            disabled={rest.disabled}
+            {...(typeof rest.value === "string" ? { value: rest.value } : {})}
+            {...(typeof rest.defaultValue === "string"
+              ? { defaultValue: rest.defaultValue }
+              : {})}
+            aria-invalid={rest["aria-invalid"]}
+            aria-keyshortcuts={rest["aria-keyshortcuts"]}
+            aria-label={ariaLabel}
+            aria-labelledby={ariaLabelledBy}
+            aria-describedby={ariaDescribedBy}
+            className={className}
+            onChange={(event) => {
+              onChange?.(event)
+              primitiveOnChange?.(
+                event as unknown as React.ChangeEvent<HTMLInputElement>
+              )
+            }}
+            onCompositionEnd={(event) => {
+              trackCompositionEnd(event)
+              onCompositionEnd?.(event)
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                if (isImeComposing(event)) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  return
+                }
+                if (!event.metaKey && !event.ctrlKey && !event.altKey) {
+                  event.stopPropagation()
+                }
+              }
+              onKeyDown?.(event)
+            }}
+          />
+        )
+      }}
+    />
+  )
+}
+
 function QuestionnaireError({
   children,
   className,
@@ -378,5 +481,6 @@ export {
   QuestionnaireProgress,
   QuestionnaireSkip,
   QuestionnaireSubmit,
+  QuestionnaireTextarea,
   QuestionnaireTitle,
 }

@@ -213,7 +213,7 @@ export function FriendDetailDialog({
                   {avatarSrc ? <AvatarImage src={avatarSrc} alt={displayName} /> : null}
                   <AvatarFallback>{initialsFromName(displayName)}</AvatarFallback>
                   {activeContact.is_online ? (
-                    <AvatarBadge aria-hidden="true" className="bg-status-live" />
+                    <AvatarBadge aria-hidden="true" data-status-dot="" variant="live" />
                   ) : null}
                 </Avatar>
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -591,7 +591,6 @@ export function InviteToGroupsDialog({
                           <Field
                             orientation="horizontal"
                             data-disabled={submitting || undefined}
-                            className="items-center"
                           >
                             <Checkbox
                               id={checkboxId}
@@ -606,11 +605,11 @@ export function InviteToGroupsDialog({
                             <span className="min-w-0 flex-1 truncate font-medium">
                               {grp.name || grp.group_id}
                             </span>
-                            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                            <Badge variant="outline" className="shrink-0 tabular-nums">
                               {interpolate(t.contacts.membersSummary, {
                                 count: formatNumber(grp.total_members, locale),
                               })}
-                            </span>
+                            </Badge>
                           </Field>
                         </FieldLabel>
                       );

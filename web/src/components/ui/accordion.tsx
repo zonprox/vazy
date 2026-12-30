@@ -2,7 +2,10 @@ import { Accordion as AccordionPrimitive } from "@base-ui/react/accordion"
 import { cn } from "cn"
 import { ChevronDownIcon, ChevronUpIcon } from "lucide-react"
 
-function Accordion({ className, ...props }: AccordionPrimitive.Root.Props) {
+function Accordion<Value = string>({
+  className,
+  ...props
+}: AccordionPrimitive.Root.Props<Value>) {
   return (
     <AccordionPrimitive.Root
       data-slot="accordion"
@@ -56,7 +59,7 @@ function AccordionContent({
   return (
     <AccordionPrimitive.Panel
       data-slot="accordion-content"
-      className="overflow-hidden px-4 text-sm motion-reduce:animate-none data-open:animate-accordion-down data-closed:animate-accordion-up data-ending-style:h-0 data-starting-style:h-0"
+      className="overflow-clip px-4 text-sm motion-reduce:animate-none data-instant:animate-none data-open:animate-accordion-down data-closed:animate-accordion-up data-ending-style:h-0 data-starting-style:h-0"
       {...props}
     >
       <div

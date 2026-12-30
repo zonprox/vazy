@@ -48,61 +48,64 @@ export function ZaloBusinessTab({
   const [business, setBusiness] = React.useState<ZaloBusinessStateDTO | null>(null);
   const [hasAutonomousScope, setHasAutonomousScope] = React.useState(false);
 
-  const reqIdRef = React.useRef(0);
+  const banksReqIdRef = React.useRef(0);
+  const businessReqIdRef = React.useRef(0);
 
-  const load = React.useCallback(async () => {
-    const reqId = ++reqIdRef.current;
-    setLoading(true);
+  const loadBanks = React.useCallback(async () => {
+    const reqId = ++banksReqIdRef.current;
     setBanksError(null);
-    setBusinessError(null);
     try {
-      const [banksRes, bizRes, scopesRes] = await Promise.allSettled([
-        zaloApi.account.listBanks(accountId),
-        zaloApi.account.getBusiness(accountId),
-        api.scopes.list(accountId),
-      ]);
-      if (reqIdRef.current !== reqId) return;
+      const banksRes = await zaloApi.account.listBanks(accountId);
+      if (banksReqIdRef.current !== reqId) return;
+      setBanks(banksRes.banks);
+      setBankAccounts(banksRes.accounts);
+    } catch (err) {
+      if (banksReqIdRef.current !== reqId) return;
+      setBanks([]);
+      setBankAccounts([]);
+      setBanksError(err instanceof Error ? err.message : t.common.errorGeneric);
+    }
+  }, [accountId, t.common.errorGeneric]);
 
-      if (banksRes.status === "fulfilled") {
-        setBanks(banksRes.value.banks);
-        setBankAccounts(banksRes.value.accounts);
-      } else {
-        setBanks([]);
-        setBankAccounts([]);
-        setBanksError(
-          banksRes.reason instanceof Error ? banksRes.reason.message : t.common.errorGeneric,
-        );
-      }
+  const loadBusiness = React.useCallback(async () => {
+    const reqId = ++businessReqIdRef.current;
+    setBusinessError(null);
+    const [bizRes, scopesRes] = await Promise.allSettled([
+      zaloApi.account.getBusiness(accountId),
+      api.scopes.list(accountId),
+    ]);
+    if (businessReqIdRef.current !== reqId) return;
 
-      if (bizRes.status === "fulfilled") {
-        setBusiness(bizRes.value);
-      } else {
-        setBusiness(null);
-        setBusinessError(
-          bizRes.reason instanceof Error ? bizRes.reason.message : t.common.errorGeneric,
-        );
-      }
+    if (bizRes.status === "fulfilled") {
+      setBusiness(bizRes.value);
+    } else {
+      setBusiness(null);
+      setBusinessError(
+        bizRes.reason instanceof Error ? bizRes.reason.message : t.common.errorGeneric,
+      );
+    }
 
-      if (scopesRes.status === "fulfilled") {
-        setHasAutonomousScope(
-          scopesRes.value.some((s) => s.account_id === accountId && s.mode === "autonomous"),
-        );
-      } else {
-        setHasAutonomousScope(false);
-      }
-    } finally {
-      if (reqIdRef.current === reqId) {
-        setLoading(false);
-      }
+    if (scopesRes.status === "fulfilled") {
+      setHasAutonomousScope(
+        scopesRes.value.some((s) => s.account_id === accountId && s.mode === "autonomous"),
+      );
+    } else {
+      setHasAutonomousScope(false);
     }
   }, [accountId, t.common.errorGeneric]);
 
   React.useEffect(() => {
-    void load();
+    let active = true;
+    setLoading(true);
+    void Promise.all([loadBanks(), loadBusiness()]).finally(() => {
+      if (active) setLoading(false);
+    });
     return () => {
-      reqIdRef.current += 1;
+      active = false;
+      banksReqIdRef.current += 1;
+      businessReqIdRef.current += 1;
     };
-  }, [load]);
+  }, [loadBanks, loadBusiness]);
 
   const handleAutoRepliesChange = React.useCallback(
     (updater: (prev: ZaloAutoReplyDTO[]) => ZaloAutoReplyDTO[]) => {
@@ -194,7 +197,7 @@ export function ZaloBusinessTab({
         banks={banks}
         bankAccounts={bankAccounts}
         banksError={banksError}
-        onRetry={() => void load()}
+        onRetry={() => void loadBanks()}
         onBankAccountsChange={setBankAccounts}
         onCompositionEnd={onCompositionEnd}
         blockImeEnter={blockImeEnter}
@@ -220,7 +223,7 @@ export function ZaloBusinessTab({
         </div>
 
         {businessError ? (
-          <LoadErrorAlert message={businessError} onRetry={() => void load()} />
+          <LoadErrorAlert message={businessError} onRetry={() => void loadBusiness()} />
         ) : !business?.is_business ? (
           <Alert>
             <BriefcaseBusinessIcon aria-hidden="true" />
@@ -230,7 +233,7 @@ export function ZaloBusinessTab({
         ) : (
           <div className="flex flex-col gap-4">
             {hasAutonomousScope ? (
-              <Alert variant="destructive">
+              <Alert variant="warning">
                 <TriangleAlertIcon aria-hidden="true" />
                 <AlertTitle>{t.connections.zaloSettings.autoRepliesHeading}</AlertTitle>
                 <AlertDescription>

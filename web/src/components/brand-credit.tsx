@@ -1,6 +1,7 @@
 import { ArrowUpRightIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { interpolate, useI18n } from "@/i18n/context";
 
 export const BRAND_CREDIT_URL = "https://muoi.net";
 
@@ -71,5 +72,25 @@ export function BrandCredit({
       <span aria-hidden="true">·</span>
       <span className="inline-flex flex-wrap items-center justify-center gap-1">{attribution}</span>
     </div>
+  );
+}
+
+export function VazyBrandCredit({
+  layout = "inline",
+}: {
+  layout?: "inline" | "stacked" | undefined;
+}) {
+  const { t } = useI18n();
+  return (
+    <BrandCredit
+      layout={layout}
+      copyright={interpolate(t.common.brandCopyright, {
+        year: String(new Date().getFullYear()),
+      })}
+      prefix={t.common.brandCreditPrefix}
+      brand={t.common.brandCreditName}
+      href={BRAND_CREDIT_URL}
+      opensInNewTabLabel={t.common.opensInNewTab}
+    />
   );
 }

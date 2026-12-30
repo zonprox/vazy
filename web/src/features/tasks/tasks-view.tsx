@@ -26,6 +26,7 @@ import { AccountBadge, AccountColorDot } from "@/components/account-badge";
 import { BulkSelectionBar } from "@/components/bulk-selection-bar";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import {
   DateTimePicker,
   epochToLocalDateTimeInput,
@@ -63,6 +64,7 @@ import {
   ContextMenuContent,
   ContextMenuGroup,
   ContextMenuItem,
+  ContextMenuLabel,
   ContextMenuSeparator,
   ContextMenuSub,
   ContextMenuSubContent,
@@ -107,7 +109,13 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  Popover,
+  PopoverContent,
+  PopoverHeader,
+  PopoverTitle,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -119,7 +127,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -143,10 +150,8 @@ import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { chunkIds, clampProgress, taskProgressVariant } from "@/lib/task-utils";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
-  formatDateTime,
   formatNumber,
   formatPercent,
-  toIsoDateTime,
 } from "@/i18n/formatters";
 import {
   api,
@@ -157,7 +162,7 @@ import {
 } from "@/lib/api";
 import type { TaskBreakdownDatum } from "@/features/tasks/tasks-breakdown-chart";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
-import { useWorkspace } from "@/lib/workspace-context";
+import { usePageShell, useWorkspace } from "@/lib/workspace-context";
 
 const LazyTasksBreakdownChart = React.lazy(
   () => import("@/features/tasks/tasks-breakdown-chart"),
@@ -196,6 +201,11 @@ export default function TasksView() {
     () => getCached<TaskDTO[]>(tasksCacheKey)?.data ?? [],
   );
   const [viewMode, setViewMode] = React.useState<TaskViewMode>("board");
+
+  usePageShell({
+    route: "tasks",
+    subBreadcrumb: viewMode === "board" ? t.tasks.boardView : t.tasks.tableView,
+  });
   const [query, setQuery] = React.useState("");
   const [priorityFilter, setPriorityFilter] = React.useState<TaskPriority | null>(null);
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | null>(null);
@@ -959,22 +969,22 @@ export default function TasksView() {
     [t],
   );
 
-  const statusFilterItems = React.useMemo(
+  const statusFilterItems = React.useMemo<Array<{ value: TaskStatus | null; label: string }>>(
     () => [
-      { value: null as TaskStatus | null, label: t.tasks.allStatuses },
+      { value: null, label: t.tasks.allStatuses },
       ...(["new", "in_progress", "waiting", "done", "overdue", "archived"] as const).map((s) => ({
-        value: s as TaskStatus | null,
+        value: s,
         label: t.tasks.statuses[s],
       })),
     ],
     [t],
   );
 
-  const priorityFilterItems = React.useMemo(
+  const priorityFilterItems = React.useMemo<Array<{ value: TaskPriority | null; label: string }>>(
     () => [
-      { value: null as TaskPriority | null, label: t.tasks.allPriorities },
+      { value: null, label: t.tasks.allPriorities },
       ...(["urgent", "high", "medium", "low"] as const).map((p) => ({
-        value: p as TaskPriority | null,
+        value: p,
         label: t.tasks.priorities[p],
       })),
     ],
@@ -996,7 +1006,7 @@ export default function TasksView() {
         }
       },
       className:
-        "h-auto min-h-11 justify-start px-1.5 py-0.5 text-start whitespace-normal sm:min-h-0",
+        "h-auto min-h-11 min-w-0 max-w-full shrink justify-start px-1.5 py-0.5 text-start whitespace-normal wrap-break-word after:inset-0 sm:min-h-8",
     };
 
     if (!task.description.trim()) {
@@ -1123,6 +1133,10 @@ export default function TasksView() {
     const isActionDisabled = busyTaskIds.has(task.id) || bulkBusy;
     return (
       <ContextMenuContent finalFocus={menuFinalFocus}>
+        <ContextMenuGroup>
+          <ContextMenuLabel className="truncate">{task.title}</ContextMenuLabel>
+        </ContextMenuGroup>
+        <ContextMenuSeparator />
         <ContextMenuGroup>
           <ContextMenuItem
             disabled={isActionDisabled}
@@ -1263,19 +1277,18 @@ export default function TasksView() {
                     <TooltipContent>{t.tasks.summaryBreakdownAction}</TooltipContent>
                   </Tooltip>
                   <PopoverContent align="end" className="w-80">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-medium text-foreground">
+                    <PopoverHeader className="flex-row items-center justify-between gap-2">
+                      <PopoverTitle className="text-sm">
                         {t.tasks.summaryBreakdownTitle}
-                      </span>
+                      </PopoverTitle>
                       <Badge variant="secondary" className="tabular-nums">
                         {formatNumber(tasks.length, locale)}
                       </Badge>
-                    </div>
-                    <React.Suspense fallback={<Skeleton className="h-44 w-full rounded-xl" />}>
+                    </PopoverHeader>
+                    <React.Suspense fallback={<SectionLoadingSkeleton variant="chart" />}>
                       <LazyTasksBreakdownChart
                         items={breakdownItems}
                         ariaLabel={t.tasks.summaryBreakdownTitle}
-                        countLabel={t.tasks.title}
                       />
                     </React.Suspense>
                   </PopoverContent>
@@ -1283,7 +1296,7 @@ export default function TasksView() {
               </div>
             ) : null}
             <ButtonGroup>
-              {tasks.length > 0 ? (
+              {selectableTasks.length > 0 ? (
                 <Toggle
                   variant="outline"
                   size="sm"
@@ -1356,11 +1369,7 @@ export default function TasksView() {
       ) : (
         <Tabs
           value={viewMode}
-          onValueChange={(val) => {
-            if (val === "board" || val === "table") {
-              setViewMode(val);
-            }
-          }}
+          onValueChange={(val) => setViewMode(val)}
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <TabsList>
@@ -1374,7 +1383,7 @@ export default function TasksView() {
               </TabsTrigger>
             </TabsList>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               <SearchInput
                 value={query}
                 onValueChange={(next) => {
@@ -1385,15 +1394,15 @@ export default function TasksView() {
                 className="w-full sm:w-72"
               />
 
-              <Select
+              <Select<TaskStatus | null>
                 items={statusFilterItems}
                 value={statusFilter}
                 onValueChange={(val) => {
-                  setStatusFilter((val ?? null) as TaskStatus | null);
+                  setStatusFilter(val ?? null);
                   setPage(1);
                 }}
               >
-                <SelectTrigger aria-label={t.tasks.statusField} className="w-40">
+                <SelectTrigger aria-label={t.tasks.statusField} className="w-full sm:w-44">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
@@ -1407,15 +1416,15 @@ export default function TasksView() {
                 </SelectContent>
               </Select>
 
-              <Select
+              <Select<TaskPriority | null>
                 items={priorityFilterItems}
                 value={priorityFilter}
                 onValueChange={(val) => {
-                  setPriorityFilter((val ?? null) as TaskPriority | null);
+                  setPriorityFilter(val ?? null);
                   setPage(1);
                 }}
               >
-                <SelectTrigger aria-label={t.tasks.priorityField} className="w-40">
+                <SelectTrigger aria-label={t.tasks.priorityField} className="w-full sm:w-44">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
@@ -1598,7 +1607,7 @@ export default function TasksView() {
                     return (
                       <Card key={colStatus} variant="surface" size="sm" className="min-w-0">
                         <CardHeader>
-                          <CardTitle render={<h2 />} className="flex items-center gap-2 text-sm">
+                          <CardTitle render={<h2 />} className="flex items-center gap-2">
                             {selectMode && colTasks.length > 0 ? (
                               <Checkbox
                                 checked={allColSelected}
@@ -1678,7 +1687,7 @@ export default function TasksView() {
                                     <CardHeader>
                                       <CardTitle
                                         render={<h3 />}
-                                        className="flex min-w-0 items-center gap-2 text-sm leading-snug"
+                                        className="flex min-w-0 items-center gap-2 leading-snug"
                                       >
                                         {selectMode ? (
                                           <Checkbox
@@ -1745,7 +1754,6 @@ export default function TasksView() {
                                         size="sm"
                                         variant={taskProgressVariant(task.status, clampedProgress)}
                                         aria-label={t.tasks.progressField}
-                                        className="gap-1.5"
                                       />
                                       <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
                                         <Badge variant="outline">
@@ -1773,12 +1781,11 @@ export default function TasksView() {
                                         </Button>
                                       ) : null}
                                       {task.due_at > 0 ? (
-                                        <time
-                                          dateTime={toIsoDateTime(task.due_at)}
-                                          className="text-xs text-muted-foreground tabular-nums"
-                                        >
-                                          {formatDateTime(task.due_at, locale)}
-                                        </time>
+                                        <FormattedTimestamp
+                                          value={task.due_at}
+                                          locale={locale}
+                                          className="text-xs text-muted-foreground"
+                                        />
                                       ) : null}
                                     </CardContent>
                                   </ContextMenuTrigger>
@@ -1803,7 +1810,8 @@ export default function TasksView() {
             ) : (
               <>
                 <Card padding="none">
-                  <Table aria-label={t.tasks.title} className="density-compact">
+                  <CardContent padding="none">
+                    <Table aria-label={t.tasks.title} className="density-compact">
                     <TableHeader>
                       <TableRow>
                         {selectMode ? (
@@ -1930,14 +1938,12 @@ export default function TasksView() {
                               <TableCell>
                                 <TaskPriorityBadge priority={task.priority} />
                               </TableCell>
-                              <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
-                                {task.due_at > 0 ? (
-                                  <time dateTime={toIsoDateTime(task.due_at)}>
-                                    {formatDateTime(task.due_at, locale)}
-                                  </time>
-                                ) : (
-                                  "—"
-                                )}
+                              <TableCell className="whitespace-nowrap tabular-nums">
+                                <FormattedTimestamp
+                                  value={task.due_at}
+                                  locale={locale}
+                                  className="text-xs text-muted-foreground"
+                                />
                               </TableCell>
                               <TableCell>
                                 <div className="flex min-w-28 items-center gap-2">
@@ -1988,7 +1994,8 @@ export default function TasksView() {
                         );
                       })}
                     </TableBody>
-                  </Table>
+                    </Table>
+                  </CardContent>
                 </Card>
 
                 <ListPagination
@@ -2097,7 +2104,7 @@ export default function TasksView() {
                   <Textarea
                     id="task-desc"
                     rows={3}
-                    className="max-h-48 overflow-y-auto"
+                    className="min-h-20"
                     disabled={saving}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
@@ -2107,11 +2114,17 @@ export default function TasksView() {
                 {editing ? (
                   <Field data-disabled={saving || undefined}>
                     <FieldLabel htmlFor="task-status">{t.tasks.statusField}</FieldLabel>
-                    <Select
+                    <Select<TaskStatus>
                       items={statusItems}
                       disabled={saving}
                       value={status}
-                      onValueChange={(v) => v && setStatus(v as TaskStatus)}
+                      onValueChange={(next) => {
+                        if (!next) return;
+                        setStatus(next);
+                        if (next === "done") {
+                          setProgressPct(100);
+                        }
+                      }}
                     >
                       <SelectTrigger id="task-status" className="w-full">
                         <SelectValue />
@@ -2131,7 +2144,7 @@ export default function TasksView() {
 
                 <Field data-disabled={saving || undefined}>
                   <FieldTitle id="task-priority-label">{t.tasks.priorityField}</FieldTitle>
-                  <ToggleGroup
+                  <ToggleGroup<TaskPriority>
                     size="sm"
                     variant="outline"
                     spacing={0}
@@ -2139,7 +2152,7 @@ export default function TasksView() {
                     aria-labelledby="task-priority-label"
                     value={[priority]}
                     onValueChange={(vals) => {
-                      const next = vals[0] as TaskPriority | undefined;
+                      const next = vals[0];
                       if (next) setPriority(next);
                     }}
                   >
@@ -2166,9 +2179,16 @@ export default function TasksView() {
                       max={100}
                       step={5}
                       value={progressPct}
-                      onValueChange={(val) =>
-                        setProgressPct(Array.isArray(val) ? (val[0] ?? 0) : val)
-                      }
+                      getAriaValueText={(_formatted, val) => formatPercent(val / 100, locale)}
+                      onValueChange={(val) => {
+                        const next = Array.isArray(val) ? (val[0] ?? 0) : val;
+                        setProgressPct(next);
+                        if (next >= 100) {
+                          setStatus("done");
+                        } else if (next > 0 && status === "new") {
+                          setStatus("in_progress");
+                        }
+                      }}
                     />
                   </Field>
                 ) : null}
@@ -2185,7 +2205,7 @@ export default function TasksView() {
 
                 <Field data-disabled={saving || undefined}>
                   <FieldTitle id="task-visibility-label">{t.tasks.visibilityField}</FieldTitle>
-                  <ToggleGroup
+                  <ToggleGroup<"private" | "shared">
                     size="sm"
                     variant="outline"
                     spacing={0}
@@ -2193,7 +2213,7 @@ export default function TasksView() {
                     aria-labelledby="task-visibility-label"
                     value={[visibility]}
                     onValueChange={(vals) => {
-                      const next = vals[0] as "private" | "shared" | undefined;
+                      const next = vals[0];
                       if (next) setVisibility(next);
                     }}
                   >
@@ -2240,12 +2260,11 @@ export default function TasksView() {
                       <ItemDescription>{t.tasks.syncReminderHint}</ItemDescription>
                     ) : null}
                     {editing.due_at > 0 ? (
-                      <time
-                        dateTime={toIsoDateTime(editing.due_at)}
-                        className="text-xs text-muted-foreground tabular-nums"
-                      >
-                        {formatDateTime(editing.due_at, locale)}
-                      </time>
+                      <FormattedTimestamp
+                        value={editing.due_at}
+                        locale={locale}
+                        className="text-xs text-muted-foreground"
+                      />
                     ) : null}
                   </ItemContent>
                   {editing.source_thread_id ? (
@@ -2278,7 +2297,7 @@ export default function TasksView() {
                           type="button"
                           variant="ghost"
                           size="xs"
-                          className="group/collapsible-trigger w-full justify-start px-1"
+                          className="group/collapsible-trigger w-full justify-start"
                         />
                       }
                     >
@@ -2303,12 +2322,11 @@ export default function TasksView() {
                               <ItemContent>
                                 <div className="flex w-full items-center justify-between gap-2">
                                   <ItemTitle>{t.tasks.authorRoles[upd.author_role]}</ItemTitle>
-                                  <time
-                                    dateTime={toIsoDateTime(upd.created_at)}
-                                    className="shrink-0 text-xs text-muted-foreground tabular-nums"
-                                  >
-                                    {formatDateTime(upd.created_at, locale)}
-                                  </time>
+                                  <FormattedTimestamp
+                                    value={upd.created_at}
+                                    locale={locale}
+                                    className="shrink-0 text-xs text-muted-foreground"
+                                  />
                                 </div>
                                 <ItemDescription>
                                   {trimmedNote ? `${trimmedNote} (${pctText})` : pctText}
@@ -2330,7 +2348,7 @@ export default function TasksView() {
                 type="button"
                 variant="destructive"
                 disabled={saving}
-                className="sm:me-auto"
+                className="order-last sm:order-first sm:me-auto"
                 onClick={() => {
                   const idToDelete = editing.id;
                   runDeleteFromDialog(() => {

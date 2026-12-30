@@ -90,6 +90,7 @@ export function ZaloQuickMessagesTab({
   const [editing, setEditing] = React.useState<ZaloQuickMessageDTO | null>(null);
   const [keyword, setKeyword] = React.useState("");
   const [content, setContent] = React.useState("");
+  const [touched, setTouched] = React.useState<{ keyword?: boolean; content?: boolean }>({});
   const [errors, setErrors] = React.useState<{ keyword?: string; content?: string }>({});
   const [saving, setSaving] = React.useState(false);
   const keywordRef = React.useRef<HTMLInputElement | null>(null);
@@ -145,6 +146,7 @@ export function ZaloQuickMessagesTab({
     setEditing(null);
     setKeyword("");
     setContent("");
+    setTouched({});
     setErrors({});
     setDialogOpen(true);
   };
@@ -153,6 +155,7 @@ export function ZaloQuickMessagesTab({
     setEditing(qm);
     setKeyword(qm.keyword);
     setContent(qm.title);
+    setTouched({});
     setErrors({});
     setDialogOpen(true);
   };
@@ -316,7 +319,7 @@ export function ZaloQuickMessagesTab({
                     </Tooltip>
                   </ItemActions>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                  <ContextMenuContent finalFocus={menuFinalFocus}>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate font-mono">
                         {shortcutLabel}
@@ -413,6 +416,7 @@ export function ZaloQuickMessagesTab({
                       onKeyDown={blockImeEnter}
                       onChange={(e) => {
                         setKeyword(e.target.value);
+                        setTouched((prev) => (prev.keyword ? prev : { ...prev, keyword: true }));
                         if (errors.keyword && e.target.value.trim().replace(/^\/+/, "")) {
                           setErrors((prev) => {
                             const next = { ...prev };
@@ -422,7 +426,7 @@ export function ZaloQuickMessagesTab({
                         }
                       }}
                       onBlur={() => {
-                        if (!keyword.trim().replace(/^\/+/, "")) {
+                        if (touched.keyword && !keyword.trim().replace(/^\/+/, "")) {
                           setErrors((prev) => ({ ...prev, keyword: t.common.fieldRequired }));
                         }
                       }}
@@ -446,7 +450,6 @@ export function ZaloQuickMessagesTab({
                     required
                     disabled={saving}
                     rows={4}
-                    className="max-h-48 overflow-y-auto"
                     value={content}
                     aria-invalid={Boolean(errors.content)}
                     aria-describedby={errors.content ? "zalo-qm-content-error" : undefined}
@@ -454,6 +457,7 @@ export function ZaloQuickMessagesTab({
                     onKeyDown={blockImeEnter}
                     onChange={(e) => {
                       setContent(e.target.value);
+                      setTouched((prev) => (prev.content ? prev : { ...prev, content: true }));
                       if (errors.content && e.target.value.trim()) {
                         setErrors((prev) => {
                           const next = { ...prev };
@@ -463,7 +467,7 @@ export function ZaloQuickMessagesTab({
                       }
                     }}
                     onBlur={() => {
-                      if (!content.trim()) {
+                      if (touched.content && !content.trim()) {
                         setErrors((prev) => ({ ...prev, content: t.common.fieldRequired }));
                       }
                     }}

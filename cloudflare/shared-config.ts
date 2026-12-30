@@ -1,6 +1,6 @@
 import type { CloudflareConfig } from "@cloudflare/vite-plugin";
 
-export const CLOUDFLARE_COMPATIBILITY_DATE = "2026-12-28";
+export const CLOUDFLARE_COMPATIBILITY_DATE = "2026-12-30";
 
 export const CLOUDFLARE_OBSERVABILITY = {
   enabled: true,

@@ -36,6 +36,7 @@ import {
 import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { FileInput } from "@/components/file-input";
 import { LoadErrorAlert } from "@/components/load-error-alert";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { SearchInput } from "@/components/search-input";
 import { AspectRatio } from "@/components/ui/aspect-ratio";
 import {
@@ -50,7 +51,6 @@ import {
 } from "@/components/ui/attachment";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
@@ -78,7 +78,14 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
+import {
+  Popover,
+  PopoverContent,
+  PopoverHeader,
+  PopoverTitle,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Select,
@@ -89,7 +96,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
@@ -164,7 +170,6 @@ interface ChatComposerProps {
   onOpenModal: (modal: ComposerModalKind) => void;
   groupMembers: ZaloGroupMemberDTO[];
   mentionAliasByUid?: Readonly<Record<string, string>>;
-  mentionSelections: Array<{ uid: string; label: string }>;
   onAddMentionSelection: (item: { uid: string; label: string }) => void;
   onNotifyTyping: () => void;
   enterToSend?: boolean;
@@ -209,6 +214,7 @@ export function ChatComposer({
   const prefersReducedMotion = usePrefersReducedMotion();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
   const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
+  const composerAnchorRef = React.useRef<HTMLDivElement | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const audioInputRef = React.useRef<HTMLInputElement | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
@@ -303,8 +309,10 @@ export function ChatComposer({
     };
   }, []);
 
-  // Load quick messages lazily when '/' is typed
-  const slashMatch = draft.startsWith("/") ? draft.slice(1).split(/\s/)[0] ?? "" : null;
+  // Load quick messages lazily when '/' is typed at the start as a single token
+  const slashMatch = /^\/([^\s]*)$/.exec(
+    draft.slice(0, Math.min(caretPos, draft.length)),
+  )?.[1] ?? null;
   React.useEffect(() => {
     if (slashMatch === null || loadedQuickForAccount === thread.account_id) return;
     let active = true;
@@ -332,6 +340,8 @@ export function ChatComposer({
     setRecentStickers(recents);
     setStickerQuery("");
     setGiphyQuery("");
+    setStickersError(null);
+    setGifsError(null);
     const cachedCats = getCached<StickerCategoryDTO[]>(`stickers:${aid}:cats`)?.data ?? [];
     const cachedSugs = getCached<string[]>(`stickers:${aid}:suggestions`)?.data ?? [];
     const cachedGifs = getCached<GiphyGifDTO[]>(`giphy:${aid}:trending`)?.data ?? [];
@@ -466,7 +476,13 @@ export function ChatComposer({
             if (active) setLoadingStickers(false);
           });
       }
-    } else if (stickerTab === "gifs" && gifs.length === 0 && !giphyQuery.trim()) {
+    } else if (
+      stickerTab === "gifs" &&
+      gifs.length === 0 &&
+      !giphyQuery.trim() &&
+      !loadingGifs &&
+      !gifsError
+    ) {
       setLoadingGifs(true);
       setGifsError(null);
       void fetchCached(`giphy:${aid}:trending`, () => zaloApi.giphy.trending(aid), {
@@ -722,6 +738,14 @@ export function ChatComposer({
   const clampedSuggestionIdx =
     activeSuggestionCount > 0 ? Math.min(activeSuggestionIdx, activeSuggestionCount - 1) : 0;
 
+  React.useEffect(() => {
+    if (!activeMentionPopup && !activeQuickPopup) return;
+    const optionId = activeMentionPopup
+      ? `composer-mention-opt-${clampedSuggestionIdx}`
+      : `composer-quick-opt-${clampedSuggestionIdx}`;
+    document.getElementById(optionId)?.scrollIntoView({ block: "nearest" });
+  }, [activeMentionPopup, activeQuickPopup, clampedSuggestionIdx]);
+
   const insertMention = (candidate: { uid: string; label: string }) => {
     const caret = Math.min(
       textareaRef.current?.selectionStart ?? effectiveCaret,
@@ -830,11 +854,11 @@ export function ChatComposer({
     }
   };
 
-  const urgencyItems = React.useMemo(
+  const urgencyItems = React.useMemo<Array<{ label: string; value: 0 | 1 | 2 }>>(
     () => [
-      { label: t.inbox.urgencyNormal, value: "0" },
-      { label: t.inbox.urgencyImportant, value: "1" },
-      { label: t.inbox.urgencyUrgent, value: "2" },
+      { label: t.inbox.urgencyNormal, value: 0 },
+      { label: t.inbox.urgencyImportant, value: 1 },
+      { label: t.inbox.urgencyUrgent, value: 2 },
     ],
     [t.inbox.urgencyNormal, t.inbox.urgencyImportant, t.inbox.urgencyUrgent],
   );
@@ -863,6 +887,7 @@ export function ChatComposer({
 
   return (
     <div
+      ref={composerAnchorRef}
       className={cn(
         "relative flex w-full flex-col gap-2 rounded-3xl transition-colors motion-reduce:transition-none",
         dragging && "ring-2 ring-brand bg-brand/5",
@@ -885,22 +910,50 @@ export function ChatComposer({
         }
       }}
     >
-      {/* @Mention Popup */}
-      {activeMentionPopup ? (
-        <Card
-          role="region"
-          aria-label={t.inbox.mentionHint}
-          variant="surface"
-          size="sm"
-          padding="none"
+      {/* Unified @Mention & '/' Quick Messages Suggestion Popover */}
+      <Popover
+        modal={false}
+        open={activeMentionPopup || activeQuickPopup}
+        onOpenChange={(nextOpen, eventDetails) => {
+          if (nextOpen) return;
+          if (
+            eventDetails.reason === "outside-press" &&
+            eventDetails.event?.target instanceof Node &&
+            composerAnchorRef.current?.contains(eventDetails.event.target)
+          ) {
+            return;
+          }
+          if (currentPopupKey) {
+            setDismissedPopupKey(currentPopupKey);
+          }
+        }}
+      >
+        <PopoverContent
+          anchor={composerAnchorRef}
+          side="top"
+          align="start"
+          sideOffset={8}
+          initialFocus={false}
+          finalFocus={false}
+          className="w-(--anchor-width) gap-1 p-2"
         >
-          <CardHeader className="px-3 pt-2.5 pb-1">
-            <CardTitle className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <AtSignIcon aria-hidden="true" className="text-brand" />
-              <span>{t.inbox.mentionHint}</span>
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="px-2 pb-2">
+          <PopoverHeader className="px-1.5 pt-0.5 pb-1">
+            <PopoverTitle className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              {activeMentionPopup ? (
+                <>
+                  <AtSignIcon aria-hidden="true" className="text-brand-text" />
+                  <span>{t.inbox.mentionHint}</span>
+                </>
+              ) : (
+                <>
+                  <ZapIcon aria-hidden="true" className="text-brand-text" />
+                  <span>{t.inbox.quickMsgHint}</span>
+                </>
+              )}
+            </PopoverTitle>
+          </PopoverHeader>
+
+          {activeMentionPopup ? (
             <ScrollArea className="max-h-40" viewportClassName="scroll-fade-y">
               <ItemGroup
                 role="listbox"
@@ -916,6 +969,7 @@ export function ChatComposer({
                       key={cand.uid}
                       id={optionId}
                       role="option"
+                      tabIndex={-1}
                       aria-selected={isSelected}
                       size="xs"
                       variant={isSelected ? "selected" : "default"}
@@ -943,74 +997,54 @@ export function ChatComposer({
                 })}
               </ItemGroup>
             </ScrollArea>
-          </CardContent>
-        </Card>
-      ) : null}
-
-      {/* '/' Quick Messages Popup */}
-      {activeQuickPopup ? (
-        <Card
-          role="region"
-          aria-label={t.inbox.quickMsgHint}
-          variant="surface"
-          size="sm"
-          padding="none"
-        >
-          <CardHeader className="px-3 pt-2.5 pb-1">
-            <CardTitle className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <ZapIcon aria-hidden="true" className="text-brand" />
-              <span>{t.inbox.quickMsgHint}</span>
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="px-2 pb-2">
-            {filteredQuickMessages.length === 0 ? (
-              <Empty size="sm">
-                <EmptyHeader>
-                  <EmptyMedia variant="icon">
-                    <ZapIcon aria-hidden="true" />
-                  </EmptyMedia>
-                  <EmptyTitle>{t.inbox.noQuickMessages}</EmptyTitle>
-                </EmptyHeader>
-              </Empty>
-            ) : (
-              <ScrollArea className="max-h-40" viewportClassName="scroll-fade-y">
-                <ItemGroup
-                  role="listbox"
-                  id="composer-quick-listbox"
-                  aria-label={t.inbox.quickMsgHint}
-                  className="gap-1 pe-1"
-                >
-                  {filteredQuickMessages.map((qm, idx) => {
-                    const isSelected = idx === clampedSuggestionIdx;
-                    return (
-                      <ItemButton
-                        key={qm.id}
-                        id={`composer-quick-opt-${idx}`}
-                        role="option"
-                        aria-selected={isSelected}
-                        size="xs"
-                        variant={isSelected ? "selected" : "default"}
-                        onMouseDown={(e) => e.preventDefault()}
-                        onMouseEnter={() => setActiveSuggestionIdx(idx)}
-                        onClick={() => applyQuickMessage(qm)}
-                      >
-                        <ItemContent className="flex-row items-center gap-2">
-                          <Badge variant="brand" className="shrink-0 font-mono">
-                            /{qm.keyword}
-                          </Badge>
-                          <span className="min-w-0 flex-1 truncate text-xs text-foreground">
-                            {qm.title}
-                          </span>
-                        </ItemContent>
-                      </ItemButton>
-                    );
-                  })}
-                </ItemGroup>
-              </ScrollArea>
-            )}
-          </CardContent>
-        </Card>
-      ) : null}
+          ) : filteredQuickMessages.length === 0 ? (
+            <Empty size="sm">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <ZapIcon aria-hidden="true" />
+                </EmptyMedia>
+                <EmptyTitle>{t.inbox.noQuickMessages}</EmptyTitle>
+              </EmptyHeader>
+            </Empty>
+          ) : (
+            <ScrollArea className="max-h-40" viewportClassName="scroll-fade-y">
+              <ItemGroup
+                role="listbox"
+                id="composer-quick-listbox"
+                aria-label={t.inbox.quickMsgHint}
+                className="gap-1 pe-1"
+              >
+                {filteredQuickMessages.map((qm, idx) => {
+                  const isSelected = idx === clampedSuggestionIdx;
+                  return (
+                    <ItemButton
+                      key={qm.id}
+                      id={`composer-quick-opt-${idx}`}
+                      role="option"
+                      tabIndex={-1}
+                      aria-selected={isSelected}
+                      size="xs"
+                      variant={isSelected ? "selected" : "default"}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onMouseEnter={() => setActiveSuggestionIdx(idx)}
+                      onClick={() => applyQuickMessage(qm)}
+                    >
+                      <ItemContent className="flex-row items-center gap-2">
+                        <Badge variant="brand" className="shrink-0 font-mono">
+                          /{qm.keyword}
+                        </Badge>
+                        <span className="min-w-0 flex-1 truncate text-xs text-foreground">
+                          {qm.title}
+                        </span>
+                      </ItemContent>
+                    </ItemButton>
+                  );
+                })}
+              </ItemGroup>
+            </ScrollArea>
+          )}
+        </PopoverContent>
+      </Popover>
 
       {/* Linked Pending AI Approval Banner */}
       {linkedApproval ? (
@@ -1215,7 +1249,7 @@ export function ChatComposer({
             </Tooltip>
           </ToggleGroup>
 
-          <ToggleGroup
+          <ToggleGroup<"big" | "small">
             size="sm"
             variant="outline"
             spacing={0}
@@ -1225,7 +1259,7 @@ export function ChatComposer({
               const next = vals[0];
               onStyleStateChange((prev) => ({
                 ...prev,
-                size: next === "big" || next === "small" ? next : "normal",
+                size: next ?? "normal",
               }));
             }}
           >
@@ -1315,6 +1349,7 @@ export function ChatComposer({
         <InputGroupTextarea
           ref={textareaRef}
           rows={2}
+          className="max-h-40"
           role={
             activeMentionPopup || (activeQuickPopup && filteredQuickMessages.length > 0)
               ? "combobox"
@@ -1436,6 +1471,7 @@ export function ChatComposer({
                     <Toggle
                       variant="default"
                       size="sm"
+                      className="max-sm:px-2"
                       aria-label={t.inbox.aiDraftReplyAction}
                       pressed={aiSuggestionsOpen}
                       disabled={aiDrafting}
@@ -1506,7 +1542,7 @@ export function ChatComposer({
               >
                 <Tabs
                   value={stickerTab}
-                  onValueChange={(val) => setStickerTab(val as "stickers" | "gifs")}
+                  onValueChange={(val) => setStickerTab(val)}
                 >
                   <TabsList className="w-full">
                     <TabsTrigger value="stickers" className="flex-1">
@@ -1603,17 +1639,7 @@ export function ChatComposer({
                     ) : null}
 
                     {loadingStickers ? (
-                      <div
-                        role="status"
-                        aria-label={t.common.loading}
-                        className="grid grid-cols-4 gap-1.5 py-2"
-                      >
-                        {Array.from({ length: 8 }, (_, idx) => (
-                          <AspectRatio key={idx} ratio="square">
-                            <Skeleton className="size-full rounded-xl" />
-                          </AspectRatio>
-                        ))}
-                      </div>
+                      <SectionLoadingSkeleton variant="tiles" rows={8} columns={4} aspectRatio="square" />
                     ) : stickersError ? (
                       <LoadErrorAlert
                         message={stickersError}
@@ -1685,22 +1711,16 @@ export function ChatComposer({
                       onValueChange={(val) => handleSearchGifs(val)}
                       placeholder={t.inbox.searchGiphy}
                     />
-                    <p className="flex items-center gap-1 text-xs text-muted-foreground">
-                      <SearchIcon aria-hidden="true" className="size-3" />
-                      <span>{giphyQuery.trim() ? giphyQuery : t.inbox.trendingGiphy}</span>
-                    </p>
+                    <Marker className="text-xs">
+                      <MarkerIcon>
+                        <SearchIcon aria-hidden="true" />
+                      </MarkerIcon>
+                      <MarkerContent className="truncate">
+                        {giphyQuery.trim() ? giphyQuery : t.inbox.trendingGiphy}
+                      </MarkerContent>
+                    </Marker>
                     {loadingGifs ? (
-                      <div
-                        role="status"
-                        aria-label={t.common.loading}
-                        className="grid grid-cols-2 gap-1.5 py-2"
-                      >
-                        {Array.from({ length: 4 }, (_, idx) => (
-                          <AspectRatio key={idx} ratio="4/3">
-                            <Skeleton className="size-full rounded-xl" />
-                          </AspectRatio>
-                        ))}
-                      </div>
+                      <SectionLoadingSkeleton variant="tiles" rows={4} columns={2} aspectRatio="4/3" />
                     ) : gifsError ? (
                       <LoadErrorAlert
                         message={gifsError}
@@ -1934,12 +1954,12 @@ export function ChatComposer({
             </DropdownMenu>
 
             {/* Urgency Selector */}
-            <Select
+            <Select<0 | 1 | 2>
               items={urgencyItems}
-              value={String(urgency)}
+              value={urgency}
               onValueChange={(val) => {
-                if (val === "0" || val === "1" || val === "2") {
-                  onUrgencyChange(Number(val) as 0 | 1 | 2);
+                if (val !== null) {
+                  onUrgencyChange(val);
                 }
               }}
             >
@@ -1986,7 +2006,7 @@ export function ChatComposer({
                 >
                   <TimerIcon
                     aria-hidden="true"
-                    className={cn(ttlMs > 0 ? "text-brand" : "text-muted-foreground")}
+                    className={cn(ttlMs > 0 ? "text-brand-text" : "text-muted-foreground")}
                   />
                   <SelectValue />
                 </TooltipTrigger>

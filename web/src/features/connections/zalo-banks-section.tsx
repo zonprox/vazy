@@ -105,6 +105,7 @@ export function ZaloBanksSection({
   const [bankNumber, setBankNumber] = React.useState("");
   const [bankHolder, setBankHolder] = React.useState("");
   const [bankIsDefault, setBankIsDefault] = React.useState(false);
+  const [touched, setTouched] = React.useState<{ number?: boolean; holder?: boolean }>({});
   const [errors, setErrors] = React.useState<{
     bin?: string;
     number?: string;
@@ -163,6 +164,7 @@ export function ZaloBanksSection({
     setBankNumber("");
     setBankHolder("");
     setBankIsDefault(bankAccounts.length === 0);
+    setTouched({});
     setErrors({});
     setDialogOpen(true);
   };
@@ -173,6 +175,7 @@ export function ZaloBanksSection({
     setBankNumber(acc.bank_number);
     setBankHolder(acc.holder_name);
     setBankIsDefault(acc.is_default);
+    setTouched({});
     setErrors({});
     setDialogOpen(true);
   };
@@ -383,7 +386,7 @@ export function ZaloBanksSection({
                     </Tooltip>
                   </ItemActions>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                  <ContextMenuContent finalFocus={menuFinalFocus}>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{bankTitle}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -500,6 +503,7 @@ export function ZaloBanksSection({
                     onKeyDown={blockImeEnter}
                     onChange={(e) => {
                       setBankNumber(e.target.value);
+                      setTouched((prev) => (prev.number ? prev : { ...prev, number: true }));
                       if (errors.number && e.target.value.trim()) {
                         setErrors((prev) => {
                           const next = { ...prev };
@@ -509,7 +513,7 @@ export function ZaloBanksSection({
                       }
                     }}
                     onBlur={() => {
-                      if (!bankNumber.trim()) {
+                      if (touched.number && !bankNumber.trim()) {
                         setErrors((prev) => ({ ...prev, number: t.common.fieldRequired }));
                       }
                     }}
@@ -538,6 +542,7 @@ export function ZaloBanksSection({
                     onKeyDown={blockImeEnter}
                     onChange={(e) => {
                       setBankHolder(e.target.value);
+                      setTouched((prev) => (prev.holder ? prev : { ...prev, holder: true }));
                       if (errors.holder && e.target.value.trim()) {
                         setErrors((prev) => {
                           const next = { ...prev };
@@ -547,7 +552,7 @@ export function ZaloBanksSection({
                       }
                     }}
                     onBlur={() => {
-                      if (!bankHolder.trim()) {
+                      if (touched.holder && !bankHolder.trim()) {
                         setErrors((prev) => ({ ...prev, holder: t.common.fieldRequired }));
                       }
                     }}

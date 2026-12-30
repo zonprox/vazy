@@ -79,42 +79,52 @@ export function CopyButton({
 
   if (!iconOnly) {
     return (
-      <Button
-        type="button"
-        variant={variant}
-        size={resolvedSize}
-        disabled={isDisabled}
-        className={className}
-        onClick={() => void copy(value)}
-      >
-        {copied ? (
-          <CheckIcon data-icon="inline-start" aria-hidden="true" />
-        ) : (
-          <CopyIcon data-icon="inline-start" aria-hidden="true" />
-        )}
-        <span>{copied ? resolvedCopied : resolvedLabel}</span>
-      </Button>
+      <>
+        <Button
+          type="button"
+          variant={variant}
+          size={resolvedSize}
+          disabled={isDisabled}
+          className={className}
+          onClick={() => void copy(value)}
+        >
+          {copied ? (
+            <CheckIcon data-icon="inline-start" aria-hidden="true" />
+          ) : (
+            <CopyIcon data-icon="inline-start" aria-hidden="true" />
+          )}
+          <span>{copied ? resolvedCopied : resolvedLabel}</span>
+        </Button>
+        <span aria-live="polite" className="sr-only">
+          {copied ? resolvedCopied : ""}
+        </span>
+      </>
     );
   }
 
   return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            type="button"
-            variant={variant}
-            size={resolvedSize}
-            disabled={isDisabled}
-            className={className}
-            aria-label={copied ? resolvedCopied : resolvedLabel}
-            onClick={() => void copy(value)}
-          />
-        }
-      >
-        {copied ? <CheckIcon aria-hidden="true" /> : <CopyIcon aria-hidden="true" />}
-      </TooltipTrigger>
-      <TooltipContent>{copied ? resolvedCopied : resolvedLabel}</TooltipContent>
-    </Tooltip>
+    <>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              type="button"
+              variant={variant}
+              size={resolvedSize}
+              disabled={isDisabled}
+              className={className}
+              aria-label={copied ? resolvedCopied : resolvedLabel}
+              onClick={() => void copy(value)}
+            />
+          }
+        >
+          {copied ? <CheckIcon aria-hidden="true" /> : <CopyIcon aria-hidden="true" />}
+        </TooltipTrigger>
+        <TooltipContent>{copied ? resolvedCopied : resolvedLabel}</TooltipContent>
+      </Tooltip>
+      <span aria-live="polite" className="sr-only">
+        {copied ? resolvedCopied : ""}
+      </span>
+    </>
   );
 }

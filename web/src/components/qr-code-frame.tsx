@@ -1,6 +1,7 @@
 import { cn } from "cn";
 import { QrCodeIcon } from "lucide-react";
 import { AspectRatio } from "@/components/ui/aspect-ratio";
+import { Card, CardContent } from "@/components/ui/card";
 import { sanitizeImageSrc } from "@/lib/media-url";
 
 export function QrCodeFrame({
@@ -15,24 +16,27 @@ export function QrCodeFrame({
   const safeSrc = sanitizeImageSrc(src);
 
   return (
-    <div
-      className={cn(
-        "w-56 max-w-full rounded-3xl border border-border/80 bg-qr-canvas p-3.5 shadow-xs",
-        className,
-      )}
-    >
-      <AspectRatio ratio="square" className="flex items-center justify-center overflow-clip rounded-2xl">
-        {safeSrc ? (
-          <img
-            src={safeSrc}
-            alt={alt}
-            decoding="async"
-            className="size-full object-contain"
-          />
-        ) : (
-          <QrCodeIcon className="size-12 text-muted-foreground/50" aria-hidden="true" />
-        )}
-      </AspectRatio>
-    </div>
+    <Card size="sm" variant="surface" className={cn("w-56 max-w-full", className)}>
+      <CardContent>
+        <AspectRatio
+          ratio="square"
+          className={cn(
+            "flex items-center justify-center overflow-clip rounded-2xl p-2",
+            safeSrc ? "bg-qr-canvas" : "bg-muted",
+          )}
+        >
+          {safeSrc ? (
+            <img
+              src={safeSrc}
+              alt={alt}
+              decoding="async"
+              className="size-full object-contain"
+            />
+          ) : (
+            <QrCodeIcon className="size-12 text-muted-foreground" aria-hidden="true" />
+          )}
+        </AspectRatio>
+      </CardContent>
+    </Card>
   );
 }

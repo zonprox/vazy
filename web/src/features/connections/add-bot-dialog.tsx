@@ -121,9 +121,9 @@ export function AddBotDialog({
     [accounts],
   );
 
-  const boundAccountItems = React.useMemo(
+  const boundAccountItems = React.useMemo<Array<{ value: string | null; label: string }>>(
     () => [
-      { value: null as string | null, label: t.connections.botUnifiedAccount },
+      { value: null, label: t.connections.botUnifiedAccount },
       ...accounts.map((a) => ({ value: a.id, label: a.label })),
     ],
     [accounts, t.connections.botUnifiedAccount],
@@ -310,7 +310,7 @@ export function AddBotDialog({
                 className="items-center justify-between"
               >
                 <FieldTitle id="bot-mode-label">{t.connections.botModeField}</FieldTitle>
-                <ToggleGroup
+                <ToggleGroup<"polling" | "webhook">
                   size="sm"
                   variant="outline"
                   spacing={0}
@@ -319,7 +319,7 @@ export function AddBotDialog({
                   value={[mode]}
                   onValueChange={(vals) => {
                     const next = vals[0];
-                    if (next === "polling" || next === "webhook") setMode(next);
+                    if (next) setMode(next);
                   }}
                 >
                   <ToggleGroupItem value="polling">{t.connections.botModePolling}</ToggleGroupItem>
@@ -375,6 +375,7 @@ export function AddBotDialog({
                   id="bot-owners"
                   required
                   disabled={submitting}
+                  autoComplete="off"
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
@@ -433,10 +434,16 @@ export function AddBotDialog({
                     disabled={submitting}
                     inputClassName="font-mono"
                     value={webhookSecret}
+                    aria-describedby={isEdit ? "bot-webhook-secret-hint" : undefined}
                     onCompositionEnd={onCompositionEnd}
                     onKeyDown={blockImeEnter}
                     onChange={(e) => setWebhookSecret(e.target.value)}
                   />
+                  {isEdit ? (
+                    <FieldDescription id="bot-webhook-secret-hint">
+                      {t.connections.botWebhookSecretKeepHint}
+                    </FieldDescription>
+                  ) : null}
                 </Field>
               ) : null}
               {isEdit ? (

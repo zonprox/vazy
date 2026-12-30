@@ -1186,3 +1186,227 @@ func TestGetUserInfoChunkingUnchangedAndGetUnreadMarkTyped(t *testing.T) {
 		t.Fatalf("unexpected typed unread marks: %+v", typed)
 	}
 }
+
+func TestFriendRequestsZcaJSProtocolAlignment(t *testing.T) {
+	t.Parallel()
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	var (
+		recommendsMode atomic.Int32
+		capturedParams = make(map[string]map[string]any)
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var encParams string
+		if r.Method == http.MethodGet {
+			encParams = r.URL.Query().Get("params")
+		} else {
+			_ = r.ParseForm()
+			encParams = r.FormValue("params")
+		}
+		if encParams != "" {
+			if dec, err := crypto.DecryptSessionPayload(zpwEnk, encParams); err == nil {
+				var m map[string]any
+				if json.Unmarshal(dec, &m) == nil {
+					capturedParams[r.URL.Path] = m
+				}
+			}
+		}
+
+		switch r.URL.Path {
+		case "/api/friend/recommendsv2/list":
+			switch recommendsMode.Load() {
+			case 0:
+				respondEnc(w, zpwEnk, map[string]any{
+					"expiredDuration": 3600,
+					"collapseMsgListConfig": map[string]any{
+						"collapseId":    0,
+						"collapseXItem": 3,
+						"collapseYItem": 3,
+					},
+					"recommItems": []map[string]any{
+						{
+							"recommItemType": 1,
+							"dataInfo": map[string]any{
+								"userId":      "u-in-1",
+								"zaloName":    "Lan Zalo",
+								"displayName": "Lan Nguyen",
+								"avatar":      "https://cdn/lan.jpg",
+								"type":        0,
+								"recommType":  2,
+								"recommSrc":   30,
+								"recommTime":  1700001234,
+								"recommInfo": map[string]any{
+									"suggestWay": 0,
+									"source":     30,
+									"message":    "Xin chao tu zca-js",
+									"customText": nil,
+								},
+								"isSeenFriendReq": false,
+							},
+						},
+						{
+							"recommItemType": 1,
+							"dataInfo": map[string]any{
+								"userId":      "u-rec-1",
+								"zaloName":    "Hung",
+								"displayName": "Hung Tran",
+								"avatar":      "https://cdn/hung.jpg",
+								"type":        0,
+								"recommType":  1,
+								"recommSrc":   12,
+								"recommTime":  1700005678,
+								"recommInfo": map[string]any{
+									"suggestWay": 1,
+									"source":     12,
+									"message":    "",
+									"customText": "Goi y ket ban",
+								},
+								"isSeenFriendReq": true,
+							},
+						},
+					},
+				})
+			case 1:
+				respondEnc(w, zpwEnk, map[string]any{
+					"expiredDuration": 3600,
+					"recommItems":     []any{},
+				})
+			case 2:
+				respondEnc(w, zpwEnk, map[string]any{
+					"expiredDuration": 3600,
+					"recommItems":     nil,
+				})
+			}
+		case "/api/friend/requested/list":
+			env, _ := json.Marshal(map[string]any{"error_code": 112, "error_message": "No sent friend requests"})
+			_, _ = w.Write(env)
+		case "/api/friend/sendreq", "/api/friend/accept", "/api/friend/reject", "/api/friend/undo":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/friend/reqstatus":
+			respondEnc(w, zpwEnk, map[string]any{
+				"addFriendPrivacy": 1,
+				"isSeenFriendReq":  true,
+				"is_friend":        0,
+				"is_requested":     false,
+				"is_requesting":    true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	lim := antiban.NewLimiter(antiban.Config{
+		Capacity:              100,
+		RefillPerSecond:       100,
+		FailureThreshold:      2,
+		OpenCooldown:          time.Minute,
+		MaxWritesPerHour:      100,
+		MaxDestructivePerHour: 100,
+	})
+	client, err := NewClient(srv.Client(), lim, auth.PersistedSession{
+		UID:        "self-1",
+		IMEI:       "imei-fr",
+		UserAgent:  "UA/1",
+		ZpwEnk:     zpwEnk,
+		Language:   "vi",
+		APIVersion: 695,
+		APIType:    30,
+		ServiceMapV3: map[string][]string{
+			svcFriend: {srv.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx := t.Context()
+
+	// 1. zca-js recommendsv2/list shape (nested dataInfo.recommType, recommInfo, bool isSeenFriendReq).
+	items, err := client.GetFriendRecommendations(ctx)
+	if err != nil {
+		t.Fatalf("GetFriendRecommendations: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("got %d items, want 2: %+v", len(items), items)
+	}
+	if items[0].UID != "u-in-1" || items[0].Type != 2 || items[0].Message != "Xin chao tu zca-js" || items[0].Source != 30 || items[0].CreatedAt != 1700001234 || items[0].IsSeen {
+		t.Fatalf("incoming item mismatch: %+v", items[0])
+	}
+	if items[1].UID != "u-rec-1" || items[1].Type != 1 || items[1].Message != "Goi y ket ban" || items[1].Source != 12 || items[1].CreatedAt != 1700005678 || !items[1].IsSeen {
+		t.Fatalf("recommendation item mismatch: %+v", items[1])
+	}
+
+	// 2. Empty and null recommItems with expiredDuration must return empty slice without error.
+	recommendsMode.Store(1)
+	if emptyItems, err := client.GetFriendRecommendations(ctx); err != nil || len(emptyItems) != 0 {
+		t.Fatalf("empty recommItems = (%+v, %v), want ([], nil)", emptyItems, err)
+	}
+	recommendsMode.Store(2)
+	if nullItems, err := client.GetFriendRecommendations(ctx); err != nil || len(nullItems) != 0 {
+		t.Fatalf("null recommItems = (%+v, %v), want ([], nil)", nullItems, err)
+	}
+
+	// 3. Error 112 on /api/friend/requested/list returns empty slice and NEVER trips limiter.
+	for i := range 3 {
+		sent, err := client.GetSentFriendRequest(ctx)
+		if err != nil || len(sent) != 0 {
+			t.Fatalf("call %d GetSentFriendRequest = (%+v, %v), want ([], nil)", i, sent, err)
+		}
+		if lim.State() != antiban.StateClosed {
+			t.Fatalf("call %d limiter state = %s, want closed", i, lim.State())
+		}
+	}
+
+	// 4. SendFriendRequest, AcceptFriendRequest, RejectFriendRequest, UndoFriendRequest payloads.
+	if err := client.SendFriendRequest(ctx, "u-target", "Chao ban"); err != nil {
+		t.Fatalf("SendFriendRequest: %v", err)
+	}
+	sendP := capturedParams["/api/friend/sendreq"]
+	if sendP["toid"] != "u-target" || sendP["msg"] != "Chao ban" || sendP["imei"] != "imei-fr" || sendP["language"] != "vi" || sendP["srcParams"] != `{"uidTo":"u-target"}` {
+		t.Fatalf("unexpected sendreq params: %+v", sendP)
+	}
+
+	if err := client.AcceptFriendRequest(ctx, "u-target"); err != nil {
+		t.Fatalf("AcceptFriendRequest: %v", err)
+	}
+	acceptP := capturedParams["/api/friend/accept"]
+	if _, hasIMEI := acceptP["imei"]; hasIMEI {
+		t.Fatalf("accept must omit imei: %+v", acceptP)
+	}
+	if acceptP["fid"] != "u-target" || acceptP["language"] != "vi" || len(acceptP) != 2 {
+		t.Fatalf("unexpected accept params: %+v", acceptP)
+	}
+
+	if err := client.RejectFriendRequest(ctx, "u-target"); err != nil {
+		t.Fatalf("RejectFriendRequest: %v", err)
+	}
+	rejectP := capturedParams["/api/friend/reject"]
+	if _, hasIMEI := rejectP["imei"]; hasIMEI {
+		t.Fatalf("reject must omit imei: %+v", rejectP)
+	}
+	if rejectP["fid"] != "u-target" || len(rejectP) != 1 {
+		t.Fatalf("unexpected reject params: %+v", rejectP)
+	}
+
+	if err := client.UndoFriendRequest(ctx, "u-target"); err != nil {
+		t.Fatalf("UndoFriendRequest: %v", err)
+	}
+	undoP := capturedParams["/api/friend/undo"]
+	if _, hasIMEI := undoP["imei"]; hasIMEI {
+		t.Fatalf("undo must omit imei: %+v", undoP)
+	}
+	if undoP["fid"] != "u-target" || len(undoP) != 1 {
+		t.Fatalf("unexpected undo params: %+v", undoP)
+	}
+
+	// 5. GetFriendRequestStatus decodes is_requesting into IsReceiving.
+	st, err := client.GetFriendRequestStatus(ctx, "u-target")
+	if err != nil {
+		t.Fatalf("GetFriendRequestStatus: %v", err)
+	}
+	if !st.IsReceiving || st.IsRequested || st.IsFriend {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+}

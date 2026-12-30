@@ -14,6 +14,58 @@ export function normalizeEpochMs(unixSecondsOrMs: number): number {
 const dateTimeFormatCache = new Map<string, Intl.DateTimeFormat>();
 const numberFormatCache = new Map<string, Intl.NumberFormat>();
 const relativeTimeFormatCache = new Map<Locale, Intl.RelativeTimeFormat>();
+const pluralRulesCache = new Map<Locale, Intl.PluralRules>();
+
+interface DurationInput {
+  days?: number;
+  hours?: number;
+  minutes?: number;
+  seconds?: number;
+}
+
+interface DurationFormatterLike {
+  format(duration: DurationInput): string;
+}
+
+type DurationFormatCtor = new (
+  locales: string,
+  options: { style: "narrow" | "short" | "long"; secondsDisplay?: "auto" | "always" },
+) => DurationFormatterLike;
+
+const durationFormatCache = new Map<string, DurationFormatterLike | null>();
+
+function getDurationFormatter(
+  locale: Locale,
+  style: "narrow" | "short" | "long" = "narrow",
+  alwaysShowSeconds = false,
+): DurationFormatterLike | null {
+  const cacheKey = `${locale}:${style}:${alwaysShowSeconds ? "s1" : "s0"}`;
+  const cached = durationFormatCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const ctor =
+    "DurationFormat" in Intl && typeof (Intl as { DurationFormat?: unknown }).DurationFormat === "function"
+      ? ((Intl as { DurationFormat: DurationFormatCtor }).DurationFormat)
+      : null;
+  const fmt = ctor
+    ? new ctor(
+        toLocaleTag(locale),
+        alwaysShowSeconds ? { style, secondsDisplay: "always" } : { style },
+      )
+    : null;
+  durationFormatCache.set(cacheKey, fmt);
+  return fmt;
+}
+
+export function selectPluralCategory(count: number, locale: Locale): Intl.LDMLPluralRule {
+  let rules = pluralRulesCache.get(locale);
+  if (!rules) {
+    rules = new Intl.PluralRules(toLocaleTag(locale));
+    pluralRulesCache.set(locale, rules);
+  }
+  return rules.select(count);
+}
 
 function getDateTimeFormatter(
   locale: Locale,
@@ -147,6 +199,31 @@ export function formatMediaDuration(durationMs: number, locale: Locale): string 
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   return `${formatNumber(mins, locale)}:${getNumberFormatter(locale, "2d", { minimumIntegerDigits: 2 }).format(secs)}`;
+}
+
+export function formatDuration(seconds: number, locale: Locale): string {
+  const safe = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  const days = Math.floor(safe / 86_400);
+  const hours = Math.floor((safe % 86_400) / 3_600);
+  const minutes = Math.floor((safe % 3_600) / 60);
+  const secs = safe % 60;
+
+  const showSecondsOnly = days === 0 && hours === 0 && minutes === 0;
+  const fmt = getDurationFormatter(locale, "narrow", showSecondsOnly);
+  if (fmt) {
+    const dur: DurationInput = {};
+    if (days > 0) dur.days = days;
+    if (hours > 0) dur.hours = hours;
+    if (minutes > 0) dur.minutes = minutes;
+    if (showSecondsOnly) dur.seconds = secs;
+    const formatted = fmt.format(dur);
+    if (formatted) return formatted;
+  }
+
+  if (days > 0) return `${formatNumber(days, locale)}d ${formatNumber(hours, locale)}h`;
+  if (hours > 0) return `${formatNumber(hours, locale)}h ${formatNumber(minutes, locale)}m`;
+  if (minutes > 0) return `${formatNumber(minutes, locale)}m`;
+  return `${formatNumber(secs, locale)}s`;
 }
 
 export function formatFileSize(bytes: number, locale: Locale): string {

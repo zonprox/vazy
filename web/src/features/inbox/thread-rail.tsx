@@ -24,8 +24,9 @@ import {
   Undo2Icon,
   UsersIcon,
 } from "lucide-react";
-import { AccountBadge } from "@/components/account-badge";
+import { AccountBadge, AccountColorDot } from "@/components/account-badge";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { SearchInput } from "@/components/search-input";
@@ -65,11 +66,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { useVirtualList } from "@/hooks/use-virtual-list";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatNumber, formatShortTime, toIsoDateTime } from "@/i18n/formatters";
+import { formatNumber } from "@/i18n/formatters";
 import type { InboxThreadDTO } from "@/lib/api";
 import type { ZaloLabelDTO } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
-import { getLabelBadgeClass, getLabelDotClass } from "@/lib/label-colors";
+import { getLabelDotClass } from "@/lib/label-colors";
 import { sanitizeImageSrc } from "@/lib/media-url";
 import { matchesSearchQuery } from "@/lib/search-normalize";
 import {
@@ -386,6 +387,7 @@ const ThreadRow = React.memo(function ThreadRow({
   ) => void;
 }) {
   const { locale, t } = useI18n();
+  const [actionsTooltipOpen, setActionsTooltipOpen] = React.useState(false);
   const unreadCount = thread.unread_count ?? 0;
   const unread = Boolean(thread.unread_marked || unreadCount > 0);
   const title = thread.is_my_cloud
@@ -435,7 +437,11 @@ const ThreadRow = React.memo(function ThreadRow({
               )}
             </AvatarFallback>
             {online && thread.thread_type === "user" && !thread.is_my_cloud ? (
-              <AvatarBadge className="bg-status-live" aria-label={t.inbox.onlineNow} />
+              <AvatarBadge
+                variant="live"
+                data-status-dot=""
+                aria-label={t.inbox.onlineNow}
+              />
             ) : null}
           </Avatar>
         </ItemMedia>
@@ -466,19 +472,19 @@ const ThreadRow = React.memo(function ThreadRow({
                 />
               )}
             </ItemTitle>
-            <time
-              dateTime={toIsoDateTime(thread.last_sent_at)}
-              className="shrink-0 text-xs text-muted-foreground tabular-nums"
-            >
-              {formatShortTime(thread.last_sent_at, locale)}
-            </time>
+            <FormattedTimestamp
+              value={thread.last_sent_at}
+              locale={locale}
+              mode="time"
+              className="shrink-0 text-xs text-muted-foreground"
+            />
           </div>
 
           <div className="flex items-center justify-between gap-2">
             <ItemDescription
               className={cn(
                 "line-clamp-1 flex-1 text-xs",
-                typing && "font-medium text-brand shimmer motion-reduce:shimmer-none",
+                typing && "font-medium text-brand-text shimmer motion-reduce:shimmer-none",
                 unread && !typing && "font-medium text-foreground",
               )}
             >
@@ -508,7 +514,8 @@ const ThreadRow = React.memo(function ThreadRow({
                 unreadCount > 0 ? (
                   <Badge
                     variant="brand-solid"
-                    className="min-w-5 justify-center px-1.5 tabular-nums"
+                    size="compact"
+                    className="justify-center tabular-nums"
                     aria-label={interpolate(t.inbox.unreadCount, {
                       count: unreadCount,
                     })}
@@ -518,6 +525,7 @@ const ThreadRow = React.memo(function ThreadRow({
                 ) : (
                   <span
                     role="img"
+                    data-status-dot=""
                     aria-label={interpolate(t.inbox.unreadCount, { count: 1 })}
                     className="size-2.5 shrink-0 rounded-full bg-brand"
                   />
@@ -546,10 +554,11 @@ const ThreadRow = React.memo(function ThreadRow({
               <Badge
                 key={lbl.id}
                 variant="outline"
-                className={cn("gap-1", getLabelBadgeClass(lbl.color))}
+                className="gap-1"
               >
                 <span
                   aria-hidden="true"
+                  data-status-dot=""
                   className={cn("size-1.5 rounded-full", getLabelDotClass(lbl.color))}
                 />
                 <span className="max-w-20 truncate">{lbl.text}</span>
@@ -559,23 +568,37 @@ const ThreadRow = React.memo(function ThreadRow({
         </ItemContent>
       </ItemButton>
 
-      {/* Delegated menu anchor (not a direct DropdownMenuTrigger): omit Tooltip so closing the menu via Escape does not immediately open a tooltip layer that intercepts mobile Drawer Escape dismissal. */}
+      {/* Delegated menu anchor: hover-only Tooltip (ignore trigger-focus so closing menu via Escape never re-opens a tooltip layer). */}
       <div className="absolute end-1.5 top-2">
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          aria-label={interpolate(t.common.actionsForAria, { name: title })}
-          aria-haspopup="menu"
-          aria-expanded={menuOpen}
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpenMenu(threadKey, e.currentTarget, "button");
+        <Tooltip
+          open={actionsTooltipOpen && !menuOpen}
+          onOpenChange={(open, details) => {
+            if (open && details.reason === "trigger-focus") return;
+            setActionsTooltipOpen(open);
           }}
-          className="opacity-80 hover:opacity-100 focus-visible:opacity-100 sm:opacity-0 sm:group-hover/thread-row:opacity-100 sm:group-focus-within/thread-row:opacity-100"
         >
-          <MoreHorizontalIcon aria-hidden="true" />
-        </Button>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={interpolate(t.common.actionsForAria, { name: title })}
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setActionsTooltipOpen(false);
+                  onOpenMenu(threadKey, e.currentTarget, "button");
+                }}
+                className="opacity-80 hover:opacity-100 focus-visible:opacity-100 sm:opacity-0 sm:group-hover/thread-row:opacity-100 sm:group-focus-within/thread-row:opacity-100"
+              />
+            }
+          >
+            <MoreHorizontalIcon aria-hidden="true" />
+          </TooltipTrigger>
+          <TooltipContent>{t.common.actions}</TooltipContent>
+        </Tooltip>
       </div>
     </div>
   );
@@ -678,6 +701,11 @@ export const ThreadRail = React.memo(function ThreadRail({
     }
     return [...map.values()].sort((a, b) => a.label.offset - b.label.offset);
   }, [labelsByAccount]);
+
+  const hasMultipleLabelAccounts = React.useMemo(
+    () => Object.values(labelsByAccount).filter((list) => list.length > 0).length > 1,
+    [labelsByAccount],
+  );
 
   const selectedLabelEntry =
     selectedLabelKey !== null
@@ -931,7 +959,7 @@ export const ThreadRail = React.memo(function ThreadRail({
       </div>
 
       {/* Zalo-style Priority / Other Filter Switch */}
-      <ToggleGroup
+      <ToggleGroup<ThreadBucket>
         size="sm"
         variant="outline"
         spacing={0}
@@ -940,7 +968,7 @@ export const ThreadRail = React.memo(function ThreadRail({
         value={[bucket]}
         onValueChange={(vals) => {
           const next = vals[0];
-          if (next !== "priority" && next !== "other") return;
+          if (!next) return;
           onBucketChange(next);
           if (filter === "hidden") {
             onFilterChange("all");
@@ -967,7 +995,7 @@ export const ThreadRail = React.memo(function ThreadRail({
 
       {/* Filter Pills */}
       <div className="flex flex-wrap items-center gap-1">
-        <ToggleGroup
+        <ToggleGroup<Exclude<ThreadFilter, "labels">>
           size="xs"
           variant="outline"
           spacing={1}
@@ -980,9 +1008,7 @@ export const ThreadRail = React.memo(function ThreadRail({
               onFilterChange("hidden");
               return;
             }
-            if (next !== "all" && next !== "unread" && next !== "groups" && next !== "hidden") {
-              return;
-            }
+            if (!next) return;
             if (next === "all") onSelectLabelFilter(null);
             onFilterChange(next);
           }}
@@ -1031,12 +1057,16 @@ export const ThreadRail = React.memo(function ThreadRail({
                   <DropdownMenuRadioItem key={entry.key} value={entry.key}>
                     <span
                       aria-hidden="true"
+                      data-status-dot=""
                       className={cn(
                         "size-2 shrink-0 rounded-full",
                         getLabelDotClass(entry.label.color),
                       )}
                     />
-                    <span className="truncate">{entry.label.text}</span>
+                    <span className="min-w-0 flex-1 truncate">{entry.label.text}</span>
+                    {hasMultipleLabelAccounts ? (
+                      <AccountColorDot colorTag={accountColorById?.[entry.accountId]} />
+                    ) : null}
                   </DropdownMenuRadioItem>
                 ))}
               </DropdownMenuRadioGroup>
@@ -1054,39 +1084,80 @@ export const ThreadRail = React.memo(function ThreadRail({
           {myCloudShortcuts.map((cloudThread) => {
             const cloudKey = `${cloudThread.account_id}:${cloudThread.thread_id}`;
             const isActiveCloud = selectedKey === cloudKey;
+            const isMenuOpen = menuTarget?.threadKey === cloudKey;
             return (
-              <ItemButton
+              <div
                 key={cloudKey}
-                size="xs"
-                variant={isActiveCloud ? "selected" : "outline"}
-                aria-current={isActiveCloud ? "true" : undefined}
-                onClick={() => onSelectThread(cloudKey)}
-                className="min-h-11"
+                className="group/thread-row relative flex items-center"
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  const x = e.clientX;
+                  const y = e.clientY;
+                  handleOpenRowMenu(
+                    cloudKey,
+                    { getBoundingClientRect: () => new DOMRect(x, y, 0, 0) },
+                    "context",
+                  );
+                }}
               >
-                <ItemMedia>
-                  <Avatar className="shrink-0">
-                    <AvatarFallback className="bg-brand/12 text-brand">
-                      <CloudIcon aria-hidden="true" />
-                    </AvatarFallback>
-                  </Avatar>
-                </ItemMedia>
-                <ItemContent className="min-w-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <ItemTitle className="truncate">{t.inbox.myCloudTitle}</ItemTitle>
-                    <AccountBadge
-                      label={cloudThread.account_label}
-                      colorTag={accountColorById?.[cloudThread.account_id]}
-                    />
-                  </div>
-                  <ItemDescription className="line-clamp-1 text-xs">
-                    <ThreadMessagePreview
-                      thread={cloudThread}
-                      preserveRecalled={preserveRecalled}
-                      fallback={t.inbox.myCloudTitle}
-                    />
-                  </ItemDescription>
-                </ItemContent>
-              </ItemButton>
+                <ItemButton
+                  size="xs"
+                  variant={isActiveCloud ? "selected" : "outline"}
+                  aria-current={isActiveCloud ? "true" : undefined}
+                  onClick={() => onSelectThread(cloudKey)}
+                  className="min-h-11 pe-9"
+                >
+                  <ItemMedia>
+                    <Avatar className="shrink-0">
+                      <AvatarFallback className="bg-brand/12 text-brand-text">
+                        <CloudIcon aria-hidden="true" />
+                      </AvatarFallback>
+                    </Avatar>
+                  </ItemMedia>
+                  <ItemContent className="min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <ItemTitle className="truncate">{t.inbox.myCloudTitle}</ItemTitle>
+                      <AccountBadge
+                        label={cloudThread.account_label}
+                        colorTag={accountColorById?.[cloudThread.account_id]}
+                      />
+                    </div>
+                    <ItemDescription className="line-clamp-1 text-xs">
+                      <ThreadMessagePreview
+                        thread={cloudThread}
+                        preserveRecalled={preserveRecalled}
+                        fallback={t.inbox.myCloudTitle}
+                      />
+                    </ItemDescription>
+                  </ItemContent>
+                </ItemButton>
+                <div className="absolute end-1.5 top-2">
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={interpolate(t.common.actionsForAria, {
+                            name: t.inbox.myCloudTitle,
+                          })}
+                          aria-haspopup="menu"
+                          aria-expanded={isMenuOpen}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenRowMenu(cloudKey, e.currentTarget, "button");
+                          }}
+                          className="opacity-80 hover:opacity-100 focus-visible:opacity-100 sm:opacity-0 sm:group-hover/thread-row:opacity-100 sm:group-focus-within/thread-row:opacity-100"
+                        />
+                      }
+                    >
+                      <MoreHorizontalIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent side="left">{t.common.actions}</TooltipContent>
+                  </Tooltip>
+                </div>
+              </div>
             );
           })}
         </div>
@@ -1137,6 +1208,7 @@ export const ThreadRail = React.memo(function ThreadRail({
               onClick={() => {
                 onQueryChange("");
                 onSelectLabelFilter(null);
+                onBucketChange("priority");
                 onFilterChange("all");
               }}
             >

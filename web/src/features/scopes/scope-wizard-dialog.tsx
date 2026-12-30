@@ -5,11 +5,18 @@ import {
   ResponsiveDialogBody,
   ResponsiveDialogContent,
   ResponsiveDialogDescription,
+  ResponsiveDialogFooter,
   ResponsiveDialogHeader,
   ResponsiveDialogTitle,
 } from "@/components/responsive-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupText,
+} from "@/components/ui/input-group";
 import {
   Questionnaire,
   QuestionnaireActions,
@@ -18,19 +25,20 @@ import {
   QuestionnaireChoices,
   QuestionnaireDescription,
   QuestionnaireError,
-  QuestionnaireInput,
   QuestionnaireItem,
   QuestionnaireNext,
   QuestionnairePrevious,
   QuestionnaireProgress,
   QuestionnaireSkip,
   QuestionnaireSubmit,
+  QuestionnaireTextarea,
   QuestionnaireTitle,
 } from "@/components/ui/questionnaire";
 import { Spinner } from "@/components/ui/spinner";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
-import { useI18n } from "@/i18n/context";
+import { interpolate, useI18n } from "@/i18n/context";
+import { formatNumber } from "@/i18n/formatters";
 import type { GroupReplyPolicy, ReplyLength, ReplyTone, ScopeDTO, ThreadMode } from "@/lib/api";
 import {
   MAX_CUSTOM_PROMPT_CHARS,
@@ -111,7 +119,7 @@ export function ScopeWizardDialog({
   onSave,
   onOpenFullForm,
 }: ScopeWizardDialogProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
   const normalized = React.useMemo(
     () => (scope ? normalizeScopeForEdit(scope) : null),
@@ -128,6 +136,7 @@ export function ScopeWizardDialog({
   const [draftPrompt, setDraftPrompt] = React.useState(normalized?.custom_prompt ?? "");
   const promptSkippedRef = React.useRef(false);
   const formRef = React.useRef<HTMLFormElement | null>(null);
+  const fullFormBtnRef = React.useRef<HTMLButtonElement | null>(null);
   const { runDialogAction: runFullFormHandoff, menuFinalFocus: wizardFinalFocus } =
     useMenuDialogFocusHandoff();
 
@@ -194,7 +203,11 @@ export function ScopeWizardDialog({
       if (!normalized || saving) return;
       const nextScope = buildDraftScope(formEl);
       if (!nextScope) return;
-      await onSave(nextScope);
+      try {
+        await onSave(nextScope);
+      } finally {
+        promptSkippedRef.current = false;
+      }
     },
     [buildDraftScope, normalized, onSave, saving],
   );
@@ -214,6 +227,13 @@ export function ScopeWizardDialog({
     >
       <ResponsiveDialogContent
         className="sm:max-w-lg"
+        initialFocus={() =>
+          formRef.current?.querySelector<HTMLElement>(
+            'input:checked, input:not([disabled]), textarea:not([disabled])',
+          ) ??
+          fullFormBtnRef.current ??
+          false
+        }
         finalFocus={wizardFinalFocus}
       >
         <ResponsiveDialogHeader>
@@ -230,49 +250,59 @@ export function ScopeWizardDialog({
           </ResponsiveDialogDescription>
         </ResponsiveDialogHeader>
 
-        <ResponsiveDialogBody>
-          {normalized ? (
-            <Questionnaire
-              ref={formRef}
-              key={scopeIdentity}
-              defaultItem="mode"
-              shortcuts="numbers"
-              onItemChange={setActiveStep}
-              onCompositionEnd={onCompositionEnd}
-              onKeyDown={(e) => {
-                if (
-                  activeStep === "custom_prompt" &&
-                  e.key === "Enter" &&
-                  (e.metaKey || e.ctrlKey) &&
-                  !e.altKey &&
-                  !e.shiftKey &&
-                  !isImeComposing(e)
-                ) {
-                  e.preventDefault();
-                  if (!saving) {
-                    promptSkippedRef.current = false;
-                    void submitCurrentForm(e.currentTarget);
-                  }
+        {normalized ? (
+          <Questionnaire
+            ref={formRef}
+            key={scopeIdentity}
+            defaultItem="mode"
+            shortcuts="numbers"
+            className="flex min-h-0 flex-1 flex-col gap-0"
+            onItemChange={setActiveStep}
+            onCompositionEnd={onCompositionEnd}
+            onKeyDownCapture={(e) => {
+              if (saving) {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+            }}
+            onKeyDown={(e) => {
+              if (
+                activeStep === "custom_prompt" &&
+                e.key === "Enter" &&
+                (e.metaKey || e.ctrlKey) &&
+                !e.altKey &&
+                !e.shiftKey &&
+                !isImeComposing(e)
+              ) {
+                e.preventDefault();
+                if (!saving) {
+                  promptSkippedRef.current = false;
+                  e.currentTarget.requestSubmit();
                 }
-              }}
-              onSubmit={(e) => void handleSubmit(e)}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <QuestionnaireProgress />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  disabled={saving}
-                  onClick={() => {
-                    const merged = buildDraftScope(formRef.current) ?? normalized;
-                    runFullFormHandoff(() => onOpenFullForm(merged));
-                  }}
-                >
-                  <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
-                  <span>{t.scopes.wizardOpenFullForm}</span>
-                </Button>
-              </div>
+              }
+            }}
+            onSubmit={(e) => void handleSubmit(e)}
+          >
+            <ResponsiveDialogBody>
+              <div className="flex flex-col gap-6">
+                <div className="flex items-center justify-between gap-2">
+                  <QuestionnaireProgress />
+                  <Button
+                    ref={fullFormBtnRef}
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={saving}
+                    onClick={() => {
+                      promptSkippedRef.current = false;
+                      const merged = buildDraftScope(formRef.current) ?? normalized;
+                      runFullFormHandoff(() => onOpenFullForm(merged));
+                    }}
+                  >
+                    <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
+                    <span>{t.scopes.wizardOpenFullForm}</span>
+                  </Button>
+                </div>
 
               <QuestionnaireItem name="mode" required>
                 <QuestionnaireTitle>{t.scopes.wizardStepModeTitle}</QuestionnaireTitle>
@@ -447,63 +477,78 @@ export function ScopeWizardDialog({
                   {t.scopes.wizardStepContextDescription}
                 </QuestionnaireDescription>
                 <QuestionnaireChoices>
-                  <QuestionnaireInput
-                    aria-label={t.scopes.wizardContextInputLabel}
-                    placeholder={t.scopes.wizardContextInputPlaceholder}
-                    disabled={saving}
-                    value={draftPrompt}
-                    onCompositionEnd={onCompositionEnd}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && isImeComposing(e)) {
-                        e.preventDefault();
-                        return;
-                      }
-                      if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        if (!saving) {
-                          promptSkippedRef.current = false;
-                          void submitCurrentForm();
-                        }
-                      }
-                    }}
-                    onChange={(e) => {
-                      setDraftPrompt(e.target.value);
-                      promptSkippedRef.current = false;
-                    }}
-                    maxLength={MAX_CUSTOM_PROMPT_CHARS}
-                  />
+                  <InputGroup data-disabled={saving ? "true" : undefined}>
+                    <QuestionnaireTextarea
+                      aria-label={t.scopes.wizardContextInputLabel}
+                      placeholder={t.scopes.wizardContextInputPlaceholder}
+                      disabled={saving}
+                      rows={4}
+                      className="min-h-24"
+                      value={draftPrompt}
+                      onChange={(e) => {
+                        setDraftPrompt(e.target.value);
+                        promptSkippedRef.current = false;
+                      }}
+                      maxLength={MAX_CUSTOM_PROMPT_CHARS}
+                    />
+                    <InputGroupAddon align="block-end" className="justify-between pt-0">
+                      <InputGroupText className="tabular-nums">
+                        {interpolate(t.scopes.customPromptCounter, {
+                          count: formatNumber(draftPrompt.length, locale),
+                          max: formatNumber(MAX_CUSTOM_PROMPT_CHARS, locale),
+                        })}
+                      </InputGroupText>
+                      {draftPrompt.length > 0 ? (
+                        <InputGroupButton
+                          type="button"
+                          size="xs"
+                          disabled={saving}
+                          onClick={() => {
+                            setDraftPrompt("");
+                            promptSkippedRef.current = false;
+                          }}
+                        >
+                          {t.common.clear}
+                        </InputGroupButton>
+                      ) : null}
+                    </InputGroupAddon>
+                  </InputGroup>
                 </QuestionnaireChoices>
               </QuestionnaireItem>
+              </div>
+            </ResponsiveDialogBody>
 
+            <ResponsiveDialogFooter>
               <QuestionnaireActions>
                 <QuestionnairePrevious disabled={saving} />
                 <QuestionnaireSkip
                   disabled={saving}
-                  onClick={(e) => {
-                    e.preventDefault();
+                  onClick={() => {
                     if (saving) return;
                     promptSkippedRef.current = true;
-                    void submitCurrentForm();
+                    if (activeStep === "custom_prompt") {
+                      formRef.current?.requestSubmit();
+                    }
                   }}
                 />
                 <QuestionnaireNext disabled={saving} />
                 <QuestionnaireSubmit
-                  type="button"
                   disabled={saving}
-                  onClick={() => {
-                    if (saving) return;
+                  onClick={(e) => {
                     promptSkippedRef.current = false;
-                    void submitCurrentForm();
+                    if (activeStep === "custom_prompt" && !draftPrompt.trim()) {
+                      e.preventDefault();
+                      void submitCurrentForm(formRef.current);
+                    }
                   }}
                 >
                   {saving ? <Spinner data-icon="inline-start" /> : null}
                   <span>{t.common.save}</span>
                 </QuestionnaireSubmit>
               </QuestionnaireActions>
-            </Questionnaire>
-          ) : null}
-        </ResponsiveDialogBody>
+            </ResponsiveDialogFooter>
+          </Questionnaire>
+        ) : null}
       </ResponsiveDialogContent>
     </ResponsiveDialog>
   );

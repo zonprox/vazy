@@ -193,6 +193,8 @@ export function EditAccountDialog({
                 <FieldLabel htmlFor="edit-acc-proxy">{t.connections.proxyUrlField}</FieldLabel>
                 <Input
                   id="edit-acc-proxy"
+                  inputMode="url"
+                  autoComplete="off"
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}

@@ -18,6 +18,7 @@ import {
 import { AccountBadge, AccountColorDot } from "@/components/account-badge";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { FileInput } from "@/components/file-input";
 import { FormattedMessageContent } from "@/components/formatted-message-content";
 import { ListPagination } from "@/components/list-pagination";
@@ -52,6 +53,7 @@ import {
   ContextMenuContent,
   ContextMenuGroup,
   ContextMenuItem,
+  ContextMenuLabel,
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
@@ -125,17 +127,14 @@ import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff
 import { interpolate, useI18n } from "@/i18n/context";
 import {
   formatDate,
-  formatDateTime,
   formatNumber,
-  formatShortTime,
   getLocalDayKey,
-  toIsoDateTime,
 } from "@/i18n/formatters";
 import { api, type KBDocumentDTO } from "@/lib/api";
 import { matchesSearchQuery } from "@/lib/search-normalize";
 import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
-import { useWorkspace } from "@/lib/workspace-context";
+import { usePageShell, useWorkspace } from "@/lib/workspace-context";
 
 const KB_PAGE_SIZE = 20;
 const GLOBAL_SCOPE_VALUE = "__global";
@@ -189,6 +188,7 @@ export default function AssistantView() {
   const docsReqIdRef = React.useRef(0);
   const { runDialogAction, menuFinalFocus } = useMenuDialogFocusHandoff();
   const pendingUserTurnRef = React.useRef<{ id: string; text: string } | null>(null);
+  const chatAbortRef = React.useRef<AbortController | null>(null);
   const errorGenericRef = React.useRef(t.common.errorGeneric);
   const chatReqRef = React.useRef<{ seq: number; accountId: string | null }>({
     seq: 0,
@@ -210,7 +210,16 @@ export default function AssistantView() {
     : activeAccountId ?? t.common.allAccounts;
 
   React.useEffect(() => {
+    return () => {
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+    };
+  }, []);
+
+  React.useEffect(() => {
     if (chatReqRef.current.accountId !== activeAccountId) {
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
       chatReqRef.current = {
         seq: chatReqRef.current.seq + 1,
         accountId: activeAccountId,
@@ -255,6 +264,8 @@ export default function AssistantView() {
   };
 
   const handleClearChat = () => {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
     chatReqRef.current = {
       seq: chatReqRef.current.seq + 1,
       accountId: activeAccountId,
@@ -318,6 +329,10 @@ export default function AssistantView() {
     const reqAccountId = activeAccountId;
     chatReqRef.current = { seq: reqId, accountId: reqAccountId };
 
+    const controller = new AbortController();
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = controller;
+
     const nowSec = Math.floor(Date.now() / 1000);
     const userTurnId = `u-${reqId}-${Date.now()}`;
     const userTurn: ChatTurn = { id: userTurnId, role: "user", text: q, createdAt: nowSec };
@@ -326,10 +341,13 @@ export default function AssistantView() {
     setPrompt("");
     setAsking(true);
     try {
-      const res = await api.assistant.chat({
-        ...(reqAccountId ? { account_id: reqAccountId } : {}),
-        prompt: q,
-      });
+      const res = await api.assistant.chat(
+        {
+          ...(reqAccountId ? { account_id: reqAccountId } : {}),
+          prompt: q,
+        },
+        { signal: controller.signal },
+      );
       if (chatReqRef.current.seq !== reqId || chatReqRef.current.accountId !== reqAccountId) {
         return;
       }
@@ -345,7 +363,11 @@ export default function AssistantView() {
         },
       ]);
     } catch (err) {
-      if (chatReqRef.current.seq !== reqId || chatReqRef.current.accountId !== reqAccountId) {
+      if (
+        controller.signal.aborted ||
+        chatReqRef.current.seq !== reqId ||
+        chatReqRef.current.accountId !== reqAccountId
+      ) {
         return;
       }
       pendingUserTurnRef.current = null;
@@ -356,6 +378,9 @@ export default function AssistantView() {
         type: "error",
       });
     } finally {
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+      }
       if (chatReqRef.current.seq === reqId && chatReqRef.current.accountId === reqAccountId) {
         setAsking(false);
       }
@@ -493,6 +518,12 @@ export default function AssistantView() {
     [t.assistant.suggestions],
   );
 
+  usePageShell({
+    route: "assistant",
+    subBreadcrumb: activeTab === "chat" ? t.assistant.chatTab : t.assistant.kbTab,
+    viewportLocked: activeTab === "chat",
+  });
+
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col gap-6">
       <PageHeader
@@ -504,9 +535,7 @@ export default function AssistantView() {
       <Tabs
         value={activeTab}
         className="min-h-0 flex-1"
-        onValueChange={(val) => {
-          if (val === "chat" || val === "kb") setActiveTab(val);
-        }}
+        onValueChange={(val) => setActiveTab(val)}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <TabsList>
@@ -582,12 +611,12 @@ export default function AssistantView() {
         <TabsContent value="chat" className="flex min-h-0 flex-1 flex-col pt-4">
           <Card
             size="sm"
-            padding="none"
-            className="min-h-112 max-h-[75dvh] flex-1"
+            padding="divided"
+            className="flex min-h-[28rem] flex-1 lg:min-h-0"
           >
-            <CardHeader className="shrink-0 py-3">
+            <CardHeader className="shrink-0">
               <div className="flex min-w-0 items-center gap-2">
-                <CardTitle render={<h2 />} className="text-sm">
+                <CardTitle render={<h2 />}>
                   {t.common.appName}
                 </CardTitle>
                 <AccountBadge
@@ -612,7 +641,7 @@ export default function AssistantView() {
             </CardHeader>
             <Separator />
 
-            <CardContent className="flex min-h-0 flex-1 flex-col overflow-clip py-4">
+            <CardContent className="flex min-h-0 flex-1 flex-col overflow-clip">
               {turns.length === 0 ? (
                 <Empty size="sm" className="my-auto">
                   <EmptyHeader>
@@ -622,7 +651,7 @@ export default function AssistantView() {
                     <EmptyTitle>{t.assistant.chatEmptyTitle}</EmptyTitle>
                     <EmptyDescription>{t.assistant.welcomePrompt}</EmptyDescription>
                   </EmptyHeader>
-                  <EmptyContent className="max-w-lg">
+                  <EmptyContent className="max-w-xl">
                     <div className="flex flex-wrap justify-center gap-2">
                       {starterSuggestions.map((suggestion) => (
                         <Button
@@ -643,14 +672,9 @@ export default function AssistantView() {
               ) : (
                 <MessageScrollerProvider autoScroll>
                   <MessageScroller className="min-h-0 flex-1">
-                    <MessageScrollerViewport>
+                    <MessageScrollerViewport aria-label={t.assistant.chatRegionAria}>
                       <MessageScrollerContent className="gap-4 px-1">
                         {turns.map((turn, turnIdx) => {
-                          const turnDayKey = getLocalDayKey(turn.createdAt);
-                          const prevTurn = turnIdx > 0 ? turns[turnIdx - 1] : undefined;
-                          const showDateMarker =
-                            !prevTurn || getLocalDayKey(prevTurn.createdAt) !== turnDayKey;
-
                           if (turn.role === "context_switch") {
                             return (
                               <MessageScrollerItem key={turn.id} messageId={turn.id}>
@@ -660,6 +684,18 @@ export default function AssistantView() {
                               </MessageScrollerItem>
                             );
                           }
+
+                          const turnDayKey = getLocalDayKey(turn.createdAt);
+                          let prevRealTurn: ChatTurn | undefined;
+                          for (let idx = turnIdx - 1; idx >= 0; idx -= 1) {
+                            const candidate = turns[idx];
+                            if (candidate && candidate.role !== "context_switch") {
+                              prevRealTurn = candidate;
+                              break;
+                            }
+                          }
+                          const showDateMarker =
+                            !prevRealTurn || getLocalDayKey(prevRealTurn.createdAt) !== turnDayKey;
 
                           return (
                             <React.Fragment key={turn.id}>
@@ -704,19 +740,14 @@ export default function AssistantView() {
                                           <TraceCollapsibleContent>
                                             <Trace>
                                               {turn.traces.map((traceItem, idx) => (
-                                                <Tooltip key={`${turn.id}-trace-${idx}-${traceItem}`}>
-                                                  <TooltipTrigger type="button">
-                                                    <TraceLine>
-                                                      <TraceIcon>
-                                                        <WrenchIcon aria-hidden="true" />
-                                                      </TraceIcon>
-                                                      <TraceTitle>{traceItem}</TraceTitle>
-                                                    </TraceLine>
-                                                  </TooltipTrigger>
-                                                  <TooltipContent side="bottom" className="max-w-sm">
+                                                <TraceLine key={`${turn.id}-trace-${idx}-${traceItem}`}>
+                                                  <TraceIcon>
+                                                    <WrenchIcon aria-hidden="true" />
+                                                  </TraceIcon>
+                                                  <TraceTitle className="whitespace-normal wrap-break-word">
                                                     {traceItem}
-                                                  </TooltipContent>
-                                                </Tooltip>
+                                                  </TraceTitle>
+                                                </TraceLine>
                                               ))}
                                             </Trace>
                                           </TraceCollapsibleContent>
@@ -726,6 +757,7 @@ export default function AssistantView() {
                                     <Bubble
                                       variant={turn.role === "user" ? "default" : "secondary"}
                                       align={turn.role === "user" ? "end" : "start"}
+                                      className="max-w-[min(88%,64rem)]"
                                     >
                                       <BubbleContent>
                                         {turn.role === "assistant" ? (
@@ -736,12 +768,12 @@ export default function AssistantView() {
                                       </BubbleContent>
                                     </Bubble>
                                     <MessageFooter className="gap-1.5">
-                                      <time
-                                        dateTime={toIsoDateTime(turn.createdAt)}
-                                        className="text-xs text-muted-foreground tabular-nums"
-                                      >
-                                        {formatShortTime(turn.createdAt, locale)}
-                                      </time>
+                                      <FormattedTimestamp
+                                        value={turn.createdAt}
+                                        locale={locale}
+                                        mode="time"
+                                        className="text-xs text-muted-foreground"
+                                      />
                                       {turn.role === "assistant" && turn.text.trim() ? (
                                         <CopyButton value={turn.text} />
                                       ) : null}
@@ -783,11 +815,11 @@ export default function AssistantView() {
             </CardContent>
 
             <Separator />
-            <CardFooter className="py-3">
+            <CardFooter>
               <InputGroup>
                 <InputGroupTextarea
                   rows={2}
-                  className="max-h-36 overflow-y-auto"
+                  className="max-h-36"
                   aria-label={t.assistant.promptPlaceholder}
                   placeholder={t.assistant.promptPlaceholder}
                   value={prompt}
@@ -801,9 +833,15 @@ export default function AssistantView() {
                   }}
                 />
                 <InputGroupAddon align="block-end" className="justify-between pt-0">
-                  <InputGroupText className="hidden text-xs sm:inline-flex">
+                  <InputGroupText className="hidden gap-1.5 text-xs sm:inline-flex">
                     <Kbd>Enter</Kbd>
-                    <span>{t.assistant.composerHint}</span>
+                    <span>{t.assistant.composerSendSuffix}</span>
+                    <span aria-hidden="true">·</span>
+                    <KbdGroup>
+                      <Kbd>Shift</Kbd>
+                      <Kbd>Enter</Kbd>
+                    </KbdGroup>
+                    <span>{t.assistant.composerNewlineSuffix}</span>
                   </InputGroupText>
                   <InputGroupButton
                     type="button"
@@ -827,6 +865,13 @@ export default function AssistantView() {
         </TabsContent>
 
         <TabsContent value="kb" className="flex flex-col gap-4 pt-4">
+          {docsError ? (
+            <LoadErrorAlert
+              message={docsError}
+              onRetry={() => void loadDocs(docs.length > 0 ? { force: true } : undefined)}
+            />
+          ) : null}
+
           {scopedDocs.length > 0 ? (
             <div className="flex flex-wrap items-center justify-end gap-3">
               <SearchInput
@@ -836,13 +881,6 @@ export default function AssistantView() {
                 className="w-full sm:w-72"
               />
             </div>
-          ) : null}
-
-          {docsError ? (
-            <LoadErrorAlert
-              message={docsError}
-              onRetry={() => void loadDocs(docs.length > 0 ? { force: true } : undefined)}
-            />
           ) : null}
 
           {initialLoadingDocs && scopedDocs.length === 0 ? (
@@ -897,7 +935,8 @@ export default function AssistantView() {
           ) : (
             <div className="flex flex-col gap-4">
               <Card padding="none">
-                <Table aria-label={t.assistant.kbTab} className="density-compact">
+                <CardContent padding="none">
+                  <Table aria-label={t.assistant.kbTab} className="density-compact">
                   <TableHeader>
                     <TableRow>
                       <TableHead>{t.assistant.kbTitleField}</TableHead>
@@ -911,7 +950,7 @@ export default function AssistantView() {
                       <ContextMenu key={doc.id}>
                         <ContextMenuTrigger className="select-text" render={<TableRow />}>
                           <TableCell>
-                            <div className="flex max-w-sm items-center gap-2.5">
+                            <div className="flex max-w-sm items-center gap-2.5 lg:max-w-lg xl:max-w-xl">
                               <FileTextIcon
                                 aria-hidden="true"
                                 className="size-4 shrink-0 text-muted-foreground"
@@ -934,12 +973,10 @@ export default function AssistantView() {
                             )}
                           </TableCell>
                           <TableCell className="tabular-nums">
-                            <time dateTime={toIsoDateTime(doc.created_at)}>
-                              {formatDateTime(doc.created_at, locale)}
-                            </time>
+                            <FormattedTimestamp value={doc.created_at} locale={locale} />
                           </TableCell>
                           <TableCell className="text-end">
-                            <ButtonGroup className="ms-auto">
+                            <div className="inline-flex items-center justify-end gap-1.5">
                               <CopyButton
                                 value={doc.title}
                                 variant="outline"
@@ -963,10 +1000,14 @@ export default function AssistantView() {
                                 </TooltipTrigger>
                                 <TooltipContent>{t.common.delete}</TooltipContent>
                               </Tooltip>
-                            </ButtonGroup>
+                            </div>
                           </TableCell>
                         </ContextMenuTrigger>
-                        <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                        <ContextMenuContent finalFocus={menuFinalFocus}>
+                          <ContextMenuGroup>
+                            <ContextMenuLabel className="truncate">{doc.title}</ContextMenuLabel>
+                          </ContextMenuGroup>
+                          <ContextMenuSeparator />
                           <ContextMenuGroup>
                             <ContextMenuItem onClick={() => void copy(doc.title)}>
                               <CopyIcon aria-hidden="true" />
@@ -987,7 +1028,8 @@ export default function AssistantView() {
                       </ContextMenu>
                     ))}
                   </TableBody>
-                </Table>
+                  </Table>
+                </CardContent>
               </Card>
               <ListPagination
                 page={safeKbPage}
@@ -1108,7 +1150,6 @@ export default function AssistantView() {
                     required
                     disabled={savingNote}
                     rows={5}
-                    className="max-h-48 overflow-y-auto"
                     value={noteContent}
                     aria-invalid={Boolean(noteErrors.content)}
                     aria-describedby={noteErrors.content ? "kb-content-error" : undefined}

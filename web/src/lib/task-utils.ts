@@ -23,3 +23,14 @@ export function taskProgressVariant(
   if (progressPct >= 100) return "success";
   return "brand";
 }
+
+export function usageProgressVariant(
+  usagePct: number,
+  thresholds?: { warningAt?: number; destructiveAt?: number },
+): ComponentProps<typeof Progress>["variant"] {
+  const warningAt = thresholds?.warningAt ?? 70;
+  const destructiveAt = thresholds?.destructiveAt ?? 90;
+  if (usagePct >= destructiveAt) return "destructive";
+  if (usagePct >= warningAt) return "warning";
+  return "brand";
+}

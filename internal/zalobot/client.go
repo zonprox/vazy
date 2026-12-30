@@ -216,13 +216,15 @@ func (c *Client) SendMessage(ctx context.Context, token string, req SendMessageR
 	}
 
 	sent := make([]Message, 0, len(chunks))
+	parseMode := strings.TrimSpace(req.ParseMode)
+	hasParseMode := parseMode != ""
 	for i, chunk := range chunks {
 		payload := SendMessageRequest{
 			ChatID:    req.ChatID,
 			Text:      chunk,
-			ParseMode: req.ParseMode,
+			ParseMode: parseMode,
 		}
-		if i == 0 && len(req.TextStyles) > 0 && len(chunks) == 1 {
+		if !hasParseMode && i == 0 && len(req.TextStyles) > 0 && len(chunks) == 1 {
 			payload.TextStyles = req.TextStyles
 		}
 		var msg Message

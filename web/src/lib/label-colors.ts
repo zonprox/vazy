@@ -1,7 +1,6 @@
 export interface LabelColorToken {
   readonly id: string;
   readonly wireHex: string;
-  readonly badgeClass: string;
   readonly dotClass: string;
   readonly ringClass: string;
 }
@@ -10,56 +9,48 @@ export const LABEL_COLOR_PALETTE: readonly LabelColorToken[] = [
   {
     id: "blue",
     wireHex: "0068ff",
-    badgeClass: "border-brand/35 bg-brand/12 text-foreground",
     dotClass: "bg-brand",
     ringClass: "ring-brand/40",
   },
   {
     id: "teal",
     wireHex: "00a8a8",
-    badgeClass: "border-chart-2/35 bg-chart-2/12 text-foreground",
     dotClass: "bg-chart-2",
     ringClass: "ring-chart-2/40",
   },
   {
     id: "amber",
     wireHex: "f27806",
-    badgeClass: "border-chart-3/35 bg-chart-3/12 text-foreground",
     dotClass: "bg-chart-3",
     ringClass: "ring-chart-3/40",
   },
   {
     id: "violet",
     wireHex: "7b5cf5",
-    badgeClass: "border-chart-4/35 bg-chart-4/12 text-foreground",
     dotClass: "bg-chart-4",
     ringClass: "ring-chart-4/40",
   },
   {
     id: "rose",
     wireHex: "e84c88",
-    badgeClass: "border-chart-5/35 bg-chart-5/12 text-foreground",
     dotClass: "bg-chart-5",
     ringClass: "ring-chart-5/40",
   },
   {
     id: "green",
     wireHex: "15a85f",
-    badgeClass: "border-status-live/35 bg-status-live/12 text-foreground",
     dotClass: "bg-status-live",
     ringClass: "ring-status-live/40",
   },
   {
     id: "red",
     wireHex: "db342e",
-    badgeClass: "border-destructive/35 bg-destructive/12 text-foreground",
     dotClass: "bg-destructive",
     ringClass: "ring-destructive/40",
   },
   {
     id: "neutral",
     wireHex: "7589a3",
-    badgeClass: "border-border bg-muted text-foreground",
     dotClass: "bg-muted-foreground",
     ringClass: "ring-ring/40",
   },
@@ -118,10 +109,6 @@ export function resolveLabelColorToken(rawColor: string | undefined | null): Lab
 
   const fallbackIndex = hashCode(normalized) % LABEL_COLOR_PALETTE.length;
   return LABEL_COLOR_PALETTE[fallbackIndex] ?? LABEL_COLOR_PALETTE[0]!;
-}
-
-export function getLabelBadgeClass(rawColor: string | undefined | null): string {
-  return resolveLabelColorToken(rawColor).badgeClass;
 }
 
 export function getLabelDotClass(rawColor: string | undefined | null): string {

@@ -1,6 +1,7 @@
 import * as React from "react"
 import { cn } from "cn"
 import { MinusIcon } from "lucide-react"
+import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard"
 
 const REGEXP_ONLY_DIGITS = "^\\d+$"
 
@@ -50,8 +51,11 @@ function InputOTP({
   onBlur,
   onSelect,
   onKeyUp,
+  onCompositionEnd,
+  onKeyDown,
   ...props
 }: InputOTPProps) {
+  const { onCompositionEnd: trackCompositionEnd, blockImeEnter } = useImeEnterGuard()
   const [uncontrolledValue, setUncontrolledValue] = React.useState(defaultValue)
   const isControlled = controlledValue !== undefined
   const value = isControlled ? controlledValue : uncontrolledValue
@@ -86,10 +90,10 @@ function InputOTP({
   }, [])
 
   const updateValue = React.useCallback(
-    (raw: string) => {
+    (raw: string): boolean => {
       const sliced = raw.slice(0, maxLength)
       if (sliced.length > 0 && regex && !regex.test(sliced)) {
-        return
+        return false
       }
       if (!isControlled) {
         setUncontrolledValue(sliced)
@@ -98,24 +102,27 @@ function InputOTP({
       if (sliced.length === maxLength) {
         onComplete?.(sliced)
       }
+      return true
     },
     [isControlled, maxLength, onChange, onComplete, regex]
   )
 
   const slots = React.useMemo<InputOTPSlotState[]>(() => {
     const out: InputOTPSlotState[] = []
+    const clampedStart = Math.min(selectionStart, value.length)
+    const clampedEnd = Math.min(selectionEnd, value.length)
+    const activeIdx = Math.min(value.length, maxLength - 1)
     for (let i = 0; i < maxLength; i += 1) {
       const char = i < value.length ? (value[i] ?? null) : null
-      const activeIdx = Math.min(value.length, maxLength - 1)
       const inRange =
-        selectionStart !== selectionEnd &&
-        i >= selectionStart &&
-        i < selectionEnd
+        clampedStart !== clampedEnd &&
+        i >= clampedStart &&
+        i < clampedEnd
       const isCaretSlot =
-        selectionStart === selectionEnd &&
-        (i === selectionStart || (selectionStart >= maxLength && i === activeIdx))
+        clampedStart === clampedEnd &&
+        (i === clampedStart || (clampedStart >= maxLength && i === activeIdx))
       const isActive = !disabled && isFocused && (inRange || isCaretSlot)
-      const hasFakeCaret = isActive && char === null && selectionStart === selectionEnd
+      const hasFakeCaret = isActive && char === null && clampedStart === clampedEnd
       out.push({ char, isActive, hasFakeCaret })
     }
     return out
@@ -158,8 +165,19 @@ function InputOTP({
             className
           )}
           onChange={(e) => {
-            updateValue(e.target.value)
-            syncSelection(e.currentTarget)
+            if (updateValue(e.target.value)) {
+              syncSelection(e.currentTarget)
+            }
+          }}
+          onCompositionEnd={(e) => {
+            trackCompositionEnd(e)
+            onCompositionEnd?.(e)
+          }}
+          onKeyDown={(e) => {
+            blockImeEnter(e)
+            if (!e.defaultPrevented) {
+              onKeyDown?.(e)
+            }
           }}
           onFocus={(e) => {
             setIsFocused(true)

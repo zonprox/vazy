@@ -94,6 +94,7 @@ export function ZaloLabelsTab({
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [editingLabel, setEditingLabel] = React.useState<ZaloLabelDTO | null>(null);
   const [labelText, setLabelText] = React.useState("");
+  const [labelTouched, setLabelTouched] = React.useState(false);
   const [labelError, setLabelError] = React.useState<string | null>(null);
   const [labelColorId, setLabelColorId] = React.useState("blue");
   const [saving, setSaving] = React.useState(false);
@@ -148,6 +149,7 @@ export function ZaloLabelsTab({
   const openCreate = () => {
     setEditingLabel(null);
     setLabelText("");
+    setLabelTouched(false);
     setLabelError(null);
     setLabelColorId(LABEL_COLOR_PALETTE[0]?.id ?? "blue");
     setDialogOpen(true);
@@ -156,6 +158,7 @@ export function ZaloLabelsTab({
   const openEdit = (label: ZaloLabelDTO) => {
     setEditingLabel(label);
     setLabelText(label.text);
+    setLabelTouched(false);
     setLabelError(null);
     setLabelColorId(resolveLabelColorToken(label.color).id);
     setDialogOpen(true);
@@ -291,7 +294,7 @@ export function ZaloLabelsTab({
                   </ItemMedia>
                   <ItemContent className="min-w-0">
                     <ItemTitle>
-                      <Badge variant="outline" className={cn("max-w-52", token.badgeClass)}>
+                      <Badge variant="outline" className="max-w-52">
                         <span className="truncate">
                           {label.emoji ? `${label.emoji} ${label.text}` : label.text}
                         </span>
@@ -336,7 +339,7 @@ export function ZaloLabelsTab({
                     </Tooltip>
                   </ItemActions>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                  <ContextMenuContent finalFocus={menuFinalFocus}>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{label.text}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -420,10 +423,11 @@ export function ZaloLabelsTab({
                     onKeyDown={blockImeEnter}
                     onChange={(e) => {
                       setLabelText(e.target.value);
+                      setLabelTouched(true);
                       if (labelError && e.target.value.trim()) setLabelError(null);
                     }}
                     onBlur={() => {
-                      if (!labelText.trim()) setLabelError(t.common.fieldRequired);
+                      if (labelTouched && !labelText.trim()) setLabelError(t.common.fieldRequired);
                     }}
                   />
                   {labelError ? (

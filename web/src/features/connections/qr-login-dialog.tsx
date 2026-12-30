@@ -127,7 +127,6 @@ export function QRLoginDialog({
   return (
     <ResponsiveDialog
       open={open}
-      busy={qrStarting}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) {
           setAdvancedOpen(false);
@@ -185,11 +184,11 @@ export function QRLoginDialog({
                           : qrStatus === "waiting_confirm"
                             ? t.connections.qrWaitingConfirm
                             : qrStatus === "declined"
-                              ? t.connections.qrDeclined
+                              ? t.connections.qrDeclinedShort
                               : qrStatus === "expired"
-                                ? t.connections.qrExpired
+                                ? t.connections.qrExpiredShort
                                 : qrStatus === "error"
-                                  ? t.connections.qrError
+                                  ? t.connections.qrErrorShort
                                   : t.connections.qrWaitingScan}
                     </span>
                   </Badge>
@@ -222,35 +221,42 @@ export function QRLoginDialog({
 
               {qrStatus === "waiting_confirm" && qrSession.display_name ? (
                 <Alert>
-                  {scannedAvatarSrc ? (
-                    <Avatar size="sm">
-                      <AvatarImage src={scannedAvatarSrc} alt={qrSession.display_name} />
-                      <AvatarFallback>{initialsFromName(qrSession.display_name)}</AvatarFallback>
-                    </Avatar>
-                  ) : (
-                    <CircleCheckIcon aria-hidden="true" />
-                  )}
+                  <CircleCheckIcon aria-hidden="true" />
                   <AlertTitle>{t.connections.qrWaitingConfirm}</AlertTitle>
-                  <AlertDescription>
-                    {interpolate(t.connections.qrWaitingConfirmNotice, {
-                      name: qrSession.display_name,
-                    })}
+                  <AlertDescription className="flex items-center gap-2">
+                    {scannedAvatarSrc ? (
+                      <Avatar size="sm">
+                        <AvatarImage src={scannedAvatarSrc} alt={qrSession.display_name} />
+                        <AvatarFallback>{initialsFromName(qrSession.display_name)}</AvatarFallback>
+                      </Avatar>
+                    ) : null}
+                    <span>
+                      {interpolate(t.connections.qrWaitingConfirmNotice, {
+                        name: qrSession.display_name,
+                      })}
+                    </span>
                   </AlertDescription>
                 </Alert>
               ) : null}
 
-              {(qrStatus === "expired" || qrStatus === "declined" || qrStatus === "error") &&
-              qrSession.error_message ? (
+              {qrStatus === "expired" || qrStatus === "declined" || qrStatus === "error" ? (
                 <Alert variant="destructive">
                   <TriangleAlertIcon aria-hidden="true" />
                   <AlertTitle>
                     {qrStatus === "declined"
-                      ? t.connections.qrDeclined
+                      ? t.connections.qrDeclinedShort
                       : qrStatus === "expired"
-                        ? t.connections.qrExpired
-                        : t.connections.qrError}
+                        ? t.connections.qrExpiredShort
+                        : t.connections.qrErrorShort}
                   </AlertTitle>
-                  <AlertDescription>{qrSession.error_message}</AlertDescription>
+                  <AlertDescription>
+                    {qrSession.error_message ||
+                      (qrStatus === "declined"
+                        ? t.connections.qrDeclined
+                        : qrStatus === "expired"
+                          ? t.connections.qrExpired
+                          : t.connections.qrError)}
+                  </AlertDescription>
                 </Alert>
               ) : null}
             </div>
@@ -320,7 +326,7 @@ export function QRLoginDialog({
                         variant="ghost"
                         size="sm"
                         disabled={qrStarting}
-                        className="w-full justify-between px-2"
+                        className="w-full justify-between"
                       />
                     }
                   >

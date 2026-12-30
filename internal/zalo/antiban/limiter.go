@@ -181,12 +181,59 @@ func NewLimiter(cfg Config) *Limiter {
 	}
 }
 
+// LimiterStats captures a read-only telemetry snapshot of an account's anti-ban limiter.
+type LimiterStats struct {
+	State                 BreakerState
+	Failures              int
+	RateLimitStreak       int
+	OpenUntil             time.Time
+	Tokens                float64
+	Capacity              float64
+	WritesLastHour        int
+	MaxWritesPerHour      int
+	DestructiveLastHour   int
+	MaxDestructivePerHour int
+}
+
 // State returns the current circuit breaker state (evaluating cooldown expiry).
 func (l *Limiter) State() BreakerState {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.advanceBreakerLocked(time.Now())
 	return l.state
+}
+
+// Stats returns a read-only telemetry snapshot of breaker state, token bucket, and rolling hourly quotas.
+func (l *Limiter) Stats() LimiterStats {
+	if l == nil {
+		return LimiterStats{}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	l.advanceBreakerLocked(now)
+	l.pruneWritesLocked(now)
+
+	tokens := l.tokens
+	if l.state == StateClosed {
+		if elapsed := now.Sub(l.lastRefill).Seconds(); elapsed > 0 {
+			tokens = min(l.cfg.Capacity, tokens+elapsed*l.cfg.RefillPerSecond)
+		}
+	}
+
+	return LimiterStats{
+		State:                 l.state,
+		Failures:              l.failures,
+		RateLimitStreak:       l.rateLimitStreak,
+		OpenUntil:             l.openUntil,
+		Tokens:                tokens,
+		Capacity:              l.cfg.Capacity,
+		WritesLastHour:        len(l.writeTimestamps),
+		MaxWritesPerHour:      l.cfg.MaxWritesPerHour,
+		DestructiveLastHour:   len(l.destructiveTimestamps),
+		MaxDestructivePerHour: l.cfg.MaxDestructivePerHour,
+	}
 }
 
 // Acquire blocks until a standard read token and human jitter delay complete,

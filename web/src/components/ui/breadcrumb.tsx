@@ -112,7 +112,7 @@ function BreadcrumbSeparator({
       {...props}
     >
       {children ?? (
-        <ChevronRightIcon aria-hidden="true" />
+        <ChevronRightIcon aria-hidden="true" className="rtl:rotate-180" />
       )}
     </li>
   )

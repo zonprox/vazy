@@ -85,12 +85,41 @@ func (b *EventBroker) ActiveClients() int64 {
 	return b.subCount.Load()
 }
 
+// BrokerStats captures read-only ring buffer and sequence metrics for EventBroker.
+type BrokerStats struct {
+	Capacity      int
+	BufferedCount int
+	LatestSeq     uint64
+	OldestSeq     uint64
+}
+
 // LatestSeq returns the latest assigned monotonic event sequence number.
 func (b *EventBroker) LatestSeq() uint64 {
 	b.mu.RLock()
 	seq := b.latestSeq
 	b.mu.RUnlock()
 	return seq
+}
+
+// SnapshotStats returns a read-only telemetry snapshot of the replay ring buffer.
+func (b *EventBroker) SnapshotStats() BrokerStats {
+	if b == nil {
+		return BrokerStats{}
+	}
+	b.mu.RLock()
+	latestSeq := b.latestSeq
+	count := b.count
+	var oldestSeq uint64
+	if b.count > 0 {
+		oldestSeq = b.ring[b.head].seq
+	}
+	b.mu.RUnlock()
+	return BrokerStats{
+		Capacity:      eventRingCapacity,
+		BufferedCount: count,
+		LatestSeq:     latestSeq,
+		OldestSeq:     oldestSeq,
+	}
 }
 
 // Broadcast assigns a monotonic sequence number, stores the serialized event in the ring buffer

@@ -32,7 +32,7 @@ function BubbleGroup({
 }
 
 const bubbleVariants = cva(
-  "group/bubble relative flex w-fit max-w-[80%] min-w-0 flex-col gap-1 group-data-[align=end]/message:self-end data-[align=end]:self-end data-[variant=ghost]:max-w-full",
+  "group/bubble relative flex w-fit max-w-[80%] min-w-0 flex-col gap-1 group-data-[align=end]/message:self-end data-[align=end]:self-end data-[variant=ghost]:max-w-full has-data-[slot=bubble-reactions]:mb-4 data-pinned:*:data-[slot=bubble-content]:ring-1 data-pinned:*:data-[slot=bubble-content]:ring-brand/40",
   {
     variants: {
       variant: {
@@ -61,17 +61,20 @@ const bubbleVariants = cva(
 function Bubble({
   variant = "default",
   align = "start",
+  pinned = false,
   className,
   ...props
 }: React.ComponentProps<"div"> &
   VariantProps<typeof bubbleVariants> & {
     align?: "start" | "end"
+    pinned?: boolean
   }) {
   return (
     <div
       data-slot="bubble"
       data-variant={variant}
       data-align={align}
+      data-pinned={pinned || undefined}
       className={cn(bubbleVariants({ variant }), className)}
       {...props}
     />

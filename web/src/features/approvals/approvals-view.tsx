@@ -18,6 +18,7 @@ import { BulkSelectionBar } from "@/components/bulk-selection-bar";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
 import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { FormattedMessageContent } from "@/components/formatted-message-content";
 import { HighlightedCodeBlock } from "@/components/highlighted-code-block";
 import { ListPagination } from "@/components/list-pagination";
@@ -59,6 +60,7 @@ import {
   ContextMenuContent,
   ContextMenuGroup,
   ContextMenuItem,
+  ContextMenuLabel,
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
@@ -113,11 +115,8 @@ import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
-  formatDateTime,
   formatNumber,
   formatPercent,
-  formatRelativeTime,
-  toIsoDateTime,
 } from "@/i18n/formatters";
 import {
   ApiError,
@@ -137,7 +136,7 @@ import { matchesSearchQuery } from "@/lib/search-normalize";
 import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { getCached, invalidateCache, setCached } from "@/lib/swr-cache";
 import { chunkIds, clampProgress, taskProgressVariant } from "@/lib/task-utils";
-import { useWorkspace } from "@/lib/workspace-context";
+import { usePageShell, useWorkspace } from "@/lib/workspace-context";
 
 type ActionFilter = "all" | ApprovalDTO["action_type"];
 type BusyAction = "approve" | "reject";
@@ -351,6 +350,12 @@ export default function ApprovalsView() {
   const effectiveFilter: ActionFilter =
     actionFilter !== "all" && presentTypeSet.has(actionFilter) ? actionFilter : "all";
 
+  usePageShell({
+    route: "approvals",
+    subBreadcrumb:
+      effectiveFilter !== "all" ? t.approvals.actionTypes[effectiveFilter] : null,
+  });
+
   React.useEffect(() => {
     if (actionFilter !== "all" && !presentTypeSet.has(actionFilter)) {
       setActionFilter("all");
@@ -493,9 +498,12 @@ export default function ApprovalsView() {
     lastSelectedIdRef.current = null;
   };
 
-  const handleResolveError = (err: unknown) => {
+  const handleResolveError = (err: unknown, staleItemId?: string) => {
     if (err instanceof ApiError && err.status === 409) {
       invalidateCache("approvals:");
+      if (staleItemId) {
+        setEditing((prev) => (prev?.id === staleItemId ? null : prev));
+      }
       toast.add({ title: t.approvals.conflictToast, type: "warning" });
       void loadApprovals({ silent: true });
       void refreshPendingCount();
@@ -586,7 +594,7 @@ export default function ApprovalsView() {
       await refreshPendingCount();
       toast.add({ title: t.approvals.approvedToast, type: "success" });
     } catch (err) {
-      handleResolveError(err);
+      handleResolveError(err, item.id);
     } finally {
       busyIdsRef.current.delete(item.id);
       setBusyActions((prev) => {
@@ -609,7 +617,7 @@ export default function ApprovalsView() {
       await refreshPendingCount();
       toast.add({ title: t.approvals.rejectedToast, type: "info" });
     } catch (err) {
-      handleResolveError(err);
+      handleResolveError(err, item.id);
     } finally {
       busyIdsRef.current.delete(item.id);
       setBusyActions((prev) => {
@@ -662,17 +670,24 @@ export default function ApprovalsView() {
         }
       />
 
+      {loadError ? (
+        <LoadErrorAlert
+          message={loadError}
+          onRetry={() => void loadApprovals(items.length > 0 ? { refresh: true } : undefined)}
+        />
+      ) : null}
+
       {items.length > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-3">
           {presentTypes.length > 1 && presentTypes.length <= 5 ? (
-            <ToggleGroup
+            <ToggleGroup<ActionFilter>
               size="sm"
               variant="outline"
               spacing={0}
-              aria-label={t.approvals.title}
+              aria-label={t.approvals.filterByActionAria}
               value={[effectiveFilter]}
               onValueChange={(vals) => {
-                const next = vals[0] as ActionFilter | undefined;
+                const next = vals[0];
                 if (next) {
                   setActionFilter(next);
                   setPage(1);
@@ -708,17 +723,17 @@ export default function ApprovalsView() {
               className="w-full sm:w-72"
             />
             {presentTypes.length > 5 ? (
-              <Select
+              <Select<ActionFilter>
                 items={actionFilterItems}
                 value={effectiveFilter}
                 onValueChange={(next) => {
                   if (next) {
-                    setActionFilter(next as ActionFilter);
+                    setActionFilter(next);
                     setPage(1);
                   }
                 }}
               >
-                <SelectTrigger aria-label={t.approvals.title} className="w-full sm:w-56">
+                <SelectTrigger aria-label={t.approvals.filterByActionAria} className="w-full sm:w-56">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
@@ -734,13 +749,6 @@ export default function ApprovalsView() {
             ) : null}
           </div>
         </div>
-      ) : null}
-
-      {loadError ? (
-        <LoadErrorAlert
-          message={loadError}
-          onRetry={() => void loadApprovals(items.length > 0 ? { refresh: true } : undefined)}
-        />
       ) : null}
 
       {selectMode && filteredItems.length > 0 ? (
@@ -814,7 +822,7 @@ export default function ApprovalsView() {
       ) : null}
 
       {initialLoading && items.length === 0 ? (
-        <SectionLoadingSkeleton variant="cards" rows={4} />
+        <SectionLoadingSkeleton variant="approvals" rows={4} />
       ) : loadError && items.length === 0 ? null : items.length === 0 ? (
         <Empty>
           <EmptyHeader>
@@ -851,7 +859,7 @@ export default function ApprovalsView() {
         </Empty>
       ) : (
         <>
-          <div className="grid gap-4 md:grid-cols-2">
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {pagedItems.map((item) => {
               const busyAction = busyActions[item.id];
               const isBusy = busyAction !== undefined;
@@ -913,9 +921,6 @@ export default function ApprovalsView() {
                 !linkHref &&
                 pollOptions.length === 0;
 
-              const createdIso = toIsoDateTime(item.created_at);
-              const expiresIso = toIsoDateTime(item.expires_at);
-              const startTimeIso = toIsoDateTime(startTime);
               const isSelected = selectMode && selectedIds.has(item.id);
               const cardBusy = isBusy || bulkBusy;
               const rawPayloadJson =
@@ -979,51 +984,28 @@ export default function ApprovalsView() {
                       {interpolate(t.approvals.confidenceLabel, {
                         pct: formatPercent(item.confidence, locale),
                       })}
-                      {createdIso ? (
+                      {item.created_at > 0 ? (
                         <>
                           {" "}
                           ·{" "}
-                          <Tooltip>
-                            <TooltipTrigger
-                              render={
-                                <time
-                                  dateTime={createdIso}
-                                  tabIndex={0}
-                                  className="rounded-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
-                                />
-                              }
-                            >
-                              {formatRelativeTime(item.created_at, locale)}
-                            </TooltipTrigger>
-                            <TooltipContent>{formatDateTime(item.created_at, locale)}</TooltipContent>
-                          </Tooltip>
+                          <FormattedTimestamp
+                            value={item.created_at}
+                            locale={locale}
+                            mode="relative"
+                          />
                         </>
                       ) : null}{" "}
                       ·{" "}
-                      {expiresIso ? (
-                        <Tooltip>
-                          <TooltipTrigger
-                            render={
-                              <time
-                                dateTime={expiresIso}
-                                tabIndex={0}
-                                className="rounded-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
-                              />
-                            }
-                          >
-                            {interpolate(t.approvals.expiresInLabel, {
-                              time: formatRelativeTime(item.expires_at, locale),
-                            })}
-                          </TooltipTrigger>
-                          <TooltipContent>{formatDateTime(item.expires_at, locale)}</TooltipContent>
-                        </Tooltip>
-                      ) : (
-                        interpolate(t.approvals.expiresInLabel, {
-                          time: formatRelativeTime(item.expires_at, locale),
-                        })
-                      )}
+                      <FormattedTimestamp
+                        value={item.expires_at}
+                        locale={locale}
+                        mode="relative"
+                        formatLabel={(time) =>
+                          interpolate(t.approvals.expiresInLabel, { time })
+                        }
+                      />
                     </CardDescription>
-                    <CardAction className="flex items-center gap-0.5">
+                    <CardAction className="flex items-center gap-1.5">
                       <Badge variant="outline" className="gap-0 font-mono">
                         <span aria-hidden="true">#</span>
                         <span>{item.short_code}</span>
@@ -1246,12 +1228,11 @@ export default function ApprovalsView() {
                     ) : null}
 
                     {startTime > 0 ? (
-                      <time
-                        dateTime={startTimeIso}
-                        className="text-xs text-muted-foreground tabular-nums"
-                      >
-                        {formatDateTime(startTime, locale)}
-                      </time>
+                      <FormattedTimestamp
+                        value={startTime}
+                        locale={locale}
+                        className="text-xs text-muted-foreground"
+                      />
                     ) : null}
 
                     {!editable ? (
@@ -1259,7 +1240,7 @@ export default function ApprovalsView() {
                     ) : null}
                   </CardContent>
 
-                  <Separator />
+                  <Separator className="mt-auto" />
 
                   <CardFooter className="flex flex-wrap gap-2">
                     <Button
@@ -1307,7 +1288,13 @@ export default function ApprovalsView() {
                     </Button>
                   </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                  <ContextMenuContent finalFocus={menuFinalFocus}>
+                    <ContextMenuGroup>
+                      <ContextMenuLabel className="truncate font-mono">
+                        #{item.short_code}
+                      </ContextMenuLabel>
+                    </ContextMenuGroup>
+                    <ContextMenuSeparator />
                     <ContextMenuGroup>
                       <ContextMenuItem
                         disabled={cardBusy}
@@ -1424,7 +1411,7 @@ export default function ApprovalsView() {
                       id="approval-edit-text"
                       required
                       rows={5}
-                      className="max-h-48 overflow-y-auto"
+                      className="min-h-24"
                       disabled={isEditBusy}
                       value={editedText}
                       aria-invalid={editDraftError}

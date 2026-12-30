@@ -104,6 +104,7 @@ export function ZaloAutoRepliesSection({
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [editingAr, setEditingAr] = React.useState<ZaloAutoReplyDTO | null>(null);
   const [content, setContent] = React.useState("");
+  const [contentTouched, setContentTouched] = React.useState(false);
   const [startTime, setStartTime] = React.useState("00:00");
   const [endTime, setEndTime] = React.useState("23:59");
   const [enabled, setEnabled] = React.useState(true);
@@ -115,6 +116,10 @@ export function ZaloAutoRepliesSection({
 
   const contentRef = React.useRef<HTMLTextAreaElement | null>(null);
   const endTimeRef = React.useRef<HTMLInputElement | null>(null);
+  const accountIdRef = React.useRef(accountId);
+  React.useLayoutEffect(() => {
+    accountIdRef.current = accountId;
+  });
 
   React.useEffect(() => {
     setPage(1);
@@ -139,6 +144,7 @@ export function ZaloAutoRepliesSection({
   const openCreate = () => {
     setEditingAr(null);
     setContent("");
+    setContentTouched(false);
     setStartTime("00:00");
     setEndTime("23:59");
     setEnabled(true);
@@ -149,6 +155,7 @@ export function ZaloAutoRepliesSection({
   const openEdit = (ar: ZaloAutoReplyDTO) => {
     setEditingAr(ar);
     setContent(ar.content);
+    setContentTouched(false);
     setStartTime(minutesToTimeInput(ar.start_time));
     setEndTime(minutesToTimeInput(ar.end_time));
     setEnabled(ar.enabled);
@@ -158,6 +165,7 @@ export function ZaloAutoRepliesSection({
 
   const handleSave = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    const targetAccountId = accountId;
     const trimmedContent = content.trim();
     const startMin = timeInputToMinutes(startTime, 0);
     const endMin = timeInputToMinutes(endTime, 1439);
@@ -165,7 +173,7 @@ export function ZaloAutoRepliesSection({
     if (!trimmedContent) {
       nextErrors.content = t.common.fieldRequired;
     }
-    if (startMin > endMin) {
+    if (startMin >= endMin) {
       nextErrors.timeRange = t.connections.zaloSettings.invalidTimeRange;
     }
     if (Object.keys(nextErrors).length > 0) {
@@ -179,7 +187,7 @@ export function ZaloAutoRepliesSection({
     setSaving(true);
     try {
       if (editingAr) {
-        const res = await zaloApi.account.updateAutoReply(accountId, editingAr.id, {
+        const res = await zaloApi.account.updateAutoReply(targetAccountId, editingAr.id, {
           content: trimmedContent,
           start_time: startMin,
           end_time: endMin,
@@ -187,28 +195,33 @@ export function ZaloAutoRepliesSection({
           uids: editingAr.uids,
           enabled,
         });
+        if (accountIdRef.current !== targetAccountId) return;
         onAutoRepliesChange((prev) =>
           prev.map((item) => (item.id === editingAr.id ? res.auto_reply : item)),
         );
       } else {
-        const res = await zaloApi.account.createAutoReply(accountId, {
+        const res = await zaloApi.account.createAutoReply(targetAccountId, {
           content: trimmedContent,
           start_time: startMin,
           end_time: endMin,
           scope: 0,
           enabled,
         });
+        if (accountIdRef.current !== targetAccountId) return;
         onAutoRepliesChange((prev) => [...prev, res.auto_reply]);
       }
       setDialogOpen(false);
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setSaving(false);
+      if (accountIdRef.current === targetAccountId) {
+        setSaving(false);
+      }
     }
   };
 
@@ -327,7 +340,7 @@ export function ZaloAutoRepliesSection({
                     </Tooltip>
                   </ItemActions>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                  <ContextMenuContent finalFocus={menuFinalFocus}>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{ruleLabel}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -426,7 +439,6 @@ export function ZaloAutoRepliesSection({
                     required
                     disabled={saving}
                     rows={4}
-                    className="max-h-48 overflow-y-auto"
                     value={content}
                     aria-invalid={Boolean(errors.content)}
                     aria-describedby={errors.content ? "zalo-ar-content-error" : undefined}
@@ -434,6 +446,7 @@ export function ZaloAutoRepliesSection({
                     onKeyDown={blockImeEnter}
                     onChange={(e) => {
                       setContent(e.target.value);
+                      setContentTouched(true);
                       if (errors.content && e.target.value.trim()) {
                         setErrors((prev) => {
                           const next = { ...prev };
@@ -443,7 +456,7 @@ export function ZaloAutoRepliesSection({
                       }
                     }}
                     onBlur={() => {
-                      if (!content.trim()) {
+                      if (contentTouched && !content.trim()) {
                         setErrors((prev) => ({ ...prev, content: t.common.fieldRequired }));
                       }
                     }}

@@ -7,7 +7,8 @@ import {
   UsersIcon,
   XIcon,
 } from "lucide-react";
-import { useCopyToClipboard } from "@/components/copy-button";
+import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -45,8 +46,12 @@ import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import {
+  type FriendRequestAction,
+  groupFriendRequests,
+} from "@/features/contacts/request-helpers";
 import { useI18n } from "@/i18n/context";
-import { formatNumber, formatRelativeTime } from "@/i18n/formatters";
+import { formatNumber } from "@/i18n/formatters";
 import { type ZaloFriendRequestDTO, zaloApi } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
@@ -59,16 +64,22 @@ export function RequestsTab({
   loading,
   loadError,
   onReload,
+  onRequestResolved,
 }: {
   accountId: string;
   requests: ZaloFriendRequestDTO[];
   loading: boolean;
   loadError: string | null;
-  onReload: () => Promise<void>;
+  onReload: (options?: { refreshFriends?: boolean }) => Promise<void>;
+  onRequestResolved?: (accountId: string, userId: string, action: FriendRequestAction) => void;
 }) {
   const { locale, t } = useI18n();
   const { copy } = useCopyToClipboard();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
+  const accountIdRef = React.useRef(accountId);
+  React.useLayoutEffect(() => {
+    accountIdRef.current = accountId;
+  }, [accountId]);
 
   const [busyKey, setBusyKey] = React.useState<string | null>(null);
   const [greetings, setGreetings] = React.useState<Record<string, string>>({});
@@ -80,17 +91,7 @@ export function RequestsTab({
     setRecPage(1);
   }, [accountId]);
 
-  const grouped = React.useMemo(() => {
-    const received: ZaloFriendRequestDTO[] = [];
-    const sent: ZaloFriendRequestDTO[] = [];
-    const recommendations: ZaloFriendRequestDTO[] = [];
-    for (const req of requests) {
-      if (req.direction === "received") received.push(req);
-      else if (req.direction === "sent") sent.push(req);
-      else recommendations.push(req);
-    }
-    return { received, sent, recommendations };
-  }, [requests]);
+  const grouped = React.useMemo(() => groupFriendRequests(requests), [requests]);
 
   const recTotalPages = Math.max(
     1,
@@ -111,64 +112,85 @@ export function RequestsTab({
 
   const handleAccept = async (req: ZaloFriendRequestDTO) => {
     if (busyKey !== null) return;
+    const targetAccountId = accountId;
     setBusyKey(`accept:${req.user_id}`);
     try {
-      await zaloApi.contacts.acceptRequest(accountId, req.user_id);
+      await zaloApi.contacts.acceptRequest(targetAccountId, req.user_id);
+      onRequestResolved?.(targetAccountId, req.user_id, "accept");
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({ title: t.contacts.requestAcceptedToast, type: "success" });
-      await onReload();
+      await onReload({ refreshFriends: true });
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setBusyKey(null);
+      if (accountIdRef.current === targetAccountId) {
+        setBusyKey(null);
+      }
     }
   };
 
   const handleReject = async (req: ZaloFriendRequestDTO) => {
     if (busyKey !== null) return;
+    const targetAccountId = accountId;
     setBusyKey(`reject:${req.user_id}`);
     try {
-      await zaloApi.contacts.rejectRequest(accountId, req.user_id);
+      await zaloApi.contacts.rejectRequest(targetAccountId, req.user_id);
+      onRequestResolved?.(targetAccountId, req.user_id, "reject");
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({ title: t.contacts.requestRejectedToast, type: "info" });
       await onReload();
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setBusyKey(null);
+      if (accountIdRef.current === targetAccountId) {
+        setBusyKey(null);
+      }
     }
   };
 
   const handleUndo = async (req: ZaloFriendRequestDTO) => {
     if (busyKey !== null) return;
+    const targetAccountId = accountId;
     setBusyKey(`undo:${req.user_id}`);
     try {
-      await zaloApi.contacts.undoRequest(accountId, req.user_id);
+      await zaloApi.contacts.undoRequest(targetAccountId, req.user_id);
+      onRequestResolved?.(targetAccountId, req.user_id, "undo");
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({ title: t.contacts.requestUndoneToast, type: "info" });
       await onReload();
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setBusyKey(null);
+      if (accountIdRef.current === targetAccountId) {
+        setBusyKey(null);
+      }
     }
   };
 
   const handleSendRecommendation = async (req: ZaloFriendRequestDTO) => {
     if (busyKey !== null) return;
+    const targetAccountId = accountId;
     const message = (greetings[req.user_id] ?? "").trim();
     setBusyKey(`send:${req.user_id}`);
     try {
-      await zaloApi.contacts.sendRequest(accountId, {
+      await zaloApi.contacts.sendRequest(targetAccountId, {
         user_id: req.user_id,
         ...(message ? { message } : {}),
       });
+      onRequestResolved?.(targetAccountId, req.user_id, "send");
+      if (accountIdRef.current !== targetAccountId) return;
       setGreetings((prev) => {
         const next = { ...prev };
         delete next[req.user_id];
@@ -177,12 +199,15 @@ export function RequestsTab({
       toast.add({ title: t.contacts.requestSentToast, type: "success" });
       await onReload();
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setBusyKey(null);
+      if (accountIdRef.current === targetAccountId) {
+        setBusyKey(null);
+      }
     }
   };
 
@@ -224,7 +249,7 @@ export function RequestsTab({
               {formatNumber(grouped.received.length, locale)}
             </Badge>
           </div>
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {grouped.received.map((req) => {
               const key = `received:${req.user_id}`;
               const isAccepting = busyKey === `accept:${req.user_id}`;
@@ -242,13 +267,18 @@ export function RequestsTab({
                           <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
                         </Avatar>
                         <div className="min-w-0 flex-1">
-                          <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
+                          <CardTitle render={<h3 />} className="truncate">{name}</CardTitle>
                           {req.created_at > 0 ? (
                             <CardDescription className="text-xs tabular-nums">
-                              {formatRelativeTime(req.created_at, locale)}
+                              <FormattedTimestamp
+                                value={req.created_at}
+                                locale={locale}
+                                mode="relative"
+                              />
                             </CardDescription>
                           ) : null}
                         </div>
+                        <CopyButton value={name} />
                       </div>
                     </CardHeader>
                     {req.message ? (
@@ -259,15 +289,14 @@ export function RequestsTab({
                           </ItemContent>
                         </Item>
                       </CardContent>
-                    ) : (
-                      <div className="flex-1" />
-                    )}
-                    <Separator />
+                    ) : null}
+                    <Separator className="mt-auto" />
                     <CardFooter className="flex flex-wrap items-center gap-2">
                       <Button
                         type="button"
                         size="sm"
                         className="flex-1"
+                        aria-label={`${t.contacts.acceptAction} — ${name}`}
                         disabled={isRowBusy || busyKey !== null}
                         onClick={() => void handleAccept(req)}
                       >
@@ -283,6 +312,7 @@ export function RequestsTab({
                         variant="outline"
                         size="sm"
                         className="flex-1"
+                        aria-label={`${t.contacts.rejectAction} — ${name}`}
                         disabled={isRowBusy || busyKey !== null}
                         onClick={() => void handleReject(req)}
                       >
@@ -295,7 +325,7 @@ export function RequestsTab({
                       </Button>
                     </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-48">
+                  <ContextMenuContent>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -342,7 +372,7 @@ export function RequestsTab({
               {formatNumber(grouped.sent.length, locale)}
             </Badge>
           </div>
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {grouped.sent.map((req) => {
               const key = `sent:${req.user_id}`;
               const isUndoing = busyKey === `undo:${req.user_id}`;
@@ -358,13 +388,18 @@ export function RequestsTab({
                           <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
                         </Avatar>
                         <div className="min-w-0 flex-1">
-                          <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
+                          <CardTitle render={<h3 />} className="truncate">{name}</CardTitle>
                           {req.created_at > 0 ? (
                             <CardDescription className="text-xs tabular-nums">
-                              {formatRelativeTime(req.created_at, locale)}
+                              <FormattedTimestamp
+                                value={req.created_at}
+                                locale={locale}
+                                mode="relative"
+                              />
                             </CardDescription>
                           ) : null}
                         </div>
+                        <CopyButton value={name} />
                       </div>
                     </CardHeader>
                     {req.message ? (
@@ -375,16 +410,15 @@ export function RequestsTab({
                           </ItemContent>
                         </Item>
                       </CardContent>
-                    ) : (
-                      <div className="flex-1" />
-                    )}
-                    <Separator />
+                    ) : null}
+                    <Separator className="mt-auto" />
                     <CardFooter>
                       <Button
                         type="button"
                         variant="outline"
                         size="sm"
                         className="w-full"
+                        aria-label={`${t.contacts.undoRequestAction} — ${name}`}
                         disabled={isUndoing || busyKey !== null}
                         onClick={() => void handleUndo(req)}
                       >
@@ -397,7 +431,7 @@ export function RequestsTab({
                       </Button>
                     </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-48">
+                  <ContextMenuContent>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
                     </ContextMenuGroup>
@@ -443,7 +477,7 @@ export function RequestsTab({
               {formatNumber(grouped.recommendations.length, locale)}
             </Badge>
           </div>
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {paginatedRecommendations.map((req) => {
               const key = `recommendation:${req.user_id}`;
               const isSending = busyKey === `send:${req.user_id}`;
@@ -461,13 +495,14 @@ export function RequestsTab({
                           <AvatarFallback>{initialsFromName(name)}</AvatarFallback>
                         </Avatar>
                         <div className="min-w-0 flex-1">
-                          <CardTitle render={<h3 />} className="truncate text-sm">{name}</CardTitle>
+                          <CardTitle render={<h3 />} className="truncate">{name}</CardTitle>
                           {req.message ? (
                             <CardDescription className="truncate text-xs">
                               {req.message}
                             </CardDescription>
                           ) : null}
                         </div>
+                        <CopyButton value={name} />
                       </div>
                     </CardHeader>
                     <CardContent className="flex-1">
@@ -495,12 +530,14 @@ export function RequestsTab({
                         </Field>
                       </FieldGroup>
                     </CardContent>
-                    <Separator />
+                    <Separator className="mt-auto" />
                     <CardFooter>
                       <Button
                         type="button"
+                        variant="secondary"
                         size="sm"
                         className="w-full"
+                        aria-label={`${t.contacts.sendRequestAction} — ${name}`}
                         disabled={isSending || busyKey !== null}
                         onClick={() => void handleSendRecommendation(req)}
                       >
@@ -513,7 +550,7 @@ export function RequestsTab({
                       </Button>
                     </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="min-w-48">
+                  <ContextMenuContent>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">{name}</ContextMenuLabel>
                     </ContextMenuGroup>

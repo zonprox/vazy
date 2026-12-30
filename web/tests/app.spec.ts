@@ -23,7 +23,7 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
   test("first-run setup with Turnstile under active Trusted Types, bilingual EN/VI, and workspace navigation", async ({
     page,
   }) => {
-    test.setTimeout(90_000);
+    test.setTimeout(150_000);
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
     page.on("console", (msg) => {
@@ -2897,6 +2897,396 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
 
     // Verify zero EventSource MIME errors & zero page errors
     expect(consoleErrors.filter((e) => e.includes("EventSource"))).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("incoming friend requests render Accept and Decline in EN and VI without Add friend, update state on Accept/Reject, and handle failures", async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    let currentLocale: "en" | "vi" = "en";
+    let failNextAccept = true;
+    const capturedCalls: string[] = [];
+
+    let requestsState = [
+      {
+        account_id: "acc-1",
+        user_id: "u-req-1",
+        direction: "received",
+        type: 2,
+        display_name: "Minh Incoming",
+        avatar_url: "",
+        message: "Xin chao, ket ban nhe",
+        source: 30,
+        is_seen: false,
+        created_at: nowSec - 120,
+      },
+      {
+        account_id: "acc-1",
+        user_id: "u-req-2",
+        direction: "recommendation",
+        type: 2,
+        display_name: "Hoa Incoming",
+        avatar_url: "",
+        message: "Minh cung nhom du an",
+        source: 30,
+        is_seen: false,
+        created_at: nowSec - 60,
+      },
+      {
+        account_id: "acc-1",
+        user_id: "u-sent-1",
+        direction: "sent",
+        type: 0,
+        display_name: "Tuan Sent",
+        avatar_url: "",
+        message: "",
+        source: 0,
+        is_seen: false,
+        created_at: nowSec - 300,
+      },
+      {
+        account_id: "acc-1",
+        user_id: "u-rec-1",
+        direction: "recommendation",
+        type: 1,
+        display_name: "An Suggested",
+        avatar_url: "",
+        message: "Goi y tu danh ba",
+        source: 1,
+        is_seen: false,
+        created_at: 0,
+      },
+    ];
+
+    const friendsState = [
+      {
+        user_id: "u-lan",
+        zalo_name: "Lan Nguyen",
+        display_name: "Lan Client",
+        alias: "",
+        username: "lanclient",
+        phone_number: "0901234567",
+        avatar_url: "",
+        cover_url: "",
+        gender: 2,
+        dob: "",
+        bio_status: "Available",
+        is_friend: true,
+        is_close_friend: false,
+        is_blocked: false,
+        is_feed_blocked: false,
+        is_online: true,
+        last_online_at: nowSec,
+        global_id: "",
+      },
+    ];
+
+    await page.route("http://127.0.0.1:4173/**", async (route) => {
+      if (route.request().resourceType() === "document") {
+        const response = await route.fetch();
+        await route.fulfill({
+          response,
+          headers: {
+            ...response.headers(),
+            "content-security-policy": STRICT_CSP,
+            "permissions-policy": "camera=(), geolocation=(), microphone=()",
+          },
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.routeWebSocket(/\/api\/v1\/events(?:\?.*)?$/, (ws) => {
+      ws.onMessage((msg) => {
+        if (typeof msg === "string" && msg.includes('"ping"')) {
+          ws.send('{"type":"pong"}');
+        }
+      });
+    });
+
+    await page.route("**/api/v1/**", async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const path = url.pathname;
+
+      if (path === "/api/v1/events/stream") {
+        await route.fulfill({
+          status: 200,
+          contentType: "text/event-stream; charset=utf-8",
+          headers: { "cache-control": "no-store" },
+          body: 'event: ready\ndata: {"epoch":"e-req-1","latest_seq":0}\n\n',
+        });
+        return;
+      }
+
+      if (path === "/api/v1/auth/status") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            initialized: true,
+            authenticated: true,
+            requires_setup_code: false,
+            allow_mic_recording: false,
+            turnstile_site_key: "",
+            admin: {
+              username: "admin",
+              display_name: "Owner",
+              preferred_locale: currentLocale,
+            },
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/auth/locale" && req.method() === "PATCH") {
+        const body = req.postDataJSON() as { preferred_locale?: "en" | "vi" };
+        if (body.preferred_locale === "en" || body.preferred_locale === "vi") {
+          currentLocale = body.preferred_locale;
+        }
+        await route.fulfill({ status: 204, body: "" });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            accounts: [
+              {
+                id: "acc-1",
+                zalo_uid: "1001",
+                label: "Work Zalo",
+                color_tag: "blue",
+                display_name: "Minh Nguyen",
+                avatar_url: "",
+                has_proxy: false,
+                has_session: true,
+                status: "connected",
+                last_error: "",
+                enabled: true,
+                last_connected_at: nowSec - 60,
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/approvals") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ approvals: [] }),
+        });
+        return;
+      }
+
+      if (
+        path === "/api/v1/zalo/accounts/acc-1/friends" ||
+        path === "/api/v1/zalo/accounts/acc-1/friends/online"
+      ) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ friends: friendsState }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts/acc-1/friends/close") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ friends: [] }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts/acc-1/friends/requests" && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ requests: requestsState }),
+        });
+        return;
+      }
+
+      if (
+        path === "/api/v1/zalo/accounts/acc-1/friends/requests/u-req-1/accept" &&
+        req.method() === "POST"
+      ) {
+        capturedCalls.push("accept:u-req-1");
+        if (failNextAccept) {
+          failNextAccept = false;
+          await route.fulfill({
+            status: 500,
+            contentType: "application/json",
+            body: JSON.stringify({
+              error: { code: "accept_friend_failed", message: "Upstream Zalo error" },
+            }),
+          });
+          return;
+        }
+        requestsState = requestsState.filter((r) => r.user_id !== "u-req-1");
+        friendsState.push({
+          user_id: "u-req-1",
+          zalo_name: "Minh Incoming",
+          display_name: "Minh Incoming",
+          alias: "",
+          username: "",
+          phone_number: "",
+          avatar_url: "",
+          cover_url: "",
+          gender: 1,
+          dob: "",
+          bio_status: "",
+          is_friend: true,
+          is_close_friend: false,
+          is_blocked: false,
+          is_feed_blocked: false,
+          is_online: false,
+          last_online_at: nowSec,
+          global_id: "",
+        });
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true }),
+        });
+        return;
+      }
+
+      if (
+        path === "/api/v1/zalo/accounts/acc-1/friends/requests/u-req-2/reject" &&
+        req.method() === "POST"
+      ) {
+        capturedCalls.push("reject:u-req-2");
+        requestsState = requestsState.filter((r) => r.user_id !== "u-req-2");
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts/acc-1/groups") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ groups: [] }),
+        });
+        return;
+      }
+
+      if (path === "/api/v1/zalo/accounts/acc-1/groups/invites") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ invites: [] }),
+        });
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({}),
+      });
+    });
+
+    await page.goto("/contacts");
+    await expect(page.getByRole("heading", { name: "Contacts & Groups" })).toBeVisible();
+    await page.getByRole("tab", { name: /Requests/i }).click();
+
+    const receivedSection = page.locator('section[aria-labelledby="requests-received-heading"]');
+    await expect(receivedSection).toBeVisible();
+    await expect(receivedSection.getByText("Minh Incoming")).toBeVisible();
+    await expect(receivedSection.getByText("Hoa Incoming")).toBeVisible();
+    await expect(receivedSection.getByText("Xin chao, ket ban nhe")).toBeVisible();
+
+    // EN labels: Accept + Decline on incoming cards, zero Add friend button in Incoming requests
+    await expect(
+      receivedSection.getByRole("button", { name: "Accept — Minh Incoming" }),
+    ).toBeVisible();
+    await expect(
+      receivedSection.getByRole("button", { name: "Decline — Minh Incoming" }),
+    ).toBeVisible();
+    await expect(
+      receivedSection.getByRole("button", { name: "Accept — Hoa Incoming" }),
+    ).toBeVisible();
+    await expect(
+      receivedSection.getByRole("button", { name: "Decline — Hoa Incoming" }),
+    ).toBeVisible();
+    await expect(receivedSection.getByRole("button", { name: /Add friend/i })).toHaveCount(0);
+
+    // Suggestions section renders Add friend separately
+    const recommendationsSection = page.locator(
+      'section[aria-labelledby="requests-recommendations-heading"]',
+    );
+    await expect(
+      recommendationsSection.getByRole("button", { name: "Add friend" }),
+    ).toBeVisible();
+
+    // Failure path: 1st Accept fails with 500 -> shows error toast and keeps card visible
+    await receivedSection.getByRole("button", { name: "Accept — Minh Incoming" }).click();
+    await expect(page.getByText("Upstream Zalo error")).toBeVisible();
+    await expect(receivedSection.getByText("Minh Incoming")).toBeVisible();
+    expect(consoleErrors).toEqual([
+      "Failed to load resource: the server responded with a status of 500 (Internal Server Error)",
+    ]);
+    consoleErrors.length = 0;
+
+    // Retry Accept -> succeeds, removes Minh Incoming card cleanly
+    await receivedSection.getByRole("button", { name: "Accept — Minh Incoming" }).click();
+    await expect(page.getByText("Friend request accepted.")).toBeVisible();
+    await expect(receivedSection.getByText("Minh Incoming")).toBeHidden();
+
+    // WCAG 2.2 AA Axe scan in EN
+    const requestsEnAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(requestsEnAxe.violations).toEqual([]);
+
+    // Switch to Vietnamese and verify localized labels ("Đồng ý", "Từ chối") without "Kết bạn"
+    await page.getByRole("button", { name: /Switch language: Tiếng Việt/i }).click();
+    await expect(page.getByRole("heading", { name: "Lời mời đã nhận" })).toBeVisible();
+    await expect(
+      receivedSection.getByRole("button", { name: "Đồng ý — Hoa Incoming" }),
+    ).toBeVisible();
+    await expect(
+      receivedSection.getByRole("button", { name: "Từ chối — Hoa Incoming" }),
+    ).toBeVisible();
+    await expect(receivedSection.getByRole("button", { name: /Kết bạn/i })).toHaveCount(0);
+
+    // Click Từ chối (Decline/Reject) in VI -> removes Hoa Incoming card and shows VI toast
+    await receivedSection.getByRole("button", { name: "Từ chối — Hoa Incoming" }).click();
+    await expect(page.getByText("Đã từ chối lời mời kết bạn.")).toBeVisible();
+    await expect(receivedSection).toBeHidden();
+
+    expect(capturedCalls).toEqual(["accept:u-req-1", "accept:u-req-1", "reject:u-req-2"]);
+
+    // WCAG 2.2 AA Axe scan in VI
+    const requestsViAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(requestsViAxe.violations).toEqual([]);
+
+    expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
 });

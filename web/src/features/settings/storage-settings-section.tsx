@@ -2,7 +2,6 @@ import * as React from "react";
 import { cn } from "cn";
 import {
   CalendarClockIcon,
-  CopyIcon,
   DatabaseIcon,
   EraserIcon,
   EyeIcon,
@@ -13,12 +12,17 @@ import {
   TrashIcon,
   TriangleAlertIcon,
 } from "lucide-react";
+import {
+  CleanupRunsTable,
+  getCleanupCategoryLabel,
+} from "@/components/cleanup-runs-table";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
-import { useCopyToClipboard } from "@/components/copy-button";
+import { CopyableTableRow } from "@/components/copyable-table-row";
 import { FloatingActionBar } from "@/components/floating-action-bar";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
+import { MetricCard } from "@/components/metric-card";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -35,22 +39,6 @@ import {
 } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuGroup,
-  ContextMenuItem,
-  ContextMenuLabel,
-  ContextMenuSeparator,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
-import {
-  Empty,
-  EmptyDescription,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-} from "@/components/ui/empty";
-import {
   Field,
   FieldContent,
   FieldDescription,
@@ -59,7 +47,7 @@ import {
   FieldLegend,
   FieldSet,
 } from "@/components/ui/field";
-import { Progress } from "@/components/ui/progress";
+import { Progress, ProgressValue } from "@/components/ui/progress";
 import {
   Select,
   SelectContent,
@@ -69,7 +57,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -81,25 +68,21 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { toast } from "@/components/ui/toast";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { interpolate, useI18n } from "@/i18n/context";
 import {
-  formatDateTime,
   formatFileSize,
   formatNumber,
   formatPercent,
-  toIsoDateTime,
 } from "@/i18n/formatters";
 import {
   api,
   type AntiRecallSettingsDTO,
   type CleanupCategory,
   type CleanupResultDTO,
-  type CleanupTrigger,
-  type MediaArchiveMode,
   type StorageSettingsDTO,
   type StorageStatsDTO,
 } from "@/lib/api";
+import { clampProgress, usageProgressVariant } from "@/lib/task-utils";
 import { useWorkspace } from "@/lib/workspace-context";
 import type { StorageBreakdownDatum } from "./storage-breakdown-chart";
 
@@ -215,7 +198,6 @@ function isStorageResponseValid(data: unknown): data is {
 
 export function StorageSettingsSection() {
   const { locale, t } = useI18n();
-  const { copy } = useCopyToClipboard();
   const { subscribeEvents } = useWorkspace();
   const stCopy = t.settings.storage;
 
@@ -330,52 +312,7 @@ export function StorageSettingsSection() {
   }, [subscribeEvents, loadStorage]);
 
   const categoryLabel = React.useCallback(
-    (cat: string): string => {
-      switch (cat) {
-        case "images":
-          return stCopy.catImages;
-        case "videos":
-          return stCopy.catVideos;
-        case "voices":
-          return stCopy.catVoices;
-        case "files":
-          return stCopy.catFiles;
-        case "stickers":
-          return stCopy.catStickers;
-        case "thumbs":
-          return stCopy.catThumbs;
-        case "recalled_pinned":
-          return stCopy.catRecalledPinned;
-        case "orphans":
-          return stCopy.catOrphans;
-        case "system_logs":
-          return stCopy.catSystemLogs;
-        case "deleted_messages":
-          return stCopy.catDeletedMessages;
-        case "old_messages":
-          return stCopy.catOldMessages;
-        case "ram_cache":
-          return stCopy.catRamCache;
-        default:
-          return cat;
-      }
-    },
-    [stCopy],
-  );
-
-  const triggerLabel = React.useCallback(
-    (trigger: CleanupTrigger): string => {
-      switch (trigger) {
-        case "scheduled":
-          return stCopy.triggerScheduled;
-        case "quota_watermark":
-          return stCopy.triggerQuotaWatermark;
-        case "manual_ui":
-          return stCopy.triggerManualUi;
-        case "bot_command":
-          return stCopy.triggerBotCommand;
-      }
-    },
+    (cat: string): string => getCleanupCategoryLabel(cat, stCopy),
     [stCopy],
   );
 
@@ -546,17 +483,15 @@ export function StorageSettingsSection() {
   }, [stats?.media_categories, categoryLabel]);
 
   if (loading) {
-    return <SectionLoadingSkeleton variant="form" rows={3} className="max-w-4xl" />;
+    return <SectionLoadingSkeleton variant="overview" rows={4} />;
   }
 
   if (loadError || !settings || !stats || !antiRecall) {
     return (
-      <div className="max-w-4xl">
-        <LoadErrorAlert
-          message={loadError ?? t.common.errorGeneric}
-          onRetry={() => void loadStorage("initial")}
-        />
-      </div>
+      <LoadErrorAlert
+        message={loadError ?? t.common.errorGeneric}
+        onRetry={() => void loadStorage("initial")}
+      />
     );
   }
 
@@ -681,7 +616,7 @@ export function StorageSettingsSection() {
   const cleanupBusy = previewingCleanup || runningCleanup;
 
   return (
-    <div className="flex max-w-4xl flex-col gap-6">
+    <div className="flex w-full flex-col gap-6">
       {/* 1. Storage Overview Card */}
       <Card>
         <CardHeader>
@@ -721,24 +656,27 @@ export function StorageSettingsSection() {
                 <CardTitle
                   id="storage-media-quota-heading"
                   render={<h3 />}
-                  className="text-sm font-medium"
                 >
                   {stCopy.mediaQuotaLabel}
                 </CardTitle>
-                <CardAction className="text-xs text-muted-foreground tabular-nums">
-                  {`${formatFileSize(stats.total_media_bytes, locale)} / ${formatFileSize(stats.quota_bytes, locale)}`}
-                </CardAction>
               </CardHeader>
               <CardContent className="flex flex-col gap-2">
                 <Progress
-                  value={mediaPct}
-                  variant={nearQuota ? "destructive" : mediaPct >= 70 ? "warning" : "brand"}
+                  value={clampProgress(mediaPct)}
+                  variant={
+                    nearQuota
+                      ? "destructive"
+                      : usageProgressVariant(mediaPct, { warningAt: 70, destructiveAt: 90 })
+                  }
                   aria-labelledby="storage-media-quota-heading"
-                  aria-valuetext={`${formatFileSize(stats.total_media_bytes, locale)} / ${formatFileSize(stats.quota_bytes, locale)}`}
-                />
-                <p className="text-xs text-muted-foreground tabular-nums">
-                  {formatPercent(mediaRatio, locale)}
-                </p>
+                  aria-valuetext={`${formatFileSize(stats.total_media_bytes, locale)} / ${formatFileSize(stats.quota_bytes, locale)} (${formatPercent(mediaRatio, locale)})`}
+                >
+                  <ProgressValue>
+                    {() =>
+                      `${formatFileSize(stats.total_media_bytes, locale)} / ${formatFileSize(stats.quota_bytes, locale)} (${formatPercent(mediaRatio, locale)})`
+                    }
+                  </ProgressValue>
+                </Progress>
               </CardContent>
             </Card>
 
@@ -747,21 +685,23 @@ export function StorageSettingsSection() {
                 <CardTitle
                   id="storage-memory-cache-heading"
                   render={<h3 />}
-                  className="text-sm font-medium"
                 >
                   {stCopy.memoryCacheLabel}
                 </CardTitle>
-                <CardAction className="text-xs text-muted-foreground tabular-nums">
-                  {`${formatFileSize(stats.ram_cache.used_bytes, locale)} / ${formatFileSize(stats.ram_cache.max_bytes, locale)}`}
-                </CardAction>
               </CardHeader>
               <CardContent className="flex flex-col gap-2">
                 <Progress
-                  value={ramPct}
-                  variant={ramPct >= 90 ? "destructive" : ramPct >= 75 ? "warning" : "brand"}
+                  value={clampProgress(ramPct)}
+                  variant={usageProgressVariant(ramPct, { warningAt: 75, destructiveAt: 90 })}
                   aria-labelledby="storage-memory-cache-heading"
                   aria-valuetext={`${formatFileSize(stats.ram_cache.used_bytes, locale)} / ${formatFileSize(stats.ram_cache.max_bytes, locale)}`}
-                />
+                >
+                  <ProgressValue>
+                    {() =>
+                      `${formatFileSize(stats.ram_cache.used_bytes, locale)} / ${formatFileSize(stats.ram_cache.max_bytes, locale)}`
+                    }
+                  </ProgressValue>
+                </Progress>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
                   <span>
                     {interpolate(stCopy.cacheEntriesLabel, {
@@ -778,115 +718,123 @@ export function StorageSettingsSection() {
             </Card>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <Card variant="surface" size="sm">
-              <CardHeader>
-                <CardDescription>{stCopy.databaseSizeLabel}</CardDescription>
-                <CardTitle className="text-base font-semibold tabular-nums">
-                  {formatFileSize(stats.db_bytes, locale)}
-                </CardTitle>
-              </CardHeader>
-            </Card>
-            <Card variant="surface" size="sm">
-              <CardHeader>
-                <CardDescription>{stCopy.totalMessagesLabel}</CardDescription>
-                <CardTitle className="text-base font-semibold tabular-nums">
-                  {formatNumber(stats.message_count, locale)}
-                </CardTitle>
-              </CardHeader>
-            </Card>
-            <Card variant="surface" size="sm">
-              <CardHeader>
-                <CardDescription>{stCopy.recalledMessagesLabel}</CardDescription>
-                <CardTitle className="text-base font-semibold tabular-nums">
-                  {formatNumber(stats.recalled_count, locale)}
-                </CardTitle>
-              </CardHeader>
-            </Card>
-            <Card variant="surface" size="sm">
-              <CardHeader>
-                <CardDescription>{stCopy.localHotCacheLabel}</CardDescription>
-                <CardTitle className="text-base font-semibold tabular-nums">
-                  {formatFileSize(stats.local_hot_cache_bytes, locale)}
-                </CardTitle>
-              </CardHeader>
-            </Card>
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <MetricCard
+              variant="surface"
+              headingAs="h3"
+              label={stCopy.databaseSizeLabel}
+              value={formatFileSize(stats.db_bytes, locale)}
+            />
+            <MetricCard
+              variant="surface"
+              headingAs="h3"
+              label={stCopy.totalMessagesLabel}
+              value={formatNumber(stats.message_count, locale)}
+            />
+            <MetricCard
+              variant="surface"
+              headingAs="h3"
+              label={stCopy.recalledMessagesLabel}
+              value={formatNumber(stats.recalled_count, locale)}
+            />
+            <MetricCard
+              variant="surface"
+              headingAs="h3"
+              label={stCopy.localHotCacheLabel}
+              value={formatFileSize(stats.local_hot_cache_bytes, locale)}
+            />
           </div>
 
-          {stats.total_media_bytes > 0 ? (
-            <Card variant="surface" size="sm">
-              <CardHeader>
-                <CardTitle render={<h3 />} className="text-sm font-medium">
-                  {stCopy.categoryColSize}
-                </CardTitle>
-                <CardAction className="text-xs text-muted-foreground tabular-nums">
-                  {formatFileSize(stats.total_media_bytes, locale)}
-                </CardAction>
-              </CardHeader>
-              <CardContent>
-                <React.Suspense fallback={<Skeleton className="h-52 w-full rounded-xl" />}>
-                  <LazyStorageBreakdownChart
-                    ariaLabel={stCopy.overviewTitle}
-                    sizeColumnLabel={stCopy.categoryColSize}
-                    countColumnLabel={stCopy.categoryColCount}
-                    items={overviewChartItems}
-                  />
-                </React.Suspense>
+          <div
+            className={cn(
+              "grid gap-4",
+              stats.total_media_bytes > 0 && "xl:grid-cols-2 xl:items-start",
+            )}
+          >
+            {stats.total_media_bytes > 0 ? (
+              <Card variant="surface" size="sm">
+                <CardHeader>
+                  <CardTitle render={<h3 />}>
+                    {stCopy.categoryColSize}
+                  </CardTitle>
+                  <CardAction className="text-xs text-muted-foreground tabular-nums">
+                    {formatFileSize(stats.total_media_bytes, locale)}
+                  </CardAction>
+                </CardHeader>
+                <CardContent>
+                  <React.Suspense fallback={<SectionLoadingSkeleton variant="chart" />}>
+                    <LazyStorageBreakdownChart
+                      ariaLabel={stCopy.overviewTitle}
+                      sizeColumnLabel={stCopy.categoryColSize}
+                      countColumnLabel={stCopy.categoryColCount}
+                      items={overviewChartItems}
+                    />
+                  </React.Suspense>
+                </CardContent>
+              </Card>
+            ) : null}
+
+            <Card variant="surface" padding="none">
+              <CardContent padding="none">
+                <Table aria-labelledby="storage-overview-heading" className="density-compact">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{stCopy.categoryColName}</TableHead>
+                      <TableHead className="text-end">{stCopy.categoryColCount}</TableHead>
+                      <TableHead className="text-end">{stCopy.categoryColSize}</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {OVERVIEW_CATEGORY_KEYS.map((cat) => {
+                      const usage = mediaCategories[cat] ?? { count: 0, bytes: 0 };
+                      const sharePct =
+                        stats.total_media_bytes > 0
+                          ? Math.min(100, Math.round((usage.bytes / stats.total_media_bytes) * 100))
+                          : 0;
+                      const label = categoryLabel(cat);
+                      const summaryText = `${label}: ${formatNumber(usage.count, locale)} · ${formatFileSize(usage.bytes, locale)}`;
+                      return (
+                        <CopyableTableRow
+                          key={cat}
+                          label={label}
+                          copyText={summaryText}
+                        >
+                          <TableCell className="font-medium">
+                            <div className="flex items-center gap-2.5">
+                              <span
+                                aria-hidden="true"
+                                data-status-dot=""
+                                className={cn(
+                                  "size-2 shrink-0 rounded-full",
+                                  OVERVIEW_CATEGORY_DOT_CLASS[cat],
+                                )}
+                              />
+                              <span className="min-w-0 truncate">{label}</span>
+                              {stats.total_media_bytes > 0 ? (
+                                <Progress
+                                  value={sharePct}
+                                  size="sm"
+                                  variant={OVERVIEW_CATEGORY_PROGRESS_VARIANT[cat]}
+                                  aria-hidden="true"
+                                  className="ms-auto hidden w-20 sm:flex"
+                                />
+                              ) : null}
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-end tabular-nums">
+                            {formatNumber(usage.count, locale)}
+                          </TableCell>
+                          <TableCell className="text-end tabular-nums">
+                            {formatFileSize(usage.bytes, locale)}
+                          </TableCell>
+                        </CopyableTableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
               </CardContent>
             </Card>
-          ) : null}
-
-          <Card variant="surface" padding="none">
-            <Table aria-labelledby="storage-overview-heading" className="density-compact">
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{stCopy.categoryColName}</TableHead>
-                  <TableHead className="text-end">{stCopy.categoryColCount}</TableHead>
-                  <TableHead className="text-end">{stCopy.categoryColSize}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {OVERVIEW_CATEGORY_KEYS.map((cat) => {
-                  const usage = mediaCategories[cat] ?? { count: 0, bytes: 0 };
-                  const sharePct =
-                    stats.total_media_bytes > 0
-                      ? Math.min(100, Math.round((usage.bytes / stats.total_media_bytes) * 100))
-                      : 0;
-                  return (
-                    <TableRow key={cat}>
-                      <TableCell className="font-medium">
-                        <div className="flex items-center gap-2.5">
-                          <span
-                            aria-hidden="true"
-                            className={cn(
-                              "size-2 shrink-0 rounded-full",
-                              OVERVIEW_CATEGORY_DOT_CLASS[cat],
-                            )}
-                          />
-                          <span className="min-w-0 truncate">{categoryLabel(cat)}</span>
-                          {stats.total_media_bytes > 0 ? (
-                            <Progress
-                              value={sharePct}
-                              size="sm"
-                              variant={OVERVIEW_CATEGORY_PROGRESS_VARIANT[cat]}
-                              aria-hidden="true"
-                              className="ms-auto hidden w-20 sm:flex"
-                            />
-                          ) : null}
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-end tabular-nums">
-                        {formatNumber(usage.count, locale)}
-                      </TableCell>
-                      <TableCell className="text-end tabular-nums">
-                        {formatFileSize(usage.bytes, locale)}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </Card>
+          </div>
         </CardContent>
       </Card>
 
@@ -978,8 +926,8 @@ export function StorageSettingsSection() {
 
           <Separator />
 
-          <FieldGroup className="gap-4">
-            <Field className="max-w-xs" data-disabled={cleanupBusy || undefined}>
+          <FieldGroup className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <Field data-disabled={cleanupBusy || undefined}>
               <FieldLabel htmlFor="cleanup-age-filter">{stCopy.cleanupAgeLabel}</FieldLabel>
               <Select
                 items={ageItems}
@@ -1257,7 +1205,7 @@ export function StorageSettingsSection() {
                   value={settings.media_archive_mode}
                   onValueChange={(val) => {
                     if (val === "recall_window" || val === "archive_all") {
-                      updateSettingsDraft("media_archive_mode", val as MediaArchiveMode);
+                      updateSettingsDraft("media_archive_mode", val);
                     }
                   }}
                 >
@@ -1756,10 +1704,16 @@ export function StorageSettingsSection() {
                 />
               </Field>
 
-              <Field className="max-w-xs" data-disabled={autoCleanupDisabled || undefined}>
-                <FieldLabel htmlFor="storage-auto-interval">
-                  {stCopy.autoCleanupIntervalLabel}
-                </FieldLabel>
+              <Field
+                orientation="horizontal"
+                className="flex-wrap items-center justify-between gap-4"
+                data-disabled={autoCleanupDisabled || undefined}
+              >
+                <FieldContent>
+                  <FieldLabel htmlFor="storage-auto-interval">
+                    {stCopy.autoCleanupIntervalLabel}
+                  </FieldLabel>
+                </FieldContent>
                 <Select
                   items={cleanupIntervalItems}
                   disabled={autoCleanupDisabled}
@@ -1770,7 +1724,7 @@ export function StorageSettingsSection() {
                     }
                   }}
                 >
-                  <SelectTrigger id="storage-auto-interval" className="w-full">
+                  <SelectTrigger id="storage-auto-interval" className="w-full sm:w-56">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -1844,111 +1798,21 @@ export function StorageSettingsSection() {
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
-          {recentRuns.length === 0 ? (
-            <Empty>
-              <EmptyHeader>
-                <EmptyMedia variant="icon">
-                  <HistoryIcon aria-hidden="true" />
-                </EmptyMedia>
-                <EmptyTitle>{stCopy.noRunsTitle}</EmptyTitle>
-                <EmptyDescription>{stCopy.noRunsDescription}</EmptyDescription>
-              </EmptyHeader>
-            </Empty>
-          ) : (
-            <>
-              <Card variant="surface" padding="none">
-                <Table aria-labelledby="storage-recent-runs-heading" className="density-compact">
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>{stCopy.recentRunsColTime}</TableHead>
-                      <TableHead>{stCopy.recentRunsColTrigger}</TableHead>
-                      <TableHead>{stCopy.recentRunsColCategories}</TableHead>
-                      <TableHead className="text-end">{stCopy.recentRunsColRemoved}</TableHead>
-                      <TableHead className="text-end">{stCopy.recentRunsColFreed}</TableHead>
-                      <TableHead className="text-end">{stCopy.recentRunsColDuration}</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {paginatedRuns.map((run) => {
-                      const categoriesText = (run.categories ?? [])
-                        .map((c) => categoryLabel(c))
-                        .join(", ");
-                      const summaryText = `${formatDateTime(run.created_at, locale)} · ${triggerLabel(run.trigger)} · ${formatFileSize(run.bytes_freed, locale)}${categoriesText ? ` (${categoriesText})` : ""}`;
-                      return (
-                        <ContextMenu key={run.id}>
-                          <ContextMenuTrigger className="select-text" render={<TableRow />}>
-                            <TableCell className="whitespace-nowrap tabular-nums">
-                              <time dateTime={toIsoDateTime(run.created_at)}>
-                                {formatDateTime(run.created_at, locale)}
-                              </time>
-                            </TableCell>
-                            <TableCell>
-                              <Badge variant="outline">{triggerLabel(run.trigger)}</Badge>
-                            </TableCell>
-                            <TableCell>
-                              {categoriesText ? (
-                                <Tooltip>
-                                  <TooltipTrigger
-                                    render={
-                                      <span
-                                        tabIndex={0}
-                                        className="block max-w-52 truncate rounded-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
-                                      />
-                                    }
-                                  >
-                                    {categoriesText}
-                                  </TooltipTrigger>
-                                  <TooltipContent side="bottom" className="max-w-sm">
-                                    {categoriesText}
-                                  </TooltipContent>
-                                </Tooltip>
-                              ) : (
-                                <span className="text-muted-foreground">—</span>
-                              )}
-                            </TableCell>
-                            <TableCell className="text-end tabular-nums">
-                              {interpolate(stCopy.removedSummary, {
-                                files: formatNumber(run.files_removed, locale),
-                                rows: formatNumber(run.rows_removed, locale),
-                              })}
-                            </TableCell>
-                            <TableCell className="text-end tabular-nums">
-                              {formatFileSize(run.bytes_freed, locale)}
-                            </TableCell>
-                            <TableCell className="text-end tabular-nums">
-                              {interpolate(stCopy.unitMs, {
-                                ms: formatNumber(run.duration_ms, locale),
-                              })}
-                            </TableCell>
-                          </ContextMenuTrigger>
-                          <ContextMenuContent className="min-w-48">
-                            <ContextMenuGroup>
-                              <ContextMenuLabel className="truncate tabular-nums">
-                                {formatDateTime(run.created_at, locale)}
-                              </ContextMenuLabel>
-                            </ContextMenuGroup>
-                            <ContextMenuSeparator />
-                            <ContextMenuGroup>
-                              <ContextMenuItem onClick={() => void copy(summaryText)}>
-                                <CopyIcon aria-hidden="true" />
-                                <span>{t.common.copy}</span>
-                              </ContextMenuItem>
-                            </ContextMenuGroup>
-                          </ContextMenuContent>
-                        </ContextMenu>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-              </Card>
-              <ListPagination
-                page={safeRunsPage}
-                pageSize={RUNS_PAGE_SIZE}
-                totalItems={recentRuns.length}
-                onPageChange={setRunsPage}
-              />
-            </>
-          )}
+          <CleanupRunsTable
+            runs={paginatedRuns}
+            ariaLabelledBy="storage-recent-runs-heading"
+            cardVariant="surface"
+            emptyVariant="outline"
+            emptySize="sm"
+          />
+          {recentRuns.length > 0 ? (
+            <ListPagination
+              page={safeRunsPage}
+              pageSize={RUNS_PAGE_SIZE}
+              totalItems={recentRuns.length}
+              onPageChange={setRunsPage}
+            />
+          ) : null}
         </CardContent>
       </Card>
 

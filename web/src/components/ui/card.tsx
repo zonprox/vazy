@@ -14,7 +14,7 @@ function Card({
 }: React.ComponentProps<"div"> & {
   size?: "default" | "sm"
   variant?: "default" | "surface"
-  padding?: "default" | "none"
+  padding?: "default" | "none" | "divided"
   layout?: "flex" | "subgrid"
   selected?: boolean
 }) {
@@ -27,7 +27,9 @@ function Card({
       data-selected={selected ? "true" : undefined}
       className={cn(
         "group/card min-w-0 gap-(--card-spacing) overflow-clip rounded-4xl border text-sm text-card-foreground [--card-spacing:--spacing(6)] has-data-[slot=card-media]:pt-0 has-[>img:first-child]:pt-0 data-[size=sm]:[--card-spacing:--spacing(4)] in-[.density-compact]:[--card-spacing:--spacing(4)] *:[img:first-child]:rounded-t-4xl *:[img:last-child]:rounded-b-4xl",
-        padding === "none" ? "gap-0 py-0" : "py-(--card-spacing)",
+        padding === "none" || padding === "divided"
+          ? "gap-0 py-0"
+          : "py-(--card-spacing)",
         layout === "subgrid"
           ? "flex flex-col md:grid md:grid-rows-subgrid"
           : "flex flex-col",
@@ -47,7 +49,7 @@ function CardHeader({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="card-header"
       className={cn(
-        "group/card-header @container/card-header grid auto-rows-min items-start gap-1.5 rounded-t-4xl px-(--card-spacing) has-data-[slot=card-action]:grid-cols-[1fr_auto] has-data-[slot=card-description]:grid-rows-[auto_auto] [.border-b]:pb-(--card-spacing)",
+        "group/card-header @container/card-header grid auto-rows-min items-start gap-1.5 rounded-t-4xl px-(--card-spacing) group-data-[padding=divided]/card:py-3 has-data-[slot=card-action]:grid-cols-[1fr_auto] has-data-[slot=card-description]:grid-rows-[auto_auto] [.border-b]:pb-(--card-spacing)",
         className
       )}
       {...props}
@@ -57,20 +59,32 @@ function CardHeader({ className, ...props }: React.ComponentProps<"div">) {
 
 function CardTitle({
   className,
+  size = "default",
   render,
   ...props
-}: useRender.ComponentProps<"div">) {
+}: useRender.ComponentProps<"div"> & {
+  size?: "default" | "xs" | "label"
+}) {
   return useRender({
     defaultTagName: "div",
     props: mergeProps<"div">(
       {
-        className: cn("font-heading text-base font-medium [&_svg:not([class*='size-'])]:size-4", className),
+        className: cn(
+          "font-heading [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+          size === "label"
+            ? "text-xs font-normal text-muted-foreground"
+            : size === "xs"
+              ? "text-xs font-medium"
+              : "text-base font-medium group-data-[size=sm]/card:text-sm",
+          className
+        ),
       },
       props
     ),
     render,
     state: {
       slot: "card-title",
+      size,
     },
   })
 }
@@ -109,7 +123,12 @@ function CardContent({
     <div
       data-slot="card-content"
       data-padding={padding}
-      className={cn(padding === "none" ? "p-0" : "px-(--card-spacing)", className)}
+      className={cn(
+        padding === "none"
+          ? "p-0"
+          : "px-(--card-spacing) group-data-[padding=divided]/card:py-3",
+        className
+      )}
       {...props}
     />
   )
@@ -120,7 +139,7 @@ function CardFooter({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="card-footer"
       className={cn(
-        "flex items-center rounded-b-4xl px-(--card-spacing) [.border-t]:pt-(--card-spacing)",
+        "flex items-center rounded-b-4xl px-(--card-spacing) group-data-[padding=divided]/card:py-3 [.border-t]:pt-(--card-spacing)",
         className
       )}
       {...props}

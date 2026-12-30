@@ -125,7 +125,7 @@ export function ResponsiveDialogHeader({
     return (
       <DrawerHeader
         className={cn(
-          "px-5 pt-3 pb-2 pe-14 text-start group-data-[swipe-axis=y]/drawer-popup:text-start",
+          "px-5 pt-3 pb-2 group-has-data-[slot=drawer-close]/drawer-popup:pe-14 text-start group-data-[swipe-axis=y]/drawer-popup:text-start",
           className,
         )}
       >
@@ -133,7 +133,7 @@ export function ResponsiveDialogHeader({
       </DrawerHeader>
     );
   }
-  return <DialogHeader className={cn("shrink-0 pe-10", className)}>{children}</DialogHeader>;
+  return <DialogHeader className={cn("shrink-0", className)}>{children}</DialogHeader>;
 }
 
 export function ResponsiveDialogTitle({

@@ -45,6 +45,10 @@ type WSHub struct {
 	pingPeriod   time.Duration
 	pingTimeout  time.Duration
 	sseKeepalive time.Duration
+
+	wsRTTMu           sync.Mutex
+	wsClients         int64
+	lastPingRTTMicros int64
 }
 
 // NewWSHub constructs a WSHub with Cloudflare-safe WebSocket and SSE keepalives.
@@ -53,12 +57,32 @@ func NewWSHub(logger *slog.Logger) *WSHub {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	return &WSHub{
-		logger:       logger,
-		broker:       NewEventBroker(logger),
-		pingPeriod:   wsDefaultPingPeriod,
-		pingTimeout:  wsDefaultPingTimeout,
-		sseKeepalive: wsDefaultSSEKeepalive,
+		logger:            logger,
+		broker:            NewEventBroker(logger),
+		pingPeriod:        wsDefaultPingPeriod,
+		pingTimeout:       wsDefaultPingTimeout,
+		sseKeepalive:      wsDefaultSSEKeepalive,
+		lastPingRTTMicros: -1,
 	}
+}
+
+// LastPingRTTMs returns the most recent WebSocket Ping/Pong round-trip latency in milliseconds,
+// the current count of active WebSocket clients (excluding SSE), and whether an RTT sample is available.
+func (h *WSHub) LastPingRTTMs() (ms float64, activeClients int64, ok bool) {
+	if h == nil {
+		return 0, 0, false
+	}
+	h.wsRTTMu.Lock()
+	activeClients = h.wsClients
+	micros := h.lastPingRTTMicros
+	h.wsRTTMu.Unlock()
+	if activeClients <= 0 {
+		return 0, 0, false
+	}
+	if micros < 0 {
+		return 0, activeClients, false
+	}
+	return float64(micros) / 1000.0, activeClients, true
 }
 
 // Broker returns the underlying EventBroker for sequence and epoch inspection.
@@ -138,6 +162,12 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, sessionHash stri
 	defer cancel()
 
 	startedAt := time.Now()
+	h.wsRTTMu.Lock()
+	h.wsClients++
+	if h.wsClients == 1 {
+		h.lastPingRTTMicros = -1
+	}
+	h.wsRTTMu.Unlock()
 	sub := h.broker.subscribe(afterSeq, hasAfterSeq, clientEpoch, sessionHash, cancel)
 
 	var (
@@ -152,6 +182,14 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, sessionHash stri
 
 	defer func() {
 		h.broker.unsubscribe(sub.sub)
+		h.wsRTTMu.Lock()
+		if h.wsClients > 0 {
+			h.wsClients--
+		}
+		if h.wsClients == 0 {
+			h.lastPingRTTMicros = -1
+		}
+		h.wsRTTMu.Unlock()
 		_ = conn.Close(websocket.StatusNormalClosure, "closed")
 		h.logger.Info("realtime stream disconnected",
 			"transport", transportWS,
@@ -245,6 +283,7 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, sessionHash stri
 			}
 			return
 		case <-pingTicker.C:
+			pingStart := time.Now()
 			pingCtx, pingCancel := context.WithTimeout(ctx, pingTimeout)
 			pingErr := conn.Ping(pingCtx)
 			pingCancel()
@@ -252,6 +291,12 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, sessionHash stri
 				setReason(reasonPingError)
 				return
 			}
+			rttMicros := max(int64(0), time.Since(pingStart).Microseconds())
+			h.wsRTTMu.Lock()
+			if h.wsClients > 0 {
+				h.lastPingRTTMicros = rttMicros
+			}
+			h.wsRTTMu.Unlock()
 		case rec, ok := <-sub.sub.send:
 			if !ok {
 				setReason(reasonChannelClosed)

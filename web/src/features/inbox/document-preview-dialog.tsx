@@ -616,9 +616,9 @@ export function DocumentPreviewDialog({
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle className="flex min-w-0 items-center gap-2">
             {isSpreadsheet ? (
-              <FileSpreadsheetIcon aria-hidden="true" className="shrink-0 text-brand" />
+              <FileSpreadsheetIcon aria-hidden="true" className="shrink-0 text-brand-text" />
             ) : (
-              <FileTextIcon aria-hidden="true" className="shrink-0 text-brand" />
+              <FileTextIcon aria-hidden="true" className="shrink-0 text-brand-text" />
             )}
             <span className="truncate">
               {item?.fileName || t.inbox.previewTitleFallback}

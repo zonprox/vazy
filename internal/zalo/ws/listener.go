@@ -221,6 +221,17 @@ func (l *Listener) RunOnce(ctx context.Context) error {
 	return l.connectAndServe(ctx, l.opts.WSURLs[0])
 }
 
+// IsConnected reports whether the WebSocket connection is active and the 1/1 handshake completed.
+func (l *Listener) IsConnected() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	connected := l.conn != nil && l.wasHandshook
+	l.mu.Unlock()
+	return connected
+}
+
 // SendFrame encodes and transmits a binary WS frame on the active connection.
 func (l *Listener) SendFrame(ctx context.Context, frame wire.WSFrame) error {
 	l.mu.Lock()

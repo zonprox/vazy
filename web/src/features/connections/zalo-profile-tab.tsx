@@ -96,6 +96,7 @@ export function ZaloProfileTab({
   const [avatars, setAvatars] = React.useState<ZaloAvatarHistoryDTO[]>([]);
 
   const [displayName, setDisplayName] = React.useState("");
+  const [nameTouched, setNameTouched] = React.useState(false);
   const [nameError, setNameError] = React.useState<string | null>(null);
   const [gender, setGender] = React.useState<number>(0);
   const [dob, setDob] = React.useState("");
@@ -112,6 +113,7 @@ export function ZaloProfileTab({
     const reqId = ++reqIdRef.current;
     setLoading(true);
     setLoadError(null);
+    setNameTouched(false);
     setNameError(null);
     try {
       const [profileResult, avatarsResult] = await Promise.allSettled([
@@ -387,6 +389,7 @@ export function ZaloProfileTab({
               ref={nameInputRef}
               id="zalo-profile-name"
               name="display_name"
+              autoComplete="name"
               required
               disabled={savingProfile}
               value={displayName}
@@ -396,10 +399,11 @@ export function ZaloProfileTab({
               onKeyDown={blockImeEnter}
               onChange={(e) => {
                 setDisplayName(e.target.value);
+                setNameTouched(true);
                 if (nameError && e.target.value.trim()) setNameError(null);
               }}
               onBlur={() => {
-                if (!displayName.trim()) setNameError(t.common.fieldRequired);
+                if (nameTouched && !displayName.trim()) setNameError(t.common.fieldRequired);
               }}
             />
             {nameError ? <FieldError id="zalo-profile-name-error">{nameError}</FieldError> : null}
@@ -454,7 +458,7 @@ export function ZaloProfileTab({
         <div className="flex justify-end">
           <Button type="submit" variant="brand" size="sm" disabled={savingProfile}>
             {savingProfile ? <Spinner data-icon="inline-start" /> : null}
-            <span>{t.common.save}</span>
+            <span>{t.connections.zaloSettings.saveProfileAction}</span>
           </Button>
         </div>
       </form>
@@ -471,7 +475,6 @@ export function ZaloProfileTab({
               id="zalo-profile-bio"
               name="bio"
               rows={3}
-              className="max-h-48 overflow-y-auto"
               disabled={savingBio}
               value={bio}
               onCompositionEnd={onCompositionEnd}
@@ -483,7 +486,7 @@ export function ZaloProfileTab({
         <div className="flex justify-end">
           <Button type="submit" variant="brand" size="sm" disabled={savingBio}>
             {savingBio ? <Spinner data-icon="inline-start" /> : null}
-            <span>{t.common.save}</span>
+            <span>{t.connections.zaloSettings.saveBioAction}</span>
           </Button>
         </div>
       </form>
@@ -525,13 +528,14 @@ export function ZaloProfileTab({
                           {formattedDate}
                         </CardDescription>
                       </CardHeader>
-                      <Separator />
+                      <Separator className="mt-auto" />
                       <CardFooter className="flex-wrap justify-center gap-1.5">
                         <Button
                           type="button"
                           variant="outline"
                           size="sm"
                           disabled={avatarBusy}
+                          aria-label={`${t.connections.zaloSettings.reuseAvatarAction} — ${itemLabel}`}
                           onClick={() => void handleReuseAvatar(item.photo_id)}
                         >
                           {isReusing ? (
@@ -562,7 +566,7 @@ export function ZaloProfileTab({
                         </Tooltip>
                       </CardFooter>
                     </ContextMenuTrigger>
-                    <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                    <ContextMenuContent finalFocus={menuFinalFocus}>
                       <ContextMenuGroup>
                         <ContextMenuLabel className="truncate">{itemLabel}</ContextMenuLabel>
                       </ContextMenuGroup>

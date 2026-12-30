@@ -1,6 +1,6 @@
 import { cn } from "cn";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { interpolate, useI18n } from "@/i18n/context";
-import { formatRelativeTime } from "@/i18n/formatters";
 
 export function OnlineStatusIndicator({
   online,
@@ -13,17 +13,12 @@ export function OnlineStatusIndicator({
 }) {
   const { locale, t } = useI18n();
 
-  const label = online
-    ? t.inbox.onlineNow
-    : lastOnlineAt && lastOnlineAt > 0
-      ? interpolate(t.contacts.lastOnlineLabel, {
-          time: formatRelativeTime(lastOnlineAt, locale),
-        })
-      : t.common.offline;
-
   return (
     <span
-      className={cn("inline-flex items-center gap-1.5 text-xs text-muted-foreground", className)}
+      className={cn(
+        "inline-flex items-center gap-1.5 text-xs text-muted-foreground forced-colors:rounded-full forced-colors:px-1.5",
+        className,
+      )}
       data-status-indicator=""
     >
       <span
@@ -34,7 +29,18 @@ export function OnlineStatusIndicator({
           online ? "bg-status-live" : "bg-input-border",
         )}
       />
-      <span className={cn(online && "text-foreground", "tabular-nums")}>{label}</span>
+      {online ? (
+        <span className="text-foreground tabular-nums">{t.inbox.onlineNow}</span>
+      ) : lastOnlineAt && lastOnlineAt > 0 ? (
+        <FormattedTimestamp
+          value={lastOnlineAt}
+          locale={locale}
+          mode="relative"
+          formatLabel={(time) => interpolate(t.contacts.lastOnlineLabel, { time })}
+        />
+      ) : (
+        <span className="tabular-nums">{t.common.offline}</span>
+      )}
     </span>
   );
 }

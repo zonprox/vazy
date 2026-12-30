@@ -16,6 +16,14 @@ function readStoredPreference(): ThemePreference {
   return "system";
 }
 
+let inMemoryPreference: ThemePreference | null = null;
+
+function getCurrentPreference(): ThemePreference {
+  if (inMemoryPreference !== null) return inMemoryPreference;
+  inMemoryPreference = readStoredPreference();
+  return inMemoryPreference;
+}
+
 function getSystemPrefersDark(): boolean {
   if (typeof window === "undefined") return false;
   return window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -36,7 +44,8 @@ function applyThemeToDocument(preference: ThemePreference, systemDark: boolean):
  * React mounts so dark-mode users experience zero light-to-dark flash.
  */
 export function applyStoredTheme(): void {
-  applyThemeToDocument(readStoredPreference(), getSystemPrefersDark());
+  inMemoryPreference = readStoredPreference();
+  applyThemeToDocument(inMemoryPreference, getSystemPrefersDark());
 }
 
 function persistPreference(preference: ThemePreference): void {
@@ -48,12 +57,12 @@ function persistPreference(preference: ThemePreference): void {
       window.localStorage.setItem(THEME_STORAGE_KEY, preference);
     }
   } catch {
-    // Ignore storage access failures
+    // Ignore storage access failures; inMemoryPreference still preserves in-tab selection.
   }
 }
 
 export function useColorScheme() {
-  const [preference, setPreferenceState] = React.useState<ThemePreference>(readStoredPreference);
+  const [preference, setPreferenceState] = React.useState<ThemePreference>(getCurrentPreference);
   const [systemDark, setSystemDark] = React.useState<boolean>(getSystemPrefersDark);
 
   const isDark = preference === "dark" || (preference === "system" && systemDark);
@@ -70,11 +79,19 @@ export function useColorScheme() {
     };
     const onStorage = (e: StorageEvent) => {
       if (e.key === THEME_STORAGE_KEY || e.key === null) {
-        setPreferenceState(readStoredPreference());
+        const stored = readStoredPreference();
+        inMemoryPreference = stored;
+        setPreferenceState(stored);
       }
     };
-    const onThemeEvent = () => {
-      setPreferenceState(readStoredPreference());
+    const onThemeEvent = (e: Event) => {
+      const detail = (e as CustomEvent<ThemePreference | undefined>).detail;
+      const next =
+        detail === "light" || detail === "dark" || detail === "system"
+          ? detail
+          : getCurrentPreference();
+      inMemoryPreference = next;
+      setPreferenceState(next);
     };
 
     mq.addEventListener("change", onMediaChange);
@@ -89,11 +106,12 @@ export function useColorScheme() {
 
   const setPreference = React.useCallback((next: ThemePreference) => {
     const sysDark = getSystemPrefersDark();
+    inMemoryPreference = next;
     persistPreference(next);
     applyThemeToDocument(next, sysDark);
     setPreferenceState(next);
     if (typeof window !== "undefined") {
-      window.dispatchEvent(new Event(THEME_CHANGE_EVENT));
+      window.dispatchEvent(new CustomEvent<ThemePreference>(THEME_CHANGE_EVENT, { detail: next }));
     }
   }, []);
 

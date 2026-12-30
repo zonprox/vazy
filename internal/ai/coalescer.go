@@ -84,6 +84,17 @@ const (
 	maxConcurrentCoalesceJobs = 4
 )
 
+// BucketStats returns the active coalescing bucket count and maximum bucket capacity.
+func (c *Coalescer) BucketStats() (activeBuckets, capacity int) {
+	if c == nil {
+		return 0, maxCoalesceBuckets
+	}
+	c.mu.Lock()
+	activeBuckets = len(c.buckets)
+	c.mu.Unlock()
+	return activeBuckets, maxCoalesceBuckets
+}
+
 // AddMessage appends ev to the (account_id, thread_id) bucket and schedules/resets the sliding flush timer.
 func (c *Coalescer) AddMessage(ev zalo.IncomingEvent) {
 	key := scopeKey(ev.AccountID, ev.ThreadID)

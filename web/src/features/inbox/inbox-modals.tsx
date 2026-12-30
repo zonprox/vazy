@@ -86,7 +86,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
+import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
@@ -137,7 +137,6 @@ export function HiddenPinDialog({
   onResetPin: () => void;
 }) {
   const { t } = useI18n();
-  const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
   const [pinValue, setPinValue] = React.useState("");
   const [showPin, setShowPin] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
@@ -170,7 +169,7 @@ export function HiddenPinDialog({
       <ResponsiveDialogContent className="sm:max-w-sm">
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle className="flex items-center gap-2">
-            <LockIcon aria-hidden="true" className="shrink-0 text-brand" />
+            <LockIcon aria-hidden="true" className="shrink-0 text-brand-text" />
             <span>{t.inbox.hiddenPinTitle}</span>
           </ResponsiveDialogTitle>
           <ResponsiveDialogDescription>{t.inbox.hiddenPinDescription}</ResponsiveDialogDescription>
@@ -197,10 +196,6 @@ export function HiddenPinDialog({
                     aria-invalid={Boolean(errorText)}
                     aria-describedby={errorText ? "hidden-chat-pin-error" : undefined}
                     onChange={setPinValue}
-                    onCompositionEnd={onCompositionEnd}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
-                    }}
                   >
                     <InputOTPGroup>
                       <InputOTPSlot index={0} masked={!showPin} />
@@ -218,7 +213,7 @@ export function HiddenPinDialog({
                           disabled={submitting}
                           pressed={showPin}
                           onPressedChange={setShowPin}
-                          aria-label={showPin ? t.common.hideValue : t.common.showValue}
+                          aria-label={t.inbox.showPinLabel}
                         />
                       }
                     >
@@ -825,6 +820,7 @@ export function ComposerToolsDialog({
   // Report state
   const [reportReason, setReportReason] = React.useState("1");
   const [reportContent, setReportContent] = React.useState("");
+  const [bankAmountTouched, setBankAmountTouched] = React.useState(false);
 
   // Retain last rendered modal+thread across close transition so Base UI exit animations & focus return work cleanly.
   const [lastActive, setLastActive] = React.useState<{
@@ -880,6 +876,7 @@ export function ComposerToolsDialog({
     setBankNumber("");
     setBankHolder("");
     setBankAmount("");
+    setBankAmountTouched(false);
     setBankNote("");
     setPollQuestion("");
     pollOptionIdRef.current += 2;
@@ -1197,6 +1194,7 @@ export function ComposerToolsDialog({
   const bankAmountInvalid =
     trimmedBankAmount.length > 0 &&
     (!/^\d+$/.test(trimmedBankAmount) || Number(trimmedBankAmount) <= 0);
+  const showBankAmountError = bankAmountInvalid && bankAmountTouched;
 
   const canSubmit = (() => {
     switch (activeModal.kind) {
@@ -1405,21 +1403,34 @@ export function ComposerToolsDialog({
                   </InputGroup>
                 </Field>
                 {linkScan && linkScan.risk_level !== "unknown" ? (
-                  <Badge variant={linkScan.safe ? "success" : "destructive"} className="self-start">
-                    {linkScan.safe ? (
+                  <Badge
+                    variant={
+                      linkScan.risk_level === "safe"
+                        ? "success"
+                        : linkScan.risk_level === "malicious"
+                          ? "destructive"
+                          : "warning"
+                    }
+                    className="self-start"
+                  >
+                    {linkScan.risk_level === "safe" ? (
                       <ShieldCheckIcon data-icon="inline-start" aria-hidden="true" />
                     ) : (
                       <ShieldAlertIcon data-icon="inline-start" aria-hidden="true" />
                     )}
                     <span>
-                      {linkScan.safe ? t.inbox.linkSafeBadge : t.inbox.linkUnsafeBadge}
+                      {linkScan.risk_level === "safe"
+                        ? t.inbox.linkSafeBadge
+                        : linkScan.risk_level === "malicious"
+                          ? t.inbox.linkUnsafeBadge
+                          : t.inbox.linkCautionBadge}
                     </span>
                   </Badge>
                 ) : null}
                 {linkPreview ? (
                   <Card variant="surface" size="sm">
                     <CardHeader>
-                      <CardTitle render={<h3 />} className="text-sm">
+                      <CardTitle render={<h3 />}>
                         {linkPreview.title || linkPreview.href}
                       </CardTitle>
                       {linkPreview.description ? (
@@ -1452,10 +1463,7 @@ export function ComposerToolsDialog({
             {activeModal.kind === "bank_card" ? (
               <FieldGroup className="gap-3">
                 {banksLoading ? (
-                  <div role="status" aria-label={t.common.loading} className="flex flex-col gap-2">
-                    <Skeleton className="h-9 w-full rounded-xl" />
-                    <Skeleton className="h-9 w-full rounded-xl" />
-                  </div>
+                  <SectionLoadingSkeleton variant="rows" rows={2} />
                 ) : banksError ? (
                   <LoadErrorAlert
                     message={banksError}
@@ -1554,7 +1562,7 @@ export function ComposerToolsDialog({
                   />
                 </Field>
                 <Field
-                  data-invalid={bankAmountInvalid || undefined}
+                  data-invalid={showBankAmountError || undefined}
                   data-disabled={submitting || undefined}
                 >
                   <FieldLabel htmlFor="bank-amount-input">{t.inbox.amountLabel}</FieldLabel>
@@ -1563,11 +1571,12 @@ export function ComposerToolsDialog({
                       id="bank-amount-input"
                       disabled={submitting}
                       inputMode="numeric"
-                      aria-invalid={bankAmountInvalid}
-                      aria-describedby={bankAmountInvalid ? "bank-amount-error" : undefined}
+                      aria-invalid={showBankAmountError}
+                      aria-describedby={showBankAmountError ? "bank-amount-error" : undefined}
                       className="tabular-nums"
                       value={bankAmount}
                       onChange={(e) => setBankAmount(e.target.value)}
+                      onBlur={() => setBankAmountTouched(true)}
                       onCompositionEnd={onCompositionEnd}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
@@ -1577,7 +1586,7 @@ export function ComposerToolsDialog({
                       <InputGroupText>VND</InputGroupText>
                     </InputGroupAddon>
                   </InputGroup>
-                  {bankAmountInvalid ? (
+                  {showBankAmountError ? (
                     <FieldError id="bank-amount-error">{t.inbox.invalidAmount}</FieldError>
                   ) : null}
                 </Field>
@@ -1678,41 +1687,48 @@ export function ComposerToolsDialog({
                   <PlusIcon data-icon="inline-start" aria-hidden="true" />
                   <span>{t.inbox.addPollOption}</span>
                 </Button>
-                <Field orientation="horizontal" data-disabled={submitting || undefined}>
-                  <FieldContent>
-                    <FieldLabel htmlFor="poll-multi-switch">{t.inbox.pollMultiChoice}</FieldLabel>
-                  </FieldContent>
-                  <Switch
-                    id="poll-multi-switch"
-                    disabled={submitting}
-                    checked={pollMulti}
-                    onCheckedChange={setPollMulti}
-                  />
-                </Field>
-                <Field orientation="horizontal" data-disabled={submitting || undefined}>
-                  <FieldContent>
-                    <FieldLabel htmlFor="poll-allow-add-switch">
-                      {t.inbox.pollAllowAddOption}
-                    </FieldLabel>
-                  </FieldContent>
-                  <Switch
-                    id="poll-allow-add-switch"
-                    disabled={submitting}
-                    checked={pollAllowAdd}
-                    onCheckedChange={setPollAllowAdd}
-                  />
-                </Field>
-                <Field orientation="horizontal" data-disabled={submitting || undefined}>
-                  <FieldContent>
-                    <FieldLabel htmlFor="poll-anonymous-switch">{t.inbox.pollAnonymous}</FieldLabel>
-                  </FieldContent>
-                  <Switch
-                    id="poll-anonymous-switch"
-                    disabled={submitting}
-                    checked={pollAnonymous}
-                    onCheckedChange={setPollAnonymous}
-                  />
-                </Field>
+                <FieldSet className="gap-3">
+                  <FieldLegend variant="label" className="sr-only">
+                    {t.inbox.pollOptionsLegend}
+                  </FieldLegend>
+                  <FieldGroup className="gap-3">
+                    <Field orientation="horizontal" data-disabled={submitting || undefined}>
+                      <FieldContent>
+                        <FieldLabel htmlFor="poll-multi-switch">{t.inbox.pollMultiChoice}</FieldLabel>
+                      </FieldContent>
+                      <Switch
+                        id="poll-multi-switch"
+                        disabled={submitting}
+                        checked={pollMulti}
+                        onCheckedChange={setPollMulti}
+                      />
+                    </Field>
+                    <Field orientation="horizontal" data-disabled={submitting || undefined}>
+                      <FieldContent>
+                        <FieldLabel htmlFor="poll-allow-add-switch">
+                          {t.inbox.pollAllowAddOption}
+                        </FieldLabel>
+                      </FieldContent>
+                      <Switch
+                        id="poll-allow-add-switch"
+                        disabled={submitting}
+                        checked={pollAllowAdd}
+                        onCheckedChange={setPollAllowAdd}
+                      />
+                    </Field>
+                    <Field orientation="horizontal" data-disabled={submitting || undefined}>
+                      <FieldContent>
+                        <FieldLabel htmlFor="poll-anonymous-switch">{t.inbox.pollAnonymous}</FieldLabel>
+                      </FieldContent>
+                      <Switch
+                        id="poll-anonymous-switch"
+                        disabled={submitting}
+                        checked={pollAnonymous}
+                        onCheckedChange={setPollAnonymous}
+                      />
+                    </Field>
+                  </FieldGroup>
+                </FieldSet>
               </FieldGroup>
             ) : null}
 
@@ -1724,7 +1740,6 @@ export function ComposerToolsDialog({
                     id="note-title-input"
                     disabled={submitting}
                     rows={3}
-                    className="max-h-48 overflow-y-auto"
                     value={noteTitle}
                     onChange={(e) => setNoteTitle(e.target.value)}
                     onCompositionEnd={onCompositionEnd}
@@ -1819,12 +1834,12 @@ export function ComposerToolsDialog({
                 </Field>
                 <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="task-priority-select">{t.tasks.priorityField}</FieldLabel>
-                  <Select
+                  <Select<TaskPriority>
                     items={priorityItems}
                     disabled={submitting}
                     value={taskPriority}
                     onValueChange={(val) => {
-                      if (val === "low" || val === "medium" || val === "high" || val === "urgent") {
+                      if (val) {
                         setTaskPriority(val);
                       }
                     }}
@@ -1859,12 +1874,10 @@ export function ComposerToolsDialog({
               <FieldGroup className="gap-4">
                 <FieldSet className="gap-2.5" disabled={submitting}>
                   <FieldLegend variant="label">{t.inbox.reportReasonField}</FieldLegend>
-                  <RadioGroup
+                  <RadioGroup<string>
                     value={reportReason}
                     disabled={submitting}
-                    onValueChange={(val) => {
-                      if (typeof val === "string") setReportReason(val);
-                    }}
+                    onValueChange={setReportReason}
                     className="gap-2"
                   >
                     {reportReasonItems.map((item) => {
@@ -1897,7 +1910,6 @@ export function ComposerToolsDialog({
                     id="report-content-input"
                     disabled={submitting}
                     rows={3}
-                    className="max-h-48 overflow-y-auto"
                     value={reportContent}
                     onChange={(e) => setReportContent(e.target.value)}
                     onCompositionEnd={onCompositionEnd}
@@ -2056,10 +2068,14 @@ export function MediaLightboxDialog({
   }, [gallery, item]);
 
   const [activeIndex, setActiveIndex] = React.useState(initialIndex);
+  const initialIndexRef = React.useRef(initialIndex);
+  React.useLayoutEffect(() => {
+    initialIndexRef.current = initialIndex;
+  });
 
   React.useEffect(() => {
-    setActiveIndex(initialIndex);
-  }, [initialIndex, itemSlideKey]);
+    setActiveIndex(initialIndexRef.current);
+  }, [itemSlideKey]);
 
   React.useEffect(() => {
     if (!carouselApi) return;
@@ -2093,7 +2109,8 @@ export function MediaLightboxDialog({
     return () => window.removeEventListener("keydown", onKey);
   }, [carouselApi, item, slides.length]);
 
-  const activeSlide = slides[activeIndex] ?? item;
+  const safeActiveIndex = Math.min(activeIndex, Math.max(0, slides.length - 1));
+  const activeSlide = slides[safeActiveIndex] ?? item;
   const effectiveUrl = activeSlide
     ? (resignedUrls[activeSlide.rawUrl] ?? activeSlide.url)
     : "";
@@ -2110,7 +2127,7 @@ export function MediaLightboxDialog({
             {slides.length > 1 ? (
               <Badge variant="secondary" className="shrink-0 tabular-nums">
                 {interpolate(t.common.slidePosition, {
-                  current: activeIndex + 1,
+                  current: safeActiveIndex + 1,
                   total: slides.length,
                 })}
               </Badge>
@@ -2199,7 +2216,7 @@ export function MediaLightboxDialog({
                 render={
                   <a
                     href={safeDownloadUrl}
-                    download
+                    download={activeSlide.title || true}
                     rel="noopener noreferrer"
                   />
                 }

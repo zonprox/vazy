@@ -245,7 +245,7 @@
   [data-slot="dialog-content"],
   [data-slot="alert-dialog-content"],
   [data-slot="drawer-popup"],
-  [data-slot="sheet-content"],
+  [data-slot="sheet-content"][data-floating-chrome],
   [data-slot="context-menu-content"],
   [data-slot="context-menu-sub-content"],
   [data-slot="dropdown-menu-content"],
@@ -256,6 +256,12 @@
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
     background-color: var(--popover);
+  }
+
+  [data-slot="attachment-action"] {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background-color: var(--background);
   }
 
   [data-floating-chrome="header"] {

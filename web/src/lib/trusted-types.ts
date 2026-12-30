@@ -1,6 +1,8 @@
 const TURNSTILE_SCRIPT_SRC =
   "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
 
+const GLOBAL_POLICY_SYMBOL = Symbol.for("vazy.trustedTypes.turnstile");
+
 interface TrustedScriptURL {
   toString(): string;
 }
@@ -10,7 +12,6 @@ interface TurnstilePolicy {
 }
 
 interface TrustedTypesGlobal {
-  getPolicy?: (name: string) => TurnstilePolicy | null;
   createPolicy: (
     name: string,
     rules: {
@@ -19,7 +20,9 @@ interface TrustedTypesGlobal {
   ) => TurnstilePolicy;
 }
 
-let cachedPolicy: TurnstilePolicy | null | undefined;
+type GlobalWithPolicy = typeof globalThis & {
+  [GLOBAL_POLICY_SYMBOL]?: TurnstilePolicy;
+};
 
 function getTurnstilePolicy(): TurnstilePolicy | null {
   if (typeof window === "undefined") {
@@ -29,27 +32,21 @@ function getTurnstilePolicy(): TurnstilePolicy | null {
   if (!tt) {
     return null;
   }
-  if (cachedPolicy !== undefined) {
-    return cachedPolicy;
+  const host = globalThis as GlobalWithPolicy;
+  const cached = host[GLOBAL_POLICY_SYMBOL];
+  if (cached) {
+    return cached;
   }
-  const existing = tt.getPolicy?.("vazy-turnstile") ?? null;
-  if (existing) {
-    cachedPolicy = existing;
-    return cachedPolicy;
-  }
-  try {
-    cachedPolicy = tt.createPolicy("vazy-turnstile", {
-      createScriptURL: (candidate: string) => {
-        if (candidate !== TURNSTILE_SCRIPT_SRC) {
-          throw new TypeError(`Blocked untrusted Turnstile script URL: ${candidate}`);
-        }
-        return candidate;
-      },
-    });
-  } catch {
-    cachedPolicy = tt.getPolicy?.("vazy-turnstile") ?? null;
-  }
-  return cachedPolicy;
+  const policy = tt.createPolicy("vazy-turnstile", {
+    createScriptURL: (candidate: string) => {
+      if (candidate !== TURNSTILE_SCRIPT_SRC) {
+        throw new TypeError(`Blocked untrusted Turnstile script URL: ${candidate}`);
+      }
+      return candidate;
+    },
+  });
+  host[GLOBAL_POLICY_SYMBOL] = policy;
+  return policy;
 }
 
 export function createTurnstileScriptURL(url: string): string {

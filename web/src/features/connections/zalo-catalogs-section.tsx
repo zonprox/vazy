@@ -80,12 +80,17 @@ export function ZaloCatalogsSection({
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [editingCatalog, setEditingCatalog] = React.useState<ZaloCatalogDTO | null>(null);
   const [catalogName, setCatalogName] = React.useState("");
+  const [catalogTouched, setCatalogTouched] = React.useState(false);
   const [catalogError, setCatalogError] = React.useState<string | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState<ZaloCatalogDTO | null>(null);
   const [deleting, setDeleting] = React.useState(false);
 
   const catalogNameRef = React.useRef<HTMLInputElement | null>(null);
+  const accountIdRef = React.useRef(accountId);
+  React.useLayoutEffect(() => {
+    accountIdRef.current = accountId;
+  });
 
   React.useEffect(() => {
     setPage(1);
@@ -110,6 +115,7 @@ export function ZaloCatalogsSection({
   const openCreate = () => {
     setEditingCatalog(null);
     setCatalogName("");
+    setCatalogTouched(false);
     setCatalogError(null);
     setDialogOpen(true);
   };
@@ -117,12 +123,14 @@ export function ZaloCatalogsSection({
   const openEdit = (cat: ZaloCatalogDTO) => {
     setEditingCatalog(cat);
     setCatalogName(cat.name);
+    setCatalogTouched(false);
     setCatalogError(null);
     setDialogOpen(true);
   };
 
   const handleSave = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    const targetAccountId = accountId;
     const name = catalogName.trim();
     if (!name) {
       setCatalogError(t.common.fieldRequired);
@@ -133,7 +141,8 @@ export function ZaloCatalogsSection({
     setSaving(true);
     try {
       if (editingCatalog) {
-        const res = await zaloApi.account.updateCatalog(accountId, editingCatalog.id, name);
+        const res = await zaloApi.account.updateCatalog(targetAccountId, editingCatalog.id, name);
+        if (accountIdRef.current !== targetAccountId) return;
         const updated: ZaloCatalogDTO = {
           ...res.catalog,
           total_products: editingCatalog.total_products,
@@ -142,18 +151,22 @@ export function ZaloCatalogsSection({
           prev.map((c) => (c.id === editingCatalog.id ? updated : c)),
         );
       } else {
-        const res = await zaloApi.account.createCatalog(accountId, name);
+        const res = await zaloApi.account.createCatalog(targetAccountId, name);
+        if (accountIdRef.current !== targetAccountId) return;
         onCatalogsChange((prev) => [...prev, res.catalog]);
       }
       setDialogOpen(false);
       toast.add({ title: t.connections.accountUpdatedToast, type: "success" });
     } catch (err) {
+      if (accountIdRef.current !== targetAccountId) return;
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",
       });
     } finally {
-      setSaving(false);
+      if (accountIdRef.current === targetAccountId) {
+        setSaving(false);
+      }
     }
   };
 
@@ -238,7 +251,7 @@ export function ZaloCatalogsSection({
                   </Tooltip>
                 </ItemActions>
                 </ContextMenuTrigger>
-                <ContextMenuContent className="min-w-48" finalFocus={menuFinalFocus}>
+                <ContextMenuContent finalFocus={menuFinalFocus}>
                   <ContextMenuGroup>
                     <ContextMenuLabel className="truncate">{cat.name}</ContextMenuLabel>
                   </ContextMenuGroup>
@@ -335,10 +348,11 @@ export function ZaloCatalogsSection({
                     onKeyDown={blockImeEnter}
                     onChange={(e) => {
                       setCatalogName(e.target.value);
+                      setCatalogTouched(true);
                       if (catalogError && e.target.value.trim()) setCatalogError(null);
                     }}
                     onBlur={() => {
-                      if (!catalogName.trim()) setCatalogError(t.common.fieldRequired);
+                      if (catalogTouched && !catalogName.trim()) setCatalogError(t.common.fieldRequired);
                     }}
                   />
                   {catalogError ? (
