@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ type migration struct {
 	version int
 	sql     string
 	fn      func(ctx context.Context, tx *sql.Tx) error
+	noFKFn  func(ctx context.Context, conn *sql.Conn) error
 }
 
 var migrations = []migration{
@@ -788,6 +790,107 @@ CREATE INDEX IF NOT EXISTS idx_kb_vec_acct_doc
 			return err
 		},
 	},
+	{
+		version: 6,
+		noFKFn: func(ctx context.Context, conn *sql.Conn) error {
+			// 1. Rebuild zalo_accounts adding 'session_expired' status, auto_recover_kick, and ws_last_alive_ms.
+			if _, err := conn.ExecContext(ctx, `
+CREATE TABLE zalo_accounts_v6 (
+    id TEXT PRIMARY KEY,
+    zalo_uid TEXT UNIQUE,
+    label TEXT NOT NULL,
+    color_tag TEXT NOT NULL DEFAULT 'blue',
+    display_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    imei TEXT NOT NULL,
+    user_agent TEXT NOT NULL,
+    has_proxy INTEGER NOT NULL DEFAULT 0 CHECK (has_proxy IN (0, 1)),
+    status TEXT NOT NULL DEFAULT 'disconnected' CHECK (
+        status IN (
+            'disconnected', 'qr_pending', 'connecting', 'connected',
+            'paused_duplicate_session', 'session_expired', 'rate_limited', 'error'
+        )
+    ),
+    last_error TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    last_connected_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    auto_recover_kick INTEGER NOT NULL DEFAULT 0 CHECK (auto_recover_kick IN (0, 1)),
+    ws_last_alive_ms INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO zalo_accounts_v6 (
+    id, zalo_uid, label, color_tag, display_name, avatar_url, imei, user_agent,
+    has_proxy, status, last_error, enabled, last_connected_at, created_at, updated_at,
+    auto_recover_kick, ws_last_alive_ms
+)
+SELECT
+    id, zalo_uid, label, color_tag, display_name, avatar_url, imei, user_agent,
+    has_proxy, status, last_error, enabled, last_connected_at, created_at, updated_at,
+    0, 0
+FROM zalo_accounts;
+DROP TABLE zalo_accounts;
+ALTER TABLE zalo_accounts_v6 RENAME TO zalo_accounts;
+
+-- 2. Rebuild media_blobs adding 'expired' status and recreating all 4 indexes.
+CREATE TABLE media_blobs_v6 (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL DEFAULT '',
+    origin_url_hash TEXT NOT NULL,
+    origin_url TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('image', 'video', 'audio', 'sticker', 'sticker_static', 'gif', 'file', 'thumb')),
+    mime_type TEXT NOT NULL DEFAULT '',
+    byte_size INTEGER NOT NULL DEFAULT 0,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    storage_backend TEXT NOT NULL DEFAULT 'none' CHECK (storage_backend IN ('none', 'local', 'r2', 'both')),
+    storage_key TEXT NOT NULL DEFAULT '',
+    enc_key_version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'downloading', 'stored', 'expired', 'failed', 'too_large', 'evicted')),
+    failure_reason TEXT NOT NULL DEFAULT '',
+    pinned_recall INTEGER NOT NULL DEFAULT 0 CHECK (pinned_recall IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    last_accessed_at INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (account_id, origin_url_hash, kind)
+);
+INSERT INTO media_blobs_v6 (
+    id, account_id, sha256, origin_url_hash, origin_url, kind, mime_type, byte_size,
+    width, height, duration_ms, storage_backend, storage_key, enc_key_version,
+    status, failure_reason, pinned_recall, created_at, last_accessed_at, expires_at
+)
+SELECT
+    id, account_id, sha256, origin_url_hash, origin_url, kind, mime_type, byte_size,
+    width, height, duration_ms, storage_backend, storage_key, enc_key_version,
+    status, failure_reason, pinned_recall, created_at, last_accessed_at, expires_at
+FROM media_blobs;
+DROP TABLE media_blobs;
+ALTER TABLE media_blobs_v6 RENAME TO media_blobs;
+
+CREATE INDEX IF NOT EXISTS idx_media_blobs_gc ON media_blobs(pinned_recall, status, expires_at) WHERE pinned_recall = 0;
+CREATE INDEX IF NOT EXISTS idx_media_blobs_sha ON media_blobs(account_id, sha256) WHERE sha256 != '';
+CREATE INDEX IF NOT EXISTS idx_media_blobs_kind_access ON media_blobs(kind, status, pinned_recall, last_accessed_at ASC, byte_size DESC);
+CREATE INDEX IF NOT EXISTS idx_media_blobs_storage_key ON media_blobs(storage_key, status) WHERE storage_key != '';
+`); err != nil {
+				return err
+			}
+
+			// 3. Add tasks.zalo_todo_id + index.
+			hasTodoCol, err := connTableHasColumn(ctx, conn, "tasks", "zalo_todo_id")
+			if err != nil {
+				return err
+			}
+			if !hasTodoCol {
+				if _, err := conn.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN zalo_todo_id TEXT NOT NULL DEFAULT '';`); err != nil {
+					return err
+				}
+			}
+			_, err = conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_tasks_todo ON tasks(account_id, zalo_todo_id) WHERE zalo_todo_id != '';`)
+			return err
+		},
+	},
 }
 
 func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -808,6 +911,42 @@ func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool
 	return false, rows.Err()
 }
 
+func connTableHasColumn(ctx context.Context, conn *sql.Conn, table, column string) (bool, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false, fmt.Errorf("inspect columns for %s: %w", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func checkForeignKeysConn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA foreign_key_check;`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.Next() {
+		var table, parent string
+		var rowid int64
+		var fkid int
+		if scanErr := rows.Scan(&table, &rowid, &parent, &fkid); scanErr == nil {
+			return fmt.Errorf("foreign key violation on table=%s rowid=%d parent=%s fkid=%d", table, rowid, parent, fkid)
+		}
+		return errors.New("foreign key violation detected by PRAGMA foreign_key_check")
+	}
+	return rows.Err()
+}
+
 func (d *DB) migrate(ctx context.Context) error {
 	if _, err := d.sqlDB.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -825,6 +964,12 @@ func (d *DB) migrate(ctx context.Context) error {
 
 	for _, m := range migrations {
 		if m.version <= current {
+			continue
+		}
+		if m.noFKFn != nil {
+			if err := d.migrateNoFK(ctx, m); err != nil {
+				return err
+			}
 			continue
 		}
 		tx, err := d.BeginImmediate(ctx)
@@ -850,5 +995,48 @@ func (d *DB) migrate(ctx context.Context) error {
 		d.MarkDirty()
 	}
 
+	return nil
+}
+
+func (d *DB) migrateNoFK(ctx context.Context, m migration) error {
+	conn, err := d.sqlDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("pin conn for migration %d: %w", m.version, err)
+	}
+	noFKCleanupCtx := context.WithoutCancel(ctx)
+	defer func() {
+		_, _ = conn.ExecContext(noFKCleanupCtx, `PRAGMA foreign_keys = ON;`)
+		_ = conn.Close()
+	}()
+
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = OFF;`); err != nil {
+		return fmt.Errorf("disable foreign_keys for migration %d: %w", m.version, err)
+	}
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE;`); err != nil {
+		return fmt.Errorf("begin migration %d: %w", m.version, err)
+	}
+	rollback := func() {
+		_, _ = conn.ExecContext(noFKCleanupCtx, `ROLLBACK;`)
+	}
+	if err := m.noFKFn(ctx, conn); err != nil {
+		rollback()
+		return fmt.Errorf("apply migration %d: %w", m.version, err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, time.Now().Unix()); err != nil {
+		rollback()
+		return fmt.Errorf("record migration %d: %w", m.version, err)
+	}
+	if err := checkForeignKeysConn(ctx, conn); err != nil {
+		rollback()
+		return fmt.Errorf("foreign_key_check after migration %d: %w", m.version, err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT;`); err != nil {
+		rollback()
+		return fmt.Errorf("commit migration %d: %w", m.version, err)
+	}
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = ON;`); err != nil {
+		return fmt.Errorf("re-enable foreign_keys after migration %d: %w", m.version, err)
+	}
+	d.MarkDirty()
 	return nil
 }

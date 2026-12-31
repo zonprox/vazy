@@ -3,6 +3,7 @@ import {
   CheckIcon,
   CopyIcon,
   Link2Icon,
+  LogOutIcon,
   MessageSquareIcon,
   PlusIcon,
   SearchIcon,
@@ -58,6 +59,8 @@ import {
 } from "@/components/ui/empty";
 import {
   Field,
+  FieldContent,
+  FieldDescription,
   FieldError,
   FieldGroup,
   FieldLabel,
@@ -84,6 +87,7 @@ import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -595,6 +599,9 @@ export function GroupsTab({
   const [confirmDeleteInvite, setConfirmDeleteInvite] = React.useState<ZaloGroupInviteDTO | null>(
     null,
   );
+  const [leaveTarget, setLeaveTarget] = React.useState<ZaloGroupDTO | null>(null);
+  const [leaveSilent, setLeaveSilent] = React.useState(false);
+  const [leavingGroup, setLeavingGroup] = React.useState(false);
 
   React.useEffect(() => {
     setQuery("");
@@ -604,6 +611,8 @@ export function GroupsTab({
     setJoinLinkOpen(false);
     setBusyInviteId(null);
     setConfirmDeleteInvite(null);
+    setLeaveTarget(null);
+    setLeaveSilent(false);
   }, [accountId]);
 
   React.useEffect(() => {
@@ -676,6 +685,24 @@ export function GroupsTab({
       });
     } finally {
       setBusyInviteId(null);
+    }
+  };
+
+  const handleConfirmLeaveGroup = async () => {
+    if (!leaveTarget || leavingGroup) return;
+    setLeavingGroup(true);
+    try {
+      await zaloApi.groups.leave(accountId, leaveTarget.group_id, leaveSilent);
+      toast.add({ title: t.common.savedToast, type: "success" });
+      setLeaveTarget(null);
+      await onReload();
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setLeavingGroup(false);
     }
   };
 
@@ -968,6 +995,21 @@ export function GroupsTab({
                         </ContextMenuItem>
                       ) : null}
                     </ContextMenuGroup>
+                    <ContextMenuSeparator />
+                    <ContextMenuGroup>
+                      <ContextMenuItem
+                        variant="destructive"
+                        onClick={() =>
+                          runDialogAction(() => {
+                            setLeaveSilent(false);
+                            setLeaveTarget(group);
+                          })
+                        }
+                      >
+                        <LogOutIcon aria-hidden="true" />
+                        <span>{t.inbox.leaveGroupAction}</span>
+                      </ContextMenuItem>
+                    </ContextMenuGroup>
                   </ContextMenuContent>
                 </ContextMenu>
               );
@@ -1015,6 +1057,44 @@ export function GroupsTab({
         busy={busyInviteId !== null}
         onConfirm={handleConfirmDeleteInvite}
       />
+
+      <ConfirmAlertDialog
+        open={leaveTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setLeaveTarget(null);
+        }}
+        title={
+          leaveTarget
+            ? interpolate(t.inbox.confirmLeaveGroupTitle, {
+                name: leaveTarget.name || leaveTarget.group_id,
+              })
+            : t.inbox.leaveGroupAction
+        }
+        description={t.inbox.confirmLeaveGroupDescription}
+        confirmLabel={t.inbox.leaveGroupAction}
+        confirmIcon={<LogOutIcon data-icon="inline-start" aria-hidden="true" />}
+        busy={leavingGroup}
+        onConfirm={handleConfirmLeaveGroup}
+      >
+        <Field
+          orientation="horizontal"
+          className="items-center justify-between pt-1"
+          data-disabled={leavingGroup || undefined}
+        >
+          <FieldContent>
+            <FieldLabel htmlFor="contacts-leave-group-silent">
+              {t.inbox.leaveSilentlyLabel}
+            </FieldLabel>
+            <FieldDescription>{t.inbox.leaveSilentlyHint}</FieldDescription>
+          </FieldContent>
+          <Switch
+            id="contacts-leave-group-silent"
+            checked={leaveSilent}
+            disabled={leavingGroup}
+            onCheckedChange={setLeaveSilent}
+          />
+        </Field>
+      </ConfirmAlertDialog>
     </div>
   );
 }

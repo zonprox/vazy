@@ -41,6 +41,18 @@ func (s *spyChatZaloMgr) CreateNote(context.Context, string, string, string, boo
 	return "note-pin-1", nil
 }
 
+func (s *spyChatZaloMgr) CreateFriendPin(context.Context, string, zalo.FriendPinInput) (string, error) {
+	return "friend-pin-1", nil
+}
+
+func (s *spyChatZaloMgr) UnpinGroupMessage(context.Context, string, string, string) error {
+	return nil
+}
+
+func (s *spyChatZaloMgr) UnpinFriendMessages(context.Context, string, string, []string) error {
+	return nil
+}
+
 func (s *spyChatZaloMgr) GetBoardList(context.Context, string, string) ([]zalo.BoardItem, error) {
 	return nil, nil
 }

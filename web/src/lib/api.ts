@@ -6,6 +6,7 @@ export type AccountStatus =
   | "connecting"
   | "connected"
   | "paused_duplicate_session"
+  | "session_expired"
   | "rate_limited"
   | "error";
 
@@ -56,6 +57,8 @@ export interface ZaloAccountDTO {
   avatar_url: string;
   has_proxy: boolean;
   has_session?: boolean;
+  auto_recover_kick: boolean;
+  ws_last_alive_ms: number;
   status: AccountStatus;
   last_error: string;
   enabled: boolean;
@@ -179,6 +182,9 @@ export interface MessageAttachmentDTO {
     | "call"
     | "card"
     | "bank_card"
+    | "location"
+    | "unsupported"
+    | "group_event"
     | "poll"
     | "note"
     | "reminder";
@@ -195,7 +201,7 @@ export interface MessageAttachmentDTO {
   href?: string;
   sticker_id?: number;
   sticker_cat_id?: number;
-  archive_status?: "stored" | "pending" | "too_large" | "failed" | "evicted" | undefined;
+  archive_status?: "stored" | "pending" | "too_large" | "failed" | "evicted" | "expired" | undefined;
   payload?: Record<string, unknown>;
 }
 
@@ -338,6 +344,8 @@ export interface TaskDTO {
   source_thread_original_name?: string;
   visibility: "private" | "shared";
   zalo_reminder_id: string;
+  zalo_todo_id?: string | undefined;
+  zalo_sync_fallback?: boolean | undefined;
   due_at: number;
   updated_at: number;
   last_followup_at?: number | undefined;
@@ -1092,10 +1100,26 @@ export const api = {
       }),
     update: (
       id: string,
-      body: { label?: string; color_tag?: string; proxy_url?: string; enabled?: boolean },
+      body: {
+        label?: string;
+        color_tag?: string;
+        proxy_url?: string;
+        enabled?: boolean;
+        auto_recover_kick?: boolean;
+      },
     ) =>
       requestJSON<{ account: ZaloAccountDTO }>(`/api/v1/zalo/accounts/${encodeURIComponent(id)}`, {
         method: "PATCH",
+        body: JSON.stringify(body),
+      }),
+    testProxy: (body: { proxy_url?: string; account_id?: string }) =>
+      requestJSON<{
+        ok: boolean;
+        latency_ms: number;
+        error_code?: string;
+        error?: string;
+      }>("/api/v1/zalo/proxy/test", {
+        method: "POST",
         body: JSON.stringify(body),
       }),
     reconnect: (id: string) =>
@@ -1347,6 +1371,25 @@ export const api = {
         has_more: Boolean(data?.has_more),
       };
     },
+    listRecalled: async (params?: {
+      account_id?: string;
+      thread_id?: string;
+      limit?: number;
+      signal?: AbortSignal;
+    }) => {
+      const qs = new URLSearchParams();
+      if (params?.account_id) qs.set("account_id", params.account_id);
+      if (params?.thread_id) qs.set("thread_id", params.thread_id);
+      if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+      const query = qs.toString();
+      return unwrapList<MessageDTO>(
+        await requestJSON<unknown>(
+          `/api/v1/inbox/recalled${query ? `?${query}` : ""}`,
+          params?.signal ? { signal: params.signal } : {},
+        ),
+        "messages",
+      );
+    },
     draftReplies: (
       accountId: string,
       threadId: string,
@@ -1415,8 +1458,9 @@ export const api = {
       visibility?: "private" | "shared";
       due_at?: number;
       source_thread_id?: string;
+      sync_to_zalo?: boolean;
     }) =>
-      requestJSON<{ task: TaskDTO }>("/api/v1/tasks", {
+      requestJSON<{ task: TaskDTO; zalo_sync_fallback?: boolean }>("/api/v1/tasks", {
         method: "POST",
         body: JSON.stringify(body),
       }),
@@ -1431,12 +1475,24 @@ export const api = {
         visibility?: "private" | "shared";
         due_at?: number;
         note?: string;
+        sync_to_zalo?: boolean;
       },
     ) =>
-      requestJSON<{ task: TaskDTO }>(`/api/v1/tasks/${encodeURIComponent(id)}`, {
-        method: "PATCH",
-        body: JSON.stringify(body),
-      }),
+      requestJSON<{ task: TaskDTO; zalo_sync_fallback?: boolean }>(
+        `/api/v1/tasks/${encodeURIComponent(id)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(body),
+        },
+      ),
+    syncZalo: (id: string) =>
+      requestJSON<{ task: TaskDTO; zalo_sync_fallback: boolean }>(
+        `/api/v1/tasks/${encodeURIComponent(id)}/sync-zalo`,
+        {
+          method: "POST",
+          body: "{}",
+        },
+      ),
     remove: (id: string) =>
       requestJSON<void>(`/api/v1/tasks/${encodeURIComponent(id)}`, {
         method: "DELETE",

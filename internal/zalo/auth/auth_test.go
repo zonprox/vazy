@@ -3,6 +3,7 @@ package auth
 import (
 	"encoding/base64"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -326,5 +327,100 @@ func TestValidateCheckSessionURL(t *testing.T) {
 		if err := validateCheckSessionURL(u, allowed); err == nil {
 			t.Fatalf("validateCheckSessionURL(%q) unexpectedly succeeded", bad)
 		}
+	}
+}
+
+func TestCookiesEqualAndRenewSession(t *testing.T) {
+	t.Parallel()
+
+	a := []CookieRecord{
+		{Name: "zpw_sek", Value: "v1", Domain: ".zalo.me", Path: "/", Secure: true},
+		{Name: "zpsid", Value: "s1", Domain: ".zalo.me", Path: "", Secure: false},
+	}
+	b := []CookieRecord{
+		{Name: "zpsid", Value: "s1", Domain: ".ZALO.ME", Path: "/", Secure: false},
+		{Name: "zpw_sek", Value: "v1", Domain: ".zalo.me", Path: "/", Secure: true},
+	}
+	if !CookiesEqual(a, b) {
+		t.Fatal("expected CookiesEqual to match regardless of order/case/default path")
+	}
+	b[0].Value = "s2"
+	if CookiesEqual(a, b) {
+		t.Fatal("expected CookiesEqual to detect changed cookie value")
+	}
+
+	// Missing ZpwKT or missing aext -> ErrRenewNotApplicable
+	if _, err := RenewSession(t.Context(), http.DefaultClient, PersistedSession{}); !errors.Is(err, ErrRenewNotApplicable) {
+		t.Fatalf("expected ErrRenewNotApplicable without zpw_kt, got %v", err)
+	}
+	if _, err := RenewSession(t.Context(), http.DefaultClient, PersistedSession{ZpwKT: "kt-1"}); !errors.Is(err, ErrRenewNotApplicable) {
+		t.Fatalf("expected ErrRenewNotApplicable without aext, got %v", err)
+	}
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	newEnk := base64.StdEncoding.EncodeToString([]byte("fedcba9876543210fedcba9876543210"))
+	var mode atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/exta/rnw" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		switch mode.Load() {
+		case 0:
+			// Success with encrypted inner envelope
+			inner, _ := json.Marshal(map[string]any{
+				"error_code": 0,
+				"data": map[string]any{
+					"zpw_sek": newEnk,
+					"zpw_kt":  "kt-new",
+					"end_ts":  1790000000000,
+				},
+			})
+			enc, _ := crypto.EncryptSessionPayload(zpwEnk, inner)
+			out, _ := json.Marshal(map[string]any{"error_code": 0, "data": enc})
+			_, _ = w.Write(out)
+		case 1:
+			// error_code 266 -> SkippedCode266 without error
+			_, _ = w.Write([]byte(`{"error_code":266,"error_message":"not needed","data":null}`))
+		case 2:
+			// error_code 600 -> ErrSessionExpired
+			_, _ = w.Write([]byte(`{"error_code":600,"error_message":"expired","data":null}`))
+		case 3:
+			// HTTP 401 -> ErrSessionExpired
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer srv.Close()
+
+	sess := PersistedSession{
+		IMEI:         "imei-rnw",
+		ZpwEnk:       zpwEnk,
+		ZpwKT:        "kt-old",
+		AuthEndTS:    1750000000,
+		ServiceMapV3: map[string][]string{"aext": {srv.URL}},
+	}
+
+	res, err := RenewSession(t.Context(), srv.Client(), sess)
+	if err != nil {
+		t.Fatalf("RenewSession success failed: %v", err)
+	}
+	if res.SkippedCode266 || res.ZpwEnk != newEnk || res.ZpwKT != "kt-new" || res.AuthEndTS != 1790000000 {
+		t.Fatalf("unexpected RenewResult: %+v", res)
+	}
+
+	mode.Store(1)
+	res266, err := RenewSession(t.Context(), srv.Client(), sess)
+	if err != nil || !res266.SkippedCode266 {
+		t.Fatalf("expected SkippedCode266=true, err=nil; got (%+v, %v)", res266, err)
+	}
+
+	mode.Store(2)
+	if _, err := RenewSession(t.Context(), srv.Client(), sess); !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("expected ErrSessionExpired on error_code 600, got %v", err)
+	}
+
+	mode.Store(3)
+	if _, err := RenewSession(t.Context(), srv.Client(), sess); !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("expected ErrSessionExpired on HTTP 401, got %v", err)
 	}
 }

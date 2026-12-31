@@ -314,6 +314,125 @@ func (m *Manager) GetReminderResponses(ctx context.Context, accountID, reminderI
 	return out, nil
 }
 
+func (m *Manager) ListGroupPins(ctx context.Context, accountID, groupID string) ([]BoardItem, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return nil, err
+	}
+	recs, err := cli.ListGroupPins(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	out := toBoardItems(recs)
+	m.persistBoardItemsDB(ctx, accountID, groupID, out)
+	return out, nil
+}
+
+func (m *Manager) UnpinGroupMessage(ctx context.Context, accountID, groupID, boardID string) error {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return err
+	}
+	if err := cli.UnpinGroupMessage(ctx, groupID, boardID); err != nil {
+		return err
+	}
+	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_boards WHERE account_id = ? AND thread_id = ? AND board_id = ?`, accountID, groupID, boardID)
+	m.db.MarkDirty()
+	return nil
+}
+
+func (m *Manager) CreateFriendPin(ctx context.Context, accountID string, req FriendPinInput) (string, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return "", err
+	}
+	boardID, err := cli.CreateFriendPin(ctx, api.FriendPinInput{
+		FriendUID:   req.FriendUID,
+		MsgID:       req.MsgID,
+		CliMsgID:    req.CliMsgID,
+		GlobalMsgID: req.GlobalMsgID,
+		MsgType:     req.MsgType,
+		Title:       req.Title,
+	})
+	if err != nil {
+		return "", err
+	}
+	if boardID != "" {
+		m.upsertBoardDB(ctx, accountID, req.FriendUID, boardID, "pinned_msg", req.Title, "", true, false, 0, 0, map[string]any{
+			fieldMsgID:      req.MsgID,
+			"cli_msg_id":    req.CliMsgID,
+			"global_msg_id": req.GlobalMsgID,
+		})
+	}
+	return boardID, nil
+}
+
+func (m *Manager) UnpinFriendMessages(ctx context.Context, accountID, friendUID string, boardIDs []string) error {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return err
+	}
+	if err := cli.UnpinFriendMessages(ctx, friendUID, boardIDs); err != nil {
+		return err
+	}
+	for _, bid := range boardIDs {
+		_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_boards WHERE account_id = ? AND thread_id = ? AND board_id = ?`, accountID, friendUID, bid)
+	}
+	m.db.MarkDirty()
+	return nil
+}
+
+func (m *Manager) ListPersonalTodos(ctx context.Context, accountID string) ([]PersonalTodoRecord, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return nil, err
+	}
+	recs, err := cli.ListPersonalTodos(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PersonalTodoRecord, len(recs))
+	for i, r := range recs {
+		out[i] = PersonalTodoRecord{
+			ID:        r.ID,
+			Title:     r.Title,
+			Content:   r.Content,
+			Completed: r.Completed,
+			DueAt:     r.DueAt,
+			CreatedAt: r.CreatedAt,
+		}
+	}
+	return out, nil
+}
+
+func (m *Manager) CreatePersonalTodo(ctx context.Context, accountID string, req PersonalTodoInput) (string, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return "", err
+	}
+	return cli.CreatePersonalTodo(ctx, api.PersonalTodoInput{
+		Title:   req.Title,
+		Content: req.Content,
+		DueAt:   req.DueAt,
+	})
+}
+
+func (m *Manager) UpdatePersonalTodoStatus(ctx context.Context, accountID, todoID string, completed bool) error {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return err
+	}
+	return cli.UpdatePersonalTodoStatus(ctx, todoID, completed)
+}
+
+func (m *Manager) DeletePersonalTodo(ctx context.Context, accountID, todoID string) error {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return err
+	}
+	return cli.DeletePersonalTodo(ctx, todoID)
+}
+
 func (m *Manager) persistBoardItemsDB(ctx context.Context, accountID, threadID string, items []BoardItem) {
 	pinnedMsgIDs := make([]string, 0, len(items))
 	pinnedCliIDs := make([]string, 0, len(items))
@@ -459,7 +578,7 @@ func (m *Manager) applyPinTopicControlDB(ctx context.Context, accountID, groupID
 	if topicID != "" {
 		if pinned {
 			m.upsertBoardDB(ctx, accountID, groupID, topicID, "pinned_msg", title, "", true, false, 0, 0, map[string]any{
-				"msg_id":        msgID,
+				fieldMsgID:      msgID,
 				"cli_msg_id":    cliID,
 				"global_msg_id": msgID,
 			})

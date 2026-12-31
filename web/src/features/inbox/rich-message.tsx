@@ -16,10 +16,12 @@ import {
   FileIcon,
   ForwardIcon,
   ImageIcon,
+  InfoIcon,
   LandmarkIcon,
   Link2Icon,
   ListChecksIcon,
   LockIcon,
+  MapPinIcon,
   MicIcon,
   MoreHorizontalIcon,
   PhoneCallIcon,
@@ -29,6 +31,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlusIcon,
+  QrCodeIcon,
   RefreshCwIcon,
   ReplyIcon,
   Share2Icon,
@@ -42,6 +45,7 @@ import {
   TrashIcon,
   TriangleAlertIcon,
   Undo2Icon,
+  UserPlusIcon,
   VideoIcon,
   VoteIcon,
 } from "lucide-react";
@@ -95,6 +99,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Marker, MarkerContent } from "@/components/ui/marker";
 import {
   Message,
   MessageAvatar,
@@ -156,6 +161,7 @@ import {
   ZALO_QUICK_REACTIONS,
   ZALO_REACTIONS,
   zaloApi,
+  type MessageStatusInfoDTO,
   type URLScanResultDTO,
   type ZaloPollDetailDTO,
   type ZaloReactionCategory,
@@ -185,6 +191,8 @@ interface RichMessageRowProps {
   isPinned?: boolean;
   preserveRecalled?: boolean;
   showLinkPreviews?: boolean;
+  activeAccountZaloUID?: string | undefined;
+  knownFriendUids?: ReadonlySet<string> | undefined;
   senderAvatarUrl?: string | undefined;
   memberNameById?: Record<string, string>;
   mentionAliasByUid?: Readonly<Record<string, string>>;
@@ -193,6 +201,8 @@ interface RichMessageRowProps {
   onOpenLightbox: (item: MediaLightboxItem) => void;
   onPreviewDocument: (item: DocumentPreviewItem) => void;
   onJumpToMessage: (zaloMsgId: string) => void;
+  onInspectContact?: ((accountId: string, userId: string, fallbackName?: string) => void) | undefined;
+  onAddFriend?: ((accountId: string, userId: string) => Promise<void>) | undefined;
   onReply: (msg: MessageDTO) => void;
   onReact: (msg: MessageDTO, reactionCode: string) => void;
   onForward: (msg: MessageDTO) => void;
@@ -208,6 +218,39 @@ interface RichMessageRowProps {
   onSharePoll: (pollId: number) => Promise<void>;
   onRetryFailed?: (msg: MessageDTO) => void;
   onDiscardFailed?: (msg: MessageDTO) => void;
+}
+
+const VIETNAM_BANK_BIN_NAMES: Readonly<Record<string, string>> = {
+  "970436": "Vietcombank",
+  "970415": "VietinBank",
+  "970418": "BIDV",
+  "970405": "Agribank",
+  "970407": "Techcombank",
+  "970422": "MB Bank",
+  "970432": "VPBank",
+  "970416": "ACB",
+  "970423": "TPBank",
+  "970403": "Sacombank",
+  "970441": "VIB",
+  "970437": "HDBank",
+  "970448": "OCB",
+  "970426": "MSB",
+  "970443": "SHB",
+  "970454": "BVBank",
+  "970429": "SCB",
+  "970414": "OceanBank",
+  "970440": "SeABank",
+};
+
+function parseFiniteCoord(raw: unknown): number {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : Number.NaN;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return Number.NaN;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : Number.NaN;
+  }
+  return Number.NaN;
 }
 
 // ============================================================================
@@ -363,6 +406,7 @@ function ResignableImage({
   height,
   preferStatic = false,
   recalledUnavailable = false,
+  expired = false,
   fileName,
   fileSize,
   resignedUrls,
@@ -378,6 +422,7 @@ function ResignableImage({
   height?: number | undefined;
   preferStatic?: boolean | undefined;
   recalledUnavailable?: boolean | undefined;
+  expired?: boolean | undefined;
   fileName?: string | undefined;
   fileSize?: number | undefined;
   resignedUrls: Record<string, string>;
@@ -394,6 +439,20 @@ function ResignableImage({
   );
   const displayUrl = resolveStickerDisplayUrl(effectiveUrl, preferStatic);
   const safeDisplayUrl = sanitizeImageSrc(displayUrl);
+
+  if (expired) {
+    return (
+      <Attachment state="idle" size="sm">
+        <AttachmentMedia variant="icon">
+          <ClockIcon aria-hidden="true" />
+        </AttachmentMedia>
+        <AttachmentContent>
+          <AttachmentTitle>{fileName || alt}</AttachmentTitle>
+          <AttachmentDescription>{t.inbox.mediaExpired}</AttachmentDescription>
+        </AttachmentContent>
+      </Attachment>
+    );
+  }
 
   if (failed || !safeDisplayUrl) {
     if (recalledUnavailable) {
@@ -476,6 +535,7 @@ function ResignableVideoPlayer({
   msgId,
   att,
   recalledUnavailable = false,
+  expired = false,
   resignedUrls,
   onResignMediaUrl,
 }: {
@@ -483,6 +543,7 @@ function ResignableVideoPlayer({
   msgId: string;
   att: MessageAttachmentDTO;
   recalledUnavailable?: boolean | undefined;
+  expired?: boolean | undefined;
   resignedUrls: Record<string, string>;
   onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
 }) {
@@ -495,6 +556,20 @@ function ResignableVideoPlayer({
     onResignMediaUrl,
   );
   const posterUrl = att.thumb_url ? (resignedUrls[att.thumb_url] ?? att.thumb_url) : undefined;
+
+  if (expired) {
+    return (
+      <Attachment state="idle" size="sm">
+        <AttachmentMedia variant="icon">
+          <ClockIcon aria-hidden="true" />
+        </AttachmentMedia>
+        <AttachmentContent>
+          <AttachmentTitle>{att.file_name || t.inbox.videoLabel}</AttachmentTitle>
+          <AttachmentDescription>{t.inbox.mediaExpired}</AttachmentDescription>
+        </AttachmentContent>
+      </Attachment>
+    );
+  }
 
   if (failed || !effectiveUrl) {
     if (recalledUnavailable) {
@@ -573,6 +648,7 @@ function ResignableAudioPlayer({
   msgId,
   att,
   recalledUnavailable = false,
+  expired = false,
   resignedUrls,
   onResignMediaUrl,
 }: {
@@ -580,6 +656,7 @@ function ResignableAudioPlayer({
   msgId: string;
   att: MessageAttachmentDTO;
   recalledUnavailable?: boolean | undefined;
+  expired?: boolean | undefined;
   resignedUrls: Record<string, string>;
   onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
 }) {
@@ -593,6 +670,20 @@ function ResignableAudioPlayer({
   );
 
   const safeAudioSrc = sanitizeSameOriginMediaUrl(effectiveUrl);
+
+  if (expired) {
+    return (
+      <Attachment state="idle" size="sm">
+        <AttachmentMedia variant="icon">
+          <ClockIcon aria-hidden="true" />
+        </AttachmentMedia>
+        <AttachmentContent>
+          <AttachmentTitle>{att.file_name || t.inbox.voiceLabel}</AttachmentTitle>
+          <AttachmentDescription>{t.inbox.mediaExpired}</AttachmentDescription>
+        </AttachmentContent>
+      </Attachment>
+    );
+  }
 
   if (failed || !safeAudioSrc) {
     if (recalledUnavailable) {
@@ -1093,6 +1184,157 @@ function InteractivePollCard({
 // Main Rich Message Row
 // ============================================================================
 
+function ContactCardAttachment({
+  accountId,
+  msgId,
+  att,
+  activeAccountZaloUID,
+  knownFriendUids,
+  resignedUrls,
+  onResignMediaUrl,
+  onOpenLightbox,
+  onInspectContact,
+  onAddFriend,
+}: {
+  accountId: string;
+  msgId: string;
+  att: MessageAttachmentDTO;
+  activeAccountZaloUID?: string | undefined;
+  knownFriendUids?: ReadonlySet<string> | undefined;
+  resignedUrls: Record<string, string>;
+  onResignMediaUrl: (accountId: string, url: string, msgId: string) => Promise<string | null>;
+  onOpenLightbox: (item: MediaLightboxItem) => void;
+  onInspectContact?: ((accountId: string, userId: string, fallbackName?: string) => void) | undefined;
+  onAddFriend?: ((accountId: string, userId: string) => Promise<void>) | undefined;
+}) {
+  const { t } = useI18n();
+  const [sendingRequest, setSendingRequest] = React.useState(false);
+  const [requestSent, setRequestSent] = React.useState(false);
+
+  const payload = att.payload ?? {};
+  const targetUid = String(payload.user_id || payload.uid || "").trim();
+  const cardName = String(att.title || payload.display_name || targetUid || t.inbox.zaloCardLabel);
+  const cardPhone = String(payload.phone_number || payload.phone || att.description || "").trim();
+  const rawAvatar = String(att.thumb_url || payload.avatar_url || payload.avatar || "").trim();
+  const avatarUrl = sanitizeImageSrc(rawAvatar) ?? "";
+  const rawQr = String(att.url || payload.qr_code_url || payload.qr_url || "").trim();
+  const qrUrl = sanitizeImageSrc(rawQr) ?? "";
+
+  const canAddFriend =
+    Boolean(onAddFriend) &&
+    targetUid.length > 0 &&
+    targetUid !== activeAccountZaloUID &&
+    !knownFriendUids?.has(targetUid);
+
+  const handleAddFriend = async () => {
+    if (!onAddFriend || !targetUid || sendingRequest || requestSent) return;
+    setSendingRequest(true);
+    try {
+      await onAddFriend(accountId, targetUid);
+      setRequestSent(true);
+    } finally {
+      setSendingRequest(false);
+    }
+  };
+
+  return (
+    <Card variant="surface" size="sm" className="w-full max-w-xs">
+      <CardHeader className="select-text">
+        <div className="flex items-center gap-2.5">
+          <div className="flex size-10 shrink-0 items-center justify-center overflow-clip rounded-full bg-muted">
+            {avatarUrl ? (
+              <ResignableImage
+                accountId={accountId}
+                msgId={msgId}
+                url={avatarUrl}
+                alt={cardName}
+                className="size-10 rounded-full object-cover"
+                resignedUrls={resignedUrls}
+                onResignMediaUrl={onResignMediaUrl}
+              />
+            ) : (
+              <ContactRoundIcon aria-hidden="true" className="size-5 text-muted-foreground" />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <CardDescription className="text-xs">{t.inbox.zaloCardLabel}</CardDescription>
+            <CardTitle className="truncate">{cardName}</CardTitle>
+          </div>
+        </div>
+      </CardHeader>
+      {cardPhone ? (
+        <CardContent className="select-text">
+          <Item variant="muted" size="xs" className="py-1.5">
+            <ItemContent>
+              <ItemTitle className="font-mono text-xs tabular-nums">{cardPhone}</ItemTitle>
+            </ItemContent>
+            <ItemActions>
+              <CopyButton value={cardPhone} label={t.common.copy} />
+            </ItemActions>
+          </Item>
+        </CardContent>
+      ) : null}
+      {(qrUrl || (targetUid && onInspectContact) || canAddFriend) ? (
+        <>
+          <Separator />
+          <CardFooter className="flex-wrap gap-1.5">
+            {qrUrl ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() =>
+                  onOpenLightbox({
+                    accountId,
+                    msgId,
+                    rawUrl: qrUrl,
+                    url: resignedUrls[qrUrl] ?? qrUrl,
+                    title: `${cardName} · ${t.inbox.qrCodeLabel}`,
+                  })
+                }
+              >
+                <QrCodeIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.inbox.qrCodeLabel}</span>
+              </Button>
+            ) : null}
+            {targetUid && onInspectContact ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => onInspectContact(accountId, targetUid, cardName)}
+              >
+                <ContactRoundIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{t.inbox.inspectContactAction}</span>
+              </Button>
+            ) : null}
+            {canAddFriend ? (
+              <Button
+                type="button"
+                variant="brand"
+                size="xs"
+                disabled={sendingRequest || requestSent}
+                onClick={() => void handleAddFriend()}
+              >
+                {sendingRequest ? (
+                  <Spinner data-icon="inline-start" />
+                ) : requestSent ? (
+                  <CheckIcon data-icon="inline-start" aria-hidden="true" />
+                ) : (
+                  <UserPlusIcon data-icon="inline-start" aria-hidden="true" />
+                )}
+                <span>
+                  {requestSent ? t.contacts.requestSentBadge : t.inbox.addFriendAction}
+                </span>
+              </Button>
+            ) : null}
+          </CardFooter>
+        </>
+      ) : null}
+    </Card>
+  );
+}
+
 export const RichMessageRow = React.memo(function RichMessageRow({
   message,
   isFirstInGroup,
@@ -1102,6 +1344,8 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   isPinned = false,
   preserveRecalled = true,
   showLinkPreviews = true,
+  activeAccountZaloUID,
+  knownFriendUids,
   senderAvatarUrl,
   memberNameById,
   mentionAliasByUid,
@@ -1110,6 +1354,8 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   onOpenLightbox,
   onPreviewDocument,
   onJumpToMessage,
+  onInspectContact,
+  onAddFriend,
   onReply,
   onReact,
   onForward,
@@ -1132,12 +1378,77 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   const [contextMenuOpen, setContextMenuOpen] = React.useState(false);
   const [reactionPickerOpen, setReactionPickerOpen] = React.useState(false);
   const [reactionCat, setReactionCat] = React.useState<"all" | ZaloReactionCategory>("all");
+  const [statusLoading, setStatusLoading] = React.useState(false);
+  const [statusInfo, setStatusInfo] = React.useState<MessageStatusInfoDTO | null>(null);
+  const [statusError, setStatusError] = React.useState<string | null>(null);
+
+  const loadDeliveryStatus = React.useCallback(async () => {
+    const msgId = message.zalo_msg_id || message.id;
+    if (!msgId || statusLoading) return;
+    setStatusLoading(true);
+    setStatusError(null);
+    try {
+      const info = await zaloApi.inbox.getMessageStatus(
+        message.account_id,
+        message.thread_id,
+        msgId,
+      );
+      setStatusInfo(info);
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : t.common.errorGeneric);
+    } finally {
+      setStatusLoading(false);
+    }
+  }, [message.account_id, message.id, message.thread_id, message.zalo_msg_id, statusLoading, t.common.errorGeneric]);
+
+  if (message.msg_type === "group_event") {
+    const groupEventAtt = (message.attachments ?? []).find((a) => a.kind === "group_event");
+    const payload = groupEventAtt?.payload ?? {};
+    const subType = typeof payload.sub_type === "string" ? payload.sub_type : "";
+    const actor =
+      (typeof payload.actor_name === "string" && payload.actor_name.trim()) ||
+      (typeof payload.actor_uid === "string" && payload.actor_uid.trim()) ||
+      t.inbox.youLabel;
+    const rawTargets = Array.isArray(payload.target_names)
+      ? payload.target_names.map((v) => String(v ?? "").trim()).filter(Boolean)
+      : Array.isArray(payload.target_uids)
+        ? payload.target_uids.map((v) => String(v ?? "").trim()).filter(Boolean)
+        : [];
+    const targets = rawTargets.join(", ") || actor;
+
+    let noticeText = message.content_text.trim();
+    if (subType === "join") {
+      noticeText = interpolate(t.inbox.groupEvents.join, { actor: actor, targets: targets });
+    } else if (subType === "leave") {
+      noticeText = interpolate(t.inbox.groupEvents.leave, { actor: actor });
+    } else if (subType === "remove_member") {
+      noticeText = interpolate(t.inbox.groupEvents.remove_member, { actor: actor, targets: targets });
+    } else if (subType === "add_admin") {
+      noticeText = interpolate(t.inbox.groupEvents.add_admin, { actor: actor, targets: targets });
+    } else if (subType === "remove_admin") {
+      noticeText = interpolate(t.inbox.groupEvents.remove_admin, { actor: actor, targets: targets });
+    } else if (subType === "change_owner") {
+      noticeText = interpolate(t.inbox.groupEvents.change_owner, { actor: actor, targets: targets });
+    } else if (subType === "disperse") {
+      noticeText = interpolate(t.inbox.groupEvents.disperse, { actor: actor });
+    } else if (!noticeText) {
+      noticeText = interpolate(t.inbox.groupEvents.generic, { actor: actor });
+    }
+
+    return (
+      <Marker id={`msg-${message.zalo_msg_id || message.id}`} variant="separator">
+        <MarkerContent>{noticeText}</MarkerContent>
+      </Marker>
+    );
+  }
 
   const isEncrypted = Boolean(message.is_encrypted || message.msg_type === "e2ee");
   const attachments = isEncrypted ? [] : (message.attachments ?? []);
   const callAttachment = attachments.find((a) => a.kind === "call");
+  const normalizedCallText = message.content_text.trim().toLowerCase();
   const isLegacyCallPlaceholder =
-    !isEncrypted && message.content_text.trim().toLowerCase() === "sendbubblemessage";
+    !isEncrypted &&
+    (normalizedCallText === "sendbubblemessage" || normalizedCallText === "sendgroupcallmessage");
   const isCallMessage = Boolean(callAttachment) || isLegacyCallPlaceholder;
   const callPayload = callAttachment?.payload ?? {};
   const callDirection =
@@ -1234,6 +1545,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
       message.is_recalled,
       att.archive_status,
     );
+    const isExpired = att.archive_status === "expired";
     switch (att.kind) {
       case "video":
         return (
@@ -1243,6 +1555,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             msgId={message.zalo_msg_id || message.id}
             att={att}
             recalledUnavailable={recalledUnavailable}
+            expired={isExpired}
             resignedUrls={resignedUrls}
             onResignMediaUrl={onResignMediaUrl}
           />
@@ -1255,6 +1568,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             msgId={message.zalo_msg_id || message.id}
             att={att}
             recalledUnavailable={recalledUnavailable}
+            expired={isExpired}
             resignedUrls={resignedUrls}
             onResignMediaUrl={onResignMediaUrl}
           />
@@ -1263,6 +1577,19 @@ export const RichMessageRow = React.memo(function RichMessageRow({
       case "gif": {
         const mediaUrl = att.url || att.thumb_url || "";
         const isSticker = att.kind === "sticker";
+        if (isExpired) {
+          return (
+            <Attachment key={key} state="idle" size="sm">
+              <AttachmentMedia variant="icon">
+                <ClockIcon aria-hidden="true" />
+              </AttachmentMedia>
+              <AttachmentContent>
+                <AttachmentTitle>{isSticker ? t.inbox.stickerLabel : t.inbox.gifLabel}</AttachmentTitle>
+                <AttachmentDescription>{t.inbox.mediaExpired}</AttachmentDescription>
+              </AttachmentContent>
+            </Attachment>
+          );
+        }
         if (isSticker && !mediaUrl) {
           return (
             <Attachment key={key} state="error" size="sm">
@@ -1354,39 +1681,39 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           />
         );
       }
-      case "card": {
-        const payload = att.payload ?? {};
-        const cardName = String(att.title ?? payload.display_name ?? payload.user_id ?? t.inbox.zaloCardLabel);
-        const cardPhone = String(payload.phone_number ?? att.description ?? "");
-        const safeThumb = sanitizeImageSrc(att.thumb_url);
+      case "card":
         return (
-          <Item key={key} variant="surface" size="sm" className="w-full max-w-xs flex-nowrap">
-            <ItemMedia>
-              <Avatar size="lg" className="shrink-0">
-                {safeThumb ? <AvatarImage src={safeThumb} alt="" /> : null}
-                <AvatarFallback>
-                  <ContactRoundIcon aria-hidden="true" />
-                </AvatarFallback>
-              </Avatar>
-            </ItemMedia>
-            <ItemContent className="min-w-0 select-text">
-              <ItemDescription className="text-xs">{t.inbox.zaloCardLabel}</ItemDescription>
-              <ItemTitle className="truncate text-sm">{cardName}</ItemTitle>
-              {cardPhone ? (
-                <ItemDescription className="truncate text-xs tabular-nums">
-                  {cardPhone}
-                </ItemDescription>
-              ) : null}
-            </ItemContent>
-          </Item>
+          <ContactCardAttachment
+            key={key}
+            accountId={message.account_id}
+            msgId={message.zalo_msg_id || message.id}
+            att={att}
+            activeAccountZaloUID={activeAccountZaloUID}
+            knownFriendUids={knownFriendUids}
+            resignedUrls={resignedUrls}
+            onResignMediaUrl={onResignMediaUrl}
+            onOpenLightbox={onOpenLightbox}
+            onInspectContact={onInspectContact}
+            onAddFriend={onAddFriend}
+          />
         );
-      }
       case "bank_card": {
         const payload = att.payload ?? {};
-        const bankName = String(payload.bank_name ?? att.title ?? t.inbox.bankCardLabel);
+        const bin = String(payload.bank_bin ?? payload.bin ?? "").trim();
+        const rawBankName = String(payload.bank_name || att.title || "").trim();
+        const bankName =
+          (rawBankName && rawBankName !== bin ? rawBankName : VIETNAM_BANK_BIN_NAMES[bin]) ||
+          rawBankName ||
+          (bin ? bin : t.inbox.bankCardLabel);
         const bankNum = String(payload.bank_number ?? "");
         const holder = String(payload.holder_name ?? "");
-        const amount = typeof payload.amount === "number" ? payload.amount : 0;
+        const parsedAmt =
+          typeof payload.amount === "number"
+            ? payload.amount
+            : typeof payload.amount === "string" && payload.amount.trim() !== ""
+              ? Number(payload.amount) || Number(payload.amount.replace(/[^\d.-]/g, ""))
+              : 0;
+        const amount = Number.isFinite(parsedAmt) && parsedAmt > 0 ? parsedAmt : 0;
         const note = String(payload.note ?? att.description ?? "");
         return (
           <Card key={key} variant="surface" size="sm" className="w-full max-w-xs">
@@ -1417,6 +1744,76 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               {note ? <p className="text-xs text-muted-foreground">{note}</p> : null}
             </CardContent>
           </Card>
+        );
+      }
+      case "location": {
+        const payload = att.payload ?? {};
+        const latVal = parseFiniteCoord(payload.lat ?? payload.latitude);
+        const lngVal = parseFiniteCoord(payload.lng ?? payload.longitude);
+        const hasCoords = Number.isFinite(latVal) && Number.isFinite(lngVal);
+        const title = String(att.title || payload.name || "").trim() || t.inbox.locationLabel;
+        const address = String(payload.address || att.description || "").trim();
+        const mapHref = isSafeExternalUrl(att.href)
+          ? att.href
+          : isSafeExternalUrl(att.url)
+            ? att.url
+            : hasCoords
+              ? `https://maps.google.com/?q=${latVal},${lngVal}`
+              : "";
+        return (
+          <Card key={key} variant="surface" size="sm" className="w-full max-w-xs">
+            <CardHeader className="select-text">
+              <CardTitle className="flex items-center gap-2">
+                <MapPinIcon aria-hidden="true" className="shrink-0 text-brand-text" />
+                <span className="truncate">{title}</span>
+              </CardTitle>
+              {address ? (
+                <CardDescription className="line-clamp-2 text-xs">{address}</CardDescription>
+              ) : null}
+            </CardHeader>
+            {hasCoords ? (
+              <CardContent className="select-text">
+                <p className="font-mono text-xs text-muted-foreground tabular-nums">
+                  {latVal.toFixed(5)}, {lngVal.toFixed(5)}
+                </p>
+              </CardContent>
+            ) : null}
+            {mapHref ? (
+              <>
+                <Separator />
+                <CardFooter>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    nativeButton={false}
+                    render={<a href={mapHref} target="_blank" rel="noopener noreferrer" />}
+                  >
+                    <ExternalLinkIcon data-icon="inline-start" aria-hidden="true" />
+                    <span>{t.inbox.openMapAction}</span>
+                  </Button>
+                </CardFooter>
+              </>
+            ) : null}
+          </Card>
+        );
+      }
+      case "unsupported": {
+        return (
+          <Item key={key} variant="surface" size="sm" className="w-full max-w-xs">
+            <ItemMedia variant="icon" tone="muted">
+              <InfoIcon aria-hidden="true" />
+            </ItemMedia>
+            <ItemContent>
+              <ItemTitle className="text-xs">
+                {att.title || t.inbox.unsupportedMessageNotice}
+              </ItemTitle>
+              {att.title ? (
+                <ItemDescription className="text-xs">
+                  {t.inbox.unsupportedMessageNotice}
+                </ItemDescription>
+              ) : null}
+            </ItemContent>
+          </Item>
         );
       }
       case "poll":
@@ -1487,8 +1884,12 @@ export const RichMessageRow = React.memo(function RichMessageRow({
           });
         };
         return (
-          <Attachment key={key} state={recalledUnavailable ? "error" : "done"} size="sm">
-            {canPreview ? (
+          <Attachment
+            key={key}
+            state={isExpired ? "idle" : recalledUnavailable ? "error" : "done"}
+            size="sm"
+          >
+            {canPreview && !isExpired ? (
               <AttachmentTrigger
                 aria-label={`${t.inbox.previewAction}: ${displayName}`}
                 onClick={openPreview}
@@ -1496,19 +1897,21 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               />
             ) : null}
             <AttachmentMedia variant="icon">
-              <FileIcon aria-hidden="true" />
+              {isExpired ? <ClockIcon aria-hidden="true" /> : <FileIcon aria-hidden="true" />}
             </AttachmentMedia>
             <AttachmentContent>
               <AttachmentTitle>{displayName}</AttachmentTitle>
               <AttachmentDescription>
-                {recalledUnavailable
-                  ? att.file_size
-                    ? `${sizeOrMime} · ${t.inbox.recalledMediaUnavailable}`
-                    : t.inbox.recalledMediaUnavailable
-                  : sizeOrMime}
+                {isExpired
+                  ? t.inbox.mediaExpired
+                  : recalledUnavailable
+                    ? att.file_size
+                      ? `${sizeOrMime} · ${t.inbox.recalledMediaUnavailable}`
+                      : t.inbox.recalledMediaUnavailable
+                    : sizeOrMime}
               </AttachmentDescription>
             </AttachmentContent>
-            {downloadUrl && !recalledUnavailable ? (
+            {downloadUrl && !recalledUnavailable && !isExpired ? (
               <AttachmentActions>
                 {canPreview ? (
                   <Tooltip>
@@ -2407,6 +2810,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                               message.is_recalled,
                               img.archive_status,
                             )}
+                            expired={img.archive_status === "expired"}
                             fileName={img.file_name}
                             fileSize={img.file_size}
                             className={images.length === 1 ? "max-h-72 w-full" : "h-32 w-full"}
@@ -2519,10 +2923,88 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               <MessageFooter className="gap-1.5">
                 <FormattedTimestamp value={message.sent_at} locale={locale} mode="time" />
                 {message.is_self && message.delivery_status ? (
-                  <span className="inline-flex items-center gap-1">
-                    {renderDeliveryIcon()}
-                    <span>{deliveryLabel()}</span>
-                  </span>
+                  message.zalo_msg_id || message.id ? (
+                    <Popover
+                      onOpenChange={(nextOpen) => {
+                        if (nextOpen) void loadDeliveryStatus();
+                      }}
+                    >
+                      <PopoverTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            aria-label={t.inbox.messageStatusAction}
+                            className="h-auto gap-1 px-1 py-0 text-xs text-muted-foreground"
+                          />
+                        }
+                      >
+                        {renderDeliveryIcon()}
+                        <span>{deliveryLabel()}</span>
+                      </PopoverTrigger>
+                      <PopoverContent align={align} className="w-60 gap-2 p-3">
+                        <PopoverHeader>
+                          <PopoverTitle className="text-xs font-medium">
+                            {t.inbox.messageStatusTitle}
+                          </PopoverTitle>
+                        </PopoverHeader>
+                        {statusLoading ? (
+                          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                            <Spinner />
+                            <span>{t.common.loading}</span>
+                          </div>
+                        ) : statusError ? (
+                          <p className="text-xs text-destructive-text">{statusError}</p>
+                        ) : statusInfo ? (
+                          <div className="flex flex-col gap-1.5 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-muted-foreground">
+                                {t.inbox.messageStatusDelivered}
+                              </span>
+                              <span className="font-medium tabular-nums">
+                                {statusInfo.delivered?.length
+                                  ? formatNumber(statusInfo.delivered.length, locale)
+                                  : statusInfo.status >= 1
+                                    ? t.inbox.deliveryDelivered
+                                    : t.inbox.messageStatusPending}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-muted-foreground">
+                                {t.inbox.messageStatusSeen}
+                              </span>
+                              <span className="font-medium tabular-nums">
+                                {statusInfo.seen?.length
+                                  ? formatNumber(statusInfo.seen.length, locale)
+                                  : statusInfo.status >= 2
+                                    ? t.inbox.deliverySeen
+                                    : "—"}
+                              </span>
+                            </div>
+                            {statusInfo.seen && statusInfo.seen.length > 0 ? (
+                              <ScrollArea className="max-h-28" viewportClassName="scroll-fade-y">
+                                <ul className="flex flex-col gap-0.5 pe-1 text-xs text-muted-foreground">
+                                  {statusInfo.seen.map((uid) => (
+                                    <li key={uid} className="truncate">
+                                      {memberNameById?.[uid] || uid}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </ScrollArea>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-muted-foreground">{deliveryLabel()}</p>
+                        )}
+                      </PopoverContent>
+                    </Popover>
+                  ) : (
+                    <span className="inline-flex items-center gap-1">
+                      {renderDeliveryIcon()}
+                      <span>{deliveryLabel()}</span>
+                    </span>
+                  )
                 ) : null}
                 {threadType === "group" && seenBy.length > 0 ? (
                   <Popover>

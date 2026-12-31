@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
+	"vazy/internal/zalo/antiban"
 	"vazy/internal/zalo/wire"
 )
 
@@ -77,8 +79,17 @@ type GiphyGif struct {
 	Height     int    `json:"height,omitempty"`
 }
 
-// GetStickerCategories fetches sticker category IDs/summaries (cached by TTL),
-// aligned with zca-js getStickerCategories.ts (/api/message/sticker/category/list/v2).
+// SendGIFInput captures parameters for SendGIF.
+type SendGIFInput struct {
+	URL        string
+	PreviewURL string
+	Width      int
+	Height     int
+	Title      string
+	TTL        int64
+}
+
+// GetStickerCategories fetches sticker category IDs/summaries (cached by TTL).
 func (c *Client) GetStickerCategories(ctx context.Context) ([]StickerCategory, error) {
 	const cacheKey = "sticker:categories"
 	if cached, ok := c.cacheGet(cacheKey); ok {
@@ -385,7 +396,7 @@ func (c *Client) GetStickerSuggestedKeywords(ctx context.Context) ([]string, err
 	return out, nil
 }
 
-// GetStickers fetches suggested stickers by keyword (matching zca-js getStickers.ts).
+// GetStickers fetches suggested stickers by keyword.
 func (c *Client) GetStickers(ctx context.Context, keyword string) ([]StickerItem, error) {
 	trimmed := strings.TrimSpace(keyword)
 	cacheKey := "sticker:get:" + trimmed
@@ -414,7 +425,7 @@ func (c *Client) GetStickers(ctx context.Context, keyword string) ([]StickerItem
 	return out, nil
 }
 
-// GetStickersDetail fetches full metadata for specific sticker IDs (matching zca-js getStickersDetail.ts),
+// GetStickersDetail fetches full metadata for specific sticker IDs,
 // serving cached per-sticker metadata before issuing upstream calls.
 func (c *Client) GetStickersDetail(ctx context.Context, stickerIDs []int) ([]StickerItem, error) {
 	if len(stickerIDs) == 0 {
@@ -492,7 +503,7 @@ func (c *Client) GetStickersDetail(ctx context.Context, stickerIDs []int) ([]Sti
 	return out, nil
 }
 
-// SearchSticker searches stickers by keyword (matching zca-js searchSticker.ts).
+// SearchSticker searches stickers by keyword.
 func (c *Client) SearchSticker(ctx context.Context, keyword string, page, count int) ([]StickerItem, error) {
 	if page <= 0 {
 		page = 1
@@ -543,7 +554,7 @@ func (c *Client) GetTenorStickerMapping(ctx context.Context, query string) ([]Gi
 	return out, nil
 }
 
-// GetGiphyCategories fetches Giphy GIF categories (matching zca-js getGiphyCategories.ts).
+// GetGiphyCategories fetches Giphy GIF categories.
 func (c *Client) GetGiphyCategories(ctx context.Context) ([]GiphyCategory, error) {
 	const cacheKey = "giphy:categories"
 	if cached, ok := c.cacheGet(cacheKey); ok {
@@ -592,7 +603,7 @@ func (c *Client) GetGiphyCategories(ctx context.Context) ([]GiphyCategory, error
 	return out, nil
 }
 
-// GetGiphyGifDictionaries fetches Giphy GIF dictionaries (matching zca-js getGiphyGifDictionaries.ts).
+// GetGiphyGifDictionaries fetches Giphy GIF dictionaries.
 func (c *Client) GetGiphyGifDictionaries(ctx context.Context, category string) ([]GiphyGif, error) {
 	trimmed := strings.TrimSpace(category)
 	cacheKey := "giphy:dict:" + trimmed
@@ -617,7 +628,7 @@ func (c *Client) GetGiphyGifDictionaries(ctx context.Context, category string) (
 	return out, nil
 }
 
-// GetGiphyGifTrending fetches trending Giphy GIFs (matching zca-js getGiphyGifTrending.ts).
+// GetGiphyGifTrending fetches trending Giphy GIFs.
 func (c *Client) GetGiphyGifTrending(ctx context.Context, offset, limit int) ([]GiphyGif, error) {
 	if limit <= 0 {
 		limit = 24
@@ -644,7 +655,7 @@ func (c *Client) GetGiphyGifTrending(ctx context.Context, offset, limit int) ([]
 	return out, nil
 }
 
-// SearchGiphyGif searches Giphy GIFs by keyword (matching zca-js searchGiphyGif.ts).
+// SearchGiphyGif searches Giphy GIFs by keyword.
 func (c *Client) SearchGiphyGif(ctx context.Context, query string, offset, limit int) ([]GiphyGif, error) {
 	if limit <= 0 {
 		limit = 24
@@ -670,6 +681,77 @@ func (c *Client) SearchGiphyGif(ctx context.Context, query string, offset, limit
 	}
 	c.cacheSet(cacheKey, out)
 	return out, nil
+}
+
+// SendGIF sends an animated GIF message via /api/message/gif (1-1) or /api/group/gif (group).
+func (c *Client) SendGIF(ctx context.Context, threadID, threadType string, in SendGIFInput) (string, error) {
+	threadID = strings.TrimSpace(threadID)
+	gifURL := strings.TrimSpace(in.URL)
+	if threadID == "" || gifURL == "" {
+		return "", errors.New("thread_id and gif url must not be empty")
+	}
+	cliID := newClientID()
+	previewURL := firstNonEmptyStr(in.PreviewURL, gifURL)
+	params := map[string]any{
+		"gifUrl":      gifURL,
+		"smallGifUrl": previewURL,
+		paramWidth:    in.Width,
+		paramHeight:   in.Height,
+		paramTitle:    strings.TrimSpace(in.Title),
+		paramClientID: cliID,
+		paramTTL:      in.TTL,
+	}
+	svc := svcChat
+	path := "/api/message/gif"
+	if threadType == threadTypeGroup {
+		svc = svcGroup
+		path = "/api/group/gif"
+		params[paramGroupID] = threadID
+		params["visibility"] = 0
+	} else {
+		params[paramToID] = threadID
+	}
+	data, err := c.DoClassEncryptedPOST(ctx, svc, path, antiban.ClassWrite, threadID, params)
+	if err != nil {
+		return "", err
+	}
+	var res struct {
+		MsgID wire.FlexibleString `json:"msgId"`
+	}
+	if err := json.Unmarshal(data, &res); err == nil && res.MsgID != "" {
+		return string(res.MsgID), nil
+	}
+	return cliID, nil
+}
+
+// GetPersonalizedStickers fetches the account's personalized sticker list.
+func (c *Client) GetPersonalizedStickers(ctx context.Context) ([]StickerItem, error) {
+	data, err := c.DoEncryptedGET(ctx, svcSticker, "/api/message/sticker/personalized/list", nil)
+	if err != nil {
+		return nil, err
+	}
+	return parseStickerList(data), nil
+}
+
+// UpdatePersonalizedStickers updates the account's personalized sticker IDs.
+func (c *Client) UpdatePersonalizedStickers(ctx context.Context, stickerIDs []int) error {
+	_, err := c.DoClassEncryptedPOST(ctx, svcSticker, "/api/message/sticker/personalized/update", antiban.ClassWrite, "", map[string]any{
+		"stickerIds": stickerIDs,
+		"sids":       stickerIDs,
+	})
+	return err
+}
+
+// GetStickerSuggestion fetches contextual sticker suggestions for keyword.
+func (c *Client) GetStickerSuggestion(ctx context.Context, keyword string) ([]StickerItem, error) {
+	data, err := c.DoEncryptedGET(ctx, svcSticker, "/api/message/sticker/suggestion", map[string]any{
+		paramKeyword:  strings.TrimSpace(keyword),
+		paramLanguage: c.sessionLang(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return parseStickerList(data), nil
 }
 
 type stickerWire struct {

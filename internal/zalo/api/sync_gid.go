@@ -10,7 +10,7 @@ import (
 	"vazy/internal/zalo/wire"
 )
 
-// EncryptGlobalID encrypts a raw user/group ID into a Zalo Global ID (matching zca-js encryptGlobalID.ts).
+// EncryptGlobalID encrypts a raw user/group ID into a Zalo Global ID.
 func (c *Client) EncryptGlobalID(ctx context.Context, id string) (string, error) {
 	trimmed := strings.TrimSpace(id)
 	if trimmed == "" {
@@ -51,7 +51,7 @@ func (c *Client) EncryptGlobalID(ctx context.Context, id string) (string, error)
 	return "", nil
 }
 
-// DecryptGlobalID resolves encrypted Zalo Global IDs back to plain user/group IDs (matching zca-js decryptGlobalID.ts).
+// DecryptGlobalID resolves encrypted Zalo Global IDs back to plain user/group IDs.
 func (c *Client) DecryptGlobalID(ctx context.Context, globalIDs []string) (map[string]string, error) {
 	if len(globalIDs) == 0 {
 		return nil, nil
@@ -79,8 +79,7 @@ func (c *Client) DecryptGlobalID(ctx context.Context, globalIDs []string) (map[s
 	return res, nil
 }
 
-// RequestOldMessages requests historical messages over WebSocket (cmds 510 user / 511 group, subCmd 1),
-// matching zca-js listen.ts requestOldMessages(threadType, lastMsgId).
+// RequestOldMessages requests historical messages over WebSocket (cmds 510 user / 511 group, subCmd 1).
 func (c *Client) RequestOldMessages(ctx context.Context, threadID, threadType, lastMsgID string) (jsontext.Value, error) {
 	wsTr, err := c.getWSTransport()
 	if err != nil {
@@ -105,8 +104,7 @@ func (c *Client) RequestOldMessages(ctx context.Context, threadID, threadType, l
 	return wsTr.RequestWS(ctx, cmd, 1, payload)
 }
 
-// RequestOldReactions requests historical reactions over WebSocket (cmds 610 user / 611 group, subCmd 1),
-// matching zca-js listen.ts requestOldReactions(threadType, lastMsgId).
+// RequestOldReactions requests historical reactions over WebSocket (cmds 610 user / 611 group, subCmd 1).
 func (c *Client) RequestOldReactions(ctx context.Context, threadType, lastMsgID string) (jsontext.Value, error) {
 	wsTr, err := c.getWSTransport()
 	if err != nil {

@@ -7,6 +7,8 @@ import (
 	"image/color"
 	"image/png"
 	"testing"
+
+	"vazy/internal/zalo"
 )
 
 func makePNGFrame(t *testing.T, w, h int, c color.NRGBA) []byte {
@@ -86,6 +88,19 @@ func TestCodecStickerURLsAndJXLCompat(t *testing.T) {
 	}
 	if orig, ch := ResolveZaloJXLCompatURL("https://evil.example.com/a.jxl", true); ch || orig != "https://evil.example.com/a.jxl" {
 		t.Fatalf("non-Zalo host must not rewrite JXL URL, got (%q, %v)", orig, ch)
+	}
+
+	// /jxl/ segment + .jxl extension + jxlstatus query param + userinfo rejection + .zdn.vn host
+	segURL := "https://b-f1-zpc.zdn.vn/jxl/4896608907741664546/abc.jxl?jxlstatus=1&w=800"
+	compatSeg, changedSeg := zalo.RewriteZaloJXLURL(segURL, true)
+	if !changedSeg || compatSeg != "https://b-f1-zpc.zdn.vn/jpg/4896608907741664546/abc.jpg?w=800" {
+		t.Fatalf("RewriteZaloJXLURL(segURL) = (%q, %v)", compatSeg, changedSeg)
+	}
+	if orig, ch := zalo.RewriteZaloJXLURL("https://user:pass@b-f1-zpc.zdn.vn/jxl/abc.jxl", true); ch || orig == "" {
+		t.Fatalf("userinfo JXL URL must not rewrite, got (%q, %v)", orig, ch)
+	}
+	if orig, ch := zalo.RewriteZaloJXLURL("https://b-f1-zpc.zdn.vn/jpg/abc.jpg?w=800", true); ch || orig != "https://b-f1-zpc.zdn.vn/jpg/abc.jpg?w=800" {
+		t.Fatalf("non-JXL URL must not report changed, got (%q, %v)", orig, ch)
 	}
 }
 

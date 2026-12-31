@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -95,7 +96,7 @@ func TestReactions56IconsAndNone(t *testing.T) {
 	t.Parallel()
 
 	if len(AllReactions) != 54 {
-		t.Fatalf("expected 54 canonical zca-js reactions in AllReactions, got %d", len(AllReactions))
+		t.Fatalf("expected 54 canonical reactions in AllReactions, got %d", len(AllReactions))
 	}
 	seen := make(map[ReactionIcon]struct{}, len(AllReactions))
 	for _, r := range AllReactions {
@@ -108,7 +109,7 @@ func TestReactions56IconsAndNone(t *testing.T) {
 			t.Fatalf("invalid LookupReaction(%q) = %+v", r, spec)
 		}
 	}
-	// Verify key zca-js wire rType values (addReaction.ts).
+	// Verify key Zalo wire rType values.
 	for icon, wantRType := range map[string]int{
 		"/-heart":  5,
 		"/-strong": 3,
@@ -167,6 +168,8 @@ func TestChatMediaStickerConversationDomains(t *testing.T) {
 			respondEnc(w, zpwEnk, map[string]any{"hasMore": 0, "msgs": []any{}})
 		case "/api/message/scanurl":
 			respondEnc(w, zpwEnk, map[string]any{"status": 0, "isSafe": true, "riskLevel": "safe"})
+		case "/api/friend/mget-qr":
+			respondEnc(w, zpwEnk, map[string]any{"u2": "https://qr.zalo/u2.png"})
 		case "/api/message/sticker/category/list/v2":
 			stickerCatCalls.Add(1)
 			respondEnc(w, zpwEnk, map[string]any{"list": []map[string]any{{"id": 10, "name": "Ami"}}})
@@ -384,7 +387,7 @@ func TestSocialGroupBoardProfileBusinessSyncDomains(t *testing.T) {
 		case "/api/social/profile/lastOnline":
 			respondEnc(w, zpwEnk, map[string]any{"lastOnline": 1700000, "isOnline": true, "settings": map[string]any{"show_online_status": 1}})
 		case "/api/friend/mget-qr":
-			respondEnc(w, zpwEnk, map[string]any{"u1": "https://qr.zalo/u1.png"})
+			respondEnc(w, zpwEnk, map[string]any{"u1": "https://qr.zalo/u1.png", "u2": "https://qr.zalo/u2.png"})
 		case "/api/friend/search/by-user-name":
 			respondEnc(w, zpwEnk, map[string]any{"userId": "u8", "displayName": "HandleUser"})
 		case "/api/friend/profile/multiget":
@@ -985,7 +988,7 @@ func TestStickerV2AndAliasListV2Pagination(t *testing.T) {
 	}
 }
 
-func TestSendLinkAndScanURLMatchZcaJSWireFormat(t *testing.T) {
+func TestSendLinkAndScanURLWireFormat(t *testing.T) {
 	t.Parallel()
 
 	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
@@ -1187,7 +1190,7 @@ func TestGetUserInfoChunkingUnchangedAndGetUnreadMarkTyped(t *testing.T) {
 	}
 }
 
-func TestFriendRequestsZcaJSProtocolAlignment(t *testing.T) {
+func TestFriendRequestsWireProtocolAlignment(t *testing.T) {
 	t.Parallel()
 
 	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
@@ -1239,7 +1242,7 @@ func TestFriendRequestsZcaJSProtocolAlignment(t *testing.T) {
 								"recommInfo": map[string]any{
 									"suggestWay": 0,
 									"source":     30,
-									"message":    "Xin chao tu zca-js",
+									"message":    "Xin chao ket ban",
 									"customText": nil,
 								},
 								"isSeenFriendReq": false,
@@ -1323,7 +1326,7 @@ func TestFriendRequestsZcaJSProtocolAlignment(t *testing.T) {
 
 	ctx := t.Context()
 
-	// 1. zca-js recommendsv2/list shape (nested dataInfo.recommType, recommInfo, bool isSeenFriendReq).
+	// 1. recommendsv2/list shape (nested dataInfo.recommType, recommInfo, bool isSeenFriendReq).
 	items, err := client.GetFriendRecommendations(ctx)
 	if err != nil {
 		t.Fatalf("GetFriendRecommendations: %v", err)
@@ -1331,7 +1334,7 @@ func TestFriendRequestsZcaJSProtocolAlignment(t *testing.T) {
 	if len(items) != 2 {
 		t.Fatalf("got %d items, want 2: %+v", len(items), items)
 	}
-	if items[0].UID != "u-in-1" || items[0].Type != 2 || items[0].Message != "Xin chao tu zca-js" || items[0].Source != 30 || items[0].CreatedAt != 1700001234 || items[0].IsSeen {
+	if items[0].UID != "u-in-1" || items[0].Type != 2 || items[0].Message != "Xin chao ket ban" || items[0].Source != 30 || items[0].CreatedAt != 1700001234 || items[0].IsSeen {
 		t.Fatalf("incoming item mismatch: %+v", items[0])
 	}
 	if items[1].UID != "u-rec-1" || items[1].Type != 1 || items[1].Message != "Goi y ket ban" || items[1].Source != 12 || items[1].CreatedAt != 1700005678 || !items[1].IsSeen {
@@ -1408,5 +1411,237 @@ func TestFriendRequestsZcaJSProtocolAlignment(t *testing.T) {
 	}
 	if !st.IsReceiving || st.IsRequested || st.IsFriend {
 		t.Fatalf("unexpected status: %+v", st)
+	}
+}
+
+func TestPhase1To4APIWirePayloads(t *testing.T) {
+	t.Parallel()
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	var (
+		captured       = make(map[string]map[string]any)
+		qrMode         atomic.Int32
+		todoReturnErr  atomic.Bool
+		lastMsgsUseAlt atomic.Bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var encParams string
+		if r.Method == http.MethodGet {
+			encParams = r.URL.Query().Get("params")
+		} else {
+			_ = r.ParseForm()
+			encParams = r.FormValue("params")
+		}
+		if encParams != "" {
+			if dec, err := crypto.DecryptSessionPayload(zpwEnk, encParams); err == nil {
+				var m map[string]any
+				if json.Unmarshal(dec, &m) == nil {
+					captured[r.URL.Path] = m
+				}
+			}
+		}
+		switch r.URL.Path {
+		case "/api/friend/mget-qr":
+			switch qrMode.Load() {
+			case 0:
+				respondEnc(w, zpwEnk, map[string]any{"u-card": "https://qr.zalo/u-card.png"})
+			default:
+				respondEnc(w, zpwEnk, map[string]any{})
+			}
+		case "/api/group/forward", "/api/message/forward",
+			"/api/message/sendfriend", "/api/group/sendfriend",
+			"/api/message/gif", "/api/group/gif":
+			respondEnc(w, zpwEnk, map[string]any{"msgId": "msg-ok"})
+		case "/api/group/leave", "/api/group/setting/update",
+			"/api/board/unpinv2", "/api/friendboard/multi_unpin",
+			"/api/message/sticker/personalized/update":
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/board/pin/list":
+			respondEnc(w, zpwEnk, map[string]any{"items": []map[string]any{
+				{"id": "pin-1", "boardType": 2, "msgId": "m-1", "title": "Pinned"},
+			}})
+		case "/api/friendboard/create":
+			respondEnc(w, zpwEnk, map[string]any{"id": "fb-pin-1"})
+		case "/api/board/personal/list":
+			if todoReturnErr.Load() {
+				env, _ := json.Marshal(map[string]any{"error_code": -69, "error_message": "unsupported"})
+				_, _ = w.Write(env)
+				return
+			}
+			respondEnc(w, zpwEnk, map[string]any{"items": []map[string]any{
+				{"id": "td-1", "title": "Review PR", "status": 0, "dueDate": 1700001000},
+			}})
+		case "/api/board/personal/todo/create":
+			if todoReturnErr.Load() {
+				env, _ := json.Marshal(map[string]any{"error_code": -69, "error_message": "unsupported"})
+				_, _ = w.Write(env)
+				return
+			}
+			respondEnc(w, zpwEnk, map[string]any{"id": "td-new"})
+		case "/api/board/personal/todo/status", "/api/board/personal/delete":
+			if todoReturnErr.Load() {
+				env, _ := json.Marshal(map[string]any{"error_code": -69, "error_message": "unsupported"})
+				_, _ = w.Write(env)
+				return
+			}
+			respondEnc(w, zpwEnk, map[string]any{"ok": true})
+		case "/api/message/getStatusMsg", "/api/group/getStatusMsg":
+			respondEnc(w, zpwEnk, map[string]any{"status": 2, "seenUids": []string{"u-2"}, "deliverUids": []string{"u-2", "u-3"}})
+		case "/api/preloadconvers/get-last-msgs":
+			if lastMsgsUseAlt.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			respondEnc(w, zpwEnk, map[string]any{
+				"msgs":      []map[string]any{{"msgId": "10", "uidFrom": "u-1", "idTo": "u-self", "msgType": "webchat", "content": "hi", "ts": 1000}},
+				"groupMsgs": []map[string]any{{"msgId": "11", "uidFrom": "u-2", "idTo": "g-1", "msgType": "webchat", "content": "hey", "ts": 1001}},
+			})
+		case "/api/message/sticker/personalized/list", "/api/message/sticker/suggestion":
+			respondEnc(w, zpwEnk, map[string]any{"list": []map[string]any{{"id": 777, "cateId": 12, "type": 1}}})
+		case "/api/friend/blocked/list":
+			respondEnc(w, zpwEnk, map[string]any{"list": []map[string]any{{"userId": "blk-1", "displayName": "Blocked User"}}})
+		case "/api/social/profile/extra":
+			respondEnc(w, zpwEnk, map[string]any{"bio": "Founder", "verified": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	lim := antiban.NewLimiter(antiban.Config{Capacity: 100, RefillPerSecond: 100, FailureThreshold: 5, OpenCooldown: time.Minute})
+	client, err := NewClient(srv.Client(), lim, auth.PersistedSession{
+		UID: "u-self", IMEI: "imei-x", ZpwEnk: zpwEnk, Language: "vi",
+		ServiceMapV3: map[string][]string{
+			svcChat: {srv.URL}, svcGroup: {srv.URL}, svcFile: {srv.URL},
+			svcFriend: {srv.URL}, svcGroupBoard: {srv.URL}, svcFriendBoard: {srv.URL},
+			svcConversation: {srv.URL}, svcSticker: {srv.URL}, svcProfile: {srv.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := t.Context()
+
+	// 1. SendCard auto-GetQR + group DoClassEncryptedPOSTExact omitting imei
+	if _, err := client.SendCard(ctx, SendCardInput{ThreadID: "g-1", ThreadType: "group", UserID: "u-card"}); err != nil {
+		t.Fatalf("SendCard group: %v", err)
+	}
+	gf := captured["/api/group/forward"]
+	if _, hasIMEI := gf["imei"]; hasIMEI {
+		t.Fatalf("group forward SendCard must omit imei: %+v", gf)
+	}
+	if gf["grid"] != "g-1" || gf["visibility"] != float64(0) {
+		t.Fatalf("unexpected group forward params: %+v", gf)
+	}
+	if msgInfo, _ := gf["msgInfo"].(string); !strings.Contains(msgInfo, "https://qr.zalo/u-card.png") {
+		t.Fatalf("expected auto-populated qrCodeUrl in msgInfo, got %q", msgInfo)
+	}
+	qrMode.Store(1)
+	if _, err := client.SendCard(ctx, SendCardInput{ThreadID: "u-1", ThreadType: "user", UserID: "u-card"}); err == nil {
+		t.Fatal("expected error when QRCodeURL cannot be resolved")
+	}
+
+	// 2. SendFriendCard (1-1 + group)
+	if _, err := client.SendFriendCard(ctx, SendCardNativeInput{ThreadID: "u-1", ThreadType: "user", UserID: "u-2", PhoneReq: true}); err != nil {
+		t.Fatalf("SendFriendCard 1-1: %v", err)
+	}
+	if sf := captured["/api/message/sendfriend"]; sf["toid"] != "u-1" || sf["userId"] != "u-2" || sf["phoneReq"] != float64(1) || sf["imei"] != "imei-x" {
+		t.Fatalf("unexpected /api/message/sendfriend params: %+v", sf)
+	}
+	if _, err := client.SendFriendCard(ctx, SendCardNativeInput{ThreadID: "g-1", ThreadType: "group", UserID: "u-2"}); err != nil {
+		t.Fatalf("SendFriendCard group: %v", err)
+	}
+	if gf2 := captured["/api/group/sendfriend"]; gf2["grid"] != "g-1" || gf2["visibility"] != float64(0) || gf2["phoneReq"] != float64(0) {
+		t.Fatalf("unexpected /api/group/sendfriend params: %+v", gf2)
+	}
+
+	// 3. LeaveGroup + LockViewMember
+	if err := client.LeaveGroup(ctx, "g-1", true); err != nil {
+		t.Fatalf("LeaveGroup: %v", err)
+	}
+	if lg := captured["/api/group/leave"]; lg["language"] != "vi" || lg["silent"] != float64(1) || lg["grids"] == nil {
+		t.Fatalf("unexpected LeaveGroup params: %+v", lg)
+	}
+	lockView := true
+	if err := client.UpdateGroupSettingsTyped(ctx, "g-1", GroupSettingsInput{LockViewMember: &lockView}); err != nil {
+		t.Fatalf("UpdateGroupSettingsTyped: %v", err)
+	}
+	if gs := captured["/api/group/setting/update"]; gs["lockViewMember"] != float64(1) {
+		t.Fatalf("expected lockViewMember=1, got %+v", gs)
+	}
+
+	// 4. ClientMessageType additions + GetMessageStatus + GetLastMsgs
+	for mt, want := range map[string]int{
+		"chat.link": 40, "web_link": 40,
+		"chat.undo": 45, "undo": 45,
+		"chat.webcontent": 52, "chat.webcontent.v2": 61,
+	} {
+		if got := ClientMessageType(mt); got != want {
+			t.Fatalf("ClientMessageType(%q) = %d, want %d", mt, got, want)
+		}
+	}
+	stMsg, err := client.GetMessageStatus(ctx, "g-1", "group", "m-99")
+	if err != nil || stMsg.Status != 2 || len(stMsg.Seen) != 1 || len(stMsg.Delivered) != 2 {
+		t.Fatalf("GetMessageStatus = (%+v, %v)", stMsg, err)
+	}
+	lastMsgs, err := client.GetLastMsgs(ctx, 1700000000000)
+	if err != nil || len(lastMsgs) != 2 || lastMsgs[1].Cmd != int(wire.CmdGroupMsg) {
+		t.Fatalf("GetLastMsgs = (%+v, %v)", lastMsgs, err)
+	}
+
+	// 5. Group & Friend pins + Personal To-Do + -69 sentinel
+	pins, err := client.ListGroupPins(ctx, "g-1")
+	if err != nil || len(pins) != 1 || pins[0].ID != "pin-1" {
+		t.Fatalf("ListGroupPins = (%+v, %v)", pins, err)
+	}
+	if err := client.UnpinGroupMessage(ctx, "g-1", "pin-1"); err != nil {
+		t.Fatalf("UnpinGroupMessage: %v", err)
+	}
+	if fbID, err := client.CreateFriendPin(ctx, FriendPinInput{FriendUID: "u-1", MsgID: "m-1", MsgType: "chat.link", Title: "Docs"}); err != nil || fbID != "fb-pin-1" {
+		t.Fatalf("CreateFriendPin = (%q, %v)", fbID, err)
+	}
+	if fp := captured["/api/friendboard/create"]; fp["msgType"] != float64(40) {
+		t.Fatalf("expected msgType=40 in friendboard/create, got %+v", fp)
+	}
+	if err := client.UnpinFriendMessages(ctx, "u-1", []string{"fb-pin-1"}); err != nil {
+		t.Fatalf("UnpinFriendMessages: %v", err)
+	}
+
+	todos, err := client.ListPersonalTodos(ctx)
+	if err != nil || len(todos) != 1 || todos[0].ID != "td-1" {
+		t.Fatalf("ListPersonalTodos = (%+v, %v)", todos, err)
+	}
+	if id, err := client.CreatePersonalTodo(ctx, PersonalTodoInput{Title: "Ship", DueAt: 1700002000}); err != nil || id != "td-new" {
+		t.Fatalf("CreatePersonalTodo = (%q, %v)", id, err)
+	}
+	if err := client.UpdatePersonalTodoStatus(ctx, "td-1", true); err != nil {
+		t.Fatalf("UpdatePersonalTodoStatus: %v", err)
+	}
+	if err := client.DeletePersonalTodo(ctx, "td-1"); err != nil {
+		t.Fatalf("DeletePersonalTodo: %v", err)
+	}
+	todoReturnErr.Store(true)
+	if _, err := client.ListPersonalTodos(ctx); !errors.Is(err, ErrPersonalTodoUnsupported) {
+		t.Fatalf("expected ErrPersonalTodoUnsupported on -69, got %v", err)
+	}
+
+	// 6. GIF, Personalized Stickers, Blocked Friends, Profile Extra
+	if _, err := client.SendGIF(ctx, "g-1", "group", SendGIFInput{URL: "https://giphy.com/a.gif"}); err != nil {
+		t.Fatalf("SendGIF: %v", err)
+	}
+	if pSt, err := client.GetPersonalizedStickers(ctx); err != nil || len(pSt) != 1 {
+		t.Fatalf("GetPersonalizedStickers = (%+v, %v)", pSt, err)
+	}
+	if err := client.UpdatePersonalizedStickers(ctx, []int{777}); err != nil {
+		t.Fatalf("UpdatePersonalizedStickers: %v", err)
+	}
+	if sSt, err := client.GetStickerSuggestion(ctx, "hi"); err != nil || len(sSt) != 1 {
+		t.Fatalf("GetStickerSuggestion = (%+v, %v)", sSt, err)
+	}
+	if blk, err := client.GetBlockedFriends(ctx); err != nil || len(blk) != 1 || blk[0].UID != "blk-1" {
+		t.Fatalf("GetBlockedFriends = (%+v, %v)", blk, err)
+	}
+	if ext, err := client.GetProfileExtra(ctx, "u-1"); err != nil || ext["bio"] != "Founder" {
+		t.Fatalf("GetProfileExtra = (%+v, %v)", ext, err)
 	}
 }

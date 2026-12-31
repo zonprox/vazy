@@ -185,6 +185,87 @@ func (s *Server) handleListFriends(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{keyFriends: out})
 }
 
+const (
+	socialNegativeCacheTTL        = 1 * time.Hour
+	socialNegativeCacheMaxEntries = 1024
+	socialOnlineFriendsNegKey     = "online_friends_unavailable"
+	socialCloseFriendsNegKey      = "close_friends_unavailable"
+)
+
+func (s *Server) isSocialNegativeCached(accountID, endpointKey string) bool {
+	if s == nil || accountID == "" || endpointKey == "" {
+		return false
+	}
+	cacheKey := accountID + ":" + endpointKey
+	now := time.Now()
+	s.negCacheMu.RLock()
+	exp, ok := s.negEndpointCache[cacheKey]
+	s.negCacheMu.RUnlock()
+	if !ok {
+		return false
+	}
+	if !now.Before(exp) {
+		s.negCacheMu.Lock()
+		if curExp, stillThere := s.negEndpointCache[cacheKey]; stillThere && !now.Before(curExp) {
+			delete(s.negEndpointCache, cacheKey)
+		}
+		s.negCacheMu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (s *Server) setSocialNegativeCache(accountID, endpointKey string) {
+	if s == nil || accountID == "" || endpointKey == "" {
+		return
+	}
+	now := time.Now()
+	s.negCacheMu.Lock()
+	if s.negEndpointCache == nil {
+		s.negEndpointCache = make(map[string]time.Time)
+	}
+	for k, exp := range s.negEndpointCache {
+		if !now.Before(exp) {
+			delete(s.negEndpointCache, k)
+		}
+	}
+	key := accountID + ":" + endpointKey
+	if _, exists := s.negEndpointCache[key]; !exists && len(s.negEndpointCache) >= socialNegativeCacheMaxEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, exp := range s.negEndpointCache {
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+			}
+		}
+		if oldestKey != "" {
+			delete(s.negEndpointCache, oldestKey)
+		}
+	}
+	s.negEndpointCache[key] = now.Add(socialNegativeCacheTTL)
+	s.negCacheMu.Unlock()
+}
+
+// ClearAccountSocialNegativeCache invalidates per-account 1h negative endpoint cache entries on reconnect/re-auth.
+func (s *Server) ClearAccountSocialNegativeCache(accountID string) {
+	if s == nil {
+		return
+	}
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return
+	}
+	prefix := accountID + ":"
+	s.negCacheMu.Lock()
+	for k := range s.negEndpointCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.negEndpointCache, k)
+		}
+	}
+	s.negCacheMu.Unlock()
+}
+
 func (s *Server) handleListOnlineFriends(w http.ResponseWriter, r *http.Request) {
 	if s.zaloMgr == nil {
 		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
@@ -195,12 +276,17 @@ func (s *Server) handleListOnlineFriends(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
 		return
 	}
+	if s.isSocialNegativeCached(accountID, socialOnlineFriendsNegKey) {
+		writeJSON(w, http.StatusOK, map[string]any{keyFriends: []any{}, keySupported: false})
+		return
+	}
 	fetchCtx, cancel := context.WithTimeout(r.Context(), presenceLiveFetchTimeout)
 	defer cancel()
 	uids, err := s.zaloMgr.GetFriendOnlines(fetchCtx, accountID)
 	if err != nil {
 		if api.IsHTTPNotFound(err) {
-			s.logger.Info("zalo optional endpoint unavailable", "account_id", accountID, "code", "online_friends_unavailable", "error", err)
+			s.setSocialNegativeCache(accountID, socialOnlineFriendsNegKey)
+			s.logger.Info("zalo optional endpoint unavailable", "account_id", accountID, "code", socialOnlineFriendsNegKey, "error", err)
 			writeJSON(w, http.StatusOK, map[string]any{keyFriends: []any{}, keySupported: false})
 			return
 		}
@@ -233,12 +319,17 @@ func (s *Server) handleListCloseFriends(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
 		return
 	}
+	if s.isSocialNegativeCached(accountID, socialCloseFriendsNegKey) {
+		writeJSON(w, http.StatusOK, map[string]any{keyFriends: []any{}, keySupported: false})
+		return
+	}
 	fetchCtx, cancel := context.WithTimeout(r.Context(), presenceLiveFetchTimeout)
 	defer cancel()
 	uids, err := s.zaloMgr.GetCloseFriends(fetchCtx, accountID)
 	if err != nil {
 		if api.IsHTTPNotFound(err) {
-			s.logger.Info("zalo optional endpoint unavailable", "account_id", accountID, "code", "close_friends_unavailable", "error", err)
+			s.setSocialNegativeCache(accountID, socialCloseFriendsNegKey)
+			s.logger.Info("zalo optional endpoint unavailable", "account_id", accountID, "code", socialCloseFriendsNegKey, "error", err)
 			writeJSON(w, http.StatusOK, map[string]any{keyFriends: []any{}, keySupported: false})
 			return
 		}
@@ -259,6 +350,58 @@ func (s *Server) handleListCloseFriends(w http.ResponseWriter, r *http.Request) 
 		out = append(out, s.toContactDTO(accountID, u, meta.alias, meta.zaloName, true, meta.isBlocked, meta.isFeedBlocked, meta.isOnline, meta.lastOnlineAt))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{keyFriends: out, keySupported: true})
+}
+
+func (s *Server) handleListBlockedFriends(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	fetchCtx, cancel := context.WithTimeout(r.Context(), presenceLiveFetchTimeout)
+	defer cancel()
+	users, err := s.zaloMgr.GetBlockedFriends(fetchCtx, accountID)
+	if err != nil {
+		s.writeZaloDomainError(w, "blocked_friends_failed", err)
+		return
+	}
+	persisted := s.loadPersistedContacts(r.Context(), accountID)
+	out := make([]map[string]any, 0, len(users))
+	for _, u := range users {
+		meta := persisted[u.UID]
+		out = append(out, s.toContactDTO(accountID, u, meta.alias, meta.zaloName, meta.isClose, true, meta.isFeedBlocked, meta.isOnline, meta.lastOnlineAt))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{keyFriends: out})
+}
+
+func (s *Server) handleGetProfileExtra(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	uid := strings.TrimSpace(r.PathValue("uid"))
+	if uid == "" {
+		writeError(w, http.StatusBadRequest, errCodeInvalidUserID, errMsgUserIDRequired)
+		return
+	}
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	extra, err := s.zaloMgr.GetProfileExtra(r.Context(), accountID, uid)
+	if err != nil {
+		s.writeZaloDomainError(w, "profile_extra_failed", err)
+		return
+	}
+	if extra == nil {
+		extra = map[string]any{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"extra": extra})
 }
 
 func (s *Server) handleSearchFriends(w http.ResponseWriter, r *http.Request) {

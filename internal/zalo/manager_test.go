@@ -2,6 +2,7 @@ package zalo
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
@@ -1061,7 +1062,7 @@ func TestManagerWSPipelineEvents601AndAllNineDomainFacades(t *testing.T) {
 		case "/api/social/profile/lastOnline":
 			writeEncryptedResp(w, zpwEnk, map[string]any{"lastOnline": 1700000000, "isOnline": true, "settings": map[string]any{"show_online_status": 1}})
 		case "/api/friend/mget-qr":
-			writeEncryptedResp(w, zpwEnk, map[string]any{"friend-1": "https://qr/1"})
+			writeEncryptedResp(w, zpwEnk, map[string]any{"friend-1": "https://qr/1", "friend-2": "https://qr/2"})
 		case "/api/friend/profile/get", "/api/friend/search/by-user-name":
 			writeEncryptedResp(w, zpwEnk, map[string]any{"userId": "friend-1", "displayName": "Minh Anh"})
 		case "/api/friend/profile/multiget":
@@ -2821,5 +2822,390 @@ func TestManagerFriendRequestWSAndDeduplication(t *testing.T) {
 	_ = db.SQL().QueryRowContext(ctx, `SELECT is_friend FROM zalo_contacts WHERE account_id = ? AND user_id = 'peer-42'`, acctID).Scan(&peerFriend)
 	if peerFriend != 0 {
 		t.Fatalf("expected peer-42 is_friend=0 after remove, got %d", peerFriend)
+	}
+}
+
+func TestManagerAutoRecoverKick3003AndCircuitBreaker(t *testing.T) {
+	t.Parallel()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "zalo_3003_recover.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	vault, err := storage.NewVault(db, testMasterKey())
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	var wsDialCount atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/login/getServerInfo":
+			_, _ = w.Write([]byte(`{"error_code":0,"data":{"sp_mtn":"1","bkt":"2","setttings":{}}}`))
+		case "/api/login/getLoginInfo":
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+			out, _ := json.Marshal(map[string]any{
+				"error_code": 0,
+				"data": map[string]any{
+					"uid":                "uid-3003-rec",
+					"zpw_enk":            zpwEnk,
+					"viewerkey":          "vk",
+					"zpw_ws":             []string{wsURL},
+					"zpw_service_map_v3": map[string][]string{"chat": {srv.URL}},
+				},
+			})
+			_, _ = w.Write(out)
+		case "/ws":
+			wsDialCount.Add(1)
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			ckBody, _ := json.Marshal(map[string]any{"key": zpwEnk})
+			_ = conn.Write(r.Context(), websocket.MessageBinary, wire.EncodeWSFrame(wire.WSFrame{
+				Version: 1, Cmd: wire.CmdCipherKey, SubCmd: 1, Body: ckBody,
+			}))
+			time.Sleep(15 * time.Millisecond)
+			_ = conn.Close(websocket.StatusCode(wire.CloseKickConn), "kicked")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	mgr, err := NewManager(db, vault, netguard.NewFetcher(), nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.SetEndpoints(auth.Endpoints{ChatBaseURL: srv.URL, IDBaseURL: srv.URL, JRBaseURL: srv.URL, WPABaseURL: srv.URL})
+	mgr.SetKickRecoveryTiming(40*time.Millisecond, 0)
+	if err := mgr.Start(t.Context()); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	defer func() { _ = mgr.Stop(t.Context()) }()
+
+	acctID, err := mgr.ImportCookieSession(t.Context(), "KickRecover", `{"zpw_sek":"sek-rec"}`, "imei-rec", "UA-rec", "")
+	if err != nil {
+		t.Fatalf("ImportCookieSession: %v", err)
+	}
+	dto, err := mgr.SetAccountAutoRecoverKick(t.Context(), acctID, true)
+	if err != nil || !dto.AutoRecoverKick {
+		t.Fatalf("SetAccountAutoRecoverKick = (%+v, %v)", dto, err)
+	}
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-mgr.Events():
+			if ev.AccountID == acctID && ev.Type == EventStatusChange && ev.NewStatus == StatusPausedDuplicateSession && ev.Reason == "kick_circuit_breaker" {
+				goto breakerTripped
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for kick_circuit_breaker; dials=%d", wsDialCount.Load())
+		}
+	}
+breakerTripped:
+	if wsDialCount.Load() < 2 {
+		t.Fatalf("expected at least 2 WS dials before circuit breaker tripped, got %d", wsDialCount.Load())
+	}
+	finalDTO, err := mgr.GetAccount(t.Context(), acctID)
+	if err != nil || finalDTO.Status != StatusPausedDuplicateSession || finalDTO.Enabled || finalDTO.LastError != "kick_circuit_breaker" {
+		t.Fatalf("unexpected account state after breaker: %+v (err=%v)", finalDTO, err)
+	}
+}
+
+func TestManagerProactiveRenewalCookieSyncAndSessionExpired(t *testing.T) {
+	t.Parallel()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "zalo_renew.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	vault, err := storage.NewVault(db, testMasterKey())
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	zpwEnk1 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	zpwEnk2 := base64.StdEncoding.EncodeToString([]byte("fedcba9876543210fedcba9876543210"))
+	var renewMode atomic.Int32
+	var bootstrapExpired atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/login/getServerInfo":
+			_, _ = w.Write([]byte(`{"error_code":0,"data":{"sp_mtn":"1","bkt":"2","setttings":{}}}`))
+		case "/api/login/getLoginInfo":
+			if bootstrapExpired.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{
+				Name:     "zpw_sek",
+				Value:    "cookie-v1",
+				Path:     "/",
+				Secure:   true,
+				HttpOnly: true,
+				SameSite: http.SameSiteStrictMode,
+			})
+			out, _ := json.Marshal(map[string]any{
+				"error_code": 0,
+				"data": map[string]any{
+					"uid":       "uid-rnw",
+					"zpw_enk":   zpwEnk1,
+					"zpw_kt":    "kt-1",
+					"viewerkey": "vk",
+					"settings":  map[string]any{"authen": map[string]any{"end_ts": time.Now().Add(24 * time.Hour).Unix()}},
+					"zpw_ws":    []string{"ws://127.0.0.1:1/ws"},
+				},
+			})
+			_, _ = w.Write(out)
+		case "/api/exta/rnw":
+			switch renewMode.Load() {
+			case 0: // 266 skip
+				out, _ := json.Marshal(map[string]any{"error_code": 266, "error_message": "skip"})
+				_, _ = w.Write(out)
+			case 1: // success
+				plain, _ := json.Marshal(map[string]any{
+					"zpw_enk": zpwEnk2,
+					"zpw_kt":  "kt-2",
+					"end_ts":  time.Now().Add(72 * time.Hour).Unix(),
+				})
+				enc, _ := crypto.EncryptSessionPayload(zpwEnk1, plain)
+				out, _ := json.Marshal(map[string]any{"error_code": 0, "data": enc})
+				_, _ = w.Write(out)
+			case 2: // 401 expired
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	mgr, err := NewManager(db, vault, netguard.NewFetcher(), nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.SetEndpoints(auth.Endpoints{ChatBaseURL: srv.URL, IDBaseURL: srv.URL, JRBaseURL: srv.URL, WPABaseURL: srv.URL})
+
+	ctx := t.Context()
+	now := time.Now().Unix()
+	acctID := "acct-rnw"
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, enabled, created_at, updated_at)
+		VALUES (?, 'uid-rnw', 'Rnw', 'imei-r', 'UA-r', 'connected', 1, ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	rt, err := newAccountRuntime(acctID, "uid-rnw", "Rnw", "blue", "imei-r", "UA-r", "", StatusConnected, "", true)
+	if err != nil {
+		t.Fatalf("newAccountRuntime: %v", err)
+	}
+	sess := auth.PersistedSession{
+		UID:       "uid-rnw",
+		IMEI:      "imei-r",
+		UserAgent: "UA-r",
+		ZpwEnk:    zpwEnk1,
+		ZpwKT:     "kt-1",
+		AuthEndTS: time.Now().Add(20 * time.Hour).Unix(),
+		ZpwWS:     []string{"ws://127.0.0.1:1/ws"},
+		ServiceMapV3: map[string][]string{
+			"aext": {srv.URL},
+			"chat": {srv.URL},
+		},
+	}
+	rt.session = &sess
+	rt.apiClient, _ = api.NewClient(rt.httpClient, rt.limiter, sess)
+	mgr.mu.Lock()
+	mgr.runtimes[acctID] = rt
+	mgr.mu.Unlock()
+
+	// 1. Code 266 keeps live session untouched.
+	if err := mgr.checkAndRenewSession(ctx, rt, time.Now()); err != nil {
+		t.Fatalf("code 266 checkAndRenewSession: %v", err)
+	}
+	if rt.session.ZpwKT != "kt-1" {
+		t.Fatalf("expected kt-1 preserved on 266, got %q", rt.session.ZpwKT)
+	}
+
+	// 2. Success after cooldown rotates ZpwEnk, ZpwKT, AuthEndTS.
+	rt.mu.Lock()
+	rt.lastRenewAt = time.Now().Add(-2 * time.Hour)
+	rt.mu.Unlock()
+	renewMode.Store(1)
+	if err := mgr.checkAndRenewSession(ctx, rt, time.Now()); err != nil {
+		t.Fatalf("success checkAndRenewSession: %v", err)
+	}
+	if rt.session.ZpwEnk != zpwEnk2 || rt.session.ZpwKT != "kt-2" {
+		t.Fatalf("expected rotated credentials, got %+v", rt.session)
+	}
+
+	// 3. ReconnectAccount returns ErrSessionExpired & marks StatusSessionExpired when bootstrap returns 401.
+	bootstrapExpired.Store(true)
+	if err := mgr.ReconnectAccount(ctx, acctID); !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("expected ErrSessionExpired from ReconnectAccount, got %v", err)
+	}
+	dto, err := mgr.GetAccount(ctx, acctID)
+	if err != nil || dto.Status != StatusSessionExpired || dto.Enabled {
+		t.Fatalf("expected session_expired and enabled=false, got %+v (err=%v)", dto, err)
+	}
+}
+
+type spyMediaArchiveSink struct {
+	mu       sync.Mutex
+	enqueued []MediaArchiveRequest
+}
+
+func (s *spyMediaArchiveSink) EnqueueMessageMedia(req MediaArchiveRequest) {
+	s.mu.Lock()
+	s.enqueued = append(s.enqueued, req)
+	s.mu.Unlock()
+}
+func (s *spyMediaArchiveSink) EmergencyRescue(context.Context, string, []string) {}
+func (s *spyMediaArchiveSink) DeleteAccountBlobs(context.Context, string) error  { return nil }
+
+func TestManagerOfflineCatchUpEchoDedupSyncTypeAndGroupEvent(t *testing.T) {
+	t.Parallel()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "zalo_m2_misc.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	vault, err := storage.NewVault(db, testMasterKey())
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/preloadconvers/get-last-msgs":
+			writeEncryptedResp(w, zpwEnk, map[string]any{
+				"msgs": []map[string]any{{
+					"msgId":   "catch-1",
+					"uidFrom": "peer-9",
+					"idTo":    "self-1",
+					"dName":   "Lan",
+					"msgType": "webchat",
+					"content": "Missed while offline",
+					"ts":      1700000005000,
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	mgr, err := NewManager(db, vault, netguard.NewFetcher(), nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	spySink := &spyMediaArchiveSink{}
+	mgr.SetMediaArchiveSink(spySink)
+
+	ctx := t.Context()
+	now := time.Now().Unix()
+	acctID := "acct-misc"
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, enabled, ws_last_alive_ms, created_at, updated_at)
+		VALUES (?, 'self-1', 'Misc', 'imei-m', 'UA-m', 'connected', 1, 1700000001000, ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO zalo_contacts (account_id, user_id, display_name, updated_at)
+		VALUES (?, 'actor-1', 'Minh', ?), (?, 'target-2', 'Hoa', ?)
+	`, acctID, now, acctID, now); err != nil {
+		t.Fatalf("insert contacts: %v", err)
+	}
+
+	rt, err := newAccountRuntime(acctID, "self-1", "Misc", "blue", "imei-m", "UA-m", "", StatusConnected, "", true)
+	if err != nil {
+		t.Fatalf("newAccountRuntime: %v", err)
+	}
+	rt.wsLastAliveMs.Store(1700000001000)
+	sess := auth.PersistedSession{
+		UID: "self-1", IMEI: "imei-m", ZpwEnk: zpwEnk,
+		ServiceMapV3: map[string][]string{"conversation": {srv.URL}, "chat": {srv.URL}},
+	}
+	rt.apiClient, _ = api.NewClient(rt.httpClient, newZeroJitterLimiter(), sess)
+	mgr.mu.Lock()
+	mgr.runtimes[acctID] = rt
+	mgr.mu.Unlock()
+
+	// 1. Offline catch-up persists missed message.
+	mgr.runOfflineCatchUp(ctx, rt, 1700000001000)
+	var caughtText string
+	if err := db.SQL().QueryRowContext(ctx, `SELECT content_text FROM messages WHERE account_id = ? AND zalo_msg_id = 'catch-1'`, acctID).Scan(&caughtText); err != nil || caughtText != "Missed while offline" {
+		t.Fatalf("expected catch-up message persisted, got (%q, %v)", caughtText, err)
+	}
+
+	// 2. Own-send echo dedup skips EnqueueMessageMedia for matching (account_id, zalo_msg_id).
+	mgr.recordOwnSendEcho(acctID, "echo-msg-1")
+	mgr.persistAndDispatchIncomingEvent(ctx, IncomingEvent{
+		AccountID: acctID, Type: EventMessage, ThreadID: "peer-9", ThreadType: "user",
+		ZaloMsgID: "echo-msg-1", SenderUID: "self-1", IsSelf: true, MsgType: "chat.photo",
+		Attachments: []AttachmentMeta{{Type: "image", URL: "https://photo.zadn.vn/1.jpg"}},
+		TimestampMs: now * 1000,
+	}, "[Photo]", false)
+	spySink.mu.Lock()
+	enqCount := len(spySink.enqueued)
+	spySink.mu.Unlock()
+	if enqCount != 0 {
+		t.Fatalf("expected own-send echo dedup to skip EnqueueMessageMedia, got %d", enqCount)
+	}
+
+	// 3. emitSyncMessages resolves Sync v2 numeric msgType via SyncMessageTypeToWire.
+	mgr.emitSyncMessages(ctx, acctID, "self-1", syncv2.SyncChunk{
+		Messages: []syncv2.DecodedMessage{{
+			ThreadID:   "peer-9",
+			ThreadType: "user",
+			MsgID:      "sync-photo-1",
+			SenderUID:  "peer-9",
+			MsgType:    1, // chat.photo
+			Content:    `{"href":"https://photo-stal-11.zdn.vn/gr/sync.jpg","thumb":"https://photo-stal-11.zdn.vn/gr/sync.jpg"}`,
+			Timestamp:  now * 1000,
+		}},
+	})
+	var syncMT string
+	if err := db.SQL().QueryRowContext(ctx, `SELECT msg_type FROM messages WHERE account_id = ? AND zalo_msg_id = 'sync-photo-1'`, acctID).Scan(&syncMT); err != nil || syncMT != "chat.photo" {
+		t.Fatalf("expected msg_type='chat.photo' from Sync v2 msgType=1, got (%q, %v)", syncMT, err)
+	}
+
+	// 4. handleGroupWSEvent persists synthetic group_event message with resolved actor & target names.
+	ctrlContent, err := wire.UnmarshalWSContent([]byte(`{
+		"controls": [{
+			"content": {
+				"act_type": "group",
+				"act": "join",
+				"data": {
+					"groupId": "grp-ev-1",
+					"actorUid": "actor-1",
+					"updateMembers": [{"id": "target-2", "dName": ""}],
+					"ts": 1700000010000
+				}
+			}
+		}]
+	}`))
+	if err != nil || len(ctrlContent.Controls) != 1 {
+		t.Fatalf("UnmarshalWSContent group join: (%d, %v)", len(ctrlContent.Controls), err)
+	}
+	mgr.handleGroupWSEvent(ctx, acctID, ws.Event{Kind: ws.EventKindGroupEvent, Control: &ctrlContent.Controls[0]})
+	var geAtts string
+	if err := db.SQL().QueryRowContext(ctx, `SELECT attachments_json FROM messages WHERE account_id = ? AND thread_id = 'grp-ev-1' AND msg_type = 'group_event'`, acctID).Scan(&geAtts); err != nil {
+		t.Fatalf("expected persisted group_event row: %v", err)
+	}
+	if !strings.Contains(geAtts, `"actor_name":"Minh"`) || !strings.Contains(geAtts, `"Hoa"`) {
+		t.Fatalf("expected resolved actor/target names in group_event attachments_json, got: %s", geAtts)
 	}
 }

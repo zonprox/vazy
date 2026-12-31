@@ -49,7 +49,15 @@ const (
 	stickerSpriteProbeTime   = 4 * time.Second
 	mimeOctetStream          = "application/octet-stream"
 	blobStatusStored         = "stored"
+	blobStatusExpired        = "expired"
+	mediaGoneCacheTTL        = 5 * time.Minute
+	mediaGoneMaxEntries      = 1024
 )
+
+type goneMediaEntry struct {
+	statusCode int
+	expiresAt  time.Time
+}
 
 type cachedMediaObject struct {
 	key       string
@@ -66,6 +74,7 @@ type mediaProxyCache struct {
 	maxObjectBytes int64
 	ttl            time.Duration
 	entries        map[string]*cachedMediaObject
+	gone           map[string]goneMediaEntry
 	order          *list.List // front = newest, back = oldest (FIFO O(1) eviction)
 	totalBytes     int64
 	hits           atomic.Uint64
@@ -80,6 +89,7 @@ func newMediaProxyCache() *mediaProxyCache {
 		maxObjectBytes: mediaCacheMaxObjectBytes,
 		ttl:            mediaCacheTTL,
 		entries:        make(map[string]*cachedMediaObject),
+		gone:           make(map[string]goneMediaEntry),
 		order:          list.New(),
 	}
 }
@@ -109,6 +119,7 @@ func (c *mediaProxyCache) Configure(enabled bool, maxBytes, maxObjectBytes int64
 
 	if !enabled {
 		clear(c.entries)
+		clear(c.gone)
 		c.order.Init()
 		c.totalBytes = 0
 		return
@@ -148,10 +159,57 @@ func (c *mediaProxyCache) Flush() (int, int64) {
 	removed := len(c.entries)
 	freed := c.totalBytes
 	clear(c.entries)
+	clear(c.gone)
 	c.order.Init()
 	c.totalBytes = 0
 	c.mu.Unlock()
 	return removed, freed
+}
+
+func (c *mediaProxyCache) getGone(key string, now time.Time) (int, bool) {
+	if c == nil || key == "" {
+		return 0, false
+	}
+	c.mu.RLock()
+	ent, ok := c.gone[key]
+	c.mu.RUnlock()
+	if !ok {
+		return 0, false
+	}
+	if !now.Before(ent.expiresAt) {
+		c.mu.Lock()
+		if cur, still := c.gone[key]; still && !now.Before(cur.expiresAt) {
+			delete(c.gone, key)
+		}
+		c.mu.Unlock()
+		return 0, false
+	}
+	return ent.statusCode, true
+}
+
+func (c *mediaProxyCache) setGone(key string, statusCode int, now time.Time) {
+	if c == nil || key == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.gone == nil {
+		c.gone = make(map[string]goneMediaEntry)
+	}
+	if len(c.gone) >= mediaGoneMaxEntries {
+		for k, ent := range c.gone {
+			if !now.Before(ent.expiresAt) {
+				delete(c.gone, k)
+			}
+		}
+		if len(c.gone) >= mediaGoneMaxEntries {
+			clear(c.gone)
+		}
+	}
+	c.gone[key] = goneMediaEntry{
+		statusCode: statusCode,
+		expiresAt:  now.Add(mediaGoneCacheTTL),
+	}
+	c.mu.Unlock()
 }
 
 func (c *mediaProxyCache) maxObjectBytesLimit() int64 {
@@ -622,6 +680,10 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 		WHERE id = ? AND (account_id = ? OR account_id = '')
 		LIMIT 1
 	`, effectiveBlobID, accountID).Scan(&blobAcct, &shaHex, &mimeType, &byteSize, &storageKey, &status)
+	if err == nil && status == blobStatusExpired {
+		writeError(w, http.StatusGone, "media_expired", "Media expired on upstream CDN")
+		return true
+	}
 	if err != nil || status != blobStatusStored || strings.TrimSpace(storageKey) == "" {
 		return false
 	}
@@ -881,6 +943,14 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	goneKey := accountID + "\x00gone\x00" + payload.URL
+	if s.mediaCache != nil {
+		if goneStatus, isGone := s.mediaCache.getGone(goneKey, time.Now()); isGone {
+			writeError(w, goneStatus, "media_expired", "Media expired on upstream CDN")
+			return
+		}
+	}
+
 	preferJXLCompat := !payload.DL && !strings.Contains(strings.ToLower(r.Header.Get("Accept")), "image/jxl")
 	fetchURL, hasJXLCompat := mediacodec.ResolveZaloJXLCompatURL(payload.URL, preferJXLCompat)
 	isZaloSticker := !payload.DL && rangeHeader == "" && isZaloStickerAssetURL(fetchURL)
@@ -922,7 +992,7 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if stErr != nil && !errors.Is(stErr, errBypassMediaCache) {
-			s.writeMediaProxyFetchError(w, accountID, targetHost, stErr)
+			s.writeMediaProxyPayloadFetchError(w, accountID, targetHost, payload.URL, stErr)
 			return
 		}
 	}
@@ -958,7 +1028,7 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if sfErr != nil && !errors.Is(sfErr, errBypassMediaCache) {
-			s.writeMediaProxyFetchError(w, accountID, targetHost, sfErr)
+			s.writeMediaProxyPayloadFetchError(w, accountID, targetHost, payload.URL, sfErr)
 			return
 		}
 	}
@@ -973,7 +1043,7 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 		streamRes, err = s.fetcher.FetchStream(r.Context(), payload.URL, maxBytes, rangeHeader)
 	}
 	if err != nil {
-		s.writeMediaProxyFetchError(w, accountID, targetHost, err)
+		s.writeMediaProxyPayloadFetchError(w, accountID, targetHost, payload.URL, err)
 		return
 	}
 	defer func() { _ = streamRes.Body.Close() }()
@@ -1648,6 +1718,11 @@ func sanitizePreviewQueryMIME(raw string) string {
 }
 
 func (s *Server) writeMediaProxyFetchError(w http.ResponseWriter, accountID, targetHost string, err error) {
+	s.writeMediaProxyPayloadFetchError(w, accountID, targetHost, "", err)
+}
+
+func (s *Server) writeMediaProxyPayloadFetchError(w http.ResponseWriter, accountID, targetHost, targetURL string, err error) {
+	var httpErr *netguard.HTTPStatusError
 	switch {
 	case errors.Is(err, netguard.ErrDisallowedURL), errors.Is(err, netguard.ErrDisallowedIP), errors.Is(err, netguard.ErrTooManyRedirects):
 		s.logger.Warn("media proxy SSRF blocked", "account_id", accountID, "host", targetHost, "error", err)
@@ -1658,6 +1733,12 @@ func (s *Server) writeMediaProxyFetchError(w http.ResponseWriter, accountID, tar
 		writeError(w, http.StatusRequestedRangeNotSatisfiable, "range_not_satisfiable", "Requested range not satisfiable")
 	case errors.Is(err, netguard.ErrTooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, "media_too_large", "Media exceeds size limit")
+	case errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusGone):
+		if s.mediaCache != nil && accountID != "" && targetURL != "" {
+			s.mediaCache.setGone(accountID+"\x00gone\x00"+targetURL, httpErr.StatusCode, time.Now())
+		}
+		s.logger.Info("media proxy upstream asset expired", "account_id", accountID, "host", targetHost, "status", httpErr.StatusCode)
+		writeError(w, httpErr.StatusCode, "media_expired", "Media expired on upstream CDN")
 	default:
 		s.logger.Warn("media proxy upstream fetch failed", "account_id", accountID, "host", targetHost, "error", err)
 		writeError(w, http.StatusBadGateway, "media_fetch_failed", "Failed to fetch upstream media")

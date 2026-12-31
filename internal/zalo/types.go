@@ -17,6 +17,7 @@ const (
 	StatusConnecting             AccountStatus = "connecting"
 	StatusConnected              AccountStatus = "connected"
 	StatusPausedDuplicateSession AccountStatus = "paused_duplicate_session"
+	StatusSessionExpired         AccountStatus = "session_expired"
 	StatusRateLimited            AccountStatus = "rate_limited"
 	StatusError                  AccountStatus = "error"
 )
@@ -256,6 +257,8 @@ type AccountDTO struct {
 	Status          AccountStatus `json:"status"`
 	LastError       string        `json:"last_error"`
 	Enabled         bool          `json:"enabled"`
+	AutoRecoverKick bool          `json:"auto_recover_kick"`
+	WSLastAliveMs   int64         `json:"ws_last_alive_ms"`
 	LastConnectedAt int64         `json:"last_connected_at"`
 }
 

@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -23,6 +25,13 @@ const (
 	DefaultBaseURL = "https://bot-api.zaloplatforms.com"
 	// MaxMessageUTF16Len is Zalo Bot Platform's per-message UTF-16 length limit.
 	MaxMessageUTF16Len = 2000
+
+	// MaxPhotoUploadBytes is the Official Zalo Bot Platform photo upload limit (15 MiB).
+	MaxPhotoUploadBytes = 15 << 20
+	// MaxVoiceUploadBytes is the Official Zalo Bot Platform voice upload limit (16 MiB).
+	MaxVoiceUploadBytes = 16 << 20
+	// MaxFileUploadBytes is the Official Zalo Bot Platform file upload limit (25 MiB).
+	MaxFileUploadBytes = 25 << 20
 
 	maxBotRespBytes = 4 << 20 // 4 MiB
 )
@@ -84,7 +93,7 @@ var (
 	ErrUpgradeRequired = errors.New("zalobot client upgrade required (426)")
 	// ErrQuotaExceeded indicates HTTP/API 429 rate/quota limit reached.
 	ErrQuotaExceeded = errors.New("zalobot monthly or rate quota exceeded (429)")
-	// ErrTransient indicates HTTP/API 503 or transient transport error.
+	// ErrTransient indicates HTTP/API 403/503 or transient transport error.
 	ErrTransient = errors.New("zalobot transient service error (503)")
 )
 
@@ -218,11 +227,15 @@ func (c *Client) SendMessage(ctx context.Context, token string, req SendMessageR
 	sent := make([]Message, 0, len(chunks))
 	parseMode := strings.TrimSpace(req.ParseMode)
 	hasParseMode := parseMode != ""
+	replyToMsgID := strings.TrimSpace(req.ReplyToMessageID)
 	for i, chunk := range chunks {
 		payload := SendMessageRequest{
 			ChatID:    req.ChatID,
 			Text:      chunk,
 			ParseMode: parseMode,
+		}
+		if i == 0 && replyToMsgID != "" {
+			payload.ReplyToMessageID = replyToMsgID
 		}
 		if !hasParseMode && i == 0 && len(req.TextStyles) > 0 && len(chunks) == 1 {
 			payload.TextStyles = req.TextStyles
@@ -245,6 +258,11 @@ func (c *Client) SendPhoto(ctx context.Context, token string, req SendPhotoReque
 	return out, nil
 }
 
+// SendPhotoBytes uploads photo bytes via multipart/form-data to /bot<token>/sendPhoto (max 15 MiB).
+func (c *Client) SendPhotoBytes(ctx context.Context, token, chatID, fileName string, data []byte, caption, replyToMsgID string) (*Message, error) {
+	return c.sendMultipart(ctx, token, "sendPhoto", "photo", "photo.jpg", MaxPhotoUploadBytes, chatID, fileName, data, caption, replyToMsgID)
+}
+
 // SendSticker calls /bot<token>/sendSticker.
 func (c *Client) SendSticker(ctx context.Context, token string, req SendStickerRequest) (Message, error) {
 	var out Message
@@ -263,6 +281,11 @@ func (c *Client) SendVoice(ctx context.Context, token string, req SendVoiceReque
 	return out, nil
 }
 
+// SendVoiceBytes uploads voice bytes via multipart/form-data to /bot<token>/sendVoice (max 16 MiB).
+func (c *Client) SendVoiceBytes(ctx context.Context, token, chatID, fileName string, data []byte, replyToMsgID string) (*Message, error) {
+	return c.sendMultipart(ctx, token, "sendVoice", "voice", "voice.aac", MaxVoiceUploadBytes, chatID, fileName, data, "", replyToMsgID)
+}
+
 // SendFile calls /bot<token>/sendFile.
 func (c *Client) SendFile(ctx context.Context, token string, req SendFileRequest) (Message, error) {
 	var out Message
@@ -270,6 +293,90 @@ func (c *Client) SendFile(ctx context.Context, token string, req SendFileRequest
 		return Message{}, err
 	}
 	return out, nil
+}
+
+// SendFileBytes uploads file bytes via multipart/form-data to /bot<token>/sendFile (max 25 MiB).
+func (c *Client) SendFileBytes(ctx context.Context, token, chatID, fileName string, data []byte, caption, replyToMsgID string) (*Message, error) {
+	return c.sendMultipart(ctx, token, "sendFile", "file", "file.bin", MaxFileUploadBytes, chatID, fileName, data, caption, replyToMsgID)
+}
+
+func (c *Client) sendMultipart(
+	ctx context.Context,
+	token, method, fieldName, defaultFileName string,
+	maxBytes int,
+	chatID, fileName string,
+	data []byte,
+	caption, replyToMsgID string,
+) (*Message, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("bot token must not be empty")
+	}
+	if strings.TrimSpace(chatID) == "" {
+		return nil, errors.New("chat_id must not be empty")
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%s payload must not be empty", fieldName)
+	}
+	if len(data) > maxBytes {
+		return nil, fmt.Errorf("%s payload size %d exceeds %d byte limit", fieldName, len(data), maxBytes)
+	}
+
+	safeName := sanitizeMultipartFileName(fileName, defaultFileName)
+	var body bytes.Buffer
+	body.Grow(len(data) + 512)
+	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("chat_id", strings.TrimSpace(chatID)); err != nil {
+		return nil, fmt.Errorf("write chat_id field: %w", err)
+	}
+	if strings.TrimSpace(caption) != "" {
+		if err := writer.WriteField("caption", caption); err != nil {
+			return nil, fmt.Errorf("write caption field: %w", err)
+		}
+	}
+	if strings.TrimSpace(replyToMsgID) != "" {
+		if err := writer.WriteField("reply_to_message_id", strings.TrimSpace(replyToMsgID)); err != nil {
+			return nil, fmt.Errorf("write reply_to_message_id field: %w", err)
+		}
+	}
+	part, err := writer.CreateFormFile(fieldName, safeName)
+	if err != nil {
+		return nil, fmt.Errorf("create %s form file: %w", fieldName, err)
+	}
+	if _, err := part.Write(data); err != nil {
+		return nil, fmt.Errorf("write %s form bytes: %w", fieldName, err)
+	}
+	if err := writer.Close(); err != nil {
+		return nil, fmt.Errorf("finalize %s multipart body: %w", method, err)
+	}
+
+	raw, err := c.doRaw(ctx, token, method, writer.FormDataContentType(), body.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	var out Message
+	if len(raw) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, fmt.Errorf("decode %s response: %w", method, err)
+		}
+	}
+	return &out, nil
+}
+
+func sanitizeMultipartFileName(raw, fallback string) string {
+	clean := strings.TrimSpace(raw)
+	clean = strings.ReplaceAll(clean, "\\", "/")
+	clean = path.Base(clean)
+	clean = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '"' || r == ';' {
+			return -1
+		}
+		return r
+	}, clean)
+	clean = strings.TrimSpace(clean)
+	if clean == "" || clean == "." || clean == ".." || clean == "/" {
+		return fallback
+	}
+	return clean
 }
 
 // SendChatAction calls /bot<token>/sendChatAction ("typing" | "upload_photo").
@@ -302,13 +409,20 @@ func (c *Client) callRaw(ctx context.Context, token, method string, body any) (j
 	if err != nil {
 		return nil, fmt.Errorf("marshal %s request: %w", method, err)
 	}
+	return c.doRaw(ctx, token, method, "application/json", reqBytes)
+}
+
+func (c *Client) doRaw(ctx context.Context, token, method, contentType string, reqBytes []byte) (jsontext.Value, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("bot token must not be empty")
+	}
 
 	endpoint := fmt.Sprintf("%s/bot%s/%s", c.baseURL, token, method)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBytes))
 	if err != nil {
 		return nil, fmt.Errorf("build %s request: %w", method, sanitizeBotError(err, token))
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -357,11 +471,15 @@ func (c *Client) callRaw(ctx context.Context, token, method string, body any) (j
 				case http.StatusServiceUnavailable:
 					return nil, ErrTransient
 				default:
-					return nil, &APIError{
+					apiErr := &APIError{
 						ErrorCode:   code,
 						Description: sanitizeBotDescription(env.Description, token),
 						HTTPStatus:  resp.StatusCode,
 					}
+					if code == http.StatusForbidden || resp.StatusCode == http.StatusForbidden {
+						return nil, fmt.Errorf("%w: %w", ErrTransient, apiErr)
+					}
+					return nil, apiErr
 				}
 			}
 			return env.Result, nil
@@ -369,11 +487,15 @@ func (c *Client) callRaw(ctx context.Context, token, method string, body any) (j
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &APIError{
+		apiErr := &APIError{
 			ErrorCode:   resp.StatusCode,
 			Description: sanitizeBotDescription(string(respBytes), token),
 			HTTPStatus:  resp.StatusCode,
 		}
+		if resp.StatusCode == http.StatusForbidden {
+			return nil, fmt.Errorf("%w: %w", ErrTransient, apiErr)
+		}
+		return nil, apiErr
 	}
 	return jsontext.Value(respBytes), nil
 }

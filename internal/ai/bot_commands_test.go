@@ -665,3 +665,179 @@ func TestBotProgressCommandAndCrossAccountIsolation(t *testing.T) {
 		t.Fatalf("cross-account /progress must NOT mutate t2, got (%+v, %v)", gotT2, err)
 	}
 }
+
+type reconnectTestZaloMgr struct {
+	zalo.AccountManager
+	mu          sync.Mutex
+	reconnected []string
+	errByID     map[string]error
+}
+
+func (r *reconnectTestZaloMgr) Events() <-chan zalo.IncomingEvent { return nil }
+
+func (r *reconnectTestZaloMgr) ReconnectAccount(_ context.Context, accountID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reconnected = append(r.reconnected, accountID)
+	return r.errByID[accountID]
+}
+
+func TestBotReconnectCommand(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db, err := storage.Open(ctx, filepath.Join(t.TempDir(), "reconnect_cmd.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 1)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	now := time.Now().Unix()
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO admin_accounts (id, username, display_name, password_hash, preferred_locale, created_at, updated_at)
+		VALUES (1, 'admin', 'Admin', 'hash', 'en', ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("insert admin: %v", err)
+	}
+	for _, row := range []struct {
+		id, label, status string
+	}{
+		{"acct-1", "Work", string(zalo.StatusPausedDuplicateSession)},
+		{"acct-2", "Personal", string(zalo.StatusConnected)},
+	} {
+		if _, err := db.SQL().ExecContext(ctx, `
+			INSERT INTO zalo_accounts (id, label, imei, user_agent, status, created_at, updated_at)
+			VALUES (?, ?, 'imei', 'ua', ?, ?, ?)
+		`, row.id, row.label, row.status, now, now); err != nil {
+			t.Fatalf("insert account %s: %v", row.id, err)
+		}
+	}
+
+	var botMu sync.Mutex
+	var replies []string
+	botAPISrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		method := strings.TrimPrefix(r.URL.Path, "/bot555:rec-tok/")
+		var result any
+		switch method {
+		case "getMe":
+			result = zalobot.BotInfo{ID: "bz-rec", AccountName: "RecBot", AccountType: "BOT"}
+		case "setWebhook", "deleteWebhook", "sendChatAction":
+			result = true
+		case "sendMessage":
+			var req zalobot.SendMessageRequest
+			_ = json.Unmarshal(raw, &req)
+			botMu.Lock()
+			replies = append(replies, req.Text)
+			botMu.Unlock()
+			result = zalobot.Message{MessageID: "out-" + uuid.NewV7().String(), Chat: zalobot.Chat{ID: req.ChatID}, Text: req.Text}
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		out, _ := json.Marshal(map[string]any{"ok": true, "result": result})
+		_, _ = w.Write(out)
+	}))
+	defer botAPISrv.Close()
+
+	botMgr, err := zalobot.NewManager(db, vault, zalobot.NewClient(botAPISrv.URL, botAPISrv.Client()), "https://vazy.example.com", nil)
+	if err != nil {
+		t.Fatalf("zalobot.NewManager: %v", err)
+	}
+	if err := botMgr.Start(ctx); err != nil {
+		t.Fatalf("botMgr.Start: %v", err)
+	}
+	defer func() { _ = botMgr.Stop(context.Background()) }()
+
+	reg, err := NewRegistry(ctx, db, vault, "")
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", time.Now)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	taskSvc, err := task.NewService(db, nil, time.Now)
+	if err != nil {
+		t.Fatalf("task.NewService: %v", err)
+	}
+	zm := &reconnectTestZaloMgr{
+		errByID: map[string]error{
+			"acct-2": fmt.Errorf("bootstrap: %w", zalo.ErrSessionExpired),
+		},
+	}
+	appQ, err := approval.NewQueue(db, zm, pol, taskSvc, time.Now)
+	if err != nil {
+		t.Fatalf("approval.NewQueue: %v", err)
+	}
+	agent, err := NewAgent(db, reg, pol, appQ, taskSvc, zm, botMgr, nil, nil, AgentConfig{})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	agent.RegisterBotRoutes(botMgr, BotRouteDeps{})
+
+	secret := strings.Repeat("r", 20)
+	bot, err := botMgr.CreateBot(ctx, zalobot.CreateBotRequest{
+		Label:         "GlobalBot",
+		BotToken:      "555:rec-tok",
+		Mode:          zalobot.ModeWebhook,
+		OwnerIDs:      []string{"owner-1"},
+		WebhookSecret: secret,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	sendAndAwait := func(text string, wantReplies int) string {
+		upd := zalobot.Update{
+			EventName: "message.received",
+			Message: &zalobot.Message{
+				MessageID: uuid.NewV7().String(),
+				From:      zalobot.User{ID: "owner-1", DisplayName: "Owner"},
+				Chat:      zalobot.Chat{ID: "chat-1", ChatType: "PRIVATE"},
+				Text:      text,
+			},
+		}
+		raw, _ := json.Marshal(upd)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/webhooks/zalobot/"+bot.ID, strings.NewReader(string(raw)))
+		req.Header.Set(zalobot.WebhookSecretHeader, secret)
+		rec := httptest.NewRecorder()
+		botMgr.ServeWebhook(rec, req, bot.ID)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ServeWebhook(%q) = %d", text, rec.Code)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			botMu.Lock()
+			if len(replies) >= wantReplies {
+				out := replies[wantReplies-1]
+				botMu.Unlock()
+				return out
+			}
+			botMu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for reply #%d for %q", wantReplies, text)
+		return ""
+	}
+
+	// 1. Bare /reconnect auto-selects the single paused account (acct-1).
+	rep1 := sendAndAwait("/reconnect", 1)
+	if !strings.Contains(rep1, "Reconnecting *Work*") {
+		t.Fatalf("unexpected bare /reconnect reply: %q", rep1)
+	}
+
+	// 2. Explicit /reconnect Personal returns friendly QR relink guidance on ErrSessionExpired.
+	rep2 := sendAndAwait("/reconnect Personal", 2)
+	if !strings.Contains(strings.ToLower(rep2), "qr") || !strings.Contains(rep2, "Personal") {
+		t.Fatalf("expected QR relink guidance on ErrSessionExpired, got %q", rep2)
+	}
+}

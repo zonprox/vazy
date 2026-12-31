@@ -703,6 +703,45 @@ func (m *BotManager) SendFile(ctx context.Context, botID string, req SendFileReq
 	return nil
 }
 
+// SendPhotoBytes uploads photo bytes through botID with rate/quota tracking and 429 handling.
+func (m *BotManager) SendPhotoBytes(ctx context.Context, botID, chatID, fileName string, data []byte, caption, replyToMsgID string) error {
+	rt, token, err := m.prepareOutboundBot(botID)
+	if err != nil {
+		return err
+	}
+	if _, err := m.client.SendPhotoBytes(ctx, token, chatID, fileName, data, caption, replyToMsgID); err != nil {
+		return m.handleOutboundError(ctx, rt, err)
+	}
+	m.incrementMonthlySent(ctx, botID, 1)
+	return nil
+}
+
+// SendVoiceBytes uploads voice bytes through botID with rate/quota tracking and 429 handling.
+func (m *BotManager) SendVoiceBytes(ctx context.Context, botID, chatID, fileName string, data []byte, replyToMsgID string) error {
+	rt, token, err := m.prepareOutboundBot(botID)
+	if err != nil {
+		return err
+	}
+	if _, err := m.client.SendVoiceBytes(ctx, token, chatID, fileName, data, replyToMsgID); err != nil {
+		return m.handleOutboundError(ctx, rt, err)
+	}
+	m.incrementMonthlySent(ctx, botID, 1)
+	return nil
+}
+
+// SendFileBytes uploads file bytes through botID with rate/quota tracking and 429 handling.
+func (m *BotManager) SendFileBytes(ctx context.Context, botID, chatID, fileName string, data []byte, caption, replyToMsgID string) error {
+	rt, token, err := m.prepareOutboundBot(botID)
+	if err != nil {
+		return err
+	}
+	if _, err := m.client.SendFileBytes(ctx, token, chatID, fileName, data, caption, replyToMsgID); err != nil {
+		return m.handleOutboundError(ctx, rt, err)
+	}
+	m.incrementMonthlySent(ctx, botID, 1)
+	return nil
+}
+
 // SendChatAction emits a chat action ("typing" | "upload_photo") through botID.
 func (m *BotManager) SendChatAction(ctx context.Context, botID, chatID, action string) error {
 	rt, token, err := m.prepareOutboundBot(botID)

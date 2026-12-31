@@ -97,6 +97,9 @@ interface WorkspaceContextValue {
   pendingInboxTarget: InboxThreadTarget | null;
   openInboxThread: (accountId: string, threadId: string) => void;
   consumePendingInboxTarget: () => void;
+  relinkAccountId: string | null;
+  requestRelinkQR: (accountId: string) => void;
+  clearRelinkQR: () => void;
   refreshAuth: () => Promise<AuthStatusResponse | null>;
   refreshAccounts: () => Promise<void>;
   refreshPendingCount: () => Promise<void>;
@@ -129,6 +132,7 @@ export function WorkspaceProvider({
   const [accountsError, setAccountsError] = React.useState<string | null>(null);
   const [activeAccountId, setActiveAccountId] = React.useState<string | null>(null);
   const [pendingInboxTarget, setPendingInboxTarget] = React.useState<InboxThreadTarget | null>(null);
+  const [relinkAccountId, setRelinkAccountId] = React.useState<string | null>(null);
   const [pendingCount, setPendingCount] = React.useState(0);
   const [syncProgressByAccount, setSyncProgressByAccount] = React.useState<
     Record<string, SyncProgressState>
@@ -176,6 +180,14 @@ export function WorkspaceProvider({
 
   const consumePendingInboxTarget = React.useCallback(() => {
     setPendingInboxTarget(null);
+  }, []);
+
+  const requestRelinkQR = React.useCallback((accountId: string) => {
+    setRelinkAccountId(accountId);
+  }, []);
+
+  const clearRelinkQR = React.useCallback(() => {
+    setRelinkAccountId(null);
   }, []);
 
   React.useEffect(() => {
@@ -830,6 +842,9 @@ export function WorkspaceProvider({
       pendingInboxTarget,
       openInboxThread,
       consumePendingInboxTarget,
+      relinkAccountId,
+      requestRelinkQR,
+      clearRelinkQR,
       refreshAuth,
       refreshAccounts,
       refreshPendingCount,
@@ -853,6 +868,9 @@ export function WorkspaceProvider({
       pendingInboxTarget,
       openInboxThread,
       consumePendingInboxTarget,
+      relinkAccountId,
+      requestRelinkQR,
+      clearRelinkQR,
       refreshAuth,
       refreshAccounts,
       refreshPendingCount,

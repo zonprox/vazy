@@ -16,10 +16,16 @@ import {
   RefreshCwIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
+  Undo2Icon,
   XIcon,
 } from "lucide-react";
 import { AccountBadge } from "@/components/account-badge";
+import {
+  AccountReconnectBanner,
+  isReconnectBannerAccount,
+} from "@/components/account-reconnect-banner";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
+import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { OnlineStatusIndicator } from "@/components/online-status";
@@ -29,7 +35,15 @@ import { Avatar, AvatarBadge, AvatarFallback, AvatarImage } from "@/components/u
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
-import { Item, ItemActions, ItemContent, ItemMedia } from "@/components/ui/item";
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemMedia,
+  ItemTitle,
+} from "@/components/ui/item";
 import {
   Card,
   CardAction,
@@ -95,6 +109,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import {
   Sheet,
@@ -194,6 +209,12 @@ const DocumentPreviewDialog = React.lazy(() =>
 );
 const ConfirmActionDialog = React.lazy(() =>
   import("./inbox-modals").then((m) => ({ default: m.ConfirmActionDialog })),
+);
+
+const FriendDetailDialog = React.lazy(() =>
+  import("@/features/contacts/friend-detail-dialog").then((m) => ({
+    default: m.FriendDetailDialog,
+  })),
 );
 
 function MessageScrollerJumpBridge({
@@ -300,6 +321,11 @@ interface PreviewLabels {
   voice: string;
   sticker: string;
   gif: string;
+  card: string;
+  bankCard: string;
+  location: string;
+  unsupported: string;
+  groupEvent: string;
   attachment: string;
 }
 
@@ -309,6 +335,9 @@ function isCallMessageDTO(msg: MessageDTO): boolean {
 
 function buildPreviewFromMessage(msg: MessageDTO, labels: PreviewLabels): string {
   if (msg.is_encrypted || msg.msg_type === "e2ee") return "";
+  if (msg.msg_type === "group_event") {
+    return msg.content_text.trim() || `[${labels.groupEvent}]`;
+  }
   if (msg.content_text.trim().length > 0) return msg.content_text;
   const firstAtt = msg.attachments?.[0];
   if (!firstAtt) return msg.media_extract || "";
@@ -325,9 +354,53 @@ function buildPreviewFromMessage(msg: MessageDTO, labels: PreviewLabels): string
       return `[${labels.sticker}]`;
     case "gif":
       return `[${labels.gif}]`;
+    case "card":
+      return firstAtt.title || `[${labels.card}]`;
+    case "bank_card":
+      return firstAtt.title || `[${labels.bankCard}]`;
+    case "location":
+      return firstAtt.title || `[${labels.location}]`;
+    case "unsupported":
+      return `[${labels.unsupported}]`;
     default:
       return firstAtt.title || firstAtt.file_name || `[${labels.attachment}]`;
   }
+}
+
+async function probeVideoFileMetadata(
+  file: File,
+): Promise<{ duration_ms?: number; width?: number; height?: number }> {
+  if (typeof document === "undefined" || typeof URL === "undefined") return {};
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const video = document.createElement("video");
+    video.preload = "metadata";
+    let settled = false;
+    const finish = (meta: { duration_ms?: number; width?: number; height?: number }) => {
+      if (settled) return;
+      settled = true;
+      URL.revokeObjectURL(objectUrl);
+      resolve(meta);
+    };
+    const timer = window.setTimeout(() => finish({}), 2500);
+    video.onloadedmetadata = () => {
+      window.clearTimeout(timer);
+      const durationMs =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? Math.round(video.duration * 1000)
+          : undefined;
+      finish({
+        ...(durationMs ? { duration_ms: durationMs } : {}),
+        ...(video.videoWidth > 0 ? { width: video.videoWidth } : {}),
+        ...(video.videoHeight > 0 ? { height: video.videoHeight } : {}),
+      });
+    };
+    video.onerror = () => {
+      window.clearTimeout(timer);
+      finish({});
+    };
+    video.src = objectUrl;
+  });
 }
 
 function extractMessageDTOFromPayload(
@@ -659,6 +732,11 @@ export default function InboxView() {
       voice: t.inbox.voiceLabel,
       sticker: t.inbox.stickerLabel,
       gif: t.inbox.gifLabel,
+      card: t.inbox.zaloCardLabel,
+      bankCard: t.inbox.bankCardLabel,
+      location: t.inbox.locationLabel,
+      unsupported: t.inbox.unsupportedMessageNotice,
+      groupEvent: t.inbox.groupMembersTab,
       attachment: t.inbox.attachmentLabel,
     }),
     [
@@ -668,9 +746,26 @@ export default function InboxView() {
       t.inbox.voiceLabel,
       t.inbox.stickerLabel,
       t.inbox.gifLabel,
+      t.inbox.zaloCardLabel,
+      t.inbox.bankCardLabel,
+      t.inbox.locationLabel,
+      t.inbox.unsupportedMessageNotice,
+      t.inbox.groupMembersTab,
       t.inbox.attachmentLabel,
     ],
   );
+  const [recalledOpen, setRecalledOpen] = React.useState(false);
+  const [recalledMessages, setRecalledMessages] = React.useState<MessageDTO[]>([]);
+  const [loadingRecalled, setLoadingRecalled] = React.useState(false);
+  const [recalledError, setRecalledError] = React.useState<string | null>(null);
+  const [inspectedContact, setInspectedContact] = React.useState<{
+    accountId: string;
+    contact: ZaloContactDTO;
+  } | null>(null);
+  const [inspectedMounted, setInspectedMounted] = React.useState(false);
+  React.useEffect(() => {
+    if (inspectedContact !== null) setInspectedMounted(true);
+  }, [inspectedContact]);
   const previewLabelsRef = React.useRef(previewLabels);
   React.useLayoutEffect(() => {
     editingApprovalIdRef.current = editingApprovalId;
@@ -3111,6 +3206,9 @@ export default function InboxView() {
         },
       ]);
       try {
+        const isVideoFile =
+          file.type.startsWith("video/") || /\.(mp4|mov|webm|m4v)$/i.test(file.name);
+        const videoMeta = isVideoFile ? await probeVideoFileMetadata(file) : {};
         const form = new FormData();
         form.append("file", file);
         const uploaded = await zaloApi.inbox.uploadAttachment(aid, tid, form);
@@ -3119,6 +3217,9 @@ export default function InboxView() {
           uploaded.mime_type || file.type,
           uploaded.file_name || file.name,
         );
+        const width = uploaded.width || videoMeta.width;
+        const height = uploaded.height || videoMeta.height;
+        const durationMs = uploaded.duration_ms || videoMeta.duration_ms;
         const att: MessageAttachmentDTO = {
           id: uploaded.file_id || localId,
           kind,
@@ -3127,9 +3228,9 @@ export default function InboxView() {
           file_name: uploaded.file_name || file.name,
           file_size: uploaded.file_size || file.size,
           mime_type: uploaded.mime_type || file.type,
-          ...(uploaded.width ? { width: uploaded.width } : {}),
-          ...(uploaded.height ? { height: uploaded.height } : {}),
-          ...(uploaded.duration_ms ? { duration_ms: uploaded.duration_ms } : {}),
+          ...(width ? { width } : {}),
+          ...(height ? { height } : {}),
+          ...(durationMs ? { duration_ms: durationMs } : {}),
         };
         setQueuedAttachments((prev) =>
           prev.map((q) => (q.localId === localId ? { ...q, state: "done", attachment: att } : q)),
@@ -3263,16 +3364,43 @@ export default function InboxView() {
     const optimisticPreview = buildPreviewFromMessage(optimisticMsg, previewLabels);
     patchThreadAfterSend(aid, tid, optimisticPreview, nowSentAt);
 
+    const standaloneVideo =
+      !trimmed &&
+      readyAtts.length === 1 &&
+      readyAtts[0]?.kind === "video" &&
+      Boolean(readyAtts[0]?.url) &&
+      !replyTo &&
+      mentions.length === 0 &&
+      styles.length === 0 &&
+      urgency === 0
+        ? readyAtts[0]
+        : null;
+
     try {
-      const res = await zaloApi.inbox.sendRichMessage(aid, tid, sendReq);
+      const res = standaloneVideo
+        ? await zaloApi.inbox.sendVideo(aid, tid, {
+            video_url: standaloneVideo.url || "",
+            ...(standaloneVideo.thumb_url ? { thumb_url: standaloneVideo.thumb_url } : {}),
+            ...(standaloneVideo.duration_ms ? { duration_ms: standaloneVideo.duration_ms } : {}),
+            ...(standaloneVideo.width ? { width: standaloneVideo.width } : {}),
+            ...(standaloneVideo.height ? { height: standaloneVideo.height } : {}),
+            ...(standaloneVideo.file_size ? { file_size: standaloneVideo.file_size } : {}),
+            ...(standaloneVideo.file_name ? { file_name: standaloneVideo.file_name } : {}),
+            ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
+          })
+        : await zaloApi.inbox.sendRichMessage(aid, tid, sendReq);
       failedPayloadsRef.current.delete(clientMsgId);
-      if (typeof res.takeover_until === "number") {
+      const nextTakeoverUntil =
+        "takeover_until" in res && typeof res.takeover_until === "number"
+          ? res.takeover_until
+          : null;
+      if (nextTakeoverUntil !== null) {
         setNowMs(Date.now());
         React.startTransition(() => {
           setThreads((prev) =>
             prev.map((th) =>
               th.account_id === aid && th.thread_id === tid
-                ? { ...th, takeover_until: res.takeover_until! }
+                ? { ...th, takeover_until: nextTakeoverUntil }
                 : th,
             ),
           );
@@ -3409,19 +3537,13 @@ export default function InboxView() {
     if (!selectedThread) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
     try {
-      const res = await zaloApi.inbox.sendRichMessage(aid, tid, {
-        text: "",
+      const res = await zaloApi.inbox.sendGif(aid, tid, {
+        url: gif.url,
+        ...(gif.preview_url ? { preview_url: gif.preview_url } : {}),
+        ...(gif.width > 0 ? { width: gif.width } : {}),
+        ...(gif.height > 0 ? { height: gif.height } : {}),
+        ...(gif.title ? { title: gif.title } : {}),
         ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
-        attachments: [
-          {
-            kind: "gif",
-            url: gif.url,
-            thumb_url: gif.preview_url,
-            width: gif.width,
-            height: gif.height,
-            title: gif.title,
-          },
-        ],
       });
       upsertMessageInThreadStateAndCache(aid, tid, res.message);
       patchThreadAfterSend(
@@ -4027,7 +4149,7 @@ export default function InboxView() {
         void loadThreadDetails({ force: true, section: "contact" });
         break;
       case "leave_group":
-        await zaloApi.groups.leave(state.accountId, state.groupId);
+        await zaloApi.groups.leave(state.accountId, state.groupId, Boolean(state.silent));
         setSelectedKey(null);
         void loadThreads();
         break;
@@ -4293,6 +4415,84 @@ export default function InboxView() {
     [accounts],
   );
 
+  const selectedThreadAccount = selectedThread
+    ? (accountById[selectedThread.account_id] ?? null)
+    : null;
+
+  const knownFriendUidSet = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const f of selectedFriends) {
+      if (f.is_friend !== false) set.add(f.user_id);
+    }
+    return set;
+  }, [selectedFriends]);
+
+  const loadRecalledMessages = React.useCallback(async () => {
+    setLoadingRecalled(true);
+    setRecalledError(null);
+    try {
+      const list = await api.inbox.listRecalled({
+        ...(activeAccountId ? { account_id: activeAccountId } : {}),
+        limit: 50,
+      });
+      setRecalledMessages(list);
+    } catch (err) {
+      setRecalledError(err instanceof Error ? err.message : t.common.errorGeneric);
+    } finally {
+      setLoadingRecalled(false);
+    }
+  }, [activeAccountId, t.common.errorGeneric]);
+
+  const handleOpenRecalledDrawer = React.useCallback(() => {
+    setRecalledOpen(true);
+    void loadRecalledMessages();
+  }, [loadRecalledMessages]);
+
+  const handleInspectContactCard = React.useCallback(
+    (aid: string, uid: string, fallbackName?: string) => {
+      const known =
+        (friendsByAccount[aid] ?? []).find((f) => f.user_id === uid) ?? {
+          account_id: aid,
+          user_id: uid,
+          zalo_name: fallbackName || uid,
+          display_name: fallbackName || uid,
+          alias: "",
+          username: "",
+          phone_number: "",
+          avatar_url: "",
+          cover_url: "",
+          gender: 0,
+          dob: "",
+          bio_status: "",
+          is_friend: knownFriendUidSet.has(uid),
+          is_close_friend: false,
+          is_blocked: false,
+          is_feed_blocked: false,
+          is_online: false,
+          last_online_at: 0,
+          global_id: "",
+        };
+      setInspectedContact({ accountId: aid, contact: known });
+    },
+    [friendsByAccount, knownFriendUidSet],
+  );
+
+  const handleAddFriendFromCard = React.useCallback(
+    async (aid: string, uid: string) => {
+      try {
+        await zaloApi.contacts.sendRequest(aid, { user_id: uid });
+        toast.add({ title: t.inbox.friendRequestSentToast, type: "success" });
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+        throw err;
+      }
+    },
+    [t.common.errorGeneric, t.inbox.friendRequestSentToast],
+  );
+
   const renderThreadRail = (showSyncHistoryAction: boolean) => (
     <ThreadRail
       threads={threads}
@@ -4325,6 +4525,7 @@ export default function InboxView() {
       onSyncOldMessages={handleSyncOldMessages}
       onOpenNewChat={handleOpenNewChat}
       onOpenNewGroup={handleOpenNewGroup}
+      onOpenRecalledDrawer={handleOpenRecalledDrawer}
       onPinToggle={handlePinToggle}
       onMutePreset={handleMutePreset}
       onUnreadToggle={handleUnreadToggle}
@@ -4942,6 +5143,12 @@ export default function InboxView() {
                   </>
                 ) : null}
 
+                {selectedThreadAccount && isReconnectBannerAccount(selectedThreadAccount) ? (
+                  <div className="px-(--card-spacing) pt-3">
+                    <AccountReconnectBanner account={selectedThreadAccount} />
+                  </div>
+                ) : null}
+
                 {takeoverActive ? (
                   <div className="px-(--card-spacing) pt-3">
                     <Alert>
@@ -5109,6 +5316,8 @@ export default function InboxView() {
                                               isPinned={msgPinned}
                                               preserveRecalled={chatSettings.preserve_recalled}
                                               showLinkPreviews={chatSettings.show_link_previews}
+                                              activeAccountZaloUID={selectedThreadAccount?.zalo_uid}
+                                              knownFriendUids={knownFriendUidSet}
                                               senderAvatarUrl={
                                                 msg.is_self
                                                   ? undefined
@@ -5121,6 +5330,8 @@ export default function InboxView() {
                                               onOpenLightbox={setLightboxItem}
                                               onPreviewDocument={setPreviewDocItem}
                                               onJumpToMessage={handleJumpToMessage}
+                                              onInspectContact={handleInspectContactCard}
+                                              onAddFriend={handleAddFriendFromCard}
                                               onReply={handleReplyMessage}
                                               onReact={handleReactMessage}
                                               onForward={handleForwardMessage}
@@ -5507,7 +5718,117 @@ export default function InboxView() {
             onConfirm={handleConfirmDestructive}
           />
         ) : null}
+
+        {inspectedMounted ? (
+          <FriendDetailDialog
+            accountId={inspectedContact?.accountId ?? (selectedThread?.account_id || "")}
+            contact={inspectedContact?.contact ?? null}
+            onOpenChange={(open) => {
+              if (!open) setInspectedContact(null);
+            }}
+            onOpenChat={(contact) => {
+              const aid = inspectedContact?.accountId ?? contact.account_id;
+              if (!aid) return;
+              const key = `${aid}:${contact.user_id}`;
+              userSelectedThreadRef.current = true;
+              setSelectedKey(key);
+            }}
+            onOpenInviteToGroups={() => {}}
+            onContactChanged={async () => {
+              handleRefreshDetailsForce();
+            }}
+          />
+        ) : null}
       </React.Suspense>
+
+      <Sheet open={recalledOpen} onOpenChange={setRecalledOpen}>
+        <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-md">
+          <SheetHeader className="border-b px-4 py-3">
+            <SheetTitle className="flex items-center gap-2">
+              <Undo2Icon aria-hidden="true" className="size-4 text-muted-foreground" />
+              <span>{t.inbox.recalledMessagesTitle}</span>
+            </SheetTitle>
+            <SheetDescription>{t.inbox.recalledMessagesDescription}</SheetDescription>
+          </SheetHeader>
+          <ScrollArea className="min-h-0 flex-1" viewportClassName="scroll-fade-y">
+            <div className="flex flex-col gap-2 p-4">
+              {recalledError ? (
+                <LoadErrorAlert message={recalledError} onRetry={() => void loadRecalledMessages()} />
+              ) : loadingRecalled ? (
+                <SectionLoadingSkeleton variant="list" rows={4} />
+              ) : recalledMessages.length === 0 ? (
+                <Empty size="sm">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <Undo2Icon aria-hidden="true" />
+                    </EmptyMedia>
+                    <EmptyTitle>{t.inbox.recalledMessagesEmpty}</EmptyTitle>
+                  </EmptyHeader>
+                </Empty>
+              ) : (
+                <ItemGroup className="gap-2">
+                  {recalledMessages.map((msg) => {
+                    const msgThread = threads.find(
+                      (th) => th.account_id === msg.account_id && th.thread_id === msg.thread_id,
+                    );
+                    const senderLabel = formatContactNameText({
+                      displayName: msg.sender_name,
+                      alias: msg.sender_alias,
+                      originalName: msg.sender_original_name,
+                      fallback: msg.sender_uid || msg.thread_id,
+                    });
+                    const preview =
+                      buildPreviewFromMessage(msg, previewLabels) ||
+                      t.inbox.recalledMediaUnavailable;
+                    return (
+                      <Item key={`${msg.account_id}:${msg.id}`} variant="surface" size="sm">
+                        <ItemContent className="min-w-0">
+                          <ItemTitle className="flex items-center gap-2 text-xs">
+                            <span className="truncate font-medium">
+                              {msgThread?.display_name || senderLabel}
+                            </span>
+                            {msgThread && msgThread.display_name !== senderLabel ? (
+                              <span className="truncate font-normal text-muted-foreground">
+                                · {senderLabel}
+                              </span>
+                            ) : null}
+                          </ItemTitle>
+                          <ItemDescription className="line-clamp-2 text-xs">
+                            {preview}
+                          </ItemDescription>
+                          <FormattedTimestamp
+                            value={msg.recalled_at || msg.sent_at}
+                            locale={locale}
+                            mode="relative"
+                            className="text-xs text-muted-foreground"
+                          />
+                        </ItemContent>
+                        <ItemActions>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => {
+                              setRecalledOpen(false);
+                              handleSelectThreadKey(`${msg.account_id}:${msg.thread_id}`);
+                              const targetMsgId = msg.zalo_msg_id || msg.id;
+                              if (targetMsgId) {
+                                window.setTimeout(() => handleJumpToMessage(targetMsgId), 150);
+                              }
+                            }}
+                          >
+                            <span>{t.inbox.jumpToThreadAction}</span>
+                          </Button>
+                        </ItemActions>
+                      </Item>
+                    );
+                  })}
+                </ItemGroup>
+              )}
+            </div>
+          </ScrollArea>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

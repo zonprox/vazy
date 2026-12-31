@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ const (
 	statusPending      = "pending"
 	statusDownloading  = "downloading"
 	statusStored       = "stored"
+	statusExpired      = "expired"
 	statusFailed       = "failed"
 	statusTooLarge     = "too_large"
 	statusEvicted      = "evicted"
@@ -59,6 +61,7 @@ const (
 	reasonExceedsCap   = "exceeds_size_cap"
 	reasonDisallowed   = "disallowed_host_or_mime"
 	reasonFetchFailed  = "fetch_failed"
+	reasonMediaExpired = "media_expired"
 	reasonStorageError = "storage_error"
 )
 
@@ -308,6 +311,23 @@ func (a *Archiver) activeContext() context.Context {
 		return ctx
 	}
 	return base
+}
+
+func (a *Archiver) activeContextOr(fallback context.Context) context.Context {
+	a.lifecycleMu.Lock()
+	ctx := a.runCtx
+	base := a.baseCtx
+	a.lifecycleMu.Unlock()
+	if ctx != nil && ctx.Err() == nil {
+		return ctx
+	}
+	if base != nil && base.Err() == nil {
+		return base
+	}
+	if fallback != nil {
+		return context.WithoutCancel(fallback)
+	}
+	return context.Background()
 }
 
 // EnqueueMessageMedia persists pending media_blobs + message_media links and queues
@@ -1124,6 +1144,11 @@ func (a *Archiver) fetchBoundedBytes(ctx context.Context, rawURL string, maxByte
 }
 
 func (a *Archiver) recordJobFailure(ctx context.Context, blobID string, err error) {
+	if httpErr, ok := errors.AsType[*netguard.HTTPStatusError](err); ok &&
+		(httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusGone) {
+		a.markBlobFailed(ctx, blobID, statusExpired, reasonMediaExpired)
+		return
+	}
 	switch {
 	case errors.Is(err, netguard.ErrTooLarge):
 		a.markBlobFailed(ctx, blobID, statusTooLarge, reasonExceedsCap)
@@ -1147,16 +1172,16 @@ func (a *Archiver) triggerWatermarkAsync(ctx context.Context) {
 	if a.storageSvc == nil {
 		return
 	}
-	if !a.watermarkRunning.CompareAndSwap(false, true) {
+	lifeCtx := a.activeContextOr(ctx)
+	if lifeCtx.Err() != nil {
 		return
 	}
-	if ctx.Err() != nil {
-		a.watermarkRunning.Store(false)
+	if !a.watermarkRunning.CompareAndSwap(false, true) {
 		return
 	}
 	a.wg.Go(func() {
 		defer a.watermarkRunning.Store(false)
-		wCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		wCtx, cancel := context.WithTimeout(lifeCtx, 30*time.Second)
 		defer cancel()
 		if _, err := a.storageSvc.EnforceQuotaWatermark(wCtx); err != nil && !errors.Is(err, context.Canceled) {
 			a.logger.Warn("mediaarchive watermark enforcement failed", "error", err)
@@ -1281,7 +1306,7 @@ func resolveAttachmentTargets(att zalo.AttachmentMeta) (kind, primaryURL, thumbU
 	tu := strings.TrimSpace(att.ThumbURL)
 
 	switch rawType {
-	case "call", "card", "bank_card", "poll", "note", "reminder":
+	case "call", "card", "bank_card", "location", "unsupported", "group_event", "poll", "note", "reminder":
 		return "", "", ""
 	case "link":
 		if tu != "" {

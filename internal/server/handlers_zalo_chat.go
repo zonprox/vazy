@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"vazy/internal/zalo"
 	"vazy/internal/zalo/antiban"
 	"vazy/internal/zalo/api"
+	"vazy/internal/zalo/ws"
 )
 
 const (
@@ -635,25 +637,47 @@ func (s *Server) handleSendCard(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		UserID      string `json:"user_id"`
 		PhoneNumber string `json:"phone_number"`
+		QRCodeURL   string `json:"qr_code_url"`
+		Native      bool   `json:"native"`
+		PhoneReq    bool   `json:"phone_req"`
 		TTLMs       int64  `json:"ttl_ms"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if strings.TrimSpace(req.UserID) == "" {
+	targetUID := strings.TrimSpace(req.UserID)
+	if targetUID == "" {
 		writeError(w, http.StatusBadRequest, "invalid_user_id", "user_id is required")
 		return
 	}
 
+	resolved := s.resolveCardContactMetadata(r.Context(), accountID, targetUID, req.PhoneNumber, req.QRCodeURL)
+
 	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
-	zaloMsgID, err := s.zaloMgr.SendCard(r.Context(), accountID, zalo.SendCardRequest{
-		ThreadID:      threadID,
-		ThreadType:    threadType,
-		UserID:        req.UserID,
-		PhoneBookName: req.PhoneNumber,
-		TTL:           req.TTLMs,
-	})
+	var (
+		zaloMsgID string
+		err       error
+	)
+	if req.Native {
+		zaloMsgID, err = s.zaloMgr.SendFriendCard(r.Context(), accountID, zalo.SendFriendCardRequest{
+			ThreadID:   threadID,
+			ThreadType: threadType,
+			UserID:     targetUID,
+			PhoneReq:   req.PhoneReq,
+			TTL:        req.TTLMs,
+		})
+	} else {
+		zaloMsgID, err = s.zaloMgr.SendCard(r.Context(), accountID, zalo.SendCardRequest{
+			ThreadID:      threadID,
+			ThreadType:    threadType,
+			UserID:        targetUID,
+			QRCodeURL:     resolved.qrCodeURL,
+			PhoneBookName: resolved.phoneNumber,
+			PhoneReq:      req.PhoneReq,
+			TTL:           req.TTLMs,
+		})
+	}
 	if err != nil {
 		s.writeZaloDomainError(w, "send_card_failed", err)
 		return
@@ -661,14 +685,119 @@ func (s *Server) handleSendCard(w http.ResponseWriter, r *http.Request) {
 
 	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
 	dto := s.persistAndBroadcastOutboundMessage(
-		r.Context(), accountID, threadID, threadType, zaloMsgID, "card", "",
+		r.Context(), accountID, threadID, threadType, zaloMsgID, kindCard, "",
 		[]richMessageAttachment{{
-			Kind:    "card",
-			Title:   req.UserID,
-			Payload: map[string]any{keyUserID: req.UserID, keyPhoneNumber: req.PhoneNumber},
+			Kind:     kindCard,
+			Title:    resolved.displayName,
+			FileName: resolved.displayName,
+			URL:      resolved.qrCodeURL,
+			ThumbURL: resolved.avatarURL,
+			Payload: map[string]any{
+				keyUserID:      targetUID,
+				keyDisplayName: resolved.displayName,
+				keyPhoneNumber: resolved.phoneNumber,
+				"qr_code_url":  resolved.qrCodeURL,
+				keyIsBusiness:  resolved.isBusiness,
+			},
 		}}, req.TTLMs, scope.Mode != policy.ModeIgnore,
 	)
 	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
+}
+
+type resolvedCardContact struct {
+	displayName string
+	avatarURL   string
+	phoneNumber string
+	qrCodeURL   string
+	isBusiness  bool
+}
+
+func (s *Server) resolveCardContactMetadata(ctx context.Context, accountID, targetUID, reqPhone, reqQR string) resolvedCardContact {
+	res := resolvedCardContact{
+		phoneNumber: strings.TrimSpace(reqPhone),
+		qrCodeURL:   s.unwrapMediaURL(accountID, reqQR),
+	}
+
+	var (
+		alias, dbDisplay, dbZaloName, dbAvatar, dbPhone, bizJSON, extraJSON string
+	)
+	if s.db != nil {
+		_ = s.db.SQL().QueryRowContext(ctx, `
+			SELECT alias, display_name, zalo_name, avatar_url, phone_number, biz_pkg_json, extra_json
+			FROM zalo_contacts
+			WHERE account_id = ? AND user_id = ?
+			LIMIT 1
+		`, accountID, targetUID).Scan(&alias, &dbDisplay, &dbZaloName, &dbAvatar, &dbPhone, &bizJSON, &extraJSON)
+	}
+
+	res.avatarURL = strings.TrimSpace(dbAvatar)
+	if res.phoneNumber == "" {
+		res.phoneNumber = strings.TrimSpace(dbPhone)
+	}
+	res.displayName = firstNonEmptyStr(alias, dbDisplay, dbZaloName)
+	if res.displayName == targetUID {
+		res.displayName = ""
+	}
+
+	parseContactJSON := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "{}" {
+			return
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(trimmed), &m) != nil {
+			return
+		}
+		if res.qrCodeURL == "" {
+			res.qrCodeURL = payloadStringVal(m, "qr_code_url", "qrCodeUrl", "qrUrl")
+		}
+		if !res.isBusiness {
+			res.isBusiness = payloadBoolVal(m, keyIsBusiness, "isBusiness", "isBiz")
+		}
+	}
+	parseContactJSON(extraJSON)
+	parseContactJSON(bizJSON)
+
+	if (res.displayName == "" || res.avatarURL == "") && s.zaloMgr != nil {
+		lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if users, uErr := s.zaloMgr.GetUserInfo(lookupCtx, accountID, []string{targetUID}); uErr == nil && len(users) > 0 {
+			u := users[0]
+			if cand := firstNonEmptyStr(u.Name, u.ZaloName); cand != "" && cand != targetUID && res.displayName == "" {
+				res.displayName = cand
+			}
+			if res.avatarURL == "" && strings.TrimSpace(u.AvatarURL) != "" {
+				res.avatarURL = strings.TrimSpace(u.AvatarURL)
+			}
+			if res.phoneNumber == "" && strings.TrimSpace(u.Phone) != "" {
+				res.phoneNumber = strings.TrimSpace(u.Phone)
+			}
+		}
+	}
+
+	if res.qrCodeURL == "" && s.zaloMgr != nil {
+		qrCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if qrs, qErr := s.zaloMgr.GetQR(qrCtx, accountID, []string{targetUID}); qErr == nil {
+			if qr := strings.TrimSpace(qrs[targetUID]); qr != "" {
+				res.qrCodeURL = qr
+			}
+		}
+	}
+
+	if res.displayName == "" {
+		res.displayName = targetUID
+	}
+	return res
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleSendBankCard(w http.ResponseWriter, r *http.Request) {
@@ -713,14 +842,14 @@ func (s *Server) handleSendBankCard(w http.ResponseWriter, r *http.Request) {
 
 	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
 	dto := s.persistAndBroadcastOutboundMessage(
-		r.Context(), accountID, threadID, threadType, zaloMsgID, "bank_card", req.Note,
+		r.Context(), accountID, threadID, threadType, zaloMsgID, kindBankCard, req.Note,
 		[]richMessageAttachment{{
-			Kind:  "bank_card",
+			Kind:  kindBankCard,
 			Title: req.HolderName,
 			Payload: map[string]any{
 				keyBin:        req.BIN,
-				"bank_number": req.BankNumber,
-				"holder_name": req.HolderName,
+				keyBankNumber: req.BankNumber,
+				keyHolderName: req.HolderName,
 				"amount":      req.Amount,
 				keyNote:       req.Note,
 			},
@@ -1290,7 +1419,7 @@ func (s *Server) handleGetStickerCategoryDetail(w http.ResponseWriter, r *http.R
 		s.writeZaloDomainError(w, "sticker_detail_failed", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"stickers": s.signStickerItems(accountID, items)})
+	writeJSON(w, http.StatusOK, map[string]any{keyStickers: s.signStickerItems(accountID, items)})
 }
 
 func (s *Server) handleSearchStickers(w http.ResponseWriter, r *http.Request) {
@@ -1309,7 +1438,7 @@ func (s *Server) handleSearchStickers(w http.ResponseWriter, r *http.Request) {
 		s.writeZaloDomainError(w, "sticker_search_failed", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"stickers": s.signStickerItems(accountID, items)})
+	writeJSON(w, http.StatusOK, map[string]any{keyStickers: s.signStickerItems(accountID, items)})
 }
 
 func (s *Server) handleStickerSuggestions(w http.ResponseWriter, r *http.Request) {
@@ -1331,6 +1460,165 @@ func (s *Server) handleStickerSuggestions(w http.ResponseWriter, r *http.Request
 		suggestions = []string{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"suggestions": suggestions})
+}
+
+func (s *Server) handleSendGIF(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		URL        string `json:"url"`
+		PreviewURL string `json:"preview_url"`
+		Width      int    `json:"width"`
+		Height     int    `json:"height"`
+		Title      string `json:"title"`
+		TTLMs      int64  `json:"ttl_ms"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	rawURL := s.unwrapMediaURL(accountID, req.URL)
+	if rawURL == "" {
+		writeError(w, http.StatusBadRequest, "invalid_gif_url", "url is required")
+		return
+	}
+	rawPreview := s.unwrapMediaURL(accountID, req.PreviewURL)
+	if rawPreview == "" {
+		rawPreview = rawURL
+	}
+
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	zaloMsgID, err := s.zaloMgr.SendGIF(r.Context(), accountID, threadID, threadType, zalo.SendGIFRequest{
+		URL:        rawURL,
+		PreviewURL: rawPreview,
+		Width:      req.Width,
+		Height:     req.Height,
+		Title:      req.Title,
+		TTL:        req.TTLMs,
+	})
+	if err != nil {
+		s.writeZaloDomainError(w, "send_gif_failed", err)
+		return
+	}
+
+	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
+	dto := s.persistAndBroadcastOutboundMessage(
+		r.Context(), accountID, threadID, threadType, zaloMsgID, kindGIF, "",
+		[]richMessageAttachment{{
+			Kind:     kindGIF,
+			URL:      rawURL,
+			ThumbURL: rawPreview,
+			Title:    req.Title,
+			Width:    req.Width,
+			Height:   req.Height,
+		}}, req.TTLMs, scope.Mode != policy.ModeIgnore,
+	)
+	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
+}
+
+func (s *Server) handleGetPersonalizedStickers(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	items, err := s.zaloMgr.GetPersonalizedStickers(r.Context(), accountID)
+	if err != nil {
+		s.writeZaloDomainError(w, "personalized_stickers_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{keyStickers: s.signStickerItems(accountID, items)})
+}
+
+func (s *Server) handleUpdatePersonalizedStickers(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	var req struct {
+		StickerIDs []int `json:"sticker_ids"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if err := s.zaloMgr.UpdatePersonalizedStickers(r.Context(), accountID, req.StickerIDs); err != nil {
+		s.writeZaloDomainError(w, "update_personalized_stickers_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleGetStickerSuggestion(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	keyword := firstNonEmptyStr(r.URL.Query().Get("keyword"), r.URL.Query().Get("q"))
+	items, err := s.zaloMgr.GetStickerSuggestion(r.Context(), accountID, keyword)
+	if err != nil {
+		s.writeZaloDomainError(w, "sticker_suggestion_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{keyStickers: s.signStickerItems(accountID, items)})
+}
+
+func (s *Server) handleGetMessageStatus(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	rawMsgID := strings.TrimSpace(r.PathValue("mid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	if threadID == "" || rawMsgID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "thread_id and message_id are required")
+		return
+	}
+	msgID := rawMsgID
+	if s.db != nil {
+		var resolvedZaloMsgID string
+		if err := s.db.SQL().QueryRowContext(r.Context(), `
+			SELECT zalo_msg_id FROM messages
+			WHERE account_id = ? AND thread_id = ? AND (id = ? OR zalo_msg_id = ? OR cli_msg_id = ?)
+			LIMIT 1
+		`, accountID, threadID, rawMsgID, rawMsgID, rawMsgID).Scan(&resolvedZaloMsgID); err == nil && strings.TrimSpace(resolvedZaloMsgID) != "" {
+			msgID = strings.TrimSpace(resolvedZaloMsgID)
+		}
+	}
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	info, err := s.zaloMgr.GetMessageStatus(r.Context(), accountID, threadID, threadType, msgID)
+	if err != nil {
+		s.writeZaloDomainError(w, "message_status_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
 }
 
 func (s *Server) handleListGiphyCategories(w http.ResponseWriter, r *http.Request) {
@@ -1491,6 +1779,8 @@ func (s *Server) writeZaloDomainError(w http.ResponseWriter, code string, err er
 	switch {
 	case errors.Is(err, zalo.ErrAccountNotFound):
 		writeError(w, http.StatusNotFound, "account_not_found", err.Error())
+	case errors.Is(err, zalo.ErrSessionExpired), errors.Is(err, ws.ErrSessionExpired):
+		writeError(w, http.StatusConflict, "session_expired", err.Error())
 	case errors.Is(err, zalo.ErrAccountNotConnected):
 		writeError(w, http.StatusConflict, "account_not_connected", err.Error())
 	case errors.Is(err, antiban.ErrCircuitOpen),

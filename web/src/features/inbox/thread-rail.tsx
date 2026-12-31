@@ -123,6 +123,7 @@ interface ThreadRailProps {
   onSyncOldMessages: () => void;
   onOpenNewChat: () => void;
   onOpenNewGroup: () => void;
+  onOpenRecalledDrawer?: (() => void) | undefined;
   onPinToggle: (thread: InboxThreadDTO) => void;
   onMutePreset: (thread: InboxThreadDTO, preset: MutePreset | "unmute") => void;
   onUnreadToggle: (thread: InboxThreadDTO) => void;
@@ -635,6 +636,7 @@ export const ThreadRail = React.memo(function ThreadRail({
   onSyncOldMessages,
   onOpenNewChat,
   onOpenNewGroup,
+  onOpenRecalledDrawer,
   onPinToggle,
   onMutePreset,
   onUnreadToggle,
@@ -934,6 +936,24 @@ export const ThreadRail = React.memo(function ThreadRail({
             </TooltipTrigger>
             <TooltipContent side="bottom">{t.inbox.newGroupAction}</TooltipContent>
           </Tooltip>
+          {onOpenRecalledDrawer ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon-sm"
+                    aria-label={t.inbox.recalledMessagesAction}
+                    onClick={onOpenRecalledDrawer}
+                  />
+                }
+              >
+                <Undo2Icon aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{t.inbox.recalledMessagesAction}</TooltipContent>
+            </Tooltip>
+          ) : null}
           {showSyncHistoryAction ? (
             <Tooltip>
               <TooltipTrigger

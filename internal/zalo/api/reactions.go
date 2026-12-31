@@ -2,7 +2,7 @@ package api
 
 import "strings"
 
-// ReactionIcon represents one of the Personal Zalo reaction icons aligned with zca-js Reaction.ts
+// ReactionIcon represents one of the Personal Zalo reaction icons
 // (plus ReactionNone for removal).
 type ReactionIcon string
 
@@ -71,7 +71,7 @@ type ReactionSpec struct {
 	Source int    `json:"source"`
 }
 
-// AllReactions lists all canonical Personal Zalo reaction icons (aligned with zca-js Reactions enum).
+// AllReactions lists all canonical Personal Zalo reaction icons.
 var AllReactions = []ReactionIcon{
 	ReactionHeart,
 	ReactionLike,
@@ -129,7 +129,7 @@ var AllReactions = []ReactionIcon{
 	ReactionBeer,
 }
 
-// Exact Zalo wire rType table synchronized with zca-js src/apis/addReaction.ts.
+// Canonical Personal Zalo reaction rType table.
 var reactionTable = map[string]ReactionSpec{
 	"/-heart":             {Icon: "/-heart", RType: 5, Source: 6},
 	"/-strong":            {Icon: "/-strong", RType: 3, Source: 6},

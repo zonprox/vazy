@@ -3,6 +3,7 @@ import {
   FolderIcon,
   PencilIcon,
   PlusIcon,
+  SparklesIcon,
   TrashIcon,
 } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
@@ -62,6 +63,8 @@ export function ZaloCatalogsSection({
   catalogs,
   onCatalogsChange,
   onCatalogDeleted,
+  onActivateCatalogs,
+  activatingCatalogs = false,
   onCompositionEnd,
   blockImeEnter,
 }: {
@@ -69,6 +72,8 @@ export function ZaloCatalogsSection({
   catalogs: ZaloCatalogDTO[];
   onCatalogsChange: (updater: (prev: ZaloCatalogDTO[]) => ZaloCatalogDTO[]) => void;
   onCatalogDeleted: (catalogId: string) => void;
+  onActivateCatalogs?: (() => Promise<void>) | undefined;
+  activatingCatalogs?: boolean | undefined;
   onCompositionEnd: React.CompositionEventHandler<HTMLElement>;
   blockImeEnter: (e: React.KeyboardEvent<HTMLElement>) => void;
 }) {
@@ -296,11 +301,27 @@ export function ZaloCatalogsSection({
               {t.connections.zaloSettings.noCatalogsDescription}
             </EmptyDescription>
           </EmptyHeader>
-          <EmptyContent>
+          <EmptyContent className="flex-row flex-wrap justify-center gap-2">
             <Button type="button" variant="outline" size="sm" onClick={openCreate}>
               <PlusIcon data-icon="inline-start" aria-hidden="true" />
               <span>{t.connections.zaloSettings.newCatalogAction}</span>
             </Button>
+            {onActivateCatalogs ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={activatingCatalogs}
+                onClick={() => void onActivateCatalogs()}
+              >
+                {activatingCatalogs ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <SparklesIcon data-icon="inline-start" aria-hidden="true" />
+                )}
+                <span>{t.connections.zaloSettings.activateCatalogsAction}</span>
+              </Button>
+            ) : null}
           </EmptyContent>
         </Empty>
       )}

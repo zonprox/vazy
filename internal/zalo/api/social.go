@@ -158,7 +158,7 @@ func (c *Client) RemoveFriend(ctx context.Context, uid string) error {
 }
 
 // GetAliasList returns friend and extended/stranger custom aliases,
-// preferring Zalo Web's paginated /api/alias/list/v2 (zca-js PR #406) with automatic fallback to /api/alias/list.
+// preferring Zalo Web's paginated /api/alias/list/v2 with automatic fallback to /api/alias/list.
 func (c *Client) GetAliasList(ctx context.Context) (map[string]string, error) {
 	if out, err := c.getAliasListV2(ctx); err == nil {
 		return out, nil
@@ -323,8 +323,8 @@ func (c *Client) GetFriendBoardList(ctx context.Context, uid string) ([]BoardRec
 		return nil, errors.New("uid must not be empty")
 	}
 	data, err := c.DoEncryptedGET(ctx, svcFriendBoard, "/api/friendboard/list", map[string]any{
-		"conversationId": uid,
-		paramVersion:     0,
+		paramConversationID: uid,
+		paramVersion:        0,
 	})
 	if err != nil {
 		return nil, err

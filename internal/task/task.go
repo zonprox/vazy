@@ -73,6 +73,8 @@ type Task struct {
 	SourceThreadOriginalName string       `json:"source_thread_original_name,omitempty"`
 	Visibility               string       `json:"visibility"`
 	ZaloReminderID           string       `json:"zalo_reminder_id"`
+	ZaloTodoID               string       `json:"zalo_todo_id,omitempty"`
+	ZaloSyncFallback         bool         `json:"zalo_sync_fallback,omitempty"`
 	DueAt                    int64        `json:"due_at"`
 	UpdatedAt                int64        `json:"updated_at"`
 	LastFollowupAt           int64        `json:"last_followup_at"`
@@ -94,7 +96,7 @@ const taskSelectFrom = `
 	       ),
 	       CASE WHEN zg.group_id IS NULL THEN COALESCE(NULLIF(NULLIF(TRIM(zc.alias), ''), t.source_thread_id), '') ELSE '' END,
 	       CASE WHEN zg.group_id IS NULL THEN COALESCE(NULLIF(NULLIF(TRIM(zc.zalo_name), ''), t.source_thread_id), '') ELSE '' END,
-	       t.visibility, t.zalo_reminder_id, t.due_at, t.updated_at, t.last_followup_at, t.followup_count
+	       t.visibility, t.zalo_reminder_id, t.zalo_todo_id, t.due_at, t.updated_at, t.last_followup_at, t.followup_count
 	FROM tasks t
 	LEFT JOIN zalo_accounts a ON a.id = t.account_id
 	LEFT JOIN zalo_groups zg ON zg.account_id = t.account_id AND zg.group_id = t.source_thread_id AND t.source_thread_id != ''
@@ -118,6 +120,7 @@ type CreateInput struct {
 	DueAt          int64
 	AuthorRole     string
 	SyncReminder   bool
+	SyncToZalo     bool
 }
 
 // UpdateInput specifies mutable fields for updating an existing task.
@@ -133,6 +136,7 @@ type UpdateInput struct {
 	Note              *string
 	AuthorRole        string
 	SourceThreadTy    string
+	SyncToZalo        bool
 }
 
 // EventListener receives notifications when tasks are created or updated.
@@ -224,7 +228,11 @@ func (s *Service) CreateTask(ctx context.Context, in CreateInput) (Task, error) 
 	now := s.now().UTC().Unix()
 	ownerLoc := locale.LoadOwnerLocale(ctx, s.db)
 
-	var reminderID string
+	var (
+		reminderID       string
+		zaloTodoID       string
+		zaloSyncFallback bool
+	)
 	if in.SyncReminder && s.zaloMgr != nil && strings.TrimSpace(in.SourceThreadID) != "" && in.DueAt > 0 {
 		tt := in.SourceThreadTy
 		if tt != threadTypeGroup {
@@ -232,6 +240,18 @@ func (s *Service) CreateTask(ctx context.Context, in CreateInput) (Task, error) 
 		}
 		if rid, err := s.zaloMgr.CreateReminder(ctx, accountID, in.SourceThreadID, tt, title, in.DueAt); err == nil {
 			reminderID = rid
+		}
+	}
+	if in.SyncToZalo && s.zaloMgr != nil {
+		tid, todoErr := s.zaloMgr.CreatePersonalTodo(ctx, accountID, zalo.PersonalTodoInput{
+			Title:   title,
+			Content: strings.TrimSpace(in.Description),
+			DueAt:   in.DueAt,
+		})
+		if todoErr == nil {
+			zaloTodoID = tid
+		} else if errors.Is(todoErr, zalo.ErrPersonalTodoUnsupported) {
+			zaloSyncFallback = true
 		}
 	}
 
@@ -245,13 +265,13 @@ func (s *Service) CreateTask(ctx context.Context, in CreateInput) (Task, error) 
 		INSERT INTO tasks (
 			id, account_id, title, description, status, progress_pct, priority,
 			requester_uid, assignee_uid, source_thread_id, source_msg_id,
-			visibility, zalo_reminder_id, due_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, 'new', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			visibility, zalo_reminder_id, zalo_todo_id, due_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, 'new', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		taskID, accountID, title, strings.TrimSpace(in.Description), priority,
 		strings.TrimSpace(in.RequesterUID), strings.TrimSpace(in.AssigneeUID),
 		strings.TrimSpace(in.SourceThreadID), strings.TrimSpace(in.SourceMsgID),
-		visibility, reminderID, in.DueAt, now, now,
+		visibility, reminderID, zaloTodoID, in.DueAt, now, now,
 	); err != nil {
 		return Task{}, fmt.Errorf("insert task: %w", err)
 	}
@@ -292,6 +312,7 @@ func (s *Service) CreateTask(ctx context.Context, in CreateInput) (Task, error) 
 	if err != nil {
 		return Task{}, err
 	}
+	created.ZaloSyncFallback = zaloSyncFallback
 	if s.onUpsert != nil {
 		s.onUpsert(ctx, created)
 	}
@@ -348,7 +369,7 @@ func (s *Service) GetTask(ctx context.Context, taskID string) (Task, error) {
 		&t.ID, &t.AccountID, &t.AccountLabel, &t.Title, &t.Description, &t.Status, &t.ProgressPct,
 		&t.Priority, &t.RequesterUID, &t.AssigneeUID, &t.SourceThreadID,
 		&t.SourceThreadName, &t.SourceThreadAlias, &t.SourceThreadOriginalName,
-		&t.Visibility, &t.ZaloReminderID, &t.DueAt, &t.UpdatedAt, &t.LastFollowupAt, &t.FollowupCount,
+		&t.Visibility, &t.ZaloReminderID, &t.ZaloTodoID, &t.DueAt, &t.UpdatedAt, &t.LastFollowupAt, &t.FollowupCount,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Task{}, ErrTaskNotFound
@@ -480,6 +501,7 @@ func (s *Service) UpdateTask(ctx context.Context, taskID string, in UpdateInput)
 	if expected := strings.TrimSpace(in.ExpectedAccountID); expected != "" && cur.AccountID != expected {
 		return Task{}, fmt.Errorf("%w: cross-account task update denied", ErrTaskNotFound)
 	}
+	prevStatus := cur.Status
 
 	if in.Title != nil {
 		t := strings.TrimSpace(*in.Title)
@@ -536,6 +558,28 @@ func (s *Service) UpdateTask(ctx context.Context, taskID string, in UpdateInput)
 
 	now := s.now().UTC().Unix()
 	ownerLoc := locale.LoadOwnerLocale(ctx, s.db)
+
+	var zaloSyncFallback bool
+	if s.zaloMgr != nil {
+		switch {
+		case in.SyncToZalo && cur.ZaloTodoID == "":
+			tid, todoErr := s.zaloMgr.CreatePersonalTodo(ctx, cur.AccountID, zalo.PersonalTodoInput{
+				Title:   cur.Title,
+				Content: cur.Description,
+				DueAt:   cur.DueAt,
+			})
+			if todoErr == nil {
+				cur.ZaloTodoID = tid
+			} else if errors.Is(todoErr, zalo.ErrPersonalTodoUnsupported) {
+				zaloSyncFallback = true
+			}
+		case cur.ZaloTodoID != "" && cur.Status != prevStatus:
+			if todoErr := s.zaloMgr.UpdatePersonalTodoStatus(ctx, cur.AccountID, cur.ZaloTodoID, cur.Status == statusDone); errors.Is(todoErr, zalo.ErrPersonalTodoUnsupported) {
+				zaloSyncFallback = true
+			}
+		}
+	}
+
 	tx, err := s.db.BeginImmediate(ctx)
 	if err != nil {
 		return Task{}, fmt.Errorf("begin update task tx: %w", err)
@@ -545,9 +589,9 @@ func (s *Service) UpdateTask(ctx context.Context, taskID string, in UpdateInput)
 	res, err := tx.ExecContext(ctx, `
 		UPDATE tasks
 		SET title = ?, description = ?, status = ?, progress_pct = ?, priority = ?,
-		    visibility = ?, due_at = ?, updated_at = ?
+		    visibility = ?, zalo_todo_id = ?, due_at = ?, updated_at = ?
 		WHERE id = ? AND account_id = ?
-	`, cur.Title, cur.Description, cur.Status, cur.ProgressPct, cur.Priority, cur.Visibility, cur.DueAt, now, cur.ID, cur.AccountID)
+	`, cur.Title, cur.Description, cur.Status, cur.ProgressPct, cur.Priority, cur.Visibility, cur.ZaloTodoID, cur.DueAt, now, cur.ID, cur.AccountID)
 	if err != nil {
 		return Task{}, fmt.Errorf("update task: %w", err)
 	}
@@ -599,10 +643,64 @@ func (s *Service) UpdateTask(ctx context.Context, taskID string, in UpdateInput)
 	if err != nil {
 		return Task{}, err
 	}
+	updated.ZaloSyncFallback = zaloSyncFallback
 	if s.onUpsert != nil {
 		s.onUpsert(ctx, updated)
 	}
 	return updated, nil
+}
+
+// SyncTaskToZalo mirrors an existing task to Zalo's personal To-Do list, falling back cleanly
+// to local SQLite (ZaloSyncFallback=true) when Zalo returns error_code -69.
+func (s *Service) SyncTaskToZalo(ctx context.Context, taskID string) (Task, error) {
+	cur, err := s.GetTask(ctx, taskID)
+	if err != nil {
+		return Task{}, err
+	}
+	if s.zaloMgr == nil {
+		cur.ZaloSyncFallback = true
+		return cur, nil
+	}
+	if cur.ZaloTodoID == "" {
+		tid, todoErr := s.zaloMgr.CreatePersonalTodo(ctx, cur.AccountID, zalo.PersonalTodoInput{
+			Title:   cur.Title,
+			Content: cur.Description,
+			DueAt:   cur.DueAt,
+		})
+		if todoErr != nil {
+			if errors.Is(todoErr, zalo.ErrPersonalTodoUnsupported) {
+				cur.ZaloSyncFallback = true
+				return cur, nil
+			}
+			return cur, todoErr
+		}
+		if tid != "" {
+			now := s.now().UTC().Unix()
+			if _, uErr := s.db.SQL().ExecContext(ctx, `
+				UPDATE tasks SET zalo_todo_id = ?, updated_at = ? WHERE id = ? AND account_id = ?
+			`, tid, now, cur.ID, cur.AccountID); uErr != nil {
+				return cur, fmt.Errorf("persist zalo_todo_id: %w", uErr)
+			}
+			s.db.MarkDirty()
+		}
+		updated, gErr := s.GetTask(ctx, cur.ID)
+		if gErr != nil {
+			return Task{}, gErr
+		}
+		if s.onUpsert != nil {
+			s.onUpsert(ctx, updated)
+		}
+		return updated, nil
+	}
+
+	if todoErr := s.zaloMgr.UpdatePersonalTodoStatus(ctx, cur.AccountID, cur.ZaloTodoID, cur.Status == statusDone); todoErr != nil {
+		if errors.Is(todoErr, zalo.ErrPersonalTodoUnsupported) {
+			cur.ZaloSyncFallback = true
+			return cur, nil
+		}
+		return cur, todoErr
+	}
+	return cur, nil
 }
 
 // DeleteTask deletes a task and removes any linked Zalo Reminder.
@@ -620,6 +718,9 @@ func (s *Service) DeleteTask(ctx context.Context, taskID string) error {
 	}
 	s.db.MarkDirty()
 
+	if cur.ZaloTodoID != "" && s.zaloMgr != nil {
+		_ = s.zaloMgr.DeletePersonalTodo(ctx, cur.AccountID, cur.ZaloTodoID)
+	}
 	if cur.ZaloReminderID != "" && cur.SourceThreadID != "" {
 		if s.zaloMgr != nil {
 			threadType := threadTypeUser
@@ -1001,7 +1102,7 @@ func (s *Service) scanTaskList(ctx context.Context, query string, args ...any) (
 			&t.ID, &t.AccountID, &t.AccountLabel, &t.Title, &t.Description, &t.Status, &t.ProgressPct,
 			&t.Priority, &t.RequesterUID, &t.AssigneeUID, &t.SourceThreadID,
 			&t.SourceThreadName, &t.SourceThreadAlias, &t.SourceThreadOriginalName,
-			&t.Visibility, &t.ZaloReminderID, &t.DueAt, &t.UpdatedAt, &t.LastFollowupAt, &t.FollowupCount,
+			&t.Visibility, &t.ZaloReminderID, &t.ZaloTodoID, &t.DueAt, &t.UpdatedAt, &t.LastFollowupAt, &t.FollowupCount,
 		); err != nil {
 			return nil, fmt.Errorf("scan task: %w", err)
 		}

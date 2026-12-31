@@ -381,8 +381,8 @@ func TestSchemaV1DefaultsConstraintsIndexesAndCascades(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
 	}
 
 	now := time.Now().Unix()
@@ -727,8 +727,8 @@ func TestMigrationV2TaskCreationModeAndFollowupColumns(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version < 2 || version != 5 {
-		t.Fatalf("version = %d, want 5 (>= 2)", version)
+	if version < 2 || version != 6 {
+		t.Fatalf("version = %d, want 6 (>= 2)", version)
 	}
 
 	var mode, taskMode string
@@ -870,8 +870,8 @@ func TestMigrationV3LastMsgTypeAndDisplayNameBackfill(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("version = %d, want 6", version)
 	}
 
 	type convState struct {
@@ -906,5 +906,194 @@ func TestMigrationV3LastMsgTypeAndDisplayNameBackfill(t *testing.T) {
 	}
 	if got := readConv("u-sender"); got.displayName != "Khach Hang Moi" || got.lastMsgType != "webchat" || got.lastPreview != "Hello from stranger" || got.lastMsgAt != 1700000018000 {
 		t.Fatalf("u-sender backfill mismatch: %+v", got)
+	}
+}
+
+func TestMigrationV5ToV6(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "migrate_v5_to_v6.db")
+
+	// Seed a v5 database using migrations[0..4].
+	rawDB, err := driver.Open(buildDSN(dbPath), func(conn *sqlite3.Conn) error {
+		return errors.Join(fts5.Register(conn), vec1.Register(conn))
+	})
+	if err != nil {
+		t.Fatalf("driver.Open v5: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	now := time.Now().Unix()
+	for _, m := range migrations {
+		if m.version > 5 {
+			continue
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin v%d: %v", m.version, err)
+		}
+		if m.fn != nil {
+			if err := m.fn(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("apply v%d fn: %v", m.version, err)
+			}
+		} else if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("apply v%d sql: %v", m.version, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, now); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit v%d: %v", m.version, err)
+		}
+	}
+
+	acctID := uuid.NewV7().String()
+	msgID := uuid.NewV7().String()
+	taskID := uuid.NewV7().String()
+	blobID := uuid.NewV7().String()
+
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, enabled, created_at, updated_at)
+		VALUES (?, '9001', 'V5Acct', 'imei-v5', 'ua-v5', 'connected', 1, ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert v5 account: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO thread_policies (account_id, thread_id, thread_type, updated_at)
+		VALUES (?, 't-v5', 'user', ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("insert v5 thread_policy: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, sender_uid, content_text, sent_at, created_at)
+		VALUES (?, ?, 't-v5', 'zm-v5', 'u1', 'hello v5', ?, ?)
+	`, msgID, acctID, now, now); err != nil {
+		t.Fatalf("insert v5 message: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO tasks (id, account_id, title, status, created_at, updated_at)
+		VALUES (?, ?, 'Task v5', 'new', ?, ?)
+	`, taskID, acctID, now, now); err != nil {
+		t.Fatalf("insert v5 task: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO media_blobs (id, account_id, sha256, origin_url_hash, origin_url, kind, storage_backend, storage_key, status, created_at)
+		VALUES (?, ?, 'sha-v5', 'urlhash-v5', 'https://cdn.zadn.vn/v5.jpg', 'image', 'local', 'v5.vzb', 'stored', ?)
+	`, blobID, acctID, now); err != nil {
+		t.Fatalf("insert v5 media_blob: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO message_media (message_id, account_id, attachment_index, role, blob_id)
+		VALUES (?, ?, 0, 'primary', ?)
+	`, msgID, acctID, blobID); err != nil {
+		t.Fatalf("insert v5 message_media: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw v5 db: %v", err)
+	}
+
+	// Open upgrades v5 -> v6.
+	db, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open upgrade v5->v6: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var version int
+	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatalf("query version: %v", err)
+	}
+	if version != 6 {
+		t.Fatalf("version = %d, want 6", version)
+	}
+
+	var fkEnabled int
+	if err := db.SQL().QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fkEnabled); err != nil {
+		t.Fatalf("query foreign_keys: %v", err)
+	}
+	if fkEnabled != 1 {
+		t.Fatalf("foreign_keys = %d, want 1", fkEnabled)
+	}
+
+	// Existing rows and new column defaults preserved.
+	var label, status string
+	var autoRecoverKick int
+	var wsLastAliveMs int64
+	if err := db.SQL().QueryRowContext(ctx, `
+		SELECT label, status, auto_recover_kick, ws_last_alive_ms FROM zalo_accounts WHERE id = ?
+	`, acctID).Scan(&label, &status, &autoRecoverKick, &wsLastAliveMs); err != nil {
+		t.Fatalf("query upgraded account: %v", err)
+	}
+	if label != "V5Acct" || status != "connected" || autoRecoverKick != 0 || wsLastAliveMs != 0 {
+		t.Fatalf("unexpected upgraded account: label=%q status=%q autoRecoverKick=%d wsLastAliveMs=%d", label, status, autoRecoverKick, wsLastAliveMs)
+	}
+
+	// New constraints on zalo_accounts work.
+	if _, err := db.SQL().ExecContext(ctx, `
+		UPDATE zalo_accounts SET status = 'session_expired', auto_recover_kick = 1, ws_last_alive_ms = 1700000000123 WHERE id = ?
+	`, acctID); err != nil {
+		t.Fatalf("update account with v6 fields: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(ctx, `
+		UPDATE zalo_accounts SET auto_recover_kick = 2 WHERE id = ?
+	`, acctID); err == nil {
+		t.Fatal("expected CHECK failure for auto_recover_kick = 2")
+	}
+
+	// New status 'expired' on media_blobs works and all 4 indexes exist.
+	if _, err := db.SQL().ExecContext(ctx, `
+		UPDATE media_blobs SET status = 'expired' WHERE id = ?
+	`, blobID); err != nil {
+		t.Fatalf("update media_blob status='expired': %v", err)
+	}
+	if _, err := db.SQL().ExecContext(ctx, `
+		UPDATE media_blobs SET status = 'bogus_status' WHERE id = ?
+	`, blobID); err == nil {
+		t.Fatal("expected CHECK failure for invalid media_blobs status")
+	}
+
+	var idxCount int
+	if err := db.SQL().QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM sqlite_master
+		WHERE type = 'index' AND name IN (
+			'idx_media_blobs_gc',
+			'idx_media_blobs_sha',
+			'idx_media_blobs_kind_access',
+			'idx_media_blobs_storage_key',
+			'idx_tasks_todo'
+		)
+	`).Scan(&idxCount); err != nil {
+		t.Fatalf("query v6 indexes: %v", err)
+	}
+	if idxCount != 5 {
+		t.Fatalf("expected 5 indexes (4 media_blobs + idx_tasks_todo), got %d", idxCount)
+	}
+
+	// tasks.zalo_todo_id column exists with default ''.
+	var todoID string
+	if err := db.SQL().QueryRowContext(ctx, `SELECT zalo_todo_id FROM tasks WHERE id = ?`, taskID).Scan(&todoID); err != nil {
+		t.Fatalf("query tasks.zalo_todo_id: %v", err)
+	}
+	if todoID != "" {
+		t.Fatalf("expected empty default zalo_todo_id, got %q", todoID)
+	}
+
+	// Verify foreign keys / ON DELETE CASCADE remain intact across rebuilt tables.
+	if _, err := db.SQL().ExecContext(ctx, `DELETE FROM zalo_accounts WHERE id = ?`, acctID); err != nil {
+		t.Fatalf("delete parent account: %v", err)
+	}
+	for _, tbl := range []string{"thread_policies", "messages", "tasks", "message_media"} {
+		var cnt int
+		if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM `+tbl+` WHERE account_id = ?`, acctID).Scan(&cnt); err != nil {
+			t.Fatalf("count %s: %v", tbl, err)
+		}
+		if cnt != 0 {
+			t.Fatalf("expected 0 rows in %s after ON DELETE CASCADE, got %d", tbl, cnt)
+		}
 	}
 }

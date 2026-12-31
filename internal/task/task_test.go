@@ -646,3 +646,102 @@ func TestSchedulerVietnameseLocaleAndBulkOperations(t *testing.T) {
 		t.Fatalf("expected 0 remaining tasks, got %d (err=%v)", len(remaining), err)
 	}
 }
+
+type stubTodoZaloMgr struct {
+	zalo.AccountManager
+	unsupported bool
+	created     int
+	updated     int
+	deleted     int
+}
+
+func (s *stubTodoZaloMgr) CreatePersonalTodo(_ context.Context, _ string, _ zalo.PersonalTodoInput) (string, error) {
+	s.created++
+	if s.unsupported {
+		return "", zalo.ErrPersonalTodoUnsupported
+	}
+	return "ztodo-100", nil
+}
+
+func (s *stubTodoZaloMgr) UpdatePersonalTodoStatus(_ context.Context, _, _ string, _ bool) error {
+	s.updated++
+	if s.unsupported {
+		return zalo.ErrPersonalTodoUnsupported
+	}
+	return nil
+}
+
+func (s *stubTodoZaloMgr) DeletePersonalTodo(_ context.Context, _, _ string) error {
+	s.deleted++
+	if s.unsupported {
+		return zalo.ErrPersonalTodoUnsupported
+	}
+	return nil
+}
+
+func TestTaskZaloPersonalTodoSyncAndMinus69Fallback(t *testing.T) {
+	t.Parallel()
+
+	db, acct1, _ := setupTaskTestDB(t)
+	zm := &stubTodoZaloMgr{}
+	svc, err := NewService(db, zm, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// 1. Create with SyncToZalo=true persists zalo_todo_id.
+	tk, err := svc.CreateTask(t.Context(), CreateInput{
+		AccountID:  acct1,
+		Title:      "Sync todo",
+		SyncToZalo: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if tk.ZaloTodoID != "ztodo-100" || tk.ZaloSyncFallback || zm.created != 1 {
+		t.Fatalf("unexpected created todo sync state: %+v created=%d", tk, zm.created)
+	}
+
+	// 2. Marking done via Status OR ProgressPct=100 syncs status update.
+	done := "done"
+	upd, err := svc.UpdateTask(t.Context(), tk.ID, UpdateInput{Status: &done})
+	if err != nil || upd.ZaloSyncFallback || zm.updated != 1 {
+		t.Fatalf("UpdateTask todo sync failed: %+v err=%v updated=%d", upd, err, zm.updated)
+	}
+	tkProg, err := svc.CreateTask(t.Context(), CreateInput{
+		AccountID:  acct1,
+		Title:      "Progress 100 todo",
+		SyncToZalo: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask prog: %v", err)
+	}
+	p100 := 100
+	updProg, err := svc.UpdateTask(t.Context(), tkProg.ID, UpdateInput{ProgressPct: &p100})
+	if err != nil || updProg.Status != "done" || zm.updated != 2 {
+		t.Fatalf("UpdateTask ProgressPct=100 todo sync failed: %+v err=%v updated=%d", updProg, err, zm.updated)
+	}
+
+	// 3. DeleteTask deletes linked personal todo.
+	if err := svc.DeleteTask(t.Context(), tk.ID); err != nil || zm.deleted != 1 {
+		t.Fatalf("DeleteTask todo sync failed: err=%v deleted=%d", err, zm.deleted)
+	}
+
+	// 4. Error -69 (ErrPersonalTodoUnsupported) falls back cleanly to local SQLite with ZaloSyncFallback=true.
+	zm.unsupported = true
+	tk2, err := svc.CreateTask(t.Context(), CreateInput{
+		AccountID:  acct1,
+		Title:      "Fallback todo",
+		SyncToZalo: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask -69 fallback should not fail: %v", err)
+	}
+	if tk2.ZaloTodoID != "" || !tk2.ZaloSyncFallback {
+		t.Fatalf("expected ZaloSyncFallback=true and empty ZaloTodoID, got %+v", tk2)
+	}
+	synced, err := svc.SyncTaskToZalo(t.Context(), tk2.ID)
+	if err != nil || !synced.ZaloSyncFallback {
+		t.Fatalf("SyncTaskToZalo -69 fallback failed: (%+v, %v)", synced, err)
+	}
+}

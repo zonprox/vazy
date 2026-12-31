@@ -1,15 +1,20 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"strings"
 
 	"vazy/internal/zalo/antiban"
 	"vazy/internal/zalo/wire"
 )
+
+// ErrPersonalTodoUnsupported indicates Zalo returned error_code -69 for personal To-Do endpoints.
+var ErrPersonalTodoUnsupported = errors.New("zalo personal todo unsupported")
 
 // ReminderRecord describes a Zalo reminder.
 type ReminderRecord struct {
@@ -95,6 +100,33 @@ type EditReminderInput struct {
 	Emoji      string
 	StartAt    int64
 	RepeatMode int
+}
+
+// FriendPinInput specifies parameters to pin a message in a 1-1 conversation board.
+type FriendPinInput struct {
+	FriendUID   string
+	MsgID       string
+	CliMsgID    string
+	GlobalMsgID string
+	MsgType     string
+	Title       string
+}
+
+// PersonalTodoRecord describes a Zalo personal To-Do entry.
+type PersonalTodoRecord struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Content   string `json:"content,omitempty"`
+	Completed bool   `json:"completed"`
+	DueAt     int64  `json:"due_at,omitempty"`
+	CreatedAt int64  `json:"created_at,omitempty"`
+}
+
+// PersonalTodoInput specifies fields to create a Zalo personal To-Do.
+type PersonalTodoInput struct {
+	Title   string
+	Content string
+	DueAt   int64
 }
 
 // CreateReminder creates a reminder in a 1-1 or group thread
@@ -508,6 +540,198 @@ func (c *Client) GetBoardList(ctx context.Context, groupID string) ([]BoardRecor
 		return nil, err
 	}
 	return parseBoardItems(data)
+}
+
+// ListGroupPins retrieves pinned messages for groupID via POST /api/board/pin/list.
+func (c *Client) ListGroupPins(ctx context.Context, groupID string) ([]BoardRecord, error) {
+	if strings.TrimSpace(groupID) == "" {
+		return nil, errors.New("group_id must not be empty")
+	}
+	data, err := c.DoClassEncryptedPOST(ctx, svcGroupBoard, "/api/board/pin/list", antiban.ClassRead, groupID, map[string]any{
+		paramGroupID: groupID,
+		paramPage:    1,
+		paramCount:   50,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return parseBoardItems(data)
+}
+
+// UnpinGroupMessage unpins a group board item via POST /api/board/unpinv2.
+func (c *Client) UnpinGroupMessage(ctx context.Context, groupID, boardID string) error {
+	if strings.TrimSpace(groupID) == "" || strings.TrimSpace(boardID) == "" {
+		return errors.New("group_id and board_id must not be empty")
+	}
+	_, err := c.DoClassEncryptedPOST(ctx, svcGroupBoard, "/api/board/unpinv2", antiban.ClassWrite, groupID, map[string]any{
+		paramGroupID: groupID,
+		paramTopicID: boardID,
+		"pinId":      boardID,
+	})
+	return err
+}
+
+// CreateFriendPin pins a 1-1 message via POST /api/friendboard/create.
+func (c *Client) CreateFriendPin(ctx context.Context, in FriendPinInput) (string, error) {
+	if strings.TrimSpace(in.FriendUID) == "" || (strings.TrimSpace(in.MsgID) == "" && strings.TrimSpace(in.GlobalMsgID) == "") {
+		return "", errors.New("friend_uid and msg_id must not be empty")
+	}
+	msgID := firstNonEmptyStr(in.GlobalMsgID, in.MsgID)
+	cliMsgID := firstNonEmptyStr(in.CliMsgID, msgID)
+	data, err := c.DoClassEncryptedPOST(ctx, svcFriendBoard, "/api/friendboard/create", antiban.ClassWrite, in.FriendUID, map[string]any{
+		paramConversationID: in.FriendUID,
+		paramMsgID:          firstNonEmptyStr(in.MsgID, msgID),
+		paramCliMsgID:       cliMsgID,
+		paramGlobalMsgID:    msgID,
+		paramMsgType:        ClientMessageType(in.MsgType),
+		paramTitle:          in.Title,
+		paramContent:        in.Title,
+	})
+	if err != nil {
+		return "", err
+	}
+	var res struct {
+		ID      wire.FlexibleString `json:"id"`
+		TopicID wire.FlexibleString `json:"topicId"`
+		PinID   wire.FlexibleString `json:"pinId"`
+	}
+	_ = json.Unmarshal(data, &res)
+	return firstNonEmptyStr(string(res.ID), string(res.TopicID), string(res.PinID)), nil
+}
+
+// UnpinFriendMessages unpins one or more 1-1 pinned board items via POST /api/friendboard/multi_unpin.
+func (c *Client) UnpinFriendMessages(ctx context.Context, friendUID string, boardIDs []string) error {
+	if strings.TrimSpace(friendUID) == "" || len(boardIDs) == 0 {
+		return errors.New("friend_uid and board_ids must not be empty")
+	}
+	_, err := c.DoClassEncryptedPOST(ctx, svcFriendBoard, "/api/friendboard/multi_unpin", antiban.ClassWrite, friendUID, map[string]any{
+		paramConversationID: friendUID,
+		"topicIds":          boardIDs,
+	})
+	return err
+}
+
+func mapPersonalTodoErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if apiErr, ok := errors.AsType[*wire.APIError](err); ok && apiErr.Code == -69 {
+		return fmt.Errorf("%w: %w", ErrPersonalTodoUnsupported, err)
+	}
+	return err
+}
+
+// ListPersonalTodos retrieves personal To-Do items via POST /api/board/personal/list.
+func (c *Client) ListPersonalTodos(ctx context.Context) ([]PersonalTodoRecord, error) {
+	data, err := c.DoClassEncryptedPOST(ctx, svcGroupBoard, "/api/board/personal/list", antiban.ClassRead, "", map[string]any{
+		paramPage:  1,
+		paramCount: 50,
+	})
+	if err != nil {
+		return nil, mapPersonalTodoErr(err)
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return []PersonalTodoRecord{}, nil
+	}
+	type todoWire struct {
+		ID        wire.FlexibleString `json:"id"`
+		TodoID    wire.FlexibleString `json:"todoId"`
+		Title     string              `json:"title"`
+		Content   string              `json:"content"`
+		Status    int                 `json:"status"`
+		Completed wire.FlexibleBool   `json:"completed"`
+		DueDate   wire.FlexibleInt64  `json:"dueDate"`
+		DueAt     wire.FlexibleInt64  `json:"dueAt"`
+		CreatedAt wire.FlexibleInt64  `json:"createdTime"`
+	}
+	var res struct {
+		Items []todoWire `json:"items"`
+		List  []todoWire `json:"list"`
+		Todos []todoWire `json:"todos"`
+	}
+	if err := json.Unmarshal(trimmed, &res); err != nil {
+		var direct []todoWire
+		if dErr := json.Unmarshal(trimmed, &direct); dErr != nil {
+			return nil, err
+		}
+		res.Items = direct
+	}
+	src := res.Items
+	if len(src) == 0 {
+		src = res.List
+	}
+	if len(src) == 0 {
+		src = res.Todos
+	}
+	out := make([]PersonalTodoRecord, 0, len(src))
+	for _, it := range src {
+		id := firstNonEmptyStr(string(it.ID), string(it.TodoID))
+		if id == "" && strings.TrimSpace(it.Title) == "" {
+			continue
+		}
+		due := int64(it.DueDate)
+		if due == 0 {
+			due = int64(it.DueAt)
+		}
+		out = append(out, PersonalTodoRecord{
+			ID:        id,
+			Title:     strings.TrimSpace(it.Title),
+			Content:   strings.TrimSpace(it.Content),
+			Completed: bool(it.Completed) || it.Status == 1,
+			DueAt:     due,
+			CreatedAt: int64(it.CreatedAt),
+		})
+	}
+	return out, nil
+}
+
+// CreatePersonalTodo creates a personal To-Do item via POST /api/board/personal/todo/create.
+func (c *Client) CreatePersonalTodo(ctx context.Context, in PersonalTodoInput) (string, error) {
+	if strings.TrimSpace(in.Title) == "" {
+		return "", errors.New("title must not be empty")
+	}
+	data, err := c.DoClassEncryptedPOST(ctx, svcGroupBoard, "/api/board/personal/todo/create", antiban.ClassWrite, "", map[string]any{
+		paramTitle:   strings.TrimSpace(in.Title),
+		paramContent: strings.TrimSpace(in.Content),
+		"dueDate":    in.DueAt,
+	})
+	if err != nil {
+		return "", mapPersonalTodoErr(err)
+	}
+	var res struct {
+		ID      wire.FlexibleString `json:"id"`
+		TodoID  wire.FlexibleString `json:"todoId"`
+		TopicID wire.FlexibleString `json:"topicId"`
+	}
+	_ = json.Unmarshal(data, &res)
+	return firstNonEmptyStr(string(res.ID), string(res.TodoID), string(res.TopicID)), nil
+}
+
+// UpdatePersonalTodoStatus updates completion status for todoID via POST /api/board/personal/todo/status.
+func (c *Client) UpdatePersonalTodoStatus(ctx context.Context, todoID string, completed bool) error {
+	if strings.TrimSpace(todoID) == "" {
+		return errors.New("todo_id must not be empty")
+	}
+	_, err := c.DoClassEncryptedPOST(ctx, svcGroupBoard, "/api/board/personal/todo/status", antiban.ClassWrite, "", map[string]any{
+		"todoId":     todoID,
+		paramTopicID: todoID,
+		paramStatus:  boolToInt(completed),
+		"completed":  boolToInt(completed),
+	})
+	return mapPersonalTodoErr(err)
+}
+
+// DeletePersonalTodo deletes todoID via POST /api/board/personal/delete.
+func (c *Client) DeletePersonalTodo(ctx context.Context, todoID string) error {
+	if strings.TrimSpace(todoID) == "" {
+		return errors.New("todo_id must not be empty")
+	}
+	_, err := c.DoClassEncryptedPOST(ctx, svcGroupBoard, "/api/board/personal/delete", antiban.ClassWrite, "", map[string]any{
+		"todoId":     todoID,
+		paramTopicID: todoID,
+	})
+	return mapPersonalTodoErr(err)
 }
 
 func parseBoardItems(data []byte) ([]BoardRecord, error) {

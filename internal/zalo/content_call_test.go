@@ -64,4 +64,18 @@ func TestParseWireContentCallSendBubbleMessageAndDirection(t *testing.T) {
 			t.Fatal("expected IsCallOnlyMessage = true")
 		}
 	})
+
+	t.Run("sendGroupCallMessage recognized in IsCallPlaceholderText and parseWireCallEnvelope", func(t *testing.T) {
+		if !IsCallPlaceholderText("sendGroupCallMessage") {
+			t.Fatal("expected IsCallPlaceholderText(sendGroupCallMessage) = true")
+		}
+		raw := []byte(`{"title":"Cuộc gọi nhóm","action":"sendGroupCallMessage","params":"{\"callid\":\"gc-1\",\"duration\":120,\"isVideo\":true}"}`)
+		text, atts, enc := ParseWireContentFull("webchat", raw)
+		if enc || text != "" || len(atts) != 1 || atts[0].Type != attKindCall {
+			t.Fatalf("ParseWireContentFull(sendGroupCallMessage) = (%q, %+v, %v)", text, atts, enc)
+		}
+		if atts[0].Payload["call_type"] != callTypeVideo && atts[0].Payload["call_type"] != callTypeGroupVideo {
+			t.Fatalf("unexpected call_type: %v", atts[0].Payload["call_type"])
+		}
+	})
 }

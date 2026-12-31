@@ -672,6 +672,39 @@ func (m *Manager) UnblockUser(ctx context.Context, accountID, uid string) error 
 	return nil
 }
 
+func (m *Manager) GetBlockedFriends(ctx context.Context, accountID string) ([]UserInfo, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return nil, err
+	}
+	recs, err := cli.GetBlockedFriends(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := m.currentTime().Unix()
+	m.withImmediateTx(ctx, func(exec sqlExecer) {
+		for _, r := range recs {
+			if r.UID == "" {
+				continue
+			}
+			upsertContactRecordExec(ctx, exec, accountID, r, r.IsFriend, now)
+			_, _ = exec.ExecContext(ctx, `UPDATE zalo_contacts SET is_blocked = 1, updated_at = ? WHERE account_id = ? AND user_id = ?`, now, accountID, r.UID)
+		}
+	})
+	if len(recs) > 0 {
+		m.db.MarkDirty()
+	}
+	return toUserInfoSlice(recs), nil
+}
+
+func (m *Manager) GetProfileExtra(ctx context.Context, accountID, userID string) (map[string]any, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return nil, err
+	}
+	return cli.GetProfileExtra(ctx, userID)
+}
+
 func (m *Manager) BlockViewFeed(ctx context.Context, accountID, uid string, block bool) error {
 	cli, err := m.getAPIClient(accountID)
 	if err != nil {

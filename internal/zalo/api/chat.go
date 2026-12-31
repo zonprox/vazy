@@ -93,14 +93,22 @@ func ClientMessageType(msgType string) int {
 		return 37
 	case "chat.recommended", "link":
 		return 38
+	case "chat.link", "web_link":
+		return 40
 	case "chat.location.new", "location":
 		return 43
 	case "chat.video.msg", "video":
 		return 44
+	case "chat.undo", "undo":
+		return 45
 	case "share.file", "file":
 		return 46
 	case "chat.gif", kindGIF:
 		return 49
+	case "chat.webcontent":
+		return 52
+	case "chat.webcontent.v2":
+		return 61
 	default:
 		return 1
 	}
@@ -557,7 +565,7 @@ func (c *Client) SendDeliveredBatch(ctx context.Context, threadID, threadType st
 	return nil
 }
 
-// SendTyping emits a typing indicator to a user or group thread (matching zca-js sendTypingEvent.ts).
+// SendTyping emits a typing indicator to a user or group thread.
 func (c *Client) SendTyping(ctx context.Context, threadID, threadType string) error {
 	path := "/api/message/typing"
 	svc := svcChat
@@ -583,7 +591,7 @@ func (c *Client) AddReaction(ctx context.Context, threadID, threadType, msgID, i
 	return err
 }
 
-// AddReactionWithOptions sends a reaction[0] payload aligned with zca-js addReaction.ts.
+// AddReactionWithOptions sends a reaction[0] payload.
 func (c *Client) AddReactionWithOptions(ctx context.Context, in AddReactionInput) (string, error) {
 	spec := LookupReaction(in.Icon)
 	cliMsgID := in.CliMsgID
@@ -686,8 +694,7 @@ func (c *Client) UndoMessage(ctx context.Context, threadID, threadType, msgID, c
 	return err
 }
 
-// DeleteMessage deletes a message locally (onlyMe) or for everyone when allowed (group admin),
-// matching zca-js deleteMessage.ts wire shape (msgs[]).
+// DeleteMessage deletes a message locally (onlyMe) or for everyone when allowed (group admin).
 func (c *Client) DeleteMessage(ctx context.Context, in DeleteMessageInput) error {
 	onlyMe := 0
 	if in.OnlyMe {
@@ -791,6 +798,77 @@ func (c *Client) FetchCloudHistory(ctx context.Context, threadID, threadType str
 	}
 
 	return all, nil
+}
+
+// MessageStatusInfo describes delivery and read receipt status for a sent message.
+type MessageStatusInfo struct {
+	MsgID       string   `json:"msg_id"`
+	Status      int      `json:"status"`
+	Delivered   []string `json:"delivered,omitempty"`
+	Seen        []string `json:"seen,omitempty"`
+	DeliveredAt int64    `json:"delivered_at,omitempty"`
+	SeenAt      int64    `json:"seen_at,omitempty"`
+}
+
+// GetMessageStatus queries delivery and read receipt status for msgID via
+// GET /api/message/getStatusMsg (1-1) or GET /api/group/getStatusMsg (group).
+func (c *Client) GetMessageStatus(ctx context.Context, threadID, threadType, msgID string) (MessageStatusInfo, error) {
+	threadID = strings.TrimSpace(threadID)
+	msgID = strings.TrimSpace(msgID)
+	if threadID == "" || msgID == "" {
+		return MessageStatusInfo{}, errors.New("thread_id and msg_id must not be empty")
+	}
+	svc := svcChat
+	path := "/api/message/getStatusMsg"
+	params := map[string]any{
+		paramMsgID:       msgID,
+		paramGlobalMsgID: msgID,
+		paramToID:        threadID,
+	}
+	if threadType == threadTypeGroup {
+		svc = svcGroup
+		path = "/api/group/getStatusMsg"
+		delete(params, paramToID)
+		params[paramGroupID] = threadID
+	}
+	data, err := c.DoClassEncryptedGET(ctx, svc, path, antiban.ClassRead, params)
+	if err != nil {
+		return MessageStatusInfo{}, err
+	}
+	var res struct {
+		Status        int                `json:"status"`
+		Seen          jsontext.Value     `json:"seen"`
+		SeenUIDs      jsontext.Value     `json:"seenUids"`
+		Delivered     jsontext.Value     `json:"delivered"`
+		DeliverUIDs   jsontext.Value     `json:"deliverUids"`
+		DeliveredUIDs jsontext.Value     `json:"deliveredUids"`
+		SeenAt        wire.FlexibleInt64 `json:"seenAt"`
+		DeliveredAt   wire.FlexibleInt64 `json:"deliveredAt"`
+	}
+	if err := json.Unmarshal(data, &res); err != nil {
+		return MessageStatusInfo{}, err
+	}
+	seenRaw := res.SeenUIDs
+	if len(bytes.TrimSpace(seenRaw)) == 0 {
+		seenRaw = res.Seen
+	}
+	delRaw := res.DeliveredUIDs
+	if len(bytes.TrimSpace(delRaw)) == 0 {
+		delRaw = res.DeliverUIDs
+	}
+	if len(bytes.TrimSpace(delRaw)) == 0 {
+		delRaw = res.Delivered
+	}
+	seen, _ := extractUIDSlice(seenRaw)
+	delivered, _ := extractUIDSlice(delRaw)
+	return MessageStatusInfo{
+		MsgID:       msgID,
+		Status:      res.Status,
+		Delivered:   delivered,
+		Seen:        seen,
+		DeliveredAt: int64(res.DeliveredAt),
+		SeenAt:      int64(res.SeenAt),
+	}, nil
 }
 
 func parseCloudPage(raw []byte) ([]CloudMessage, int, string, error) {

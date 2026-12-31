@@ -6,8 +6,10 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"html"
 	"net/url"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -25,17 +27,22 @@ const (
 	jsonNullLiteral = "null"
 	wireKeyParams   = "params"
 
-	msgTypeText    = "text"
-	attKindImage   = "image"
-	attKindPhoto   = "photo"
-	attKindGIF     = "gif"
-	attKindVideo   = "video"
-	attKindAudio   = "audio"
-	attKindVoice   = "voice"
-	attKindFile    = "file"
-	attKindSticker = "sticker"
-	attKindLink    = "link"
-	attKindCall    = "call"
+	msgTypeText        = "text"
+	attKindImage       = "image"
+	attKindPhoto       = "photo"
+	attKindGIF         = "gif"
+	attKindVideo       = "video"
+	attKindAudio       = "audio"
+	attKindVoice       = "voice"
+	attKindFile        = "file"
+	attKindSticker     = "sticker"
+	attKindLink        = "link"
+	attKindCall        = "call"
+	attKindCard        = "card"
+	attKindBankCard    = "bank_card"
+	attKindLocation    = "location"
+	attKindUnsupported = "unsupported"
+	attKindGroupEvent  = "group_event"
 
 	minSignalCiphertextBytes = 40
 	minSignalBase64Chars     = 52
@@ -784,6 +791,9 @@ func ParseWireContentFull(msgType string, raw []byte) (string, []AttachmentMeta,
 		if IsCallMsgType(msgType) || IsCallPlaceholderText(unwrapped) {
 			return "", []AttachmentMeta{SynthesizeCallAttachment(msgType, "")}, false
 		}
+		if isUnsupportedWebContentMsgType(msgType) {
+			return "", []AttachmentMeta{{Type: attKindUnsupported}}, false
+		}
 		return unwrapped, nil, false
 	}
 
@@ -792,45 +802,111 @@ func ParseWireContentFull(msgType string, raw []byte) (string, []AttachmentMeta,
 	}
 
 	var obj struct {
-		Title            string         `json:"title"`
-		Description      string         `json:"description"`
-		Text             string         `json:"text"`
-		Href             string         `json:"href"`
-		Thumb            string         `json:"thumb"`
-		Action           string         `json:"action"`
-		Type             jsontext.Value `json:"type"`
-		Params           jsontext.Value `json:"params"`
-		ChildNumber      *flexInt64     `json:"childnumber"`
-		FileSize         flexInt64      `json:"fileSize"`
-		Width            flexInt64      `json:"width"`
-		Height           flexInt64      `json:"height"`
-		Duration         flexInt64      `json:"duration"`
-		CatID            flexInt64      `json:"catId"`
-		CateID           flexInt64      `json:"cateId"`
-		StickerID        flexInt64      `json:"id"`
-		StickerIDAlt     flexInt64      `json:"stickerId"`
-		StickerURL       string         `json:"stickerUrl"`
-		StickerWebpURL   string         `json:"stickerWebpUrl"`
-		StickerSpriteURL string         `json:"stickerSpriteUrl"`
-		ThumbURL         string         `json:"thumbUrl"`
-		URI              string         `json:"uri"`
+		Title            string              `json:"title"`
+		Description      string              `json:"description"`
+		Text             string              `json:"text"`
+		Href             string              `json:"href"`
+		Thumb            string              `json:"thumb"`
+		Avatar           string              `json:"avatar"`
+		AvatarURL        string              `json:"avatarUrl"`
+		Action           string              `json:"action"`
+		Type             jsontext.Value      `json:"type"`
+		Params           jsontext.Value      `json:"params"`
+		ChildNumber      *flexInt64          `json:"childnumber"`
+		FileSize         flexInt64           `json:"fileSize"`
+		Width            flexInt64           `json:"width"`
+		Height           flexInt64           `json:"height"`
+		Duration         flexInt64           `json:"duration"`
+		CatID            flexInt64           `json:"catId"`
+		CateID           flexInt64           `json:"cateId"`
+		StickerID        flexInt64           `json:"id"`
+		StickerIDAlt     flexInt64           `json:"stickerId"`
+		UID              wire.FlexibleString `json:"uid"`
+		UserID           wire.FlexibleString `json:"userId"`
+		ContactUID       wire.FlexibleString `json:"contactUid"`
+		DisplayName      string              `json:"displayName"`
+		DName            string              `json:"dName"`
+		ZaloName         string              `json:"zaloName"`
+		Phone            string              `json:"phone"`
+		PhoneNumber      string              `json:"phoneNumber"`
+		QRCodeURL        string              `json:"qrCodeUrl"`
+		QRURL            string              `json:"qrUrl"`
+		IsBusiness       jsontext.Value      `json:"isBusiness"`
+		IsBiz            jsontext.Value      `json:"isBiz"`
+		BinBank          string              `json:"binBank"`
+		BankBin          string              `json:"bankBin"`
+		NumAccBank       string              `json:"numAccBank"`
+		BankNumber       string              `json:"bankNumber"`
+		NameAcc          string              `json:"nameAcc"`
+		NameAccBank      string              `json:"nameAccBank"`
+		HolderName       string              `json:"holderName"`
+		BankName         string              `json:"bankName"`
+		Amount           jsontext.Value      `json:"amount"`
+		Note             string              `json:"note"`
+		Latitude         jsontext.Value      `json:"latitude"`
+		Lat              jsontext.Value      `json:"lat"`
+		Longitude        jsontext.Value      `json:"longitude"`
+		Lon              jsontext.Value      `json:"lon"`
+		Lng              jsontext.Value      `json:"lng"`
+		Address          string              `json:"address"`
+		Name             string              `json:"name"`
+		StickerURL       string              `json:"stickerUrl"`
+		StickerWebpURL   string              `json:"stickerWebpUrl"`
+		StickerSpriteURL string              `json:"stickerSpriteUrl"`
+		ThumbURL         string              `json:"thumbUrl"`
+		URI              string              `json:"uri"`
 	}
 	if err := json.Unmarshal([]byte(unwrapped), &obj); err != nil {
 		return unwrapped, nil, false
 	}
 
 	var extra struct {
-		FileSize flexInt64 `json:"fileSize"`
-		Width    flexInt64 `json:"width"`
-		Height   flexInt64 `json:"height"`
-		Duration flexInt64 `json:"duration"`
-		HD       string    `json:"hd"`
-		OriURL   string    `json:"oriUrl"`
-		RawURL   string    `json:"rawUrl"`
-		FileName string    `json:"fileName"`
-		Address  string    `json:"address"`
+		FileSize    flexInt64           `json:"fileSize"`
+		Width       flexInt64           `json:"width"`
+		Height      flexInt64           `json:"height"`
+		Duration    flexInt64           `json:"duration"`
+		HD          string              `json:"hd"`
+		OriURL      string              `json:"oriUrl"`
+		RawURL      string              `json:"rawUrl"`
+		FileName    string              `json:"fileName"`
+		Address     string              `json:"address"`
+		Name        string              `json:"name"`
+		Title       string              `json:"title"`
+		UID         wire.FlexibleString `json:"uid"`
+		UserID      wire.FlexibleString `json:"userId"`
+		ContactUID  wire.FlexibleString `json:"contactUid"`
+		ID          wire.FlexibleString `json:"id"`
+		DisplayName string              `json:"displayName"`
+		DName       string              `json:"dName"`
+		ZaloName    string              `json:"zaloName"`
+		Phone       string              `json:"phone"`
+		PhoneNumber string              `json:"phoneNumber"`
+		QRCodeURL   string              `json:"qrCodeUrl"`
+		QRURL       string              `json:"qrUrl"`
+		Avatar      string              `json:"avatar"`
+		AvatarURL   string              `json:"avatarUrl"`
+		Thumb       string              `json:"thumb"`
+		IsBusiness  jsontext.Value      `json:"isBusiness"`
+		IsBiz       jsontext.Value      `json:"isBiz"`
+		BinBank     string              `json:"binBank"`
+		BankBin     string              `json:"bankBin"`
+		NumAccBank  string              `json:"numAccBank"`
+		BankNumber  string              `json:"bankNumber"`
+		NameAcc     string              `json:"nameAcc"`
+		NameAccBank string              `json:"nameAccBank"`
+		HolderName  string              `json:"holderName"`
+		BankName    string              `json:"bankName"`
+		Amount      jsontext.Value      `json:"amount"`
+		Note        string              `json:"note"`
+		Content     string              `json:"content"`
+		Latitude    jsontext.Value      `json:"latitude"`
+		Lat         jsontext.Value      `json:"lat"`
+		Longitude   jsontext.Value      `json:"longitude"`
+		Lon         jsontext.Value      `json:"lon"`
+		Lng         jsontext.Value      `json:"lng"`
 	}
-	if paramsStr := unwrapJSONString(obj.Params); strings.HasPrefix(paramsStr, "{") {
+	paramsStr := unwrapJSONString(obj.Params)
+	if strings.HasPrefix(paramsStr, "{") {
 		if json.Unmarshal([]byte(paramsStr), &extra) == nil {
 			if obj.FileSize == 0 {
 				obj.FileSize = extra.FileSize
@@ -845,6 +921,57 @@ func ParseWireContentFull(msgType string, raw []byte) (string, []AttachmentMeta,
 				obj.Duration = extra.Duration
 			}
 		}
+	}
+
+	if bankAtt, isBank := parseWireBankCard(obj.Action, obj.Title, obj.Description, obj.Text, paramsStr,
+		firstNonEmptyString(obj.BinBank, obj.BankBin, extra.BinBank, extra.BankBin),
+		firstNonEmptyString(obj.BankName, extra.BankName),
+		firstNonEmptyString(obj.NumAccBank, obj.BankNumber, extra.NumAccBank, extra.BankNumber),
+		firstNonEmptyString(obj.NameAcc, obj.NameAccBank, obj.HolderName, extra.NameAcc, extra.NameAccBank, extra.HolderName),
+		firstNonEmptyString(jsonScalarString(obj.Amount), jsonScalarString(extra.Amount)),
+		firstNonEmptyString(obj.Note, extra.Note, extra.Content),
+	); isBank {
+		return "", []AttachmentMeta{bankAtt}, false
+	}
+
+	var fallbackCardID string
+	if obj.StickerID > 0 {
+		fallbackCardID = strconv.FormatInt(int64(obj.StickerID), 10)
+	}
+	if cardAtt, isCard := parseWireContactCard(
+		msgType, obj.Action, obj.Href, obj.Description, paramsStr,
+		firstNonEmptyString(string(extra.ContactUID), string(extra.UserID), string(extra.UID), string(extra.ID), string(obj.ContactUID), string(obj.UserID), string(obj.UID)),
+		fallbackCardID,
+		firstNonEmptyString(obj.Title, obj.DisplayName, obj.DName, obj.ZaloName, extra.DisplayName, extra.DName, extra.ZaloName),
+		firstNonEmptyString(extra.Phone, extra.PhoneNumber, obj.Phone, obj.PhoneNumber),
+		firstNonEmptyString(extra.QRCodeURL, extra.QRURL, obj.QRCodeURL, obj.QRURL),
+		firstNonEmptyString(obj.Thumb, obj.Avatar, obj.AvatarURL, extra.Thumb, extra.Avatar, extra.AvatarURL),
+		parseFlexibleBoolVal(obj.IsBusiness) || parseFlexibleBoolVal(obj.IsBiz) || parseFlexibleBoolVal(extra.IsBusiness) || parseFlexibleBoolVal(extra.IsBiz),
+	); isCard {
+		return "", []AttachmentMeta{cardAtt}, false
+	}
+
+	if locAtt, isLoc := parseWireLocation(
+		msgType, obj.Href,
+		firstNonEmptyString(obj.Title, obj.Name, extra.Title, extra.Name),
+		firstNonEmptyString(obj.Address, obj.Description, extra.Address),
+		firstNonEmptyFloat(obj.Latitude, obj.Lat, extra.Latitude, extra.Lat),
+		firstNonEmptyFloat(obj.Longitude, obj.Lon, obj.Lng, extra.Longitude, extra.Lon, extra.Lng),
+	); isLoc {
+		return "", []AttachmentMeta{locAtt}, false
+	}
+
+	if isUnsupportedWebContentMsgType(msgType) {
+		safeTitle := sanitizeUnsupportedTitle(firstNonEmptyString(obj.Title, extra.Title, obj.Description), msgType)
+		payload := map[string]any{}
+		if safeTitle != "" {
+			payload["title"] = safeTitle
+		}
+		return "", []AttachmentMeta{{
+			Type:     attKindUnsupported,
+			FileName: safeTitle,
+			Payload:  payload,
+		}}, false
 	}
 
 	mediaURL := firstNonEmptyString(obj.Href, extra.HD, extra.OriURL, extra.RawURL, obj.Thumb)
@@ -960,6 +1087,35 @@ func FormatContentPreview(text string, atts []AttachmentMeta) string {
 		return firstNonEmptyString(atts[0].FileName, atts[0].URL, "[Link]")
 	case attKindCall:
 		return "[Call]"
+	case attKindCard:
+		name := firstNonEmptyString(atts[0].FileName, payloadStr(atts[0].Payload, "display_name"))
+		if name != "" {
+			return "[Contact Card] " + name
+		}
+		return "[Contact Card]"
+	case attKindBankCard:
+		bankName := firstNonEmptyString(payloadStr(atts[0].Payload, "bank_name"), atts[0].FileName)
+		num := payloadStr(atts[0].Payload, "bank_number")
+		switch {
+		case bankName != "" && num != "":
+			return "[Bank Card] " + bankName + " " + num
+		case bankName != "":
+			return "[Bank Card] " + bankName
+		case num != "":
+			return "[Bank Card] " + num
+		default:
+			return "[Bank Card]"
+		}
+	case attKindLocation:
+		locTitle := firstNonEmptyString(atts[0].FileName, payloadStr(atts[0].Payload, "title"), payloadStr(atts[0].Payload, "address"))
+		if locTitle != "" {
+			return "[Location] " + locTitle
+		}
+		return "[Location]"
+	case attKindUnsupported:
+		return "[Open in Zalo]"
+	case attKindGroupEvent:
+		return "[Group update]"
 	case attKindFile:
 		if atts[0].FileName != "" {
 			return "[File] " + atts[0].FileName
@@ -968,6 +1124,246 @@ func FormatContentPreview(text string, atts []AttachmentMeta) string {
 	default:
 		return "[Attachment]"
 	}
+}
+
+var (
+	bankBinHTMLRe      = regexp.MustCompile(`(?is)<[^>]+(?:id|class)=["'][^"']*bank_bin[^"']*["'][^>]*>(.*?)</[^>]+>`)
+	bankInfoHTMLRe     = regexp.MustCompile(`(?is)<[^>]+(?:id|class)=["'][^"']*bank_info[^"']*["'][^>]*>(.*?)</[^>]+>`)
+	bankNumberHTMLRe   = regexp.MustCompile(`(?is)<[^>]+(?:id|class)=["'][^"']*number_text[^"']*["'][^>]*>(.*?)</[^>]+>`)
+	bankHolderHTMLRe   = regexp.MustCompile(`(?is)<[^>]+(?:id|class)=["'][^"']*(?:holder|acc_name|name_acc|account_name|owner|user_name)[^"']*["'][^>]*>(.*?)</[^>]+>`)
+	htmlScriptBlockRe  = regexp.MustCompile(`(?is)<\s*script\b[^>]*>.*?<\s*/\s*script\s*>`)
+	htmlStyleBlockRe   = regexp.MustCompile(`(?is)<\s*style\b[^>]*>.*?<\s*/\s*style\s*>`)
+	htmlUnclosedExecRe = regexp.MustCompile(`(?is)<\s*(?:script|style)\b[^>]*>.*$`)
+	htmlTagStripRe     = regexp.MustCompile(`<[^>]*>`)
+	htmlExecTagStripRe = regexp.MustCompile(`<[/!]?[a-zA-Z][^>]*>`)
+	digitsOnlyUIDRe    = regexp.MustCompile(`^\d{6,24}$`)
+)
+
+func stripScriptStyleBlocks(raw string) string {
+	s := htmlScriptBlockRe.ReplaceAllString(raw, " ")
+	s = htmlStyleBlockRe.ReplaceAllString(s, " ")
+	return s
+}
+
+func cleanHTMLFragment(raw string) string {
+	stripped := stripScriptStyleBlocks(raw)
+	stripped = htmlUnclosedExecRe.ReplaceAllString(stripped, " ")
+	stripped = htmlTagStripRe.ReplaceAllString(stripped, " ")
+	unescaped := html.UnescapeString(stripped)
+	unescaped = stripScriptStyleBlocks(unescaped)
+	unescaped = htmlUnclosedExecRe.ReplaceAllString(unescaped, " ")
+	unescaped = htmlExecTagStripRe.ReplaceAllString(unescaped, " ")
+	return strings.TrimSpace(strings.Join(strings.Fields(unescaped), " "))
+}
+
+func extractHTMLMatch(re *regexp.Regexp, src string) string {
+	m := re.FindStringSubmatch(src)
+	if len(m) < 2 {
+		return ""
+	}
+	return cleanHTMLFragment(m[1])
+}
+
+func parseWireBankCard(action, title, desc, text, paramsStr, bin, bankName, num, holder, amount, note string) (AttachmentMeta, bool) {
+	isBankAction := strings.EqualFold(strings.TrimSpace(action), "zinstant.bankcard")
+	hasStructured := bin != "" || num != "" || holder != ""
+	if !isBankAction && !hasStructured {
+		return AttachmentMeta{}, false
+	}
+	if isBankAction {
+		for _, cand := range []string{title, desc, text, paramsStr} {
+			if cand == "" {
+				continue
+			}
+			sanitizedCand := stripScriptStyleBlocks(cand)
+			if bin == "" {
+				bin = extractHTMLMatch(bankBinHTMLRe, sanitizedCand)
+			}
+			if bankName == "" {
+				bankName = extractHTMLMatch(bankInfoHTMLRe, sanitizedCand)
+			}
+			if num == "" {
+				num = extractHTMLMatch(bankNumberHTMLRe, sanitizedCand)
+			}
+			if holder == "" {
+				holder = extractHTMLMatch(bankHolderHTMLRe, sanitizedCand)
+			}
+		}
+	}
+	if bankName == "" && bin != "" {
+		if info, ok := api.VietnamBankBINs[strings.TrimSpace(bin)]; ok {
+			bankName = firstNonEmptyString(info.ShortName, info.Name)
+		}
+	}
+	payload := map[string]any{
+		"bank_bin":    strings.TrimSpace(bin),
+		"bank_name":   strings.TrimSpace(bankName),
+		"bank_number": strings.TrimSpace(num),
+		"holder_name": strings.TrimSpace(holder),
+	}
+	if strings.TrimSpace(amount) != "" {
+		payload["amount"] = strings.TrimSpace(amount)
+	}
+	if strings.TrimSpace(note) != "" {
+		payload["note"] = strings.TrimSpace(note)
+	}
+	return AttachmentMeta{
+		Type:     attKindBankCard,
+		FileName: strings.TrimSpace(bankName),
+		Payload:  payload,
+	}, true
+}
+
+func parseWireContactCard(
+	msgType, action, href, desc, paramsStr string,
+	uid, fallbackObjID, displayName, phone, qrURL, avatar string,
+	isBiz bool,
+) (AttachmentMeta, bool) {
+	lowAction := strings.ToLower(strings.TrimSpace(action))
+	lowType := strings.ToLower(strings.TrimSpace(msgType))
+
+	isCardAction := false
+	switch lowAction {
+	case "recommened.user", "recommend.user", "recommended.user",
+		"recommender.user", "recommender.userinfo", "recommender.biz",
+		"recommender.user.qr", "recommender.phone", "show.profile":
+		isCardAction = true
+	}
+
+	isCardMsgType := false
+	switch lowType {
+	case "chat.contact", "chat.vcard", "chat.card", "share.contact", "chat.ecard":
+		isCardMsgType = true
+	}
+
+	if uid == "" && desc != "" {
+		trimmedDesc := strings.TrimSpace(desc)
+		if strings.HasPrefix(trimmedDesc, "{") {
+			var d struct {
+				UID        wire.FlexibleString `json:"uid"`
+				UserID     wire.FlexibleString `json:"userId"`
+				ContactUID wire.FlexibleString `json:"contactUid"`
+				ID         wire.FlexibleString `json:"id"`
+			}
+			if json.Unmarshal([]byte(trimmedDesc), &d) == nil {
+				uid = firstNonEmptyString(string(d.ContactUID), string(d.UserID), string(d.UID), string(d.ID))
+			}
+		} else if digitsOnlyUIDRe.MatchString(trimmedDesc) {
+			uid = trimmedDesc
+		}
+	}
+	if uid == "" && (isCardAction || isCardMsgType) && fallbackObjID != "" && fallbackObjID != "0" {
+		uid = fallbackObjID
+	}
+
+	isRecommendedCard := lowType == "chat.recommended" && strings.TrimSpace(href) == "" && uid != ""
+	if !isCardAction && !isCardMsgType && !isRecommendedCard {
+		return AttachmentMeta{}, false
+	}
+	if displayName == "" && paramsStr == "" && uid == "" && qrURL == "" && phone == "" {
+		return AttachmentMeta{}, false
+	}
+
+	return AttachmentMeta{
+		Type:     attKindCard,
+		URL:      strings.TrimSpace(qrURL),
+		ThumbURL: strings.TrimSpace(avatar),
+		FileName: strings.TrimSpace(displayName),
+		Payload: map[string]any{
+			"user_id":      strings.TrimSpace(uid),
+			"display_name": strings.TrimSpace(displayName),
+			"phone_number": strings.TrimSpace(phone),
+			"qr_code_url":  strings.TrimSpace(qrURL),
+			"is_business":  isBiz,
+		},
+	}, true
+}
+
+func parseWireLocation(msgType, href, title, address string, lat, lon float64) (AttachmentMeta, bool) {
+	lowType := strings.ToLower(strings.TrimSpace(msgType))
+	if lowType != "chat.location.new" && lowType != attKindLocation {
+		return AttachmentMeta{}, false
+	}
+	locTitle := strings.TrimSpace(title)
+	locAddr := strings.TrimSpace(address)
+	if locTitle == "" {
+		locTitle = locAddr
+	}
+	if locTitle == "" {
+		locTitle = "Location"
+	}
+	mapURL := strings.TrimSpace(href)
+	if !strings.HasPrefix(strings.ToLower(mapURL), "https://") {
+		mapURL = ""
+	}
+	if mapURL == "" && (lat != 0 || lon != 0) {
+		mapURL = fmt.Sprintf("https://maps.google.com/?q=%.6f,%.6f", lat, lon)
+	}
+	return AttachmentMeta{
+		Type:     attKindLocation,
+		URL:      mapURL,
+		FileName: locTitle,
+		Payload: map[string]any{
+			"latitude":  lat,
+			"longitude": lon,
+			"address":   locAddr,
+			"title":     locTitle,
+		},
+	}, true
+}
+
+func isUnsupportedWebContentMsgType(msgType string) bool {
+	low := strings.ToLower(strings.TrimSpace(msgType))
+	return low == "chat.webcontent" || low == "chat.webcontent.v2"
+}
+
+func sanitizeUnsupportedTitle(raw, msgType string) string {
+	t := strings.TrimSpace(raw)
+	if t == "" || strings.EqualFold(t, msgType) || isUnsupportedWebContentMsgType(t) {
+		return ""
+	}
+	return t
+}
+
+func firstNonEmptyFloat(vals ...jsontext.Value) float64 {
+	for _, raw := range vals {
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" || trimmed == jsonNullLiteral {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "\"") {
+			var s string
+			if json.Unmarshal(raw, &s) == nil {
+				trimmed = strings.TrimSpace(s)
+			}
+		}
+		if f, err := strconv.ParseFloat(trimmed, 64); err == nil && f != 0 {
+			return f
+		}
+	}
+	return 0
+}
+
+func parseFlexibleBoolVal(raw jsontext.Value) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == jsonNullLiteral {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			trimmed = strings.TrimSpace(s)
+		}
+	}
+	return strings.EqualFold(trimmed, "true") || trimmed == "1"
+}
+
+func payloadStr(m map[string]any, key string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
 }
 
 func inferWireAttachmentType(msgType, action, mediaURL, thumbURL, title, desc string) string {

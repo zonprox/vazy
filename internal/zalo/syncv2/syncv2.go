@@ -61,7 +61,7 @@ type DecodedMessage struct {
 	Timestamp  int64
 }
 
-// SyncProtoConversation mirrors zca-js proto.Sync2.Conversation.Conversation.
+// SyncProtoConversation models a Sync v2 protobuf conversation entry.
 type SyncProtoConversation struct {
 	ConvID        string
 	ConvType      int // 1 = OneOne, 2 = Group
@@ -71,13 +71,13 @@ type SyncProtoConversation struct {
 	LastClientID  string
 }
 
-// SyncProtoConversationChunk mirrors zca-js proto.Sync2.Conversation.SyncChunk.
+// SyncProtoConversationChunk models a Sync v2 protobuf conversation chunk.
 type SyncProtoConversationChunk struct {
 	Platform      int
 	Conversations []SyncProtoConversation
 }
 
-// SyncProtoMessage mirrors zca-js proto.Sync2.Message.Message.
+// SyncProtoMessage models a Sync v2 protobuf message entry.
 type SyncProtoMessage struct {
 	SenderID  string
 	ClientID  string
@@ -88,13 +88,13 @@ type SyncProtoMessage struct {
 	Content   string
 }
 
-// SyncProtoPartition mirrors zca-js proto.Sync2.Message.Partition ("group/<gid>" or "oneone/<gid>").
+// SyncProtoPartition models a Sync v2 protobuf partition ("group/<gid>" or "oneone/<gid>").
 type SyncProtoPartition struct {
 	ID       string
 	Messages []SyncProtoMessage
 }
 
-// SyncProtoMessageChunk mirrors zca-js proto.Sync2.Message.SyncChunk.
+// SyncProtoMessageChunk models a Sync v2 protobuf message chunk.
 type SyncProtoMessageChunk struct {
 	Platform   int
 	Partitions []SyncProtoPartition
@@ -474,7 +474,7 @@ func decodeSyncMessage(raw []byte) (DecodedMessage, error) {
 }
 
 // SplitSyncFileChunks splits a Zalo Sync v2 file containing concatenated
-// [uint32 little-endian length][payload] chunks (matching zca-js src/sync/session.ts).
+// [uint32 little-endian length][payload] chunks.
 func SplitSyncFileChunks(file []byte) ([][]byte, error) {
 	var chunks [][]byte
 	offset := 0
@@ -495,7 +495,7 @@ func SplitSyncFileChunks(file []byte) ([][]byte, error) {
 	return chunks, nil
 }
 
-// DecodeConversationSyncChunk decodes proto.Sync2.Conversation.SyncChunk (zca-js src/sync/proto.ts).
+// DecodeConversationSyncChunk decodes a Sync v2 Conversation.SyncChunk protobuf payload.
 func DecodeConversationSyncChunk(raw []byte) (SyncProtoConversationChunk, error) {
 	var out SyncProtoConversationChunk
 	b := raw
@@ -595,7 +595,7 @@ func decodeSyncProtoConversation(raw []byte) (SyncProtoConversation, error) {
 	return c, nil
 }
 
-// DecodeMessageSyncChunk decodes proto.Sync2.Message.SyncChunk (zca-js src/sync/proto.ts).
+// DecodeMessageSyncChunk decodes a Sync v2 Message.SyncChunk protobuf payload.
 func DecodeMessageSyncChunk(raw []byte) (SyncProtoMessageChunk, error) {
 	var out SyncProtoMessageChunk
 	b := raw
@@ -789,6 +789,48 @@ func messageChunkToSyncChunk(mc SyncProtoMessageChunk) SyncChunk {
 		}
 	}
 	return out
+}
+
+// SyncMessageTypeToWire maps numeric Sync v2 protobuf msgType codes to Zalo wire msgType strings.
+func SyncMessageTypeToWire(msgType int) string {
+	switch msgType {
+	case 0:
+		return "webchat"
+	case 1:
+		return "chat.photo"
+	case 2:
+		return "chat.voice"
+	case 3:
+		return "chat.video.msg"
+	case 4:
+		return "chat.sticker"
+	case 5:
+		return "share.file"
+	case 6:
+		return "chat.doodle"
+	case 7:
+		return "chat.gif"
+	case 8:
+		return "chat.ecard"
+	case 9:
+		return "chat.link"
+	case 10:
+		return "chat.group.card"
+	case 11:
+		return "chat.call"
+	case 12:
+		return "chat.recommended"
+	case 18:
+		return "chat.location.new"
+	case 24:
+		return "chat.webcontent"
+	case 36:
+		return "chat.undo"
+	case 53:
+		return "chat.webcontent.v2"
+	default:
+		return "webchat"
+	}
 }
 
 // ResolveGlobalIDs calls /api/gid/decrypt in batches of at most 50 IDs.

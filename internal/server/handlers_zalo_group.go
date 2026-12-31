@@ -456,6 +456,7 @@ func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
 			LockCreatePost   *bool `json:"lock_create_post"`
 			LockCreatePoll   *bool `json:"lock_create_poll"`
 			LockSendMsg      *bool `json:"lock_send_msg"`
+			LockViewMember   *bool `json:"lock_view_member"`
 		} `json:"settings"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
@@ -479,6 +480,7 @@ func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
 			LockCreatePost:   req.Settings.LockCreatePost,
 			LockCreatePoll:   req.Settings.LockCreatePoll,
 			LockSendMsg:      req.Settings.LockSendMsg,
+			LockViewMember:   req.Settings.LockViewMember,
 		}); err != nil {
 			s.writeZaloDomainError(w, "group_settings_failed", err)
 			return
@@ -576,7 +578,14 @@ func (s *Server) handleLeaveGroup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
 		return
 	}
-	if err := s.zaloMgr.LeaveGroup(r.Context(), accountID, groupID, false); err != nil {
+	var req struct {
+		Silent bool `json:"silent"`
+	}
+	if err := decodeOptionalJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if err := s.zaloMgr.LeaveGroup(r.Context(), accountID, groupID, req.Silent); err != nil {
 		s.writeZaloDomainError(w, "leave_group_failed", err)
 		return
 	}
@@ -1285,6 +1294,7 @@ func mapGroupSettingsDTO(raw map[string]any) map[string]bool {
 		"lock_create_post":   boolVal("lock_create_post", "lockCreatePost"),
 		"lock_create_poll":   boolVal("lock_create_poll", "lockCreatePoll"),
 		"lock_send_msg":      boolVal("lock_send_msg", "lockSendMsg"),
+		"lock_view_member":   boolVal("lock_view_member", "lockViewMember"),
 	}
 }
 

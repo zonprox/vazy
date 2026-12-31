@@ -169,8 +169,8 @@ func (c *CallbackContext) ReplyVoice(ctx context.Context, voiceURL string) error
 		return err
 	}
 	return c.manager.SendVoice(ctx, c.BotID, SendVoiceRequest{
-		ChatID: c.ChatID,
-		Voice:  voiceURL,
+		ChatID:   c.ChatID,
+		VoiceURL: voiceURL,
 	})
 }
 
@@ -180,8 +180,8 @@ func (c *CallbackContext) ReplyFile(ctx context.Context, fileURL string) error {
 		return err
 	}
 	return c.manager.SendFile(ctx, c.BotID, SendFileRequest{
-		ChatID: c.ChatID,
-		File:   fileURL,
+		ChatID:  c.ChatID,
+		FileURL: fileURL,
 	})
 }
 

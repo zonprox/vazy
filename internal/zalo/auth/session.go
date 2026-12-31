@@ -29,6 +29,14 @@ const (
 	DefaultUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 
 	maxHTTPBodyBytes = 4 << 20 // 4 MiB
+	paramKeyIMEI     = "imei"
+)
+
+var (
+	// ErrSessionExpired indicates Zalo rejected the session credentials (HTTP 401/403 or error_code 600).
+	ErrSessionExpired = errors.New("zalo session expired")
+	// ErrRenewNotApplicable indicates proactive renewal is not applicable (missing zpw_kt or aext service).
+	ErrRenewNotApplicable = errors.New("session renewal not applicable")
 )
 
 var (
@@ -170,6 +178,8 @@ type PersistedSession struct {
 	IMEI               string              `json:"imei"`
 	UserAgent          string              `json:"user_agent"`
 	ZpwEnk             string              `json:"zpw_enk"`
+	ZpwKT              string              `json:"zpw_kt,omitempty"`
+	AuthEndTS          int64               `json:"auth_end_ts,omitempty"`
 	ViewerKey          string              `json:"viewer_key"`
 	Send2MeID          string              `json:"send2me_id,omitempty"`
 	Language           string              `json:"language,omitempty"`
@@ -472,6 +482,8 @@ func BootstrapSession(
 		IMEI:               imei,
 		UserAgent:          userAgent,
 		ZpwEnk:             loginInfo.ZpwEnk,
+		ZpwKT:              loginInfo.ZpwKT,
+		AuthEndTS:          loginInfo.AuthEndTS,
 		ViewerKey:          loginInfo.ViewerKey,
 		Send2MeID:          loginInfo.Send2MeID,
 		Language:           language,
@@ -488,6 +500,216 @@ func BootstrapSession(
 		CloseAndRetryCodes: retryCodes,
 		Cookies:            cookies,
 	}, nil
+}
+
+// CookiesEqual reports whether two CookieRecord slices contain the same normalized
+// domain/path/name -> value/secure entries regardless of slice order.
+func CookiesEqual(a, b []CookieRecord) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	norm := func(records []CookieRecord) map[string]CookieRecord {
+		m := make(map[string]CookieRecord, len(records))
+		for _, r := range records {
+			if r.Name == "" {
+				continue
+			}
+			p := r.Path
+			if p == "" {
+				p = "/"
+			}
+			key := strings.ToLower(r.Domain) + "|" + p + "|" + r.Name
+			m[key] = CookieRecord{
+				Name:   r.Name,
+				Value:  r.Value,
+				Domain: strings.ToLower(r.Domain),
+				Path:   p,
+				Secure: r.Secure,
+			}
+		}
+		return m
+	}
+	ma := norm(a)
+	mb := norm(b)
+	return maps.Equal(ma, mb)
+}
+
+// RenewResult holds updated credentials returned by RenewSession.
+type RenewResult struct {
+	ZpwEnk         string
+	ZpwKT          string
+	AuthEndTS      int64
+	SkippedCode266 bool
+}
+
+// RenewSession proactively renews an authenticated Zalo session via POST {aext}/api/exta/rnw.
+// Returns ErrRenewNotApplicable when ZpwKT or the aext service endpoint is absent.
+// Handles error_code 266 cleanly as a non-fatal skip (SkippedCode266=true) and classifies
+// HTTP 401/403 or error_code 600 as ErrSessionExpired.
+func RenewSession(ctx context.Context, client *http.Client, sess PersistedSession) (RenewResult, error) {
+	if client == nil {
+		return RenewResult{}, errors.New("http client must not be nil")
+	}
+	if strings.TrimSpace(sess.ZpwKT) == "" {
+		return RenewResult{}, ErrRenewNotApplicable
+	}
+	aextURLs := sess.ServiceMapV3["aext"]
+	if len(aextURLs) == 0 || strings.TrimSpace(aextURLs[0]) == "" {
+		return RenewResult{}, ErrRenewNotApplicable
+	}
+
+	apiVer := max(sess.APIVersion, DefaultAPIVersion)
+	apiType := max(sess.APIType, DefaultAPIType)
+	ua := strings.TrimSpace(sess.UserAgent)
+	if ua == "" {
+		ua = DefaultUserAgent
+	}
+
+	target := strings.TrimRight(strings.TrimSpace(aextURLs[0]), "/") + "/api/exta/rnw"
+	u, err := url.Parse(target)
+	if err != nil {
+		return RenewResult{}, fmt.Errorf("parse aext url: %w", err)
+	}
+	q := u.Query()
+	q.Set("zpw_ver", strconv.Itoa(apiVer))
+	q.Set("zpw_type", strconv.Itoa(apiType))
+	u.RawQuery = q.Encode()
+
+	form := url.Values{}
+	if strings.TrimSpace(sess.ZpwEnk) != "" {
+		payloadBytes, err := json.Marshal(map[string]any{
+			"zpw_kt":     sess.ZpwKT,
+			paramKeyIMEI: sess.IMEI,
+			"zpw_ver":    apiVer,
+			"zpw_type":   apiType,
+		})
+		if err != nil {
+			return RenewResult{}, err
+		}
+		encParams, err := crypto.EncryptSessionPayload(sess.ZpwEnk, payloadBytes)
+		if err != nil {
+			return RenewResult{}, fmt.Errorf("encrypt renew params: %w", err)
+		}
+		form.Set("params", encParams)
+	} else {
+		form.Set("zpw_kt", sess.ZpwKT)
+		form.Set(paramKeyIMEI, sess.IMEI)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), strings.NewReader(form.Encode()))
+	if err != nil {
+		return RenewResult{}, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Language", "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7")
+	req.Header.Set("Origin", "https://chat.zalo.me")
+	req.Header.Set("Referer", "https://chat.zalo.me/")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			return RenewResult{}, &url.Error{Op: urlErr.Op, URL: stripURLQuery(urlErr.URL), Err: urlErr.Err}
+		}
+		return RenewResult{}, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return RenewResult{}, fmt.Errorf("%w: HTTP %d from /api/exta/rnw", ErrSessionExpired, resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return RenewResult{}, fmt.Errorf("HTTP %d from /api/exta/rnw", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
+	if err != nil {
+		return RenewResult{}, err
+	}
+
+	var decryptFn func(string) ([]byte, error)
+	if strings.TrimSpace(sess.ZpwEnk) != "" {
+		decryptFn = func(s string) ([]byte, error) {
+			return crypto.DecryptSessionPayload(sess.ZpwEnk, s)
+		}
+	}
+	data, err := wire.UnwrapEnvelope(body, decryptFn)
+	if err != nil {
+		if apiErr, ok := errors.AsType[*wire.APIError](err); ok {
+			switch apiErr.Code {
+			case 266:
+				return RenewResult{SkippedCode266: true}, nil
+			case 600:
+				return RenewResult{}, fmt.Errorf("%w: %w", ErrSessionExpired, apiErr)
+			}
+		}
+		return RenewResult{}, err
+	}
+
+	res := RenewResult{
+		ZpwEnk:    sess.ZpwEnk,
+		ZpwKT:     sess.ZpwKT,
+		AuthEndTS: sess.AuthEndTS,
+	}
+	if len(data) == 0 || string(data) == jsonLiteralNull {
+		return res, nil
+	}
+
+	var parsed struct {
+		ZpwEnk    string             `json:"zpw_enk"`
+		ZpwSek    string             `json:"zpw_sek"`
+		SecretKey string             `json:"secretKey"`
+		ZpwKT     string             `json:"zpw_kt"`
+		EndTS     wire.FlexibleInt64 `json:"end_ts"`
+		AuthEndTS wire.FlexibleInt64 `json:"auth_end_ts"`
+		Settings  struct {
+			Authen struct {
+				EndTS wire.FlexibleInt64 `json:"end_ts"`
+			} `json:"authen"`
+		} `json:"settings"`
+		Setttings struct {
+			Authen struct {
+				EndTS wire.FlexibleInt64 `json:"end_ts"`
+			} `json:"authen"`
+		} `json:"setttings"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return RenewResult{}, fmt.Errorf("decode renew response: %w", err)
+	}
+	if enk := firstNonEmpty(parsed.ZpwEnk, parsed.ZpwSek, parsed.SecretKey); enk != "" {
+		res.ZpwEnk = enk
+	}
+	if kt := strings.TrimSpace(parsed.ZpwKT); kt != "" {
+		res.ZpwKT = kt
+	}
+	for _, cand := range []int64{
+		int64(parsed.AuthEndTS),
+		int64(parsed.EndTS),
+		int64(parsed.Settings.Authen.EndTS),
+		int64(parsed.Setttings.Authen.EndTS),
+	} {
+		if cand > 0 {
+			if cand > 1_000_000_000_000 {
+				cand /= 1000
+			}
+			res.AuthEndTS = cand
+			break
+		}
+	}
+	return res, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 // KeepAlive pings the Zalo keep-alive / server-info endpoint to maintain cookie freshness.
@@ -515,8 +737,7 @@ func KeepAlive(ctx context.Context, client *http.Client, endpoints Endpoints, se
 var logoutSetSidPattern = regexp.MustCompile(`listSetSidUrls\s*:\s*(\[[^\]]*\])`)
 
 // Logout terminates the remote Zalo web session cleanly using Zalo Web's logoutV2 flow
-// (POST id.zalo.me/jr/logout-token -> POST id.zalo.me/account/logout -> SSRF-checked setsid GETs),
-// matching zca-js src/apis/logout.ts.
+// (POST id.zalo.me/jr/logout-token -> POST id.zalo.me/account/logout -> SSRF-checked setsid GETs).
 func Logout(ctx context.Context, client *http.Client, endpoints Endpoints, sess PersistedSession) error {
 	ep := endpoints.withDefaults()
 	idBase := strings.TrimRight(ep.IDBaseURL, "/")
@@ -657,7 +878,7 @@ func fetchServerInfo(
 		bkt = "-1"
 	}
 	params := map[string]string{
-		"imei":           imei,
+		paramKeyIMEI:     imei,
 		"type":           strconv.Itoa(ver.APIType),
 		"client_version": strconv.Itoa(ver.APIVersion),
 		"computer_name":  "Web",
@@ -686,6 +907,9 @@ func fetchServerInfo(
 	}
 	data, err := wire.UnwrapEnvelope(body, nil)
 	if err != nil {
+		if apiErr, ok := errors.AsType[*wire.APIError](err); ok && apiErr.Code == 600 {
+			return wire.ServerInfo{}, fmt.Errorf("%w: %w", ErrSessionExpired, apiErr)
+		}
 		return wire.ServerInfo{}, err
 	}
 	return wire.ParseServerInfo(data)
@@ -706,7 +930,7 @@ func fetchLoginInfo(
 	}
 
 	rawParams := map[string]any{
-		"imei":          imei,
+		paramKeyIMEI:    imei,
 		"computer_name": "Web",
 		"language":      "vi",
 		"ts":            ts,
@@ -748,6 +972,9 @@ func fetchLoginInfo(
 	}
 	data, err := wire.UnwrapEnvelope(body, enc.DecryptParams)
 	if err != nil {
+		if apiErr, ok := errors.AsType[*wire.APIError](err); ok && apiErr.Code == 600 {
+			return wire.LoginInfo{}, fmt.Errorf("%w: %w", ErrSessionExpired, apiErr)
+		}
 		return wire.LoginInfo{}, err
 	}
 	info, err := wire.ParseLoginInfo(data)
@@ -806,6 +1033,9 @@ func getBytesWithOrigin(ctx context.Context, client *http.Client, targetURL, use
 		_ = resp.Body.Close()
 	}()
 
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("%w: HTTP %d from %s", ErrSessionExpired, resp.StatusCode, req.URL.Path)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, req.URL.Path)
 	}

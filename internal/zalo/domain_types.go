@@ -166,7 +166,65 @@ type SendCardRequest struct {
 	UserID        string `json:"user_id"`
 	QRCodeURL     string `json:"qr_code_url,omitempty"`
 	PhoneBookName string `json:"phone_book_name,omitempty"`
+	Native        bool   `json:"native,omitempty"`
+	PhoneReq      bool   `json:"phone_req,omitempty"`
 	TTL           int64  `json:"ttl,omitempty"`
+}
+
+// SendFriendCardRequest specifies parameters to send a native Zalo contact card.
+type SendFriendCardRequest struct {
+	ThreadID   string `json:"thread_id"`
+	ThreadType string `json:"thread_type"`
+	UserID     string `json:"user_id"`
+	PhoneReq   bool   `json:"phone_req,omitempty"`
+	TTL        int64  `json:"ttl,omitempty"`
+}
+
+// SendGIFRequest specifies parameters to send an animated GIF message.
+type SendGIFRequest struct {
+	URL        string `json:"url"`
+	PreviewURL string `json:"preview_url,omitempty"`
+	Width      int    `json:"width,omitempty"`
+	Height     int    `json:"height,omitempty"`
+	Title      string `json:"title,omitempty"`
+	TTL        int64  `json:"ttl,omitempty"`
+}
+
+// MessageStatusInfo describes delivery and read receipt status for a sent message.
+type MessageStatusInfo struct {
+	MsgID       string   `json:"msg_id"`
+	Status      int      `json:"status"`
+	Delivered   []string `json:"delivered,omitempty"`
+	Seen        []string `json:"seen,omitempty"`
+	DeliveredAt int64    `json:"delivered_at,omitempty"`
+	SeenAt      int64    `json:"seen_at,omitempty"`
+}
+
+// FriendPinInput specifies parameters to pin a 1-1 message.
+type FriendPinInput struct {
+	FriendUID   string `json:"friend_uid"`
+	MsgID       string `json:"msg_id"`
+	CliMsgID    string `json:"cli_msg_id,omitempty"`
+	GlobalMsgID string `json:"global_msg_id,omitempty"`
+	MsgType     string `json:"msg_type,omitempty"`
+	Title       string `json:"title,omitempty"`
+}
+
+// PersonalTodoRecord describes a Zalo personal To-Do entry.
+type PersonalTodoRecord struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Content   string `json:"content,omitempty"`
+	Completed bool   `json:"completed"`
+	DueAt     int64  `json:"due_at,omitempty"`
+	CreatedAt int64  `json:"created_at,omitempty"`
+}
+
+// PersonalTodoInput specifies fields to create a Zalo personal To-Do.
+type PersonalTodoInput struct {
+	Title   string `json:"title"`
+	Content string `json:"content,omitempty"`
+	DueAt   int64  `json:"due_at,omitempty"`
 }
 
 // SendBankCardRequest specifies parameters to send a VN bank / VietQR card.
@@ -290,7 +348,7 @@ type CreateGroupRequest struct {
 	AvatarName string   `json:"-"`
 }
 
-// GroupSettings captures the 9 group permission flags plus moderation flags.
+// GroupSettings captures the 10 group permission flags plus moderation flags.
 type GroupSettings struct {
 	BlockName        *bool `json:"block_name,omitempty"`
 	SignAdminMsg     *bool `json:"sign_admin_msg,omitempty"`
@@ -301,6 +359,7 @@ type GroupSettings struct {
 	LockCreatePost   *bool `json:"lock_create_post,omitempty"`
 	LockCreatePoll   *bool `json:"lock_create_poll,omitempty"`
 	LockSendMsg      *bool `json:"lock_send_msg,omitempty"`
+	LockViewMember   *bool `json:"lock_view_member,omitempty"`
 	BlockedMembers   []any `json:"blocked_members,omitempty"`
 	BannFeature      int   `json:"bann_feature,omitempty"`
 	DirtyMedia       int   `json:"dirty_media,omitempty"`
@@ -555,6 +614,7 @@ type LifecycleOps interface {
 	DisconnectAccount(ctx context.Context, accountID string) error
 	DeleteAccount(ctx context.Context, accountID string) error
 	UpdateProxy(ctx context.Context, accountID string, proxyURL string) error
+	SetAccountAutoRecoverKick(ctx context.Context, accountID string, enabled bool) (AccountDTO, error)
 	LogoutAccount(ctx context.Context, accountID string) error
 	KeepAlive(ctx context.Context, accountID string) error
 	LostFocus(ctx context.Context, accountID, threadID, threadType string) error
@@ -581,6 +641,7 @@ type ChatOps interface {
 	DeleteMessage(ctx context.Context, accountID string, req DeleteMessageRequest) error
 	RequestOldMessages(ctx context.Context, accountID, threadID, threadType, lastMsgID string) error
 	FetchCloudHistory(ctx context.Context, accountID, threadID, threadType string) (int, error)
+	GetMessageStatus(ctx context.Context, accountID, threadID, threadType, msgID string) (MessageStatusInfo, error)
 }
 
 // MediaOps covers uploads, rich media messages, cards, stickers, and Giphy APIs.
@@ -595,7 +656,12 @@ type MediaOps interface {
 	ScanURL(ctx context.Context, accountID, targetURL string) (ScanURLResult, error)
 	SendSticker(ctx context.Context, accountID, threadID, threadType string, stickerID, cateID, stickerType int) (string, error)
 	SendCard(ctx context.Context, accountID string, req SendCardRequest) (string, error)
+	SendFriendCard(ctx context.Context, accountID string, req SendFriendCardRequest) (string, error)
 	SendBankCard(ctx context.Context, accountID string, req SendBankCardRequest) (string, error)
+	SendGIF(ctx context.Context, accountID, threadID, threadType string, req SendGIFRequest) (string, error)
+	GetPersonalizedStickers(ctx context.Context, accountID string) ([]StickerItem, error)
+	UpdatePersonalizedStickers(ctx context.Context, accountID string, stickerIDs []int) error
+	GetStickerSuggestion(ctx context.Context, accountID, keyword string) ([]StickerItem, error)
 	GetStickerCategories(ctx context.Context, accountID string) ([]StickerCategory, error)
 	GetStickerCategoryInfo(ctx context.Context, accountID string, categoryID int) (StickerCategory, error)
 	GetStickerCategoryDetail(ctx context.Context, accountID string, categoryID int) ([]StickerItem, error)
@@ -661,6 +727,8 @@ type SocialOps interface {
 	RemoveFriendAlias(ctx context.Context, accountID, uid string) error
 	BlockUser(ctx context.Context, accountID, uid string) error
 	UnblockUser(ctx context.Context, accountID, uid string) error
+	GetBlockedFriends(ctx context.Context, accountID string) ([]UserInfo, error)
+	GetProfileExtra(ctx context.Context, accountID, userID string) (map[string]any, error)
 	BlockViewFeed(ctx context.Context, accountID, uid string, block bool) error
 	GetRelatedFriendGroup(ctx context.Context, accountID, uid string) ([]string, error)
 	GetFriendBoardList(ctx context.Context, accountID, uid string) ([]BoardItem, error)
@@ -722,6 +790,14 @@ type BoardOps interface {
 	GetReminders(ctx context.Context, accountID, threadID, threadType string) ([]ReminderInfo, error)
 	GetReminder(ctx context.Context, accountID, reminderID string) (ReminderInfo, error)
 	GetReminderResponses(ctx context.Context, accountID, reminderID string) ([]ReminderResponseInfo, error)
+	ListGroupPins(ctx context.Context, accountID, groupID string) ([]BoardItem, error)
+	UnpinGroupMessage(ctx context.Context, accountID, groupID, boardID string) error
+	CreateFriendPin(ctx context.Context, accountID string, req FriendPinInput) (string, error)
+	UnpinFriendMessages(ctx context.Context, accountID, friendUID string, boardIDs []string) error
+	ListPersonalTodos(ctx context.Context, accountID string) ([]PersonalTodoRecord, error)
+	CreatePersonalTodo(ctx context.Context, accountID string, req PersonalTodoInput) (string, error)
+	UpdatePersonalTodoStatus(ctx context.Context, accountID, todoID string, completed bool) error
+	DeletePersonalTodo(ctx context.Context, accountID, todoID string) error
 }
 
 // ProfileOps covers own profile, avatars, 12 privacy settings, devices, presence, and language.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -105,6 +106,15 @@ type SendCardInput struct {
 	QRCodeURL     string
 	PhoneBookName string
 	TTL           int64
+}
+
+// SendCardNativeInput captures parameters for SendFriendCard.
+type SendCardNativeInput struct {
+	ThreadID   string
+	ThreadType string // "user" | "group"
+	UserID     string
+	PhoneReq   bool
+	TTL        int64
 }
 
 // SendBankCardInput captures parameters for SendBankCard.
@@ -406,7 +416,7 @@ func normalizeWebLinkURL(raw string) string {
 	return "https://" + trimmed
 }
 
-// ParseLink resolves OpenGraph metadata via GET file[0] /api/message/parselink (matching zca-js parseLink.ts).
+// ParseLink resolves OpenGraph metadata via GET file[0] /api/message/parselink.
 func (c *Client) ParseLink(ctx context.Context, linkURL string) (LinkPreviewResult, error) {
 	normalized := normalizeWebLinkURL(linkURL)
 	if normalized == "" {
@@ -473,8 +483,7 @@ func (c *Client) SendLink(ctx context.Context, threadID, threadType, linkURL, ti
 	})
 }
 
-// SendLinkWithOptions sends a rich link message with full OpenGraph metadata
-// (aligned with zca-js src/apis/sendLink.ts).
+// SendLinkWithOptions sends a rich link message with full OpenGraph metadata.
 func (c *Client) SendLinkWithOptions(ctx context.Context, in SendLinkInput) (string, error) {
 	href := normalizeWebLinkURL(in.URL)
 	if strings.TrimSpace(in.ThreadID) == "" || href == "" {
@@ -487,7 +496,7 @@ func (c *Client) SendLinkWithOptions(ctx context.Context, in SendLinkInput) (str
 	src := strings.TrimSpace(in.Src)
 	mediaMap := in.Media
 
-	// Mirror zca-js sendLink.ts: populate OpenGraph metadata via parseLink when not pre-fetched.
+	// Populate OpenGraph metadata via parseLink when not pre-fetched.
 	if title == "" || src == "" || mediaMap == nil {
 		if preview, pErr := c.ParseLink(ctx, href); pErr == nil {
 			if preview.URL != "" {
@@ -567,7 +576,7 @@ func (c *Client) SendLinkWithOptions(ctx context.Context, in SendLinkInput) (str
 	return cliID, nil
 }
 
-// ScanURL checks a URL against Zalo's phishing/malware scanner (matching zca-js src/apis/scanURL.ts).
+// ScanURL checks a URL against Zalo's phishing/malware scanner.
 func (c *Client) ScanURL(ctx context.Context, targetURL string) (ScanURLResult, error) {
 	normalized := normalizeWebLinkURL(targetURL)
 	if normalized == "" {
@@ -601,7 +610,7 @@ func (c *Client) ScanURL(ctx context.Context, targetURL string) (ScanURLResult, 
 	}, nil
 }
 
-// SendSticker sends a sticker by ID and category ID (matching zca-js sendSticker.ts).
+// SendSticker sends a sticker by ID and category ID.
 func (c *Client) SendSticker(ctx context.Context, threadID, threadType string, stickerID, cateID, stickerType int) (string, error) {
 	path := "/api/message/sticker"
 	svc := svcChat
@@ -633,15 +642,26 @@ func (c *Client) SendSticker(ctx context.Context, threadID, threadType string, s
 	return cliID, nil
 }
 
-// SendCard sends a Zalo contact business card via file[0] forward with msgType=6 (matching zca-js sendCard.ts).
+// SendCard sends a Zalo contact business card via forward with msgType=6.
 func (c *Client) SendCard(ctx context.Context, in SendCardInput) (string, error) {
 	if strings.TrimSpace(in.ThreadID) == "" || strings.TrimSpace(in.UserID) == "" {
 		return "", errors.New("thread_id and user_id must not be empty")
 	}
+	qrURL := strings.TrimSpace(in.QRCodeURL)
+	if qrURL == "" {
+		qrMap, err := c.GetQR(ctx, []string{in.UserID})
+		if err != nil {
+			return "", fmt.Errorf("fetch contact QR URL: %w", err)
+		}
+		qrURL = strings.TrimSpace(qrMap[in.UserID])
+		if qrURL == "" {
+			return "", errors.New("contact QR URL unavailable for contact card")
+		}
+	}
 	cliID := newClientID()
 	msgInfoMap := map[string]any{
 		"contactUid": in.UserID,
-		"qrCodeUrl":  in.QRCodeURL,
+		"qrCodeUrl":  qrURL,
 	}
 	if strings.TrimSpace(in.PhoneBookName) != "" {
 		msgInfoMap["phone"] = strings.TrimSpace(in.PhoneBookName)
@@ -651,21 +671,27 @@ func (c *Client) SendCard(ctx context.Context, in SendCardInput) (string, error)
 		return "", err
 	}
 
-	path := pathMessageForward
-	params := map[string]any{
-		paramTTL:      in.TTL,
-		paramMsgType:  6,
-		paramClientID: cliID,
-		paramMsgInfo:  string(msgInfoJSON),
-		"toId":        in.ThreadID,
-	}
+	var data jsontext.Value
 	if in.ThreadType == threadTypeGroup {
-		path = pathGroupForward
-		delete(params, "toId")
-		params["visibility"] = 0
-		params[paramGroupID] = in.ThreadID
+		params := map[string]any{
+			paramTTL:      in.TTL,
+			paramMsgType:  6,
+			paramClientID: cliID,
+			paramMsgInfo:  string(msgInfoJSON),
+			"visibility":  0,
+			paramGroupID:  in.ThreadID,
+		}
+		data, err = c.DoClassEncryptedPOSTExact(ctx, svcGroup, pathGroupForward, antiban.ClassWrite, in.ThreadID, nil, params)
+	} else {
+		params := map[string]any{
+			paramTTL:      in.TTL,
+			paramMsgType:  6,
+			paramClientID: cliID,
+			paramMsgInfo:  string(msgInfoJSON),
+			"toId":        in.ThreadID,
+		}
+		data, err = c.DoClassEncryptedPOST(ctx, svcFile, pathMessageForward, antiban.ClassWrite, in.ThreadID, params)
 	}
-	data, err := c.DoClassEncryptedPOST(ctx, svcFile, path, antiban.ClassWrite, in.ThreadID, params)
 	if err != nil {
 		return "", err
 	}
@@ -678,7 +704,44 @@ func (c *Client) SendCard(ctx context.Context, in SendCardInput) (string, error)
 	return cliID, nil
 }
 
-// SendBankCard sends a Vietnamese bank transfer / VietQR card via zimsg[0] /api/transfer/card (matching zca-js sendBankCard.ts).
+// SendFriendCard sends a native Personal Zalo contact card via /api/message/sendfriend or /api/group/sendfriend.
+func (c *Client) SendFriendCard(ctx context.Context, in SendCardNativeInput) (string, error) {
+	if strings.TrimSpace(in.ThreadID) == "" || strings.TrimSpace(in.UserID) == "" {
+		return "", errors.New("thread_id and user_id must not be empty")
+	}
+	cliID := newClientID()
+	sess := c.Session()
+	params := map[string]any{
+		"userId":      in.UserID,
+		"phoneReq":    boolToInt(in.PhoneReq),
+		paramClientID: cliID,
+		paramTTL:      in.TTL,
+		paramIMEI:     sess.IMEI,
+	}
+	svc := svcChat
+	path := "/api/message/sendfriend"
+	if in.ThreadType == threadTypeGroup {
+		svc = svcGroup
+		path = "/api/group/sendfriend"
+		params[paramGroupID] = in.ThreadID
+		params["visibility"] = 0
+	} else {
+		params[paramToID] = in.ThreadID
+	}
+	data, err := c.DoClassEncryptedPOST(ctx, svc, path, antiban.ClassWrite, in.ThreadID, params)
+	if err != nil {
+		return "", err
+	}
+	var res struct {
+		MsgID wire.FlexibleString `json:"msgId"`
+	}
+	if err := json.Unmarshal(data, &res); err == nil && res.MsgID != "" {
+		return string(res.MsgID), nil
+	}
+	return cliID, nil
+}
+
+// SendBankCard sends a Vietnamese bank transfer / VietQR card via zimsg[0] /api/transfer/card.
 func (c *Client) SendBankCard(ctx context.Context, in SendBankCardInput) (string, error) {
 	if strings.TrimSpace(in.ThreadID) == "" || strings.TrimSpace(in.NumAccBank) == "" {
 		return "", errors.New("thread_id and account number must not be empty")

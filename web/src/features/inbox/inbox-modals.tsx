@@ -20,6 +20,7 @@ import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
 import {
   DateTimePicker,
+  epochToLocalDateTimeInput,
   localDateTimeInputToEpochSec,
 } from "@/components/date-picker";
 import { LoadErrorAlert } from "@/components/load-error-alert";
@@ -53,6 +54,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import {
   Field,
   FieldContent,
+  FieldDescription,
   FieldError,
   FieldGroup,
   FieldLabel,
@@ -839,8 +841,14 @@ export function ComposerToolsDialog({
     switch (modal.kind) {
       case "forward":
         return `forward:${modal.message.id}`;
+      case "note":
+        return "note";
+      case "edit_note":
+        return `edit_note:${modal.noteId}`;
       case "reminder":
         return `reminder:${modal.initialText ?? ""}`;
+      case "edit_reminder":
+        return `edit_reminder:${modal.reminderId}`;
       case "task":
         return `task:${modal.sourceThreadId}:${modal.initialText ?? ""}`;
       case "report":
@@ -887,11 +895,25 @@ export function ComposerToolsDialog({
     setPollMulti(true);
     setPollAllowAdd(true);
     setPollAnonymous(false);
-    setNoteTitle("");
+    setNoteTitle(modal?.kind === "edit_note" ? modal.initialTitle : "");
     setNotePin(true);
-    setReminderTitle(modalKind === "reminder" ? modalInitialText : "");
-    setReminderTime("");
-    setReminderRepeat("0");
+    setReminderTitle(
+      modalKind === "reminder"
+        ? modalInitialText
+        : modal?.kind === "edit_reminder"
+          ? modal.initialTitle
+          : "",
+    );
+    setReminderTime(
+      modal?.kind === "edit_reminder" && modal.initialStartAt > 0
+        ? epochToLocalDateTimeInput(modal.initialStartAt)
+        : "",
+    );
+    setReminderRepeat(
+      modal?.kind === "edit_reminder" && modal.initialRepeat !== undefined
+        ? String(modal.initialRepeat)
+        : "0",
+    );
     setTaskTitle(modalKind === "task" ? modalInitialText : "");
     setTaskPriority("medium");
     setTaskDueAt("");
@@ -1082,6 +1104,22 @@ export function ComposerToolsDialog({
           onClose();
           break;
         }
+        case "edit_note": {
+          if (!noteTitle.trim()) return;
+          await zaloApi.boards.editNote(
+            activeThread.account_id,
+            activeThread.thread_id,
+            activeModal.noteId,
+            {
+              title: noteTitle.trim(),
+              pin_act: notePin,
+            },
+          );
+          toast.add({ title: t.inbox.boardUpdatedToast, type: "success" });
+          onSuccessRefresh();
+          onClose();
+          break;
+        }
         case "reminder": {
           if (!reminderTitle.trim()) return;
           const startEpochSec = localDateTimeInputToEpochSec(reminderTime);
@@ -1094,6 +1132,31 @@ export function ComposerToolsDialog({
           });
           onSuccessRefresh();
           onMessageAppended();
+          onClose();
+          break;
+        }
+        case "edit_reminder": {
+          if (!reminderTitle.trim()) return;
+          const startEpochSec = localDateTimeInputToEpochSec(reminderTime);
+          const fallbackMs =
+            activeModal.initialStartAt > 0
+              ? activeModal.initialStartAt > 1_000_000_000_000
+                ? activeModal.initialStartAt
+                : activeModal.initialStartAt * 1000
+              : Date.now() + 3_600_000;
+          const startMs = startEpochSec > 0 ? startEpochSec * 1000 : fallbackMs;
+          await zaloApi.boards.editReminder(
+            activeThread.account_id,
+            activeThread.thread_id,
+            activeModal.reminderId,
+            {
+              title: reminderTitle.trim(),
+              start_time: startMs,
+              repeat: Number(reminderRepeat) || 0,
+            },
+          );
+          toast.add({ title: t.inbox.boardUpdatedToast, type: "success" });
+          onSuccessRefresh();
           onClose();
           break;
         }
@@ -1139,7 +1202,9 @@ export function ComposerToolsDialog({
     bank_card: t.inbox.sendBankCardAction,
     poll: t.inbox.createPollTitle,
     note: t.inbox.createNoteTitle,
+    edit_note: t.inbox.editNoteTitle,
     reminder: t.inbox.createReminderTitle,
+    edit_reminder: t.inbox.editReminderTitle,
     task: t.tasks.taskDialogCreateTitle,
     report: `${t.inbox.reportUserAction}: ${activeModal.kind === "report" ? activeModal.name : ""}`,
   };
@@ -1185,7 +1250,9 @@ export function ComposerToolsDialog({
     bank_card: t.inbox.sendBankCardAction,
     poll: t.common.create,
     note: t.common.create,
+    edit_note: t.common.save,
     reminder: t.common.create,
+    edit_reminder: t.common.save,
     task: t.common.create,
     report: t.inbox.reportUserAction,
   };
@@ -1212,8 +1279,10 @@ export function ComposerToolsDialog({
           pollOptions.filter((o) => o.text.trim().length > 0).length >= 2
         );
       case "note":
+      case "edit_note":
         return noteTitle.trim().length > 0;
       case "reminder":
+      case "edit_reminder":
         return reminderTitle.trim().length > 0;
       case "task":
         return taskTitle.trim().length > 0;
@@ -1732,7 +1801,7 @@ export function ComposerToolsDialog({
               </FieldGroup>
             ) : null}
 
-            {activeModal.kind === "note" ? (
+            {activeModal.kind === "note" || activeModal.kind === "edit_note" ? (
               <FieldGroup className="gap-3">
                 <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="note-title-input">{t.inbox.noteTitleLabel}</FieldLabel>
@@ -1762,7 +1831,7 @@ export function ComposerToolsDialog({
               </FieldGroup>
             ) : null}
 
-            {activeModal.kind === "reminder" ? (
+            {activeModal.kind === "reminder" || activeModal.kind === "edit_reminder" ? (
               <FieldGroup className="gap-3">
                 <Field data-disabled={submitting || undefined}>
                   <FieldLabel htmlFor="reminder-title-input">
@@ -2249,10 +2318,14 @@ export function ConfirmActionDialog({
 }) {
   const { t } = useI18n();
   const [busy, setBusy] = React.useState(false);
+  const [leaveSilent, setLeaveSilent] = React.useState(false);
   const [lastState, setLastState] = React.useState<ConfirmActionState | null>(state);
 
   React.useEffect(() => {
-    if (state) setLastState(state);
+    if (state) {
+      setLastState(state);
+      setLeaveSilent(false);
+    }
   }, [state]);
 
   const activeState = state ?? lastState;
@@ -2348,7 +2421,9 @@ export function ConfirmActionDialog({
         if (!state) return;
         setBusy(true);
         try {
-          await onConfirm(state);
+          const finalState: ConfirmActionState =
+            state.kind === "leave_group" ? { ...state, silent: leaveSilent } : state;
+          await onConfirm(finalState);
           onClose();
         } catch (err) {
           toast.add({
@@ -2359,6 +2434,27 @@ export function ConfirmActionDialog({
           setBusy(false);
         }
       }}
-    />
+    >
+      {activeState.kind === "leave_group" ? (
+        <Field
+          orientation="horizontal"
+          className="items-center justify-between pt-1"
+          data-disabled={busy || undefined}
+        >
+          <FieldContent>
+            <FieldLabel htmlFor="leave-group-silent-switch">
+              {t.inbox.leaveSilentlyLabel}
+            </FieldLabel>
+            <FieldDescription>{t.inbox.leaveSilentlyHint}</FieldDescription>
+          </FieldContent>
+          <Switch
+            id="leave-group-silent-switch"
+            checked={leaveSilent}
+            disabled={busy}
+            onCheckedChange={setLeaveSilent}
+          />
+        </Field>
+      ) : null}
+    </ConfirmAlertDialog>
   );
 }

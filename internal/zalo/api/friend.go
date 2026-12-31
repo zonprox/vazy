@@ -545,3 +545,81 @@ func (c *Client) GetMultiUsersByPhones(ctx context.Context, phones []string) ([]
 	}
 	return out, nil
 }
+
+// GetBlockedFriends lists blocked user profiles/UIDs via GET /api/friend/blocked/list.
+func (c *Client) GetBlockedFriends(ctx context.Context) ([]FriendRecord, error) {
+	data, err := c.DoEncryptedGET(ctx, svcFriend, "/api/friend/blocked/list", map[string]any{
+		paramPage:  1,
+		paramCount: 200,
+	})
+	if err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return []FriendRecord{}, nil
+	}
+	if recs := decodeProfilesValue(trimmed); len(recs) > 0 {
+		return recs, nil
+	}
+	var res struct {
+		List    jsontext.Value `json:"list"`
+		Users   jsontext.Value `json:"users"`
+		Blocked jsontext.Value `json:"blocked"`
+		Items   jsontext.Value `json:"items"`
+	}
+	if err := json.Unmarshal(trimmed, &res); err != nil {
+		if uids, uErr := extractUIDSlice(trimmed); uErr == nil {
+			out := make([]FriendRecord, len(uids))
+			for i, uid := range uids {
+				out[i] = FriendRecord{UID: uid}
+			}
+			return out, nil
+		}
+		return nil, err
+	}
+	for _, cand := range []jsontext.Value{res.List, res.Users, res.Blocked, res.Items} {
+		ct := bytes.TrimSpace(cand)
+		if len(ct) == 0 || bytes.Equal(ct, []byte("null")) {
+			continue
+		}
+		if recs := decodeProfilesValue(ct); len(recs) > 0 {
+			return recs, nil
+		}
+		if uids, uErr := extractUIDSlice(ct); uErr == nil && len(uids) > 0 {
+			out := make([]FriendRecord, len(uids))
+			for i, uid := range uids {
+				out[i] = FriendRecord{UID: uid}
+			}
+			return out, nil
+		}
+	}
+	return []FriendRecord{}, nil
+}
+
+// GetProfileExtra retrieves extended social profile metadata for userID via GET /api/social/profile/extra.
+func (c *Client) GetProfileExtra(ctx context.Context, userID string) (map[string]any, error) {
+	uid := strings.TrimSpace(userID)
+	if uid == "" {
+		return nil, errors.New("user_id must not be empty")
+	}
+	data, err := c.DoEncryptedGET(ctx, svcProfile, "/api/social/profile/extra", map[string]any{
+		paramUID:      uid,
+		paramLanguage: c.sessionLang(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return map[string]any{}, nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = map[string]any{}
+	}
+	return out, nil
+}

@@ -45,7 +45,7 @@ type botChatSettingsState struct {
 }
 
 // RegisterBotRoutes installs the declarative CommandSpec and composable Filter Router
-// on botMgr for all 14 owner commands and voice/photo/file/natural-language workflows.
+// on botMgr for all 16 owner commands and voice/photo/file/natural-language workflows.
 func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps) {
 	if a == nil || botMgr == nil {
 		return
@@ -263,6 +263,16 @@ func (a *Agent) RegisterBotRoutes(botMgr *zalobot.BotManager, deps BotRouteDeps)
 		},
 	})
 
+	router.RegisterCommand(zalobot.CommandSpec{
+		Name:      "reconnect",
+		Usage:     "/reconnect [account]",
+		Summary:   "Reconnect a paused or disconnected Personal Zalo account",
+		SummaryVI: "Kết nối lại tài khoản Zalo cá nhân bị tạm dừng hoặc mất kết nối",
+		Handler: func(ctx context.Context, c *zalobot.CallbackContext) error {
+			return a.handleBotReconnectCommand(ctx, c)
+		},
+	})
+
 	router.RegisterMessage(zalobot.FilterVoice, func(ctx context.Context, c *zalobot.CallbackContext) error {
 		return a.handleBotVoiceMessage(ctx, c)
 	})
@@ -447,6 +457,118 @@ func (a *Agent) handleBotResumeCommand(ctx context.Context, c *zalobot.CallbackC
 		return err
 	}
 	return c.ReplyMarkdown(ctx, locale.ResumedReply(loc, threadRef))
+}
+
+func (a *Agent) handleBotReconnectCommand(ctx context.Context, c *zalobot.CallbackContext) error {
+	loc := a.ownerLocale(ctx)
+	if a.zaloMgr == nil {
+		if locale.IsVI(loc) {
+			return c.ReplyMarkdown(ctx, "Trình quản lý tài khoản Zalo chưa sẵn sàng.")
+		}
+		return c.ReplyMarkdown(ctx, "Personal Zalo account manager is not initialized.")
+	}
+
+	type acctRow struct {
+		id     string
+		label  string
+		status string
+	}
+
+	arg := strings.TrimSpace(firstArg(c.Args))
+	var targetID, targetLabel string
+
+	switch {
+	case arg != "":
+		err := a.db.SQL().QueryRowContext(ctx, `
+			SELECT id, label FROM zalo_accounts
+			WHERE id = ? OR LOWER(label) = LOWER(?)
+			LIMIT 1
+		`, arg, arg).Scan(&targetID, &targetLabel)
+		if err != nil {
+			if locale.IsVI(loc) {
+				return c.ReplyMarkdown(ctx, fmt.Sprintf("Không tìm thấy tài khoản `%s`.", sanitizeBotMarkdown(arg)))
+			}
+			return c.ReplyMarkdown(ctx, fmt.Sprintf("Account `%s` not found.", sanitizeBotMarkdown(arg)))
+		}
+		if c.BoundAccountID != "" && targetID != c.BoundAccountID {
+			if locale.IsVI(loc) {
+				return c.ReplyMarkdown(ctx, "Bot này chỉ quản lý tài khoản được gắn. Hãy dùng `/reconnect` không kèm tên tài khoản.")
+			}
+			return c.ReplyMarkdown(ctx, "This bot is bound to a specific account. Run `/reconnect` without an account argument.")
+		}
+	case c.BoundAccountID != "":
+		targetID = c.BoundAccountID
+		_ = a.db.SQL().QueryRowContext(ctx, `SELECT label FROM zalo_accounts WHERE id = ? LIMIT 1`, targetID).Scan(&targetLabel)
+		if targetLabel == "" {
+			targetLabel = targetID
+		}
+	default:
+		rows, err := a.db.SQL().QueryContext(ctx, `
+			SELECT id, label, status FROM zalo_accounts ORDER BY created_at ASC
+		`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		var all []acctRow
+		var needsReconnect []acctRow
+		for rows.Next() {
+			var r acctRow
+			if sErr := rows.Scan(&r.id, &r.label, &r.status); sErr == nil {
+				all = append(all, r)
+				if r.status != string(zalo.StatusConnected) {
+					needsReconnect = append(needsReconnect, r)
+				}
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if len(all) == 0 {
+			return c.ReplyMarkdown(ctx, locale.NoAccountsConnected(loc))
+		}
+		switch len(needsReconnect) {
+		case 0:
+			if len(all) == 1 {
+				targetID = all[0].id
+				targetLabel = all[0].label
+			} else {
+				if locale.IsVI(loc) {
+					return c.ReplyMarkdown(ctx, "Tất cả tài khoản Zalo cá nhân đều đang kết nối.")
+				}
+				return c.ReplyMarkdown(ctx, "All Personal Zalo accounts are already connected.")
+			}
+		case 1:
+			targetID = needsReconnect[0].id
+			targetLabel = needsReconnect[0].label
+		default:
+			labels := make([]string, len(needsReconnect))
+			for i, r := range needsReconnect {
+				labels[i] = fmt.Sprintf("`%s` (%s)", sanitizeBotMarkdown(r.label), r.status)
+			}
+			if locale.IsVI(loc) {
+				return c.ReplyMarkdown(ctx, fmt.Sprintf("Có nhiều tài khoản cần kết nối lại: %s\nHãy chỉ định tên tài khoản: `/reconnect <tên>`", strings.Join(labels, ", ")))
+			}
+			return c.ReplyMarkdown(ctx, fmt.Sprintf("Multiple accounts need reconnection: %s\nSpecify one: `/reconnect <account>`", strings.Join(labels, ", ")))
+		}
+	}
+
+	if err := a.zaloMgr.ReconnectAccount(ctx, targetID); err != nil {
+		if errors.Is(err, zalo.ErrSessionExpired) {
+			if locale.IsVI(loc) {
+				return c.ReplyMarkdown(ctx, fmt.Sprintf("Phiên đăng nhập của *%s* đã hết hạn. Vui lòng mở bảng điều khiển web Vazy để quét mã QR liên kết lại.", sanitizeBotMarkdown(targetLabel)))
+			}
+			return c.ReplyMarkdown(ctx, fmt.Sprintf("Session for *%s* has expired. Open the Vazy web console and scan a new QR code to relink.", sanitizeBotMarkdown(targetLabel)))
+		}
+		if locale.IsVI(loc) {
+			return c.ReplyMarkdown(ctx, fmt.Sprintf("Không thể kết nối lại *%s*: %s", sanitizeBotMarkdown(targetLabel), sanitizeBotMarkdown(err.Error())))
+		}
+		return c.ReplyMarkdown(ctx, fmt.Sprintf("Unable to reconnect *%s*: %s", sanitizeBotMarkdown(targetLabel), sanitizeBotMarkdown(err.Error())))
+	}
+	if locale.IsVI(loc) {
+		return c.ReplyMarkdown(ctx, fmt.Sprintf("Đang kết nối lại *%s*…", sanitizeBotMarkdown(targetLabel)))
+	}
+	return c.ReplyMarkdown(ctx, fmt.Sprintf("Reconnecting *%s*…", sanitizeBotMarkdown(targetLabel)))
 }
 
 func (a *Agent) handleBotProgressCommand(ctx context.Context, c *zalobot.CallbackContext) error {

@@ -114,7 +114,7 @@ export type ConfirmActionState =
     }
   | { kind: "block_user"; accountId: string; userId: string; name: string }
   | { kind: "remove_friend"; accountId: string; userId: string; name: string }
-  | { kind: "leave_group"; accountId: string; groupId: string; name: string }
+  | { kind: "leave_group"; accountId: string; groupId: string; name: string; silent?: boolean | undefined }
   | { kind: "disperse_group"; accountId: string; groupId: string; name: string }
   | { kind: "transfer_owner"; accountId: string; groupId: string; userId: string; name: string }
   | { kind: "remove_member"; accountId: string; groupId: string; userId: string; name: string }
@@ -128,7 +128,15 @@ export type ComposerModalKind =
   | { kind: "bank_card" }
   | { kind: "poll" }
   | { kind: "note" }
+  | { kind: "edit_note"; noteId: string; initialTitle: string }
   | { kind: "reminder"; initialText?: string }
+  | {
+      kind: "edit_reminder";
+      reminderId: string;
+      initialTitle: string;
+      initialStartAt: number;
+      initialRepeat?: number | undefined;
+    }
   | { kind: "task"; initialText?: string; sourceThreadId: string }
   | { kind: "report"; accountId: string; userId: string; name: string }
   | { kind: "forward"; message: MessageDTO };

@@ -129,6 +129,7 @@ export default function ContactsView() {
 
   // Friends state
   const [friends, setFriends] = React.useState<ZaloContactDTO[]>([]);
+  const [blockedFriends, setBlockedFriends] = React.useState<ZaloContactDTO[]>([]);
   const [onlineIds, setOnlineIds] = React.useState<Set<string>>(new Set());
   const [closeIds, setCloseIds] = React.useState<Set<string>>(new Set());
   const [friendsLoading, setFriendsLoading] = React.useState(false);
@@ -211,7 +212,7 @@ export default function ContactsView() {
       setFriendsError(null);
       friendsInFlightRef.current += 1;
       try {
-        const [allRes, onlineRes, closeRes] = await Promise.allSettled([
+        const [allRes, onlineRes, closeRes, blockedRes] = await Promise.allSettled([
           fetchCached(
             friendsKey,
             () =>
@@ -228,6 +229,11 @@ export default function ContactsView() {
             () => zaloApi.contacts.listCloseFriends(accountId),
             { ttlMs: 60_000, force: forceRefresh },
           ),
+          fetchCached(
+            `contacts:${accountId}:blocked`,
+            () => zaloApi.contacts.getBlocked(accountId),
+            { ttlMs: 60_000, force: forceRefresh },
+          ),
         ]);
         if (activeAccountRef.current !== accountId || friendsReqIdRef.current !== reqId) return;
 
@@ -235,6 +241,11 @@ export default function ContactsView() {
           throw allRes.reason;
         }
         setFriends(allRes.value);
+        setBlockedFriends(
+          blockedRes.status === "fulfilled"
+            ? blockedRes.value.map((c) => ({ ...c, is_blocked: true }))
+            : [],
+        );
         setOnlineIds(
           new Set(
             onlineRes.status === "fulfilled"
@@ -817,6 +828,7 @@ export default function ContactsView() {
               <FriendsTab
                 accountId={selectedAccount.id}
                 friends={friends}
+                blockedFriends={blockedFriends}
                 onlineIds={onlineIds}
                 closeIds={closeIds}
                 loading={friendsLoading}

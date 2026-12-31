@@ -605,3 +605,76 @@ func TestArchiverStartResetsStaleDownloadingRows(t *testing.T) {
 		t.Fatalf("expected stale 'downloading' row reset to 'pending' on Start, got %q", status)
 	}
 }
+
+func TestArchiver404And410MarkExpiredAndWatermarkUsesLifecycleContext(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	db, err := storage.Open(t.Context(), filepath.Join(tmpDir, "vazy.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	localBackend, err := mediavault.NewLocalBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer func() { _ = localBackend.Close() }()
+
+	mv, err := mediavault.NewVault(bytes.Repeat([]byte{0x42}, 32), localBackend, localBackend.TempDir())
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	storageSvc, err := storage.NewStorageService(db, storage.StorageServiceOptions{Backend: localBackend})
+	if err != nil {
+		t.Fatalf("storage.NewStorageService: %v", err)
+	}
+
+	arch, err := New(Options{DB: db, Vault: mv, StorageService: storageSvc, Workers: 1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	arch.Start(t.Context())
+	defer func() { _ = arch.Stop(context.Background()) }()
+
+	now := time.Now().UTC().Unix()
+	for i, id := range []string{"b-404", "b-410"} {
+		if _, err := db.SQL().ExecContext(t.Context(), `
+			INSERT INTO media_blobs (
+				id, account_id, sha256, origin_url_hash, origin_url, kind,
+				storage_backend, status, created_at
+			) VALUES (?, '', '', ?, ?, 'image', 'none', 'pending', ?)
+		`, id, "hash-"+id, "https://cdn.zadn.vn/"+id+".jpg", now+int64(i)); err != nil {
+			t.Fatalf("insert blob %s: %v", id, err)
+		}
+	}
+
+	arch.recordJobFailure(t.Context(), "b-404", &netguard.HTTPStatusError{StatusCode: http.StatusNotFound})
+	arch.recordJobFailure(t.Context(), "b-410", &netguard.HTTPStatusError{StatusCode: http.StatusGone})
+
+	for _, id := range []string{"b-404", "b-410"} {
+		var status, reason string
+		if err := db.SQL().QueryRowContext(t.Context(), `SELECT status, failure_reason FROM media_blobs WHERE id = ?`, id).Scan(&status, &reason); err != nil {
+			t.Fatalf("query blob %s: %v", id, err)
+		}
+		if status != statusExpired || reason != reasonMediaExpired {
+			t.Fatalf("blob %s: got (%q, %q), want (%q, %q)", id, status, reason, statusExpired, reasonMediaExpired)
+		}
+	}
+
+	// triggerWatermarkAsync must succeed using activeContextOr(ctx) even when caller ctx is already canceled.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	arch.triggerWatermarkAsync(canceledCtx)
+	for range 50 {
+		if !arch.watermarkRunning.Load() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if arch.watermarkRunning.Load() {
+		t.Fatal("watermark goroutine did not finish")
+	}
+}

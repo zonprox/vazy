@@ -15,6 +15,7 @@ import {
   ImageIcon,
   Link2Icon,
   MoreHorizontalIcon,
+  PencilIcon,
   PinIcon,
   PlayIcon,
   PlusIcon,
@@ -206,7 +207,8 @@ const GROUP_SETTING_KEYS: Array<{
     | "joinAppr"
     | "lockCreatePost"
     | "lockCreatePoll"
-    | "lockSendMsg";
+    | "lockSendMsg"
+    | "lockViewMember";
 }> = [
   { field: "block_name", labelKey: "blockName" },
   { field: "sign_admin_msg", labelKey: "signAdminMsg" },
@@ -217,6 +219,7 @@ const GROUP_SETTING_KEYS: Array<{
   { field: "lock_create_post", labelKey: "lockCreatePost" },
   { field: "lock_create_poll", labelKey: "lockCreatePoll" },
   { field: "lock_send_msg", labelKey: "lockSendMsg" },
+  { field: "lock_view_member", labelKey: "lockViewMember" },
 ];
 
 function normalizeGroupSettings(settings: ZaloGroupSettingsDTO): ZaloGroupSettingsDTO {
@@ -230,6 +233,7 @@ function normalizeGroupSettings(settings: ZaloGroupSettingsDTO): ZaloGroupSettin
     lock_create_post: Boolean(settings.lock_create_post),
     lock_create_poll: Boolean(settings.lock_create_poll),
     lock_send_msg: Boolean(settings.lock_send_msg),
+    lock_view_member: Boolean(settings.lock_view_member),
   };
 }
 
@@ -2230,6 +2234,48 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                                 <DropdownMenuSeparator />
                                 <DropdownMenuGroup>
                                   <DropdownMenuItem
+                                    disabled={busyAction !== null}
+                                    onClick={async () => {
+                                      if (busyAction !== null) return;
+                                      const targetThreadKey = threadKey;
+                                      const targetAccountId = thread.account_id;
+                                      const targetThreadId = thread.thread_id;
+                                      const actionKey = `block-member:${m.user_id}`;
+                                      setBusyAction(actionKey);
+                                      try {
+                                        await zaloApi.groups.addBlocked(
+                                          targetAccountId,
+                                          targetThreadId,
+                                          [m.user_id],
+                                        );
+                                        if (currentThreadKeyRef.current === targetThreadKey) {
+                                          toast.add({
+                                            title: t.inbox.memberBlockedToast,
+                                            type: "success",
+                                          });
+                                          onRefreshDetails();
+                                        }
+                                      } catch (err) {
+                                        if (currentThreadKeyRef.current === targetThreadKey) {
+                                          toast.add({
+                                            title:
+                                              err instanceof Error
+                                                ? err.message
+                                                : t.common.errorGeneric,
+                                            type: "error",
+                                          });
+                                        }
+                                      } finally {
+                                        if (currentThreadKeyRef.current === targetThreadKey) {
+                                          setBusyAction((cur) => (cur === actionKey ? null : cur));
+                                        }
+                                      }
+                                    }}
+                                  >
+                                    <ShieldBanIcon aria-hidden="true" />
+                                    <span>{t.inbox.blockMemberAction}</span>
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
                                     variant="destructive"
                                     onClick={() =>
                                       runDialogAction(() =>
@@ -2551,6 +2597,30 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                                 <FormattedTimestamp value={item.updated_at} locale={locale} />
                               </ItemDescription>
                             </ItemContent>
+                            <ItemActions>
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon-xs"
+                                      aria-label={t.inbox.editNoteAction}
+                                      onClick={() =>
+                                        onOpenComposerModal({
+                                          kind: "edit_note",
+                                          noteId: item.board_id,
+                                          initialTitle: item.title,
+                                        })
+                                      }
+                                    />
+                                  }
+                                >
+                                  <PencilIcon aria-hidden="true" />
+                                </TooltipTrigger>
+                                <TooltipContent>{t.inbox.editNoteAction}</TooltipContent>
+                              </Tooltip>
+                            </ItemActions>
                           </Item>
                         ))}
                       </ItemGroup>
@@ -2620,6 +2690,30 @@ export const InfoDrawer = React.memo(function InfoDrawer({
                             ) : null}
                           </ItemContent>
                           <ItemActions>
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    aria-label={t.inbox.editReminderAction}
+                                    onClick={() =>
+                                      onOpenComposerModal({
+                                        kind: "edit_reminder",
+                                        reminderId: rem.board_id,
+                                        initialTitle: rem.title,
+                                        initialStartAt: rem.start_at,
+                                        initialRepeat: rem.repeat_mode,
+                                      })
+                                    }
+                                  />
+                                }
+                              >
+                                <PencilIcon aria-hidden="true" />
+                              </TooltipTrigger>
+                              <TooltipContent>{t.inbox.editReminderAction}</TooltipContent>
+                            </Tooltip>
                             <Tooltip>
                               <TooltipTrigger
                                 render={

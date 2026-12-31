@@ -98,6 +98,22 @@ func (m *spyGovernanceZaloMgr) GetReminders(context.Context, string, string, str
 	return nil, nil
 }
 
+func (m *spyGovernanceZaloMgr) ListGroupPins(context.Context, string, string) ([]zalo.BoardItem, error) {
+	return nil, nil
+}
+
+func (m *spyGovernanceZaloMgr) UnpinGroupMessage(context.Context, string, string, string) error {
+	return nil
+}
+
+func (m *spyGovernanceZaloMgr) CreateFriendPin(context.Context, string, zalo.FriendPinInput) (string, error) {
+	return "fpin-" + uuid.NewV7().String(), nil
+}
+
+func (m *spyGovernanceZaloMgr) UnpinFriendMessages(context.Context, string, string, []string) error {
+	return nil
+}
+
 func (m *spyGovernanceZaloMgr) SetChatStealthPolicy(p zalo.ChatStealthPolicy) {
 	m.mu.Lock()
 	m.stealth = p

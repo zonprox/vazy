@@ -514,3 +514,60 @@ func filterConvsByType(threadID, threadType string, wantGroup bool) []string {
 	}
 	return []string{}
 }
+
+// GetLastMsgs fetches missed messages since sinceMs via GET /api/preloadconvers/get-last-msgs.
+func (c *Client) GetLastMsgs(ctx context.Context, sinceMs int64) ([]wire.WSMessageWire, error) {
+	params := map[string]any{
+		"lastTime": sinceMs,
+	}
+	svc := svcConversation
+	if len(c.Session().ServiceMapV3[svcConversation]) == 0 && len(c.Session().ServiceMapV3[svcChat]) > 0 {
+		svc = svcChat
+	}
+	data, err := c.DoEncryptedGET(ctx, svc, "/api/preloadconvers/get-last-msgs", params)
+	if err != nil && svc == svcConversation && IsHTTPNotFound(err) && len(c.Session().ServiceMapV3[svcChat]) > 0 {
+		data, err = c.DoEncryptedGET(ctx, svcChat, "/api/preloadconvers/get-last-msgs", params)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return parseLastMsgsPayload(data)
+}
+
+func parseLastMsgsPayload(raw []byte) ([]wire.WSMessageWire, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] == '[' {
+		var list []wire.WSMessageWire
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, err
+		}
+		return list, nil
+	}
+	var res struct {
+		Msgs      []wire.WSMessageWire `json:"msgs"`
+		GroupMsgs []wire.WSMessageWire `json:"groupMsgs"`
+		Messages  []wire.WSMessageWire `json:"messages"`
+		List      []wire.WSMessageWire `json:"list"`
+		Data      jsontext.Value       `json:"data"`
+	}
+	if err := json.Unmarshal(trimmed, &res); err != nil {
+		return nil, err
+	}
+	out := make([]wire.WSMessageWire, 0, len(res.Msgs)+len(res.GroupMsgs)+len(res.Messages)+len(res.List))
+	out = append(out, res.Msgs...)
+	for _, gm := range res.GroupMsgs {
+		if gm.Cmd == 0 {
+			gm.Cmd = int(wire.CmdGroupMsg)
+		}
+		out = append(out, gm)
+	}
+	out = append(out, res.Messages...)
+	out = append(out, res.List...)
+	if len(out) == 0 && len(bytes.TrimSpace(res.Data)) > 0 {
+		return parseLastMsgsPayload(res.Data)
+	}
+	return out, nil
+}

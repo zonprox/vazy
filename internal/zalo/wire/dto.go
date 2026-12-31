@@ -305,6 +305,8 @@ func extractServerFeatureSettings(settings map[string]any) (
 type LoginInfo struct {
 	UID           string              `json:"uid"`
 	ZpwEnk        string              `json:"zpw_enk"`
+	ZpwKT         string              `json:"zpw_kt,omitempty"`
+	AuthEndTS     int64               `json:"auth_end_ts,omitempty"`
 	ViewerKey     string              `json:"viewer_key"`
 	ZpwWS         []string            `json:"zpw_ws"`
 	ServiceMapV3  map[string][]string `json:"zpw_service_map_v3"`
@@ -319,6 +321,7 @@ type loginInfoWire struct {
 	UID          FlexibleString            `json:"uid"`
 	ZpwEnk       string                    `json:"zpw_enk"`
 	SecretKey    string                    `json:"secretKey"`
+	ZpwKT        string                    `json:"zpw_kt"`
 	ViewerKey    string                    `json:"viewerkey"`
 	ViewerKeyCap string                    `json:"viewerKey"`
 	ZpwWS        []string                  `json:"zpw_ws"`
@@ -326,6 +329,8 @@ type loginInfoWire struct {
 	Send2MeID    FlexibleString            `json:"send2me_id"`
 	Language     string                    `json:"language"`
 	ExtraVer     map[string]FlexibleInt64  `json:"extra_ver"`
+	Settings     jsontext.Value            `json:"settings"`
+	Setttings    jsontext.Value            `json:"setttings"`
 }
 
 // ParseLoginInfo decodes getLoginInfo JSON and normalizes field name variants.
@@ -342,9 +347,15 @@ func ParseLoginInfo(raw []byte) (LoginInfo, error) {
 	if vk == "" {
 		vk = w.ViewerKeyCap
 	}
+	authEndTS := extractAuthEndTS(w.Settings)
+	if authEndTS == 0 {
+		authEndTS = extractAuthEndTS(w.Setttings)
+	}
 	return LoginInfo{
 		UID:           string(w.UID),
 		ZpwEnk:        enk,
+		ZpwKT:         strings.TrimSpace(w.ZpwKT),
+		AuthEndTS:     authEndTS,
 		ViewerKey:     vk,
 		ZpwWS:         w.ZpwWS,
 		ServiceMapV3:  parseServiceMapV3(w.ServiceMapV3),
@@ -354,6 +365,29 @@ func ParseLoginInfo(raw []byte) (LoginInfo, error) {
 		SecretKeyRaw:  enk,
 		RawExtrasJSON: jsontext.Value(raw),
 	}, nil
+}
+
+func extractAuthEndTS(settingsRaw jsontext.Value) int64 {
+	trimmed := bytes.TrimSpace(settingsRaw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return 0
+	}
+	var parsed struct {
+		Authen struct {
+			EndTS FlexibleInt64 `json:"end_ts"`
+		} `json:"authen"`
+	}
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return 0
+	}
+	endTS := int64(parsed.Authen.EndTS)
+	if endTS > 1_000_000_000_000 {
+		endTS /= 1000
+	}
+	if endTS < 0 {
+		return 0
+	}
+	return endTS
 }
 
 // FlexibleString unmarshals JSON strings, numbers, or null into a string.
@@ -818,20 +852,26 @@ type WSUnreadClearedWire struct {
 
 // WSControlWire models a typed entry inside cmd 601 controls[].
 type WSControlWire struct {
-	EventCategory string         `json:"event_category"` // "upload_attachment" | "group_event" | "friend_event" | "sync_event" | "unknown"
-	ActType       string         `json:"act_type"`
-	Act           string         `json:"act"`
-	SubType       string         `json:"sub_type"`
-	ClientFileID  FlexibleString `json:"client_file_id,omitempty"`
-	FileID        FlexibleString `json:"file_id,omitempty"`
-	FileURL       string         `json:"file_url,omitempty"`
-	GroupID       FlexibleString `json:"group_id,omitempty"`
-	ActorUID      FlexibleString `json:"actor_uid,omitempty"`
-	TargetUID     FlexibleString `json:"target_uid,omitempty"`
-	TargetUIDs    []string       `json:"target_uids,omitempty"`
-	TS            FlexibleInt64  `json:"ts,omitempty"`
-	RawContent    jsontext.Value `json:"raw_content,omitempty"`
-	RawData       jsontext.Value `json:"raw_data,omitempty"`
+	EventCategory string            `json:"event_category"` // "upload_attachment" | "group_event" | "friend_event" | "sync_event" | "delete_msg" | "unknown"
+	ActType       string            `json:"act_type"`
+	Act           string            `json:"act"`
+	SubType       string            `json:"sub_type"`
+	SubTypeRaw    FlexibleString    `json:"sub_type_raw,omitempty"`
+	SubTypeCode   int               `json:"sub_type_code,omitempty"`
+	ClientFileID  FlexibleString    `json:"client_file_id,omitempty"`
+	FileID        FlexibleString    `json:"file_id,omitempty"`
+	FileURL       string            `json:"file_url,omitempty"`
+	GroupID       FlexibleString    `json:"group_id,omitempty"`
+	ActorUID      FlexibleString    `json:"actor_uid,omitempty"`
+	SourceID      FlexibleString    `json:"source_id,omitempty"`
+	TargetUID     FlexibleString    `json:"target_uid,omitempty"`
+	TargetUIDs    []string          `json:"target_uids,omitempty"`
+	TargetNames   map[string]string `json:"target_names,omitempty"`
+	Silent        bool              `json:"silent,omitempty"`
+	Deletes       []WSDeleteWire    `json:"deletes,omitempty"`
+	TS            FlexibleInt64     `json:"ts,omitempty"`
+	RawContent    jsontext.Value    `json:"raw_content,omitempty"`
+	RawData       jsontext.Value    `json:"raw_data,omitempty"`
 }
 
 // UnmarshalJSONFrom decodes cmd 601 controls[] items where content and content.data
@@ -861,8 +901,8 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	var ctrl struct {
 		ActType      string           `json:"act_type"`
 		Act          string           `json:"act"`
-		SubType      string           `json:"subType"`
-		SubTypeSnake string           `json:"sub_type"`
+		SubType      FlexibleString   `json:"subType"`
+		SubTypeSnake FlexibleString   `json:"sub_type"`
 		Type         int              `json:"type"`
 		FileID       FlexibleString   `json:"fileId"`
 		ClientFileID FlexibleString   `json:"clientFileId"`
@@ -874,6 +914,7 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		Grid         FlexibleString   `json:"grid"`
 		GID          FlexibleString   `json:"gid"`
 		ActorUID     FlexibleString   `json:"actorUid"`
+		SourceID     FlexibleString   `json:"sourceId"`
 		UIDFrom      FlexibleString   `json:"uidFrom"`
 		FromUID      FlexibleString   `json:"fromUid"`
 		TargetUID    FlexibleString   `json:"targetUid"`
@@ -881,6 +922,7 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		ToUID        FlexibleString   `json:"toUid"`
 		TargetUIDs   []FlexibleString `json:"targetUids"`
 		MemberUIDs   []FlexibleString `json:"memberIds"`
+		Silent       FlexibleBool     `json:"silent"`
 		TS           FlexibleInt64    `json:"ts"`
 		Data         jsontext.Value   `json:"data"`
 	}
@@ -903,6 +945,7 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		GID           FlexibleString   `json:"gid"`
 		ActorUID      FlexibleString   `json:"actorUid"`
 		CreatorID     FlexibleString   `json:"creatorId"`
+		SourceID      FlexibleString   `json:"sourceId"`
 		UIDFrom       FlexibleString   `json:"uidFrom"`
 		FromUID       FlexibleString   `json:"fromUid"`
 		TargetUID     FlexibleString   `json:"targetUid"`
@@ -910,12 +953,14 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		ToUID         FlexibleString   `json:"toUid"`
 		TargetUIDs    []FlexibleString `json:"targetUids"`
 		UpdateMembers []struct {
-			ID FlexibleString `json:"id"`
+			ID    FlexibleString `json:"id"`
+			DName string         `json:"dName"`
 		} `json:"updateMembers"`
 		Members []FlexibleString `json:"members"`
-		SubType string           `json:"subType"`
+		SubType FlexibleString   `json:"subType"`
 		Act     string           `json:"act"`
 		Type    int              `json:"type"`
+		Silent  FlexibleBool     `json:"silent"`
 		TS      FlexibleInt64    `json:"ts"`
 	}
 	var dataArr []FlexibleString
@@ -948,7 +993,8 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	w.FileID = firstNonEmptyFlex(ctrl.FileID, firstNonEmptyFlex(dataObj.FileID, dataObj.FileIDSnake))
 	w.FileURL = firstNonEmptyStr(ctrl.FileURL, ctrl.URL, ctrl.HDUrl, ctrl.NormalUrl, dataObj.FileURL, dataObj.URL, dataObj.HDUrl, dataObj.NormalUrl)
 	w.GroupID = firstNonEmptyFlex(ctrl.GroupID, firstNonEmptyFlex(ctrl.Grid, firstNonEmptyFlex(ctrl.GID, firstNonEmptyFlex(dataObj.GroupID, firstNonEmptyFlex(dataObj.Grid, dataObj.GID)))))
-	w.ActorUID = firstNonEmptyFlex(ctrl.ActorUID, firstNonEmptyFlex(ctrl.UIDFrom, firstNonEmptyFlex(ctrl.FromUID, firstNonEmptyFlex(dataObj.ActorUID, firstNonEmptyFlex(dataObj.CreatorID, firstNonEmptyFlex(dataObj.UIDFrom, dataObj.FromUID))))))
+	w.SourceID = firstNonEmptyFlex(ctrl.SourceID, dataObj.SourceID)
+	w.ActorUID = firstNonEmptyFlex(ctrl.ActorUID, firstNonEmptyFlex(ctrl.UIDFrom, firstNonEmptyFlex(ctrl.FromUID, firstNonEmptyFlex(dataObj.ActorUID, firstNonEmptyFlex(dataObj.CreatorID, firstNonEmptyFlex(dataObj.UIDFrom, firstNonEmptyFlex(dataObj.FromUID, w.SourceID)))))))
 	w.TargetUID = firstNonEmptyFlex(ctrl.TargetUID, firstNonEmptyFlex(ctrl.UID, firstNonEmptyFlex(ctrl.ToUID, firstNonEmptyFlex(dataObj.TargetUID, firstNonEmptyFlex(dataObj.UID, firstNonEmptyFlex(dataObj.ToUID, dataScalarUID))))))
 
 	ts := ctrl.TS
@@ -979,7 +1025,14 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	}
 	for _, um := range dataObj.UpdateMembers {
 		if um.ID != "" {
-			w.TargetUIDs = append(w.TargetUIDs, string(um.ID))
+			idStr := string(um.ID)
+			w.TargetUIDs = append(w.TargetUIDs, idStr)
+			if name := strings.TrimSpace(um.DName); name != "" {
+				if w.TargetNames == nil {
+					w.TargetNames = make(map[string]string)
+				}
+				w.TargetNames[idStr] = name
+			}
 		}
 	}
 	for _, u := range dataArr {
@@ -988,12 +1041,25 @@ func (w *WSControlWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		}
 	}
 
-	rawSub := firstNonEmptyStr(ctrl.SubType, ctrl.SubTypeSnake, dataObj.SubType, w.Act)
+	rawSub := firstNonEmptyStr(string(ctrl.SubType), string(ctrl.SubTypeSnake), string(dataObj.SubType), w.Act)
+	w.SubTypeRaw = FlexibleString(rawSub)
 	typeCode := ctrl.Type
 	if typeCode == 0 {
 		typeCode = dataObj.Type
 	}
+	if parsedCode, convErr := strconv.Atoi(strings.TrimSpace(rawSub)); convErr == nil {
+		w.SubTypeCode = parsedCode
+		if typeCode == 0 {
+			typeCode = parsedCode
+		}
+	} else if typeCode != 0 {
+		w.SubTypeCode = typeCode
+	}
 	w.EventCategory, w.SubType = classifyControlEvent(w.ActType, rawSub, typeCode, w.GroupID != "")
+	w.Silent = bool(ctrl.Silent) || bool(dataObj.Silent) || strings.EqualFold(rawSub, "silent_leave")
+	if w.EventCategory == eventCategoryDeleteMsg {
+		w.Deletes = extractControlDeletes(dataBytes, w.GroupID, w.ActorUID, w.TargetUID, w.TS)
+	}
 
 	return nil
 }
@@ -1038,6 +1104,7 @@ const (
 	eventCategoryFriendEvent      = "friend_event"
 	eventCategoryGroupEvent       = "group_event"
 	eventCategorySyncEvent        = "sync_event"
+	eventCategoryDeleteMsg        = "delete_msg"
 	eventCategoryUnknown          = "unknown"
 
 	GroupSubTypeJoin          = "join"
@@ -1045,6 +1112,7 @@ const (
 	GroupSubTypeRemoveMember  = "remove_member"
 	GroupSubTypeAddAdmin      = "add_admin"
 	GroupSubTypeRemoveAdmin   = "remove_admin"
+	GroupSubTypeChangeOwner   = "change_owner"
 	GroupSubTypeNewLink       = "new_link"
 	GroupSubTypeUpdateSetting = "update_setting"
 	GroupSubTypeUpdate        = "update"
@@ -1083,6 +1151,7 @@ var groupEventAliasMap = map[string]string{
 	"add_member":              GroupSubTypeJoin,
 	GroupSubTypeLeave:         GroupSubTypeLeave,
 	"group_leave":             GroupSubTypeLeave,
+	"silent_leave":            GroupSubTypeLeave,
 	GroupSubTypeRemoveMember:  GroupSubTypeRemoveMember,
 	"kick":                    GroupSubTypeRemoveMember,
 	"kick_member":             GroupSubTypeRemoveMember,
@@ -1090,6 +1159,8 @@ var groupEventAliasMap = map[string]string{
 	"add_deputy":              GroupSubTypeAddAdmin,
 	GroupSubTypeRemoveAdmin:   GroupSubTypeRemoveAdmin,
 	"remove_deputy":           GroupSubTypeRemoveAdmin,
+	GroupSubTypeChangeOwner:   GroupSubTypeChangeOwner,
+	"transfer_owner":          GroupSubTypeChangeOwner,
 	GroupSubTypeNewLink:       GroupSubTypeNewLink,
 	"reset_link":              GroupSubTypeNewLink,
 	GroupSubTypeUpdateSetting: GroupSubTypeUpdateSetting,
@@ -1103,10 +1174,16 @@ var groupEventAliasMap = map[string]string{
 	"pending_member":          GroupSubTypeJoinRequest,
 	GroupSubTypePinTopic:      GroupSubTypePinTopic,
 	"pin_msg":                 GroupSubTypePinTopic,
+	"new_pin_topic":           GroupSubTypePinTopic,
+	"update_pin_topic":        GroupSubTypePinTopic,
+	"reorder_pin_topic":       GroupSubTypePinTopic,
 	GroupSubTypeUpdateTopic:   GroupSubTypeUpdateTopic,
 	"edit_topic":              GroupSubTypeUpdateTopic,
+	"update_board":            GroupSubTypeUpdateTopic,
 	GroupSubTypeRemoveTopic:   GroupSubTypeRemoveTopic,
 	"delete_topic":            GroupSubTypeRemoveTopic,
+	"unpin_topic":             GroupSubTypeRemoveTopic,
+	"remove_board":            GroupSubTypeRemoveTopic,
 	GroupSubTypeBoardPoll:     GroupSubTypeBoardPoll,
 	"poll":                    GroupSubTypeBoardPoll,
 	GroupSubTypeRemindTopic:   GroupSubTypeRemindTopic,
@@ -1193,7 +1270,12 @@ var friendEventCodeMap = map[int]string{
 }
 
 func classifyControlEvent(actType, rawSub string, typeCode int, hasGroupID bool) (category, subType string) {
-	switch strings.ToLower(actType) {
+	lowActType := strings.ToLower(strings.TrimSpace(actType))
+	lowSub := strings.ToLower(strings.TrimSpace(rawSub))
+	if lowActType == "del_msg" || lowActType == eventCategoryDeleteMsg || lowSub == "del_msg" || lowSub == eventCategoryDeleteMsg {
+		return eventCategoryDeleteMsg, eventCategoryDeleteMsg
+	}
+	switch lowActType {
 	case "file", "file_done":
 		return eventCategoryUploadAttachment, "file"
 	case "sync", eventCategorySyncEvent, "sync_action", "transfer_sync2":
@@ -1213,6 +1295,107 @@ func classifyControlEvent(actType, rawSub string, typeCode int, hasGroupID bool)
 		return eventCategoryGroupEvent, NormalizeGroupEventSubType(rawSub, typeCode)
 	}
 	return eventCategoryUnknown, rawSub
+}
+
+type rawControlDeleteItem struct {
+	GlobalDelMsgID *FlexibleString `json:"globalDelMsgId"`
+	ClientDelMsgID *FlexibleString `json:"clientDelMsgId"`
+	GlobalMsgID    *FlexibleString `json:"globalMsgId"`
+	MsgID          *FlexibleString `json:"msgId"`
+	CliMsgID       *FlexibleString `json:"cliMsgId"`
+	ClientMsgID    *FlexibleString `json:"clientMsgId"`
+	UIDFrom        FlexibleString  `json:"uidFrom"`
+	FromUID        FlexibleString  `json:"fromUid"`
+	UIDTo          FlexibleString  `json:"uidTo"`
+	IDTo           FlexibleString  `json:"idTo"`
+	DestID         FlexibleString  `json:"destId"`
+	GroupID        FlexibleString  `json:"groupId"`
+	Grid           FlexibleString  `json:"grid"`
+	GID            FlexibleString  `json:"gid"`
+	ActionType     *int            `json:"actionType"`
+	Type           FlexibleInt64   `json:"type"`
+	TS             FlexibleInt64   `json:"ts"`
+}
+
+func (r rawControlDeleteItem) toWSDelete(ctrlGroupID, ctrlActorUID, ctrlTargetUID FlexibleString, ctrlTS FlexibleInt64) (WSDeleteWire, bool) {
+	var globalID, cliID FlexibleString
+	for _, cand := range []*FlexibleString{r.GlobalDelMsgID, r.GlobalMsgID, r.MsgID} {
+		if cand != nil {
+			if norm := normalizeNonZeroFlex(*cand); norm != "" {
+				globalID = norm
+				break
+			}
+		}
+	}
+	for _, cand := range []*FlexibleString{r.ClientDelMsgID, r.CliMsgID, r.ClientMsgID} {
+		if cand != nil {
+			if norm := normalizeNonZeroFlex(*cand); norm != "" {
+				cliID = norm
+				break
+			}
+		}
+	}
+	if globalID == "" && cliID == "" {
+		return WSDeleteWire{}, false
+	}
+	grp := firstNonEmptyFlex(normalizeNonZeroFlex(r.GroupID), firstNonEmptyFlex(normalizeNonZeroFlex(r.Grid), firstNonEmptyFlex(normalizeNonZeroFlex(r.GID), ctrlGroupID)))
+	dest := firstNonEmptyFlex(normalizeNonZeroFlex(r.DestID), firstNonEmptyFlex(normalizeNonZeroFlex(r.UIDTo), firstNonEmptyFlex(normalizeNonZeroFlex(r.IDTo), firstNonEmptyFlex(grp, ctrlTargetUID))))
+	ts := r.TS
+	if ts == 0 {
+		ts = ctrlTS
+	}
+	return WSDeleteWire{
+		GlobalDelMsgID: globalID,
+		ClientDelMsgID: cliID,
+		UIDFrom:        firstNonEmptyFlex(normalizeNonZeroFlex(r.UIDFrom), firstNonEmptyFlex(normalizeNonZeroFlex(r.FromUID), ctrlActorUID)),
+		UIDTo:          firstNonEmptyFlex(normalizeNonZeroFlex(r.UIDTo), dest),
+		DestID:         dest,
+		ActionType:     r.ActionType,
+		Type:           int(r.Type),
+		IsGroup:        grp != "",
+		TS:             ts,
+	}, true
+}
+
+func extractControlDeletes(dataBytes []byte, ctrlGroupID, ctrlActorUID, ctrlTargetUID FlexibleString, ctrlTS FlexibleInt64) []WSDeleteWire {
+	trimmed := bytes.TrimSpace(dataBytes)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	var out []WSDeleteWire
+	switch trimmed[0] {
+	case '[':
+		var items []rawControlDeleteItem
+		if json.Unmarshal(trimmed, &items) == nil {
+			for _, it := range items {
+				if d, ok := it.toWSDelete(ctrlGroupID, ctrlActorUID, ctrlTargetUID, ctrlTS); ok {
+					out = append(out, d)
+				}
+			}
+		}
+	case '{':
+		var item rawControlDeleteItem
+		if json.Unmarshal(trimmed, &item) == nil {
+			if d, ok := item.toWSDelete(ctrlGroupID, ctrlActorUID, ctrlTargetUID, ctrlTS); ok {
+				out = append(out, d)
+			}
+		}
+		var wrapper struct {
+			MsgDelIDs []rawControlDeleteItem `json:"msgDelIds"`
+			Msgs      []rawControlDeleteItem `json:"msgs"`
+			Items     []rawControlDeleteItem `json:"items"`
+		}
+		if json.Unmarshal(trimmed, &wrapper) == nil {
+			for _, list := range [][]rawControlDeleteItem{wrapper.MsgDelIDs, wrapper.Msgs, wrapper.Items} {
+				for _, it := range list {
+					if d, ok := it.toWSDelete(ctrlGroupID, ctrlActorUID, ctrlTargetUID, ctrlTS); ok {
+						out = append(out, d)
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 // NormalizeGroupEventSubType maps Zalo cmd 601 group event names/codes to the 21 canonical sub-types.
@@ -1247,7 +1430,7 @@ func isKnownFriendSubType(s string) bool {
 }
 
 // WSReceiptWire models delivered/seen receipt events (502/522),
-// including zca-js DeliveredMessage/SeenMessage fields (deliveredUids, seenUids, realMsgId, mSTs).
+// including DeliveredMessage/SeenMessage fields (deliveredUids, seenUids, realMsgId, mSTs).
 type WSReceiptWire struct {
 	MsgID         FlexibleString   `json:"msgId"`
 	RealMsgID     FlexibleString   `json:"realMsgId"`
@@ -1264,7 +1447,7 @@ type WSReceiptWire struct {
 
 // WSReactionWire models reaction events (610/611/612).
 // Live Zalo frames nest {rMsg:[{gMsgID,cMsgID,msgType}], rIcon, rType, source} inside a
-// JSON-encoded "content" string (per zca-js Reaction.ts); UnmarshalJSONFrom supports both
+// JSON-encoded "content" string (Zalo reaction wire format); UnmarshalJSONFrom supports both
 // nested live content and flat top-level fields.
 type WSReactionWire struct {
 	MsgID    FlexibleString `json:"msgId"`

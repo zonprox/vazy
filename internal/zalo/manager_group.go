@@ -196,6 +196,7 @@ func (m *Manager) UpdateGroupSettings(ctx context.Context, accountID, groupID st
 		LockCreatePost:   settings.LockCreatePost,
 		LockCreatePoll:   settings.LockCreatePoll,
 		LockSendMsg:      settings.LockSendMsg,
+		LockViewMember:   settings.LockViewMember,
 		BlockedMembers:   settings.BlockedMembers,
 		BannFeature:      settings.BannFeature,
 		DirtyMedia:       settings.DirtyMedia,

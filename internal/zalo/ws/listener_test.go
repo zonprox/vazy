@@ -12,7 +12,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -292,6 +295,12 @@ func TestListenerDuplicateAndKickGuardNeverReconnectsSynctest(t *testing.T) {
 			if !errors.Is(err, ErrDuplicateSession) {
 				t.Fatalf("closeCode %d: Run error = %v, want ErrDuplicateSession", closeCode, err)
 			}
+			if closeCode == 3000 && !errors.Is(err, ErrDuplicateConnection) {
+				t.Fatalf("closeCode 3000: Run error = %v, want ErrDuplicateConnection", err)
+			}
+			if closeCode == 3003 && !errors.Is(err, ErrKickedConnection) {
+				t.Fatalf("closeCode 3003: Run error = %v, want ErrKickedConnection", err)
+			}
 
 			mu.Lock()
 			dials := dialCount
@@ -358,7 +367,7 @@ func TestListenerRequestWSAwaitUploadAndAllEventKindsSynctest(t *testing.T) {
 				// 3) 551 E2EE 1-1 push (both message and live deleteMsg recall) + 552 E2EE group push
 				writePlainFrame(r.Context(), wire.CmdUserE2EEMsg, 0, `{"msgs":[{"msgId":"m-551-msg","uidFrom":"u1","idTo":"u2","content":"AzMIe2ee","ts":13},{"msgId":"m-551-undo","uidFrom":"u1","idTo":"u2","content":{"deleteMsg":1,"globalMsgId":"m-551","cliMsgId":"c-551"},"ts":13}]}`)
 				writePlainFrame(r.Context(), wire.CmdGroupE2EEMsg, 0, `{"groupMsgs":[{"msgId":"gm-552","uidFrom":"u3","idTo":"g1","content":"group-e2ee","ts":13}]}`)
-				// 4) 612 live reaction (zca-js nested content JSON) vs 610/611 old_reactions
+				// 4) 612 live reaction (nested content JSON) vs 610/611 old_reactions
 				writePlainFrame(r.Context(), wire.CmdReactionAck, 0, `{"reacts":[{"msgId":"r-ev-1","uidFrom":"u1","idTo":"u2","content":"{\"rMsg\":[{\"gMsgID\":\"m1\",\"cMsgID\":\"c1\",\"msgType\":1}],\"rIcon\":\"/-heart\",\"rType\":5,\"source\":6}","ts":14}]}`)
 				writePlainFrame(r.Context(), wire.CmdReactionUser, 0, `{"reactions":[{"msgId":"m0","uidFrom":"u1","idTo":"u2","rIcon":":D","rType":1,"ts":15}]}`)
 				writePlainFrame(r.Context(), wire.CmdReactionGroup, 0, `{"reactions":[{"msgId":"gm0","uidFrom":"u3","groupId":"g1","rIcon":"/-strong","rType":3,"ts":16}]}`)
@@ -675,4 +684,667 @@ func TestListenerEmitsEventKindDeleteForChatDeletePayload(t *testing.T) {
 	if len(got[0].Content.Deletes) != 1 || got[0].Content.Deletes[0].GlobalDelMsgID != "8622203184302" {
 		t.Fatalf("unexpected delete payload: %+v", got[0].Content.Deletes)
 	}
+}
+
+func TestBuildWSURLAppendsTimestampAndSanitizeWSReason(t *testing.T) {
+	t.Parallel()
+
+	u1, err := buildWSURL("https://ws1.chat.zalo.me/ws?t=100", 699, 30, 1700000001234)
+	if err != nil {
+		t.Fatalf("buildWSURL 1: %v", err)
+	}
+	parsed1, err := url.Parse(u1)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	if parsed1.Scheme != "wss" || parsed1.Query().Get("t") != "1700000001234" || parsed1.Query().Get("zpw_ver") != "699" || parsed1.Query().Get("zpw_type") != "30" {
+		t.Fatalf("unexpected buildWSURL result: %s", u1)
+	}
+	u2, err := buildWSURL("wss://ws1.chat.zalo.me/ws", 699, 30, 1700000009999)
+	if err != nil {
+		t.Fatalf("buildWSURL 2: %v", err)
+	}
+	parsed2, _ := url.Parse(u2)
+	if parsed2.Query().Get("t") != "1700000009999" {
+		t.Fatalf("expected fresh t param on rotation, got %s", u2)
+	}
+
+	dirty := "\x1b[31mRED\x1b[0m\u202ebidi\u2066override\x00\x07\n" + strings.Repeat("a", 300)
+	clean := sanitizeWSReason(dirty)
+	if strings.Contains(clean, "\x1b") || strings.Contains(clean, "\u202e") || strings.Contains(clean, "\u2066") || strings.ContainsRune(clean, '\x00') || strings.ContainsRune(clean, '\n') {
+		t.Fatalf("sanitizeWSReason leaked control/ANSI/BiDi chars: %q", clean)
+	}
+	if len(clean) > maxWSReasonBytes {
+		t.Fatalf("sanitizeWSReason len = %d > %d", len(clean), maxWSReasonBytes)
+	}
+	if !strings.HasPrefix(clean, "REDbidioverride") {
+		t.Fatalf("unexpected sanitized prefix: %q", clean[:min(30, len(clean))])
+	}
+}
+
+func TestListenerSessionExpired600AndClose3005RetrySynctest(t *testing.T) {
+	t.Parallel()
+
+	// 1. error_code 600 in 1/1 -> ErrSessionExpired, zero retries.
+	synctest.Test(t, func(t *testing.T) {
+		pl := newPipeListener()
+		defer func() { _ = pl.Close() }()
+
+		var dials atomic.Int32
+		srv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+				dials.Add(1)
+				body, _ := json.Marshal(map[string]any{"error_code": 600, "error_message": "session expired"})
+				_ = conn.Write(r.Context(), websocket.MessageBinary, wire.EncodeWSFrame(wire.WSFrame{
+					Version: 1, Cmd: wire.CmdCipherKey, SubCmd: 1, Body: body,
+				}))
+				_, _, _ = conn.Read(r.Context())
+			}),
+		}
+		go func() { _ = srv.Serve(pl) }()
+		defer func() { _ = srv.Close() }()
+
+		l, err := NewListener(Options{
+			AccountID:  "acct-600",
+			WSURLs:     []string{"ws://pipe.zalo.local/ws"},
+			HTTPClient: &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}},
+		})
+		if err != nil {
+			t.Fatalf("NewListener: %v", err)
+		}
+		err = l.Run(t.Context())
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("Run error = %v, want ErrSessionExpired", err)
+		}
+		if dials.Load() != 1 {
+			t.Fatalf("expected 1 dial on ErrSessionExpired, got %d", dials.Load())
+		}
+	})
+
+	// 2. Close code 3005 (non-3000/3003) emits EventKindDisconnected and retries after slow >=5s backoff.
+	synctest.Test(t, func(t *testing.T) {
+		pl := newPipeListener()
+		defer func() { _ = pl.Close() }()
+
+		var dials atomic.Int32
+		connected := make(chan struct{}, 1)
+		srv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+				n := dials.Add(1)
+				if n == 1 {
+					_ = conn.Close(3005, "\x1b[31mtransient-3005\u202e")
+					return
+				}
+				ckBody, _ := json.Marshal(map[string]any{"key": base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))})
+				_ = conn.Write(r.Context(), websocket.MessageBinary, wire.EncodeWSFrame(wire.WSFrame{
+					Version: 1, Cmd: wire.CmdCipherKey, SubCmd: 1, Body: ckBody,
+				}))
+				_, _, _ = conn.Read(r.Context())
+			}),
+		}
+		go func() { _ = srv.Serve(pl) }()
+		defer func() { _ = srv.Close() }()
+
+		var mu sync.Mutex
+		var events []Event
+		l, err := NewListener(Options{
+			AccountID:  "acct-3005",
+			WSURLs:     []string{"ws://pipe.zalo.local/ws"},
+			HTTPClient: &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}},
+			OnEvent: func(ev Event) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+				if ev.Kind == EventKindConnected {
+					select {
+					case connected <- struct{}{}:
+					default:
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewListener: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		runDone := make(chan error, 1)
+		go func() { runDone <- l.Run(ctx) }()
+
+		// Before 4s (min 5s slow backoff ±20%), second dial should not have succeeded yet.
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if dials.Load() != 1 {
+			t.Fatalf("expected slow backoff >= 4s before retry on 3005, dials=%d", dials.Load())
+		}
+
+		// Advance past 6s -> retry succeeds and connects.
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		<-connected
+
+		cancel()
+		if err := <-runDone; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("unexpected listener exit: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		sawDisconnected := false
+		for _, ev := range events {
+			if ev.Kind == EventKindDuplicateSession {
+				t.Fatalf("close code 3005 must NOT emit EventKindDuplicateSession: %+v", ev)
+			}
+			if ev.Kind == EventKindDisconnected && ev.CloseCode == 3005 {
+				sawDisconnected = true
+				if strings.Contains(ev.Reason, "\x1b") || strings.Contains(ev.Reason, "\u202e") {
+					t.Fatalf("unsanitized close reason: %q", ev.Reason)
+				}
+			}
+		}
+		if !sawDisconnected {
+			t.Fatalf("expected EventKindDisconnected with CloseCode 3005, got %+v", events)
+		}
+	})
+}
+
+func TestListenerPingIntervalClampWatchdogAndSleepJumpSynctest(t *testing.T) {
+	t.Parallel()
+
+	// 1. Server /data/pingInterval clamps [30s, 150s] and watchdog sends Ping at 30s idle.
+	synctest.Test(t, func(t *testing.T) {
+		pl := newPipeListener()
+		defer func() { _ = pl.Close() }()
+
+		heartbeats := make(chan wire.WSFrame, 4)
+		srv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+
+				ckBody, _ := json.Marshal(map[string]any{
+					"data": map[string]any{
+						"key":          base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")),
+						"pingInterval": 10000, // 10s -> clamped to 30s
+					},
+				})
+				_ = conn.Write(r.Context(), websocket.MessageBinary, wire.EncodeWSFrame(wire.WSFrame{
+					Version: 1, Cmd: wire.CmdCipherKey, SubCmd: 1, Body: ckBody,
+				}))
+
+				for {
+					_, raw, err := conn.Read(r.Context())
+					if err != nil {
+						return
+					}
+					if f, decErr := wire.DecodeWSFrame(raw); decErr == nil && f.Cmd == wire.CmdHeartbeat {
+						heartbeats <- f
+					}
+				}
+			}),
+		}
+		go func() { _ = srv.Serve(pl) }()
+		defer func() { _ = srv.Close() }()
+
+		connected := make(chan struct{}, 1)
+		l, err := NewListener(Options{
+			AccountID:         "acct-hb-clamp",
+			WSURLs:            []string{"ws://pipe.zalo.local/ws"},
+			HTTPClient:        &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}},
+			HeartbeatInterval: 10 * time.Second,
+			OnEvent: func(ev Event) {
+				if ev.Kind == EventKindConnected {
+					select {
+					case connected <- struct{}{}:
+					default:
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewListener: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		runDone := make(chan error, 1)
+		go func() { runDone <- l.RunOnce(ctx) }()
+		<-connected
+
+		// At 20s, clamped 30s heartbeat must NOT have fired yet.
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		select {
+		case hb := <-heartbeats:
+			t.Fatalf("heartbeat fired too early before 30s clamp: %+v", hb)
+		default:
+		}
+
+		// At 30s, clamped heartbeat fires AND watchdog Ping/Pong keeps socket alive.
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		select {
+		case <-heartbeats:
+		default:
+			t.Fatal("expected clamped 30s heartbeat after 31s")
+		}
+
+		cancel()
+		if err := <-runDone; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("unexpected listener exit: %v", err)
+		}
+	})
+
+	// 2. Watchdog forces close at >= 75s idle when peer stops reading (blackholed).
+	synctest.Test(t, func(t *testing.T) {
+		pl := newPipeListener()
+		defer func() { _ = pl.Close() }()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		srv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+				ckBody, _ := json.Marshal(map[string]any{
+					"data": map[string]any{
+						"key":          base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")),
+						"pingInterval": 150000, // 150s so heartbeat write doesn't close before watchdog
+					},
+				})
+				_ = conn.Write(ctx, websocket.MessageBinary, wire.EncodeWSFrame(wire.WSFrame{
+					Version: 1, Cmd: wire.CmdCipherKey, SubCmd: 1, Body: ckBody,
+				}))
+				// Stop reading to simulate half-open blackhole (no Pong responses).
+				<-ctx.Done()
+			}),
+		}
+		go func() { _ = srv.Serve(pl) }()
+		defer func() { _ = srv.Close() }()
+
+		connected := make(chan struct{}, 1)
+		l, err := NewListener(Options{
+			AccountID:  "acct-idle-kill",
+			WSURLs:     []string{"ws://pipe.zalo.local/ws"},
+			HTTPClient: &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}},
+			OnEvent: func(ev Event) {
+				if ev.Kind == EventKindConnected {
+					select {
+					case connected <- struct{}{}:
+					default:
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewListener: %v", err)
+		}
+
+		runDone := make(chan error, 1)
+		go func() { runDone <- l.RunOnce(ctx) }()
+		<-connected
+
+		time.Sleep(81 * time.Second)
+		synctest.Wait()
+
+		select {
+		case err := <-runDone:
+			if err == nil {
+				t.Fatal("expected idle watchdog force-close error")
+			}
+		default:
+			t.Fatal("expected RunOnce to exit after 75s idle threshold")
+		}
+		cancel()
+	})
+
+	// 3. Wall-clock sleep jump > 15s triggers immediate 5s Ping probe and closes when blackholed.
+	synctest.Test(t, func(t *testing.T) {
+		pl := newPipeListener()
+		defer func() { _ = pl.Close() }()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		srv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+				ckBody, _ := json.Marshal(map[string]any{
+					"key": base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")),
+				})
+				_ = conn.Write(ctx, websocket.MessageBinary, wire.EncodeWSFrame(wire.WSFrame{
+					Version: 1, Cmd: wire.CmdCipherKey, SubCmd: 1, Body: ckBody,
+				}))
+				<-ctx.Done()
+			}),
+		}
+		go func() { _ = srv.Serve(pl) }()
+		defer func() { _ = srv.Close() }()
+
+		var jumpMs atomic.Int64
+		connected := make(chan struct{}, 1)
+		l, err := NewListener(Options{
+			AccountID:  "acct-sleep-jump",
+			WSURLs:     []string{"ws://pipe.zalo.local/ws"},
+			HTTPClient: &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}},
+			Now: func() time.Time {
+				return time.Now().Add(time.Duration(jumpMs.Load()) * time.Millisecond)
+			},
+			OnEvent: func(ev Event) {
+				if ev.Kind == EventKindConnected {
+					select {
+					case connected <- struct{}{}:
+					default:
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewListener: %v", err)
+		}
+
+		runDone := make(chan error, 1)
+		go func() { runDone <- l.RunOnce(ctx) }()
+		<-connected
+
+		// Simulate 20s OS sleep jump before first 10s watchdog tick, then advance 16s
+		// (10s tick + 5s sleep-jump probe timeout).
+		jumpMs.Store(20_000)
+		time.Sleep(16 * time.Second)
+		synctest.Wait()
+
+		select {
+		case err := <-runDone:
+			if err == nil {
+				t.Fatal("expected sleep-jump probe failure to force close WS")
+			}
+		default:
+			t.Fatal("expected RunOnce to exit after sleep-jump probe timeout")
+		}
+		cancel()
+	})
+
+	// 4. Heartbeat 10s write deadline closes stalled socket when peer blocks reads.
+	synctest.Test(t, func(t *testing.T) {
+		pl := newPipeListener()
+		defer func() { _ = pl.Close() }()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		srv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+				ckBody, _ := json.Marshal(map[string]any{
+					"key": base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")),
+				})
+				_ = conn.Write(ctx, websocket.MessageBinary, wire.EncodeWSFrame(wire.WSFrame{
+					Version: 1, Cmd: wire.CmdCipherKey, SubCmd: 1, Body: ckBody,
+				}))
+				<-ctx.Done()
+			}),
+		}
+		go func() { _ = srv.Serve(pl) }()
+		defer func() { _ = srv.Close() }()
+
+		connected := make(chan struct{}, 1)
+		l, err := NewListener(Options{
+			AccountID:         "acct-hb-deadline",
+			WSURLs:            []string{"ws://pipe.zalo.local/ws"},
+			HTTPClient:        &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}},
+			HeartbeatInterval: 5 * time.Second,
+			OnEvent: func(ev Event) {
+				if ev.Kind == EventKindConnected {
+					select {
+					case connected <- struct{}{}:
+					default:
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewListener: %v", err)
+		}
+
+		runDone := make(chan error, 1)
+		go func() { runDone <- l.RunOnce(ctx) }()
+		<-connected
+
+		// 5s heartbeat interval + 10s write deadline = 15s (well before 75s idle threshold).
+		time.Sleep(16 * time.Second)
+		synctest.Wait()
+
+		select {
+		case err := <-runDone:
+			if err == nil {
+				t.Fatal("expected heartbeat write deadline to force close stalled WS")
+			}
+		default:
+			t.Fatal("expected RunOnce to exit after heartbeat 10s write deadline")
+		}
+		cancel()
+	})
+}
+
+func TestListenerConsecutiveFailuresAndOpenQueuesAndCmds617_620Synctest(t *testing.T) {
+	t.Parallel()
+
+	// 1. OnConsecutiveFailures fires after >= 3 consecutive dial/handshake failures.
+	synctest.Test(t, func(t *testing.T) {
+		pl := newPipeListener()
+		defer func() { _ = pl.Close() }()
+
+		srv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			}),
+		}
+		go func() { _ = srv.Serve(pl) }()
+		defer func() { _ = srv.Close() }()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var hookCounts []int
+		l, err := NewListener(Options{
+			AccountID:  "acct-consec",
+			WSURLs:     []string{"ws://pipe.zalo.local/ws"},
+			HTTPClient: &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}},
+			OnConsecutiveFailures: func(_ context.Context, failures int) {
+				hookCounts = append(hookCounts, failures)
+				cancel()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewListener: %v", err)
+		}
+
+		err = l.Run(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if len(hookCounts) != 1 || hookCounts[0] != 3 {
+			t.Fatalf("OnConsecutiveFailures counts = %v, want [3]", hookCounts)
+		}
+	})
+
+	// 2. /data/qCmds & /data/ctrl_qCmds open pull + 617/620 + controls del_msg/change_owner.
+	synctest.Test(t, func(t *testing.T) {
+		pl := newPipeListener()
+		defer func() { _ = pl.Close() }()
+
+		srv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+
+				ckBody, _ := json.Marshal(map[string]any{
+					"data": map[string]any{
+						"key": base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")),
+						"qCmds": []map[string]any{
+							{"cmd": wire.CmdOldUserMsgs, "subCmd": 1, "params": map[string]any{"first": true}},
+						},
+						"ctrl_qCmds": []map[string]any{
+							{
+								"cmd": wire.CmdNotice,
+								"controls": []map[string]any{
+									{"content": map[string]any{"act_type": "group", "act": "change_owner", "data": map[string]any{"groupId": "g-q", "sourceId": "u-old", "updateMembers": []map[string]any{{"id": "u-new", "dName": "New Owner"}}}}},
+									{"content": map[string]any{"act_type": "delete_msg", "data": []map[string]any{{"globalDelMsgId": "7001", "clientDelMsgId": "7002", "destId": "u2"}}}},
+								},
+							},
+						},
+					},
+				})
+				_ = conn.Write(r.Context(), websocket.MessageBinary, wire.EncodeWSFrame(wire.WSFrame{
+					Version: 1, Cmd: wire.CmdCipherKey, SubCmd: 1, Body: ckBody,
+				}))
+
+				// Send 617 FriendsChanged and 620 CloudSync frames.
+				b617, _ := json.Marshal(map[string]any{"encrypt": 0, "data": `{"ts":123}`})
+				_ = conn.Write(r.Context(), websocket.MessageBinary, wire.EncodeWSFrame(wire.WSFrame{
+					Version: 1, Cmd: wire.CmdFriendsChanged, SubCmd: 0, Body: b617,
+				}))
+				b620, _ := json.Marshal(map[string]any{"encrypt": 0, "data": `{"ts":456}`})
+				_ = conn.Write(r.Context(), websocket.MessageBinary, wire.EncodeWSFrame(wire.WSFrame{
+					Version: 1, Cmd: wire.CmdCloudSync, SubCmd: 0, Body: b620,
+				}))
+
+				// Answer paginated qCmd 510 pull (2 pages).
+				for {
+					_, raw, err := conn.Read(r.Context())
+					if err != nil {
+						return
+					}
+					f, decErr := wire.DecodeWSFrame(raw)
+					if decErr != nil || f.Cmd != wire.CmdOldUserMsgs {
+						continue
+					}
+					var req struct {
+						ReqID  string `json:"reqId"`
+						Cursor string `json:"cursor"`
+					}
+					_ = json.Unmarshal(f.Body, &req)
+					var respData map[string]any
+					if req.Cursor == "" {
+						respData = map[string]any{
+							"reqId":      req.ReqID,
+							"hasMore":    true,
+							"nextCursor": "p2",
+							"msgs":       []map[string]any{{"msgId": "q-msg-1", "uidFrom": "u1", "idTo": "u2", "content": "queued 1", "ts": 100}},
+						}
+					} else {
+						respData = map[string]any{
+							"reqId":   req.ReqID,
+							"hasMore": false,
+							"msgs":    []map[string]any{{"msgId": "q-msg-2", "uidFrom": "u1", "idTo": "u2", "content": "queued 2", "ts": 101}},
+						}
+					}
+					plainBytes, _ := json.Marshal(respData)
+					envBytes, _ := json.Marshal(map[string]any{"encrypt": 0, "data": string(plainBytes)})
+					_ = conn.Write(r.Context(), websocket.MessageBinary, wire.EncodeWSFrame(wire.WSFrame{
+						Version: 1, Cmd: wire.CmdOldUserMsgs, SubCmd: 1, Body: envBytes,
+					}))
+				}
+			}),
+		}
+		go func() { _ = srv.Serve(pl) }()
+		defer func() { _ = srv.Close() }()
+
+		var mu sync.Mutex
+		var events []Event
+		l, err := NewListener(Options{
+			AccountID:  "acct-queues",
+			WSURLs:     []string{"ws://pipe.zalo.local/ws"},
+			HTTPClient: &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}},
+			OnEvent: func(ev Event) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewListener: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		runDone := make(chan error, 1)
+		go func() { runDone <- l.RunOnce(ctx) }()
+
+		synctest.Wait()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		cancel()
+		if err := <-runDone; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("unexpected listener exit: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		var gotGroupOwner, gotDelete, gotFriend617, gotSync620, oldMsgPages int
+		for _, ev := range events {
+			switch ev.Kind {
+			case EventKindGroupEvent:
+				if ev.Control != nil && ev.Control.SubType == wire.GroupSubTypeChangeOwner {
+					gotGroupOwner++
+				}
+			case EventKindDelete:
+				if len(ev.Content.Deletes) == 1 && ev.Content.Deletes[0].GlobalDelMsgID == "7001" {
+					gotDelete++
+				}
+			case EventKindFriendEvent:
+				if ev.Cmd == wire.CmdFriendsChanged {
+					gotFriend617++
+				}
+			case EventKindSyncEvent:
+				if ev.Cmd == wire.CmdCloudSync {
+					gotSync620++
+				}
+			case EventKindOldMessages:
+				oldMsgPages++
+			default:
+			}
+		}
+		if gotGroupOwner != 1 || gotDelete != 1 || gotFriend617 != 1 || gotSync620 != 1 || oldMsgPages != 2 {
+			t.Fatalf("unexpected open-queue/617/620 counts: owner=%d del=%d f617=%d s620=%d oldPages=%d",
+				gotGroupOwner, gotDelete, gotFriend617, gotSync620, oldMsgPages)
+		}
+	})
 }

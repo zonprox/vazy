@@ -47,6 +47,15 @@ var (
 	ErrRangeNotSatisfiable = errors.New("requested range not satisfiable")
 )
 
+// HTTPStatusError indicates an unexpected non-2xx HTTP status code from upstream.
+type HTTPStatusError struct {
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("unexpected HTTP status %d", e.StatusCode)
+}
+
 var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
 	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / Shared Address Space
@@ -253,7 +262,7 @@ func (f *Fetcher) FetchStreamWithAllowedHosts(ctx context.Context, rawURL string
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode}
 	}
 	if resp.ContentLength > maxBytes {
 		_ = resp.Body.Close()
@@ -315,7 +324,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string, opts FetchOptions) (
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+		return nil, "", &HTTPStatusError{StatusCode: resp.StatusCode}
 	}
 
 	if resp.ContentLength > maxBytes {

@@ -44,14 +44,14 @@ export interface ZaloReactionSpec {
 }
 
 export const ZALO_REACTIONS: readonly ZaloReactionSpec[] = [
-  // Core 6 quick reactions (exact zca-js Reactions wire codes)
+  // Core 6 quick reactions
   { code: "/-heart", glyph: "❤️", labelKey: "heart", category: "love" },
   { code: "/-strong", glyph: "👍", labelKey: "like", category: "other" },
   { code: ":>", glyph: "😆", labelKey: "haha", category: "happy" },
   { code: ":o", glyph: "😮", labelKey: "wow", category: "surprise" },
   { code: ":-((", glyph: "😭", labelKey: "cry", category: "sad" },
   { code: ":-h", glyph: "😠", labelKey: "angry", category: "sad" },
-  // Extended reactions aligned with zca-js Reactions enum
+  // Extended reactions
   { code: ":))", glyph: "😄", labelKey: "grin", category: "happy" },
   { code: ";-d", glyph: "😋", labelKey: "yummy", category: "happy" },
   { code: ";-)", glyph: "😉", labelKey: "wink", category: "happy" },
@@ -240,6 +240,15 @@ export interface ZaloFriendRequestDTO {
   created_at: number;
 }
 
+export interface MessageStatusInfoDTO {
+  msg_id: string;
+  status: number;
+  delivered?: string[];
+  seen?: string[];
+  delivered_at?: number;
+  seen_at?: number;
+}
+
 export interface ZaloGroupSettingsDTO {
   block_name: boolean;
   sign_admin_msg: boolean;
@@ -250,6 +259,7 @@ export interface ZaloGroupSettingsDTO {
   lock_create_post: boolean;
   lock_create_poll: boolean;
   lock_send_msg: boolean;
+  lock_view_member: boolean;
 }
 
 export interface ZaloGroupMemberDTO {
@@ -671,6 +681,34 @@ export const zaloApi = {
         { method: "POST", body: JSON.stringify(body) },
       ),
 
+    sendGif: (
+      accountId: string,
+      threadId: string,
+      body: {
+        url: string;
+        preview_url?: string;
+        width?: number;
+        height?: number;
+        title?: string;
+        ttl_ms?: number;
+      },
+    ) =>
+      requestJSON<{ message: MessageDTO }>(
+        `${acctBase(accountId)}/threads/${encodeURIComponent(threadId)}/send-gif`,
+        { method: "POST", body: JSON.stringify(body) },
+      ),
+
+    getMessageStatus: (
+      accountId: string,
+      threadId: string,
+      msgId: string,
+      options?: { signal?: AbortSignal },
+    ) =>
+      requestJSON<MessageStatusInfoDTO>(
+        `${acctBase(accountId)}/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(msgId)}/status`,
+        options?.signal ? { signal: options.signal } : undefined,
+      ),
+
     forwardMessage: (
       accountId: string,
       body: {
@@ -789,6 +827,26 @@ export const zaloApi = {
           `${acctBase(accountId)}/stickers/suggestions${keyword ? `?q=${encodeURIComponent(keyword)}` : ""}`,
         ),
         "suggestions",
+      ),
+
+    getPersonalized: async (accountId: string) =>
+      unwrapList<StickerItemDTO>(
+        await requestJSON<unknown>(`${acctBase(accountId)}/stickers/personalized`),
+        "stickers",
+      ),
+
+    updatePersonalized: (accountId: string, stickerIds: number[]) =>
+      requestJSON<{ ok: boolean }>(`${acctBase(accountId)}/stickers/personalized`, {
+        method: "PUT",
+        body: JSON.stringify({ sticker_ids: stickerIds }),
+      }),
+
+    suggest: async (accountId: string, keyword: string) =>
+      unwrapList<StickerItemDTO>(
+        await requestJSON<unknown>(
+          `${acctBase(accountId)}/stickers/suggestion?keyword=${encodeURIComponent(keyword)}`,
+        ),
+        "stickers",
       ),
   },
 
@@ -988,6 +1046,18 @@ export const zaloApi = {
         { method: "POST", body: JSON.stringify({ blocked }) },
       ),
 
+    getBlocked: async (accountId: string) =>
+      unwrapList<ZaloContactDTO>(
+        await requestJSON<unknown>(`${acctBase(accountId)}/friends/blocked`),
+        "friends",
+      ),
+
+    getProfileExtra: (accountId: string, userId: string, options?: { signal?: AbortSignal }) =>
+      requestJSON<{ extra: Record<string, unknown> }>(
+        `${acctBase(accountId)}/friends/${encodeURIComponent(userId)}/extra`,
+        options?.signal ? { signal: options.signal } : {},
+      ),
+
     reportUser: (accountId: string, userId: string, body: { reason: number; content?: string }) =>
       requestJSON<{ ok: boolean }>(
         `${acctBase(accountId)}/friends/${encodeURIComponent(userId)}/report`,
@@ -1043,10 +1113,10 @@ export const zaloApi = {
         { method: "POST", body: "{}" },
       ),
 
-    leave: (accountId: string, groupId: string) =>
+    leave: (accountId: string, groupId: string, silent = false) =>
       requestJSON<void>(`${acctBase(accountId)}/groups/${encodeURIComponent(groupId)}/leave`, {
         method: "POST",
-        body: "{}",
+        body: JSON.stringify({ silent }),
       }),
 
     addMembers: (accountId: string, groupId: string, members: string[]) =>
@@ -1484,6 +1554,12 @@ export const zaloApi = {
       requestJSON<{ catalog: ZaloCatalogDTO }>(`${acctBase(accountId)}/business/catalogs`, {
         method: "POST",
         body: JSON.stringify({ name }),
+      }),
+
+    registerCatalog: (accountId: string) =>
+      requestJSON<{ ok: boolean }>(`${acctBase(accountId)}/business/catalogs/register`, {
+        method: "POST",
+        body: "{}",
       }),
 
     updateCatalog: (accountId: string, catalogId: string, name: string) =>

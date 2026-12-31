@@ -266,7 +266,7 @@ func TestSplitSyncFileChunksAndProtoV2Decoders(t *testing.T) {
 		t.Fatal("expected error for truncated sync chunk")
 	}
 
-	// 2. DecodeConversationSyncChunk (zca-js ConversationChunkSchema)
+	// 2. DecodeConversationSyncChunk (ConversationChunk schema)
 	var convBytes []byte
 	convBytes = protowire.AppendTag(convBytes, 1, protowire.BytesType)
 	convBytes = protowire.AppendString(convBytes, "gid-conv-1")
@@ -293,7 +293,7 @@ func TestSplitSyncFileChunksAndProtoV2Decoders(t *testing.T) {
 		t.Fatalf("unexpected conversation: %+v", convChunk.Conversations[0])
 	}
 
-	// 3. DecodeMessageSyncChunk (zca-js MessageChunkSchema)
+	// 3. DecodeMessageSyncChunk (MessageChunk schema)
 	var msgBytes []byte
 	msgBytes = protowire.AppendTag(msgBytes, 1, protowire.BytesType)
 	msgBytes = protowire.AppendString(msgBytes, "gid-sender-1")
@@ -328,5 +328,39 @@ func TestSplitSyncFileChunksAndProtoV2Decoders(t *testing.T) {
 	}
 	if len(sc.UnresolvedGIDs) != 2 {
 		t.Fatalf("expected 2 unresolved GIDs (partition + sender), got %v", sc.UnresolvedGIDs)
+	}
+}
+
+func TestSyncMessageTypeToWire(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		code int
+		want string
+	}{
+		{0, "webchat"},
+		{1, "chat.photo"},
+		{2, "chat.voice"},
+		{3, "chat.video.msg"},
+		{4, "chat.sticker"},
+		{5, "share.file"},
+		{6, "chat.doodle"},
+		{7, "chat.gif"},
+		{8, "chat.ecard"},
+		{9, "chat.link"},
+		{10, "chat.group.card"},
+		{11, "chat.call"},
+		{12, "chat.recommended"},
+		{18, "chat.location.new"},
+		{24, "chat.webcontent"},
+		{36, "chat.undo"},
+		{53, "chat.webcontent.v2"},
+		{999, "webchat"},
+		{-1, "webchat"},
+	}
+	for _, tc := range cases {
+		if got := SyncMessageTypeToWire(tc.code); got != tc.want {
+			t.Errorf("SyncMessageTypeToWire(%d) = %q, want %q", tc.code, got, tc.want)
+		}
 	}
 }

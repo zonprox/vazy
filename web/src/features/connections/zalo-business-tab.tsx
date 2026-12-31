@@ -1,5 +1,5 @@
 import * as React from "react";
-import { BriefcaseBusinessIcon, TriangleAlertIcon } from "lucide-react";
+import { BriefcaseBusinessIcon, SparklesIcon, TriangleAlertIcon } from "lucide-react";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import {
@@ -8,9 +8,12 @@ import {
   AccordionItem,
   AccordionTrigger,
 } from "@/components/ui/accordion";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
+import { Spinner } from "@/components/ui/spinner";
+import { toast } from "@/components/ui/toast";
 import { ZaloAutoRepliesSection } from "@/features/connections/zalo-auto-replies-section";
 import { ZaloBanksSection } from "@/features/connections/zalo-banks-section";
 import { ZaloCatalogsSection } from "@/features/connections/zalo-catalogs-section";
@@ -47,6 +50,7 @@ export function ZaloBusinessTab({
   const [bankAccounts, setBankAccounts] = React.useState<ZaloBankAccountDTO[]>([]);
   const [business, setBusiness] = React.useState<ZaloBusinessStateDTO | null>(null);
   const [hasAutonomousScope, setHasAutonomousScope] = React.useState(false);
+  const [activatingCatalogs, setActivatingCatalogs] = React.useState(false);
 
   const banksReqIdRef = React.useRef(0);
   const businessReqIdRef = React.useRef(0);
@@ -186,6 +190,26 @@ export function ZaloBusinessTab({
     });
   }, []);
 
+  const handleActivateCatalogs = React.useCallback(async () => {
+    if (activatingCatalogs) return;
+    setActivatingCatalogs(true);
+    try {
+      await zaloApi.account.registerCatalog(accountId);
+      toast.add({
+        title: t.connections.zaloSettings.catalogsActivatedToast,
+        type: "success",
+      });
+      await loadBusiness();
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setActivatingCatalogs(false);
+    }
+  }, [accountId, activatingCatalogs, loadBusiness, t.common.errorGeneric, t.connections.zaloSettings.catalogsActivatedToast]);
+
   if (loading) {
     return <SectionLoadingSkeleton variant="list" rows={4} />;
   }
@@ -229,6 +253,22 @@ export function ZaloBusinessTab({
             <BriefcaseBusinessIcon aria-hidden="true" />
             <AlertTitle>{t.connections.zaloSettings.businessHeading}</AlertTitle>
             <AlertDescription>{t.connections.zaloSettings.businessInactiveNotice}</AlertDescription>
+            <AlertAction>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={activatingCatalogs}
+                onClick={() => void handleActivateCatalogs()}
+              >
+                {activatingCatalogs ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <SparklesIcon data-icon="inline-start" aria-hidden="true" />
+                )}
+                <span>{t.connections.zaloSettings.activateCatalogsAction}</span>
+              </Button>
+            </AlertAction>
           </Alert>
         ) : (
           <div className="flex flex-col gap-4">
@@ -278,6 +318,8 @@ export function ZaloBusinessTab({
                     catalogs={business.catalogs}
                     onCatalogsChange={handleCatalogsChange}
                     onCatalogDeleted={handleCatalogDeleted}
+                    onActivateCatalogs={handleActivateCatalogs}
+                    activatingCatalogs={activatingCatalogs}
                     onCompositionEnd={onCompositionEnd}
                     blockImeEnter={blockImeEnter}
                   />

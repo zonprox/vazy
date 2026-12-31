@@ -93,7 +93,7 @@ func (m *Manager) SendText(ctx context.Context, accountID string, req SendTextRe
 	if quote == nil && strings.TrimSpace(req.QuoteMsgID) != "" {
 		quote = m.resolveQuoteSpec(ctx, accountID, req.ThreadID, req.QuoteMsgID)
 	}
-	return cli.SendText(ctx, api.SendMessageInput{
+	id, err := cli.SendText(ctx, api.SendMessageInput{
 		ThreadID:    req.ThreadID,
 		ThreadType:  req.ThreadType,
 		Text:        req.Text,
@@ -103,6 +103,11 @@ func (m *Manager) SendText(ctx context.Context, accountID string, req SendTextRe
 		Mentions:    toAPIMentions(req.Mentions),
 		Urgency:     req.Urgency,
 	})
+	if err != nil {
+		return "", err
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
 }
 
 func (m *Manager) SendMessage(ctx context.Context, accountID string, req SendMessageRequest) (SendMessageResult, error) {
@@ -152,8 +157,10 @@ func (m *Manager) SendMessage(ctx context.Context, accountID string, req SendMes
 	if err != nil {
 		return SendMessageResult{}, err
 	}
+	m.recordOwnSendEcho(accountID, res.MsgID)
 	outAtts := make([]AttachmentResult, len(res.Attachments))
 	for i, a := range res.Attachments {
+		m.recordOwnSendEcho(accountID, a.MsgID)
 		outAtts[i] = toAttachmentResult(a.Upload)
 	}
 	return SendMessageResult{
@@ -167,7 +174,7 @@ func (m *Manager) ForwardMessage(ctx context.Context, accountID string, req Forw
 	if err != nil {
 		return nil, err
 	}
-	return cli.ForwardMessage(ctx, api.ForwardMessageInput{
+	ids, err := cli.ForwardMessage(ctx, api.ForwardMessageInput{
 		ThreadIDs:  req.ThreadIDs,
 		ThreadType: req.ThreadType,
 		Message:    req.Message,
@@ -177,6 +184,13 @@ func (m *Manager) ForwardMessage(ctx context.Context, accountID string, req Forw
 		FwLvl:      req.FwLvl,
 		TTL:        req.TTL,
 	})
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		m.recordOwnSendEcho(accountID, id)
+	}
+	return ids, nil
 }
 
 func (m *Manager) SendSeen(ctx context.Context, accountID, threadID, threadType, msgID string) error {
@@ -428,7 +442,7 @@ func (m *Manager) RequestOldMessages(ctx context.Context, accountID, threadID, t
 	return nil
 }
 
-// SyncOldMessages runs a full zca-js-aligned historical synchronization pass for one account:
+// SyncOldMessages runs a full historical synchronization pass for one account:
 // 1. Directory & conversation state sync (friends, groups, aliases v2, pins, archived/other, hidden, mute, unread, labels).
 // 2. Paginated WS old-message pulls (cmd 510 user + cmd 511 group, subCmd 1).
 // 3. WS old-reaction pulls (cmd 610 user + cmd 611 group, subCmd 1).
@@ -807,6 +821,25 @@ func (m *Manager) FetchCloudHistory(ctx context.Context, accountID, threadID, th
 	return savedCount, nil
 }
 
+func (m *Manager) GetMessageStatus(ctx context.Context, accountID, threadID, threadType, msgID string) (MessageStatusInfo, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return MessageStatusInfo{}, err
+	}
+	res, err := cli.GetMessageStatus(ctx, threadID, threadType, msgID)
+	if err != nil {
+		return MessageStatusInfo{}, err
+	}
+	return MessageStatusInfo{
+		MsgID:       res.MsgID,
+		Status:      res.Status,
+		Delivered:   res.Delivered,
+		Seen:        res.Seen,
+		DeliveredAt: res.DeliveredAt,
+		SeenAt:      res.SeenAt,
+	}, nil
+}
+
 // --- MediaOps ---
 
 func (m *Manager) UploadAttachment(ctx context.Context, accountID, threadID, threadType, fileName string, data []byte) (AttachmentResult, error) {
@@ -840,7 +873,7 @@ func (m *Manager) SendVideo(ctx context.Context, accountID string, req SendVideo
 	if err != nil {
 		return "", err
 	}
-	return cli.SendVideoWithOptions(ctx, api.SendVideoInput{
+	id, err := cli.SendVideoWithOptions(ctx, api.SendVideoInput{
 		ThreadID:   req.ThreadID,
 		ThreadType: req.ThreadType,
 		VideoURL:   req.VideoURL,
@@ -853,6 +886,11 @@ func (m *Manager) SendVideo(ctx context.Context, accountID string, req SendVideo
 		Checksum:   req.Checksum,
 		TTL:        req.TTL,
 	})
+	if err != nil {
+		return "", err
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
 }
 
 func (m *Manager) SendVoice(ctx context.Context, accountID, threadID, threadType, voiceURL string, ttl int) (string, error) {
@@ -860,7 +898,12 @@ func (m *Manager) SendVoice(ctx context.Context, accountID, threadID, threadType
 	if err != nil {
 		return "", err
 	}
-	return cli.SendVoice(ctx, threadID, threadType, voiceURL, ttl)
+	id, err := cli.SendVoice(ctx, threadID, threadType, voiceURL, ttl)
+	if err != nil {
+		return "", err
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
 }
 
 func (m *Manager) SendVoiceWithOptions(ctx context.Context, accountID string, req SendVoiceRequest) (string, error) {
@@ -868,7 +911,7 @@ func (m *Manager) SendVoiceWithOptions(ctx context.Context, accountID string, re
 	if err != nil {
 		return "", err
 	}
-	return cli.SendVoiceWithOptions(ctx, api.SendVoiceInput{
+	id, err := cli.SendVoiceWithOptions(ctx, api.SendVoiceInput{
 		ThreadID:   req.ThreadID,
 		ThreadType: req.ThreadType,
 		VoiceURL:   req.VoiceURL,
@@ -876,6 +919,11 @@ func (m *Manager) SendVoiceWithOptions(ctx context.Context, accountID string, re
 		FileSize:   req.FileSize,
 		TTL:        req.TTL,
 	})
+	if err != nil {
+		return "", err
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
 }
 
 func (m *Manager) SendLink(ctx context.Context, accountID, threadID, threadType, linkURL, title string) (string, error) {
@@ -883,7 +931,12 @@ func (m *Manager) SendLink(ctx context.Context, accountID, threadID, threadType,
 	if err != nil {
 		return "", err
 	}
-	return cli.SendLink(ctx, threadID, threadType, linkURL, title)
+	id, err := cli.SendLink(ctx, threadID, threadType, linkURL, title)
+	if err != nil {
+		return "", err
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
 }
 
 func (m *Manager) SendLinkWithOptions(ctx context.Context, accountID string, req SendLinkRequest) (string, error) {
@@ -891,7 +944,7 @@ func (m *Manager) SendLinkWithOptions(ctx context.Context, accountID string, req
 	if err != nil {
 		return "", err
 	}
-	return cli.SendLinkWithOptions(ctx, api.SendLinkInput{
+	id, err := cli.SendLinkWithOptions(ctx, api.SendLinkInput{
 		ThreadID:   req.ThreadID,
 		ThreadType: req.ThreadType,
 		URL:        req.URL,
@@ -903,6 +956,11 @@ func (m *Manager) SendLinkWithOptions(ctx context.Context, accountID string, req
 		Media:      req.Media,
 		TTL:        req.TTL,
 	})
+	if err != nil {
+		return "", err
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
 }
 
 func (m *Manager) ParseLink(ctx context.Context, accountID, linkURL string) (LinkPreview, error) {
@@ -947,7 +1005,12 @@ func (m *Manager) SendSticker(ctx context.Context, accountID, threadID, threadTy
 	if err != nil {
 		return "", err
 	}
-	return cli.SendSticker(ctx, threadID, threadType, stickerID, cateID, stickerType)
+	id, err := cli.SendSticker(ctx, threadID, threadType, stickerID, cateID, stickerType)
+	if err != nil {
+		return "", err
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
 }
 
 func (m *Manager) SendCard(ctx context.Context, accountID string, req SendCardRequest) (string, error) {
@@ -955,14 +1018,52 @@ func (m *Manager) SendCard(ctx context.Context, accountID string, req SendCardRe
 	if err != nil {
 		return "", err
 	}
-	return cli.SendCard(ctx, api.SendCardInput{
-		ThreadID:      req.ThreadID,
-		ThreadType:    req.ThreadType,
-		UserID:        req.UserID,
-		QRCodeURL:     req.QRCodeURL,
-		PhoneBookName: req.PhoneBookName,
-		TTL:           req.TTL,
+	var (
+		id      string
+		sendErr error
+	)
+	if req.Native {
+		id, sendErr = cli.SendFriendCard(ctx, api.SendCardNativeInput{
+			ThreadID:   req.ThreadID,
+			ThreadType: req.ThreadType,
+			UserID:     req.UserID,
+			PhoneReq:   req.PhoneReq,
+			TTL:        req.TTL,
+		})
+	} else {
+		id, sendErr = cli.SendCard(ctx, api.SendCardInput{
+			ThreadID:      req.ThreadID,
+			ThreadType:    req.ThreadType,
+			UserID:        req.UserID,
+			QRCodeURL:     req.QRCodeURL,
+			PhoneBookName: req.PhoneBookName,
+			TTL:           req.TTL,
+		})
+	}
+	if sendErr != nil {
+		return "", sendErr
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
+}
+
+func (m *Manager) SendFriendCard(ctx context.Context, accountID string, req SendFriendCardRequest) (string, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return "", err
+	}
+	id, err := cli.SendFriendCard(ctx, api.SendCardNativeInput{
+		ThreadID:   req.ThreadID,
+		ThreadType: req.ThreadType,
+		UserID:     req.UserID,
+		PhoneReq:   req.PhoneReq,
+		TTL:        req.TTL,
 	})
+	if err != nil {
+		return "", err
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
 }
 
 func (m *Manager) SendBankCard(ctx context.Context, accountID string, req SendBankCardRequest) (string, error) {
@@ -970,7 +1071,7 @@ func (m *Manager) SendBankCard(ctx context.Context, accountID string, req SendBa
 	if err != nil {
 		return "", err
 	}
-	return cli.SendBankCard(ctx, api.SendBankCardInput{
+	id, err := cli.SendBankCard(ctx, api.SendBankCardInput{
 		ThreadID:   req.ThreadID,
 		ThreadType: req.ThreadType,
 		BinBank:    req.BinBank,
@@ -978,6 +1079,63 @@ func (m *Manager) SendBankCard(ctx context.Context, accountID string, req SendBa
 		NameAcc:    req.NameAcc,
 		TTL:        req.TTL,
 	})
+	if err != nil {
+		return "", err
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
+}
+
+func (m *Manager) SendGIF(ctx context.Context, accountID, threadID, threadType string, req SendGIFRequest) (string, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return "", err
+	}
+	id, err := cli.SendGIF(ctx, threadID, threadType, api.SendGIFInput{
+		URL:        req.URL,
+		PreviewURL: req.PreviewURL,
+		Width:      req.Width,
+		Height:     req.Height,
+		Title:      req.Title,
+		TTL:        req.TTL,
+	})
+	if err != nil {
+		return "", err
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
+}
+
+func (m *Manager) GetPersonalizedStickers(ctx context.Context, accountID string) ([]StickerItem, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return nil, err
+	}
+	recs, err := cli.GetPersonalizedStickers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return toStickerItems(recs), nil
+}
+
+func (m *Manager) UpdatePersonalizedStickers(ctx context.Context, accountID string, stickerIDs []int) error {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return err
+	}
+	return cli.UpdatePersonalizedStickers(ctx, stickerIDs)
+}
+
+func (m *Manager) GetStickerSuggestion(ctx context.Context, accountID, keyword string) ([]StickerItem, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return nil, err
+	}
+	recs, err := cli.GetStickerSuggestion(ctx, keyword)
+	if err != nil {
+		return nil, err
+	}
+	return toStickerItems(recs), nil
 }
 
 func (m *Manager) GetStickerCategories(ctx context.Context, accountID string) ([]StickerCategory, error) {

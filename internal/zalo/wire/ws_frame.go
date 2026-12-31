@@ -35,6 +35,8 @@ const (
 	CmdReactionUser       uint16 = 610 // Historical 1-1 reactions (old_reactions)
 	CmdReactionGroup      uint16 = 611 // Historical group reactions (old_reactions)
 	CmdReactionAck        uint16 = 612 // Live reactions (reacts / reactGroups)
+	CmdFriendsChanged     uint16 = 617 // Friend list / relationship delta notification
+	CmdCloudSync          uint16 = 620 // Cloud / cross-device sync notification
 	CmdDuplicateConn      uint16 = 3000
 	CloseKickConn         int    = 3003
 )

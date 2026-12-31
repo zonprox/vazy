@@ -32,7 +32,7 @@ type GroupRecord struct {
 	Settings    map[string]any `json:"settings,omitempty"`
 }
 
-// GroupSettingsInput captures all 9 group permission flags plus moderation flags.
+// GroupSettingsInput captures all 10 group permission flags plus moderation flags.
 type GroupSettingsInput struct {
 	BlockName        *bool `json:"blockName,omitempty"`
 	SignAdminMsg     *bool `json:"signAdminMsg,omitempty"`
@@ -43,6 +43,7 @@ type GroupSettingsInput struct {
 	LockCreatePost   *bool `json:"lockCreatePost,omitempty"`
 	LockCreatePoll   *bool `json:"lockCreatePoll,omitempty"`
 	LockSendMsg      *bool `json:"lockSendMsg,omitempty"`
+	LockViewMember   *bool `json:"lockViewMember,omitempty"`
 	BlockedMembers   []any `json:"blocked_members,omitempty"`
 	BannFeature      int   `json:"bannFeature,omitempty"`
 	DirtyMedia       int   `json:"dirtyMedia,omitempty"`
@@ -358,6 +359,7 @@ func (c *Client) UpdateGroupSettingsTyped(ctx context.Context, groupID string, i
 	setFlag("lockCreatePost", in.LockCreatePost)
 	setFlag("lockCreatePoll", in.LockCreatePoll)
 	setFlag("lockSendMsg", in.LockSendMsg)
+	setFlag("lockViewMember", in.LockViewMember)
 	if in.BlockedMembers != nil {
 		m["blocked_members"] = in.BlockedMembers
 	}
@@ -426,13 +428,10 @@ func (c *Client) LeaveGroup(ctx context.Context, groupID string, silent bool) er
 	if strings.TrimSpace(groupID) == "" {
 		return errors.New("group_id must not be empty")
 	}
-	silentVal := 0
-	if silent {
-		silentVal = 1
-	}
 	_, err := c.DoClassEncryptedPOST(ctx, svcGroup, "/api/group/leave", antiban.ClassWrite, groupID, map[string]any{
-		paramGroupID: groupID,
-		"silent":     silentVal,
+		"grids":       []string{groupID},
+		paramLanguage: c.sessionLang(),
+		"silent":      boolToInt(silent),
 	})
 	return err
 }

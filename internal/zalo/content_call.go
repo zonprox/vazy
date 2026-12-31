@@ -40,9 +40,10 @@ func IsCallMsgType(msgType string) bool {
 		strings.HasPrefix(low, "ec.call")
 }
 
-// IsCallPlaceholderText reports whether text is Zalo's internal call bubble marker ("sendBubbleMessage").
+// IsCallPlaceholderText reports whether text is Zalo's internal call bubble marker ("sendBubbleMessage" / "sendGroupCallMessage").
 func IsCallPlaceholderText(text string) bool {
-	return strings.EqualFold(strings.TrimSpace(text), "sendbubblemessage")
+	t := strings.TrimSpace(text)
+	return strings.EqualFold(t, "sendbubblemessage") || strings.EqualFold(t, "sendgroupcallmessage")
 }
 
 // IsCallOnlyMessage reports whether a message represents a Zalo call log bubble rather than human text.
@@ -154,7 +155,7 @@ func parseWireCallEnvelope(msgType, unwrapped string) (AttachmentMeta, bool) {
 		len(params.CallStatus) > 0 || len(params.CallStatusSn) > 0
 
 	lowAction := strings.ToLower(strings.TrimSpace(env.Action))
-	isCallAction := strings.EqualFold(lowAction, "sendbubblemessage") ||
+	isCallAction := IsCallPlaceholderText(lowAction) ||
 		strings.HasPrefix(lowAction, "call.") ||
 		strings.Contains(lowAction, ".call") ||
 		strings.Contains(lowAction, "voicecall") ||

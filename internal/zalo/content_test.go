@@ -2,6 +2,7 @@ package zalo
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -309,5 +310,80 @@ func TestParseWireContentE2EEStickerAndValidSticker(t *testing.T) {
 	bigJSON := `{"id":"` + string(bigPad) + `"}`
 	if IsEncryptedE2EEPayload(bigJSON) {
 		t.Fatal("oversized non-E2EE JSON must not be flagged as E2EE")
+	}
+}
+
+func TestParseWireContentCardsBankLocationAndUnsupported(t *testing.T) {
+	t.Parallel()
+
+	// 1. Contact card via action + params
+	for _, action := range []string{"recommened.user", "recommender.biz", "show.profile"} {
+		raw := []byte(`{"title":"Minh Anh","thumb":"https://ava.zadn.vn/1.jpg","action":"` + action + `","params":"{\"uid\":\"99887766\",\"phone\":\"0901234567\",\"qrCodeUrl\":\"https://qr.zalo/99887766\",\"isBusiness\":true}"}`)
+		text, atts, enc := ParseWireContentFull("chat.recommended", raw)
+		if enc || text != "" || len(atts) != 1 || atts[0].Type != attKindCard {
+			t.Fatalf("action %q parse failed: text=%q atts=%+v enc=%v", action, text, atts, enc)
+		}
+		if atts[0].FileName != "Minh Anh" || atts[0].URL != "https://qr.zalo/99887766" || atts[0].ThumbURL != "https://ava.zadn.vn/1.jpg" {
+			t.Fatalf("unexpected card metadata: %+v", atts[0])
+		}
+		if atts[0].Payload["user_id"] != "99887766" || atts[0].Payload["phone_number"] != "0901234567" || atts[0].Payload["is_business"] != true {
+			t.Fatalf("unexpected card payload: %+v", atts[0].Payload)
+		}
+		if got := FormatContentPreview(text, atts); got != "[Contact Card] Minh Anh" {
+			t.Fatalf("FormatContentPreview = %q", got)
+		}
+	}
+
+	// 2. Contact card via chat.recommended with empty href and UID in description
+	recCard := []byte(`{"title":"Lan Tran","href":"","description":"{\"uid\":\"1122334455\"}","thumb":"https://ava.zadn.vn/2.jpg"}`)
+	text, atts, _ := ParseWireContentFull("chat.recommended", recCard)
+	if text != "" || len(atts) != 1 || atts[0].Type != attKindCard || atts[0].Payload["user_id"] != "1122334455" {
+		t.Fatalf("chat.recommended contact card parse failed: text=%q atts=%+v", text, atts)
+	}
+
+	// 3. Bank card via zinstant.bankcard HTML
+	bankPayload := `{"action":"zinstant.bankcard","description":"<div id='bank_bin'>970436</div><span class='bank_info'>Vietcombank</span><span class='number_text'>0011001234567</span><span class='holder_name'>NGUYEN VAN A</span>","params":"{\"amount\":\"500000\",\"note\":\"Thanh toan\"}"}`
+	bText, bAtts, bEnc := ParseWireContentFull("webchat", []byte(bankPayload))
+	if bEnc || bText != "" || len(bAtts) != 1 || bAtts[0].Type != attKindBankCard {
+		t.Fatalf("bank card parse failed: text=%q atts=%+v enc=%v", bText, bAtts, bEnc)
+	}
+	if bAtts[0].Payload["bank_bin"] != "970436" || bAtts[0].Payload["bank_name"] != "Vietcombank" || bAtts[0].Payload["bank_number"] != "0011001234567" || bAtts[0].Payload["holder_name"] != "NGUYEN VAN A" {
+		t.Fatalf("unexpected bank card payload: %+v", bAtts[0].Payload)
+	}
+	if prev := FormatContentPreview(bText, bAtts); prev != "[Bank Card] Vietcombank 0011001234567" {
+		t.Fatalf("FormatContentPreview(bank) = %q", prev)
+	}
+
+	// 4. Location
+	locRaw := []byte(`{"title":"Bitexco Tower","params":"{\"lat\":10.771663,\"lon\":106.704407,\"address\":\"2 Hai Trieu, Q1\"}"}`)
+	lText, lAtts, _ := ParseWireContentFull("chat.location.new", locRaw)
+	if lText != "" || len(lAtts) != 1 || lAtts[0].Type != attKindLocation || lAtts[0].FileName != "Bitexco Tower" {
+		t.Fatalf("location parse failed: text=%q atts=%+v", lText, lAtts)
+	}
+	if prev := FormatContentPreview(lText, lAtts); prev != "[Location] Bitexco Tower" {
+		t.Fatalf("FormatContentPreview(location) = %q", prev)
+	}
+
+	// 5. Unsupported webcontent (no raw msgType leak)
+	unsupRaw := []byte(`{"title":"chat.webcontent.v2","description":"Interactive card"}`)
+	uText, uAtts, _ := ParseWireContentFull("chat.webcontent.v2", unsupRaw)
+	if uText != "" || len(uAtts) != 1 || uAtts[0].Type != attKindUnsupported || uAtts[0].FileName != "" {
+		t.Fatalf("unsupported parse failed: text=%q atts=%+v", uText, uAtts)
+	}
+	if prev := FormatContentPreview(uText, uAtts); prev != "[Open in Zalo]" {
+		t.Fatalf("FormatContentPreview(unsupported) = %q", prev)
+	}
+
+	// 6. Bank card malformed HTML + script/style content stripping
+	xssBank := `{"action":"zinstant.bankcard","title":"<div id=\"bank_bin\">970436</div><div id=\"bank_info\">Vietcombank<script>alert(1)</script><style>.x{color:red}</style></div>","description":"<span id=\"number_text\">123456789</span><span class=\"holder\">TRAN VAN B &lt;script&gt;x&lt;/script&gt;</span>"}`
+	_, xssAtts, _ := ParseWireContentFull("webchat", []byte(xssBank))
+	if len(xssAtts) != 1 || xssAtts[0].Type != attKindBankCard {
+		t.Fatalf("bank card XSS test parse failed: %+v", xssAtts)
+	}
+	if xssAtts[0].Payload["bank_name"] != "Vietcombank" {
+		t.Fatalf("bank_name = %q, want Vietcombank", xssAtts[0].Payload["bank_name"])
+	}
+	if holder, _ := xssAtts[0].Payload["holder_name"].(string); strings.Contains(holder, "<script>") || holder != "TRAN VAN B" {
+		t.Fatalf("holder_name = %q, want TRAN VAN B", holder)
 	}
 }

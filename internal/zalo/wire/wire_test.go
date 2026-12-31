@@ -233,7 +233,7 @@ func TestUnmarshalWSContentUndoExtendedMsgReactionsUnreadCleared(t *testing.T) {
 		t.Fatalf("unexpected UndoActions: %+v", undos)
 	}
 
-	// 2. 612 live reaction (both zca-js nested content JSON and flat fields)
+	// 2. 612 live reaction (both nested content JSON and flat fields)
 	react612Raw := []byte(`{
 		"reacts": [{"msgId": "act-1", "uidFrom": "u1", "idTo": "u2", "content": "{\"rMsg\":[{\"gMsgID\":\"m1\",\"cMsgID\":\"c1\",\"msgType\":1}],\"rIcon\":\"/-heart\",\"rType\":5,\"source\":6}", "ts": 100}],
 		"reactGroups": [{"msgId": "act-2", "uidFrom": "u3", "idTo": "g1", "content": "{\"rMsg\":[{\"gMsgID\":\"gm1\",\"cMsgID\":\"gc1\",\"msgType\":1}],\"rIcon\":\"/-strong\",\"rType\":3,\"source\":6}", "ts": 101}]
@@ -246,7 +246,7 @@ func TestUnmarshalWSContentUndoExtendedMsgReactionsUnreadCleared(t *testing.T) {
 		t.Fatalf("unexpected 612 reactions: %+v", rc.Reactions)
 	}
 
-	// 2b. Live deleteMsg recall embedded inside msgs[] (zca-js listen.ts / Undo.ts format)
+	// 2b. Live deleteMsg recall embedded inside msgs[]
 	delMsgRaw := []byte(`{
 		"data": {
 			"msgs": [
@@ -304,7 +304,7 @@ func TestUnmarshalWSContentUndoExtendedMsgReactionsUnreadCleared(t *testing.T) {
 		t.Fatalf("control-only page mismatch: err=%v co=%+v", err, co)
 	}
 
-	// 2c. cmd 601 file_done & transfer_sync2 controls (zca-js listen.ts)
+	// 2c. cmd 601 file_done & transfer_sync2 controls
 	ctrlRaw := []byte(`{
 		"controls": [
 			{"content": {"act_type": "file_done", "fileId": "f-99", "data": {"url": "https://cdn/file.pdf"}}},
@@ -428,7 +428,7 @@ func TestWSEncryptModes0To3GoldenVectors(t *testing.T) {
 	}
 }
 
-func TestUnmarshalWSContentCmd601ZcaJSFriendEvents(t *testing.T) {
+func TestUnmarshalWSContentCmd601FriendEvents(t *testing.T) {
 	t.Parallel()
 
 	raw := []byte(`{
@@ -467,5 +467,93 @@ func TestUnmarshalWSContentCmd601ZcaJSFriendEvents(t *testing.T) {
 	add := c.Controls[4]
 	if add.EventCategory != "friend_event" || add.SubType != FriendSubTypeAdd || add.TargetUID != "u9" || !add.RawData.IsValid() {
 		t.Fatalf("add control mismatch: %+v", add)
+	}
+}
+
+func TestParseLoginInfoZpwKTAndAuthEndTS(t *testing.T) {
+	t.Parallel()
+
+	// Normal seconds in settings.authen.end_ts
+	rawSec := []byte(`{
+		"uid": "101",
+		"zpw_enk": "enk-sec",
+		"zpw_kt": "kt-token-1",
+		"settings": {"authen": {"end_ts": 1760000000}}
+	}`)
+	infoSec, err := ParseLoginInfo(rawSec)
+	if err != nil {
+		t.Fatalf("ParseLoginInfo sec: %v", err)
+	}
+	if infoSec.ZpwKT != "kt-token-1" || infoSec.AuthEndTS != 1760000000 {
+		t.Fatalf("unexpected LoginInfo sec: %+v", infoSec)
+	}
+
+	// Typo "setttings" and millisecond timestamp (> 1e12) normalized to seconds
+	rawMs := []byte(`{
+		"uid": "102",
+		"zpw_enk": "enk-ms",
+		"zpw_kt": "kt-token-2",
+		"setttings": {"authen": {"end_ts": 1760001234000}}
+	}`)
+	infoMs, err := ParseLoginInfo(rawMs)
+	if err != nil {
+		t.Fatalf("ParseLoginInfo ms: %v", err)
+	}
+	if infoMs.ZpwKT != "kt-token-2" || infoMs.AuthEndTS != 1760001234 {
+		t.Fatalf("unexpected LoginInfo ms: %+v", infoMs)
+	}
+}
+
+func TestWSControlWireExtendedGroupAndDeleteControls(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{
+		"controls": [
+			{"content": {"act_type": "group", "act": "transfer_owner", "data": {"groupId": "g10", "sourceId": "owner-1", "updateMembers": [{"id": "member-2", "dName": "Minh"}], "ts": 100}}},
+			{"content": {"act_type": "group", "subType": 2, "data": {"groupId": "g10", "actorUid": "u5", "silent": 1, "ts": 101}}},
+			{"content": {"act_type": "group", "act": "new_pin_topic", "data": {"groupId": "g10"}}},
+			{"content": {"act_type": "group", "act": "update_pin_topic", "data": {"groupId": "g10"}}},
+			{"content": {"act_type": "group", "act": "reorder_pin_topic", "data": {"groupId": "g10"}}},
+			{"content": {"act_type": "group", "act": "unpin_topic", "data": {"groupId": "g10"}}},
+			{"content": {"act_type": "group", "act": "update_board", "data": {"groupId": "g10"}}},
+			{"content": {"act_type": "group", "act": "remove_board", "data": {"groupId": "g10"}}},
+			{"content": {"act_type": "del_msg", "data": [{"globalDelMsgId": "9001", "clientDelMsgId": "8001", "destId": "u2", "uidFrom": "u1"}]}}
+		]
+	}`)
+	c, err := UnmarshalWSContent(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalWSContent: %v", err)
+	}
+	if len(c.Controls) != 9 {
+		t.Fatalf("got %d controls, want 9", len(c.Controls))
+	}
+
+	c0 := c.Controls[0]
+	if c0.EventCategory != "group_event" || c0.SubType != GroupSubTypeChangeOwner || c0.ActorUID != "owner-1" || c0.SourceID != "owner-1" || c0.TargetNames["member-2"] != "Minh" {
+		t.Fatalf("change_owner control mismatch: %+v", c0)
+	}
+
+	c1 := c.Controls[1]
+	if c1.SubType != GroupSubTypeLeave || c1.SubTypeRaw != "2" || c1.SubTypeCode != 2 || !c1.Silent {
+		t.Fatalf("numeric silent leave control mismatch: %+v", c1)
+	}
+
+	wantSubTypes := []string{
+		GroupSubTypePinTopic,
+		GroupSubTypePinTopic,
+		GroupSubTypePinTopic,
+		GroupSubTypeRemoveTopic,
+		GroupSubTypeUpdateTopic,
+		GroupSubTypeRemoveTopic,
+	}
+	for i, want := range wantSubTypes {
+		if got := c.Controls[2+i].SubType; got != want {
+			t.Errorf("control[%d].SubType = %q, want %q", 2+i, got, want)
+		}
+	}
+
+	cDel := c.Controls[8]
+	if cDel.EventCategory != "delete_msg" || len(cDel.Deletes) != 1 || cDel.Deletes[0].GlobalDelMsgID != "9001" || cDel.Deletes[0].ClientDelMsgID != "8001" {
+		t.Fatalf("del_msg control mismatch: %+v", cDel)
 	}
 }

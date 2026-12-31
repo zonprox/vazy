@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"vazy/internal/locale"
+	"vazy/internal/logging"
 )
 
 const (
@@ -15,6 +16,14 @@ const (
 )
 
 func (m *BotManager) processUpdate(ctx context.Context, botID string, upd Update) {
+	eventName := strings.TrimSpace(upd.EventName)
+	if strings.EqualFold(eventName, "message.unsupported.received") {
+		m.logger.Info("ignored unsupported zalobot message event",
+			"bot_id", botID,
+			"event_name", logging.SanitizeString(eventName),
+		)
+		return
+	}
 	if upd.Message == nil {
 		return
 	}
@@ -52,7 +61,7 @@ func (m *BotManager) processUpdate(ctx context.Context, botID string, upd Update
 	}
 
 	text := msg.EffectiveText()
-	hasMedia := msg.HasPhoto() || msg.HasSticker() || msg.HasVoice() || msg.HasFile() || len(msg.Attachments) > 0
+	hasMedia := msg.HasPhoto() || msg.HasSticker() || msg.HasVoice() || msg.HasFile() || len(msg.Attachments) > 0 || len(msg.ExtractLinks()) > 0
 
 	m.mu.RLock()
 	router := m.router

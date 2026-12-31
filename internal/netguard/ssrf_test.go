@@ -17,6 +17,8 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -146,6 +148,10 @@ func TestFetcherEndToEndMIMEBytesAndRedirects(t *testing.T) {
 			http.Redirect(w, r, "https://evil.example.com/payload.png", http.StatusFound)
 		case "/redirect-loop":
 			http.Redirect(w, r, "/redirect-loop", http.StatusFound)
+		case "/missing.png":
+			http.NotFound(w, r)
+		case "/gone.png":
+			w.WriteHeader(http.StatusGone)
 		default:
 			http.NotFound(w, r)
 		}
@@ -158,7 +164,8 @@ func TestFetcherEndToEndMIMEBytesAndRedirects(t *testing.T) {
 	defer srv.Close()
 
 	srvAddr := srv.Listener.Addr().String()
-	var dialedTarget string
+	var dialedTarget atomic.Value
+	dialedTarget.Store("")
 	f := &Fetcher{
 		rootCAs: pool,
 		lookupIP: func(_ context.Context, _ string, host string) ([]netip.Addr, error) {
@@ -168,7 +175,7 @@ func TestFetcherEndToEndMIMEBytesAndRedirects(t *testing.T) {
 			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
 		},
 		dialAddr: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			dialedTarget = addr
+			dialedTarget.Store(addr)
 			var d net.Dialer
 			return d.DialContext(ctx, network, srvAddr)
 		},
@@ -192,8 +199,8 @@ func TestFetcherEndToEndMIMEBytesAndRedirects(t *testing.T) {
 	if mimeType != "image/png" {
 		t.Errorf("mimeType = %q, want image/png", mimeType)
 	}
-	if dialedTarget != "93.184.216.34:443" {
-		t.Errorf("dialedTarget = %q, want 93.184.216.34:443", dialedTarget)
+	if gotTarget, _ := dialedTarget.Load().(string); gotTarget != "93.184.216.34:443" {
+		t.Errorf("dialedTarget = %q, want 93.184.216.34:443", gotTarget)
 	}
 
 	// 2. Spoofed MIME rejected via magic bytes.
@@ -219,6 +226,28 @@ func TestFetcherEndToEndMIMEBytesAndRedirects(t *testing.T) {
 	// 6. Redirect loop bounded by maxRedirects.
 	if _, _, err := f.Fetch(t.Context(), "https://cdn.zadn.vn/redirect-loop", opts); !errors.Is(err, ErrTooManyRedirects) {
 		t.Errorf("expected ErrTooManyRedirects, got %v", err)
+	}
+
+	// 6b. 404 / 410 return typed *HTTPStatusError with expected message format.
+	if _, _, err := f.Fetch(t.Context(), "https://cdn.zadn.vn/missing.png", opts); err == nil {
+		t.Fatal("expected error for 404")
+	} else {
+		var httpErr *HTTPStatusError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusNotFound {
+			t.Errorf("expected *HTTPStatusError 404, got %v", err)
+		}
+		if err.Error() != "unexpected HTTP status 404" {
+			t.Errorf("err.Error() = %q, want unexpected HTTP status 404", err.Error())
+		}
+	}
+	if sr, err := f.FetchStream(t.Context(), "https://cdn.zadn.vn/gone.png", 1024, ""); err == nil {
+		_ = sr.Body.Close()
+		t.Fatal("expected error for 410")
+	} else {
+		var httpErr *HTTPStatusError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusGone {
+			t.Errorf("expected *HTTPStatusError 410, got %v", err)
+		}
 	}
 
 	// 7. Audio/Video/SVG magic byte checks.
@@ -357,6 +386,7 @@ func TestFetcherPrefersIPv4AndFallsBackAcrossValidatedIPs(t *testing.T) {
 	defer srv.Close()
 
 	srvAddr := srv.Listener.Addr().String()
+	var dialedMu sync.Mutex
 	var dialed []string
 
 	f := NewFetcherWithHooks(FetcherHooks{
@@ -369,7 +399,9 @@ func TestFetcherPrefersIPv4AndFallsBackAcrossValidatedIPs(t *testing.T) {
 			}, nil
 		},
 		DialAddr: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialedMu.Lock()
 			dialed = append(dialed, addr)
+			dialedMu.Unlock()
 			if strings.HasPrefix(addr, "14.225.216.139:") {
 				return nil, errors.New("simulated primary IPv4 failure")
 			}
@@ -387,8 +419,11 @@ func TestFetcherPrefersIPv4AndFallsBackAcrossValidatedIPs(t *testing.T) {
 	if mimeType != "image/png" || !bytes.Equal(data, pngBytes) {
 		t.Fatalf("unexpected MIME=%q len=%d", mimeType, len(data))
 	}
-	if len(dialed) != 2 || !strings.HasPrefix(dialed[0], "14.225.216.139:") || !strings.HasPrefix(dialed[1], "14.225.216.146:") {
-		t.Fatalf("expected IPv4-first dial order with fallback, got %v", dialed)
+	dialedMu.Lock()
+	dialedCopy := append([]string(nil), dialed...)
+	dialedMu.Unlock()
+	if len(dialedCopy) != 2 || !strings.HasPrefix(dialedCopy[0], "14.225.216.139:") || !strings.HasPrefix(dialedCopy[1], "14.225.216.146:") {
+		t.Fatalf("expected IPv4-first dial order with fallback, got %v", dialedCopy)
 	}
 
 	// Still reject if ANY resolved IP is disallowed even when public IPv4 is also returned.

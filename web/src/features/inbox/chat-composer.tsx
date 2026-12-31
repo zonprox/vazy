@@ -25,6 +25,7 @@ import {
   SmileIcon,
   SparklesIcon,
   SquareIcon,
+  StarIcon,
   StickyNoteIcon,
   StrikethroughIcon,
   TimerIcon,
@@ -231,11 +232,16 @@ export function ChatComposer({
   const [stickerPopoverOpen, setStickerPopoverOpen] = React.useState(false);
   const [stickerTab, setStickerTab] = React.useState<"stickers" | "gifs">("stickers");
   const [stickerCategories, setStickerCategories] = React.useState<StickerCategoryDTO[]>([]);
-  const [selectedCatKey, setSelectedCatKey] = React.useState<"recent" | number | null>(null);
+  const [selectedCatKey, setSelectedCatKey] = React.useState<
+    "recent" | "personalized" | number | null
+  >(null);
   const [recentStickers, setRecentStickers] = React.useState<StickerItemDTO[]>(() =>
     getRecentStickers(thread.account_id),
   );
+  const [personalizedStickers, setPersonalizedStickers] = React.useState<StickerItemDTO[]>([]);
+  const [savingPersonalized, setSavingPersonalized] = React.useState(false);
   const [stickers, setStickers] = React.useState<StickerItemDTO[]>([]);
+  const [suggestedStickerItems, setSuggestedStickerItems] = React.useState<StickerItemDTO[]>([]);
   const [stickerQuery, setStickerQuery] = React.useState("");
   const [stickerSuggestions, setStickerSuggestions] = React.useState<string[]>([]);
   const [loadingStickers, setLoadingStickers] = React.useState(false);
@@ -338,6 +344,8 @@ export function ChatComposer({
     setLoadedQuickForAccount(null);
     const recents = getRecentStickers(aid);
     setRecentStickers(recents);
+    setPersonalizedStickers([]);
+    setSuggestedStickerItems([]);
     setStickerQuery("");
     setGiphyQuery("");
     setStickersError(null);
@@ -444,9 +452,15 @@ export function ChatComposer({
           fetchCached(`stickers:${aid}:suggestions`, () => zaloApi.stickers.suggestions(aid), {
             ttlMs: STICKER_SWR_TTL_MS,
           }),
+          fetchCached(`stickers:${aid}:personalized`, () => zaloApi.stickers.getPersonalized(aid), {
+            ttlMs: STICKER_SWR_TTL_MS,
+          }),
         ])
-          .then(async ([catsRes, sugRes]) => {
+          .then(async ([catsRes, sugRes, persRes]) => {
             if (!active) return;
+            if (persRes.status === "fulfilled") {
+              setPersonalizedStickers(persRes.value);
+            }
             if (sugRes.status === "fulfilled") {
               setStickerSuggestions(sugRes.value.slice(0, 8));
             }
@@ -516,17 +530,50 @@ export function ChatComposer({
   ]);
 
   const handleSelectStickerCategory = React.useCallback(
-    async (nextKey: "recent" | number) => {
+    async (nextKey: "recent" | "personalized" | number) => {
       if (stickerSearchTimerRef.current !== undefined) {
         clearTimeout(stickerSearchTimerRef.current);
       }
       stickerSearchSeqRef.current += 1;
       setSelectedCatKey(nextKey);
       setStickerQuery("");
+      setSuggestedStickerItems([]);
       setStickersError(null);
       if (nextKey === "recent") {
         setStickers(getRecentStickers(thread.account_id));
         setLoadingStickers(false);
+        return;
+      }
+      if (nextKey === "personalized") {
+        const cacheKey = `stickers:${thread.account_id}:personalized`;
+        const cached = getCached<StickerItemDTO[]>(cacheKey);
+        if (cached) {
+          setPersonalizedStickers(cached.data);
+          setStickers(cached.data);
+          if (cached.fresh) return;
+        } else {
+          setLoadingStickers(true);
+        }
+        const seq = stickerSearchSeqRef.current;
+        try {
+          const list = await fetchCached(
+            cacheKey,
+            () => zaloApi.stickers.getPersonalized(thread.account_id),
+            { ttlMs: STICKER_SWR_TTL_MS },
+          );
+          if (stickerSearchSeqRef.current === seq) {
+            setPersonalizedStickers(list);
+            setStickers(list);
+          }
+        } catch (err) {
+          if (stickerSearchSeqRef.current === seq) {
+            setStickersError(err instanceof Error ? err.message : t.common.errorGeneric);
+          }
+        } finally {
+          if (stickerSearchSeqRef.current === seq) {
+            setLoadingStickers(false);
+          }
+        }
         return;
       }
       const cacheKey = `stickers:${thread.account_id}:cat:${nextKey}`;
@@ -560,6 +607,37 @@ export function ChatComposer({
     [thread.account_id, t.common.errorGeneric],
   );
 
+  const handleTogglePersonalizedSticker = React.useCallback(
+    async (st: StickerItemDTO) => {
+      if (savingPersonalized) return;
+      const aid = thread.account_id;
+      const exists = personalizedStickers.some((p) => p.id === st.id);
+      const nextList = exists
+        ? personalizedStickers.filter((p) => p.id !== st.id)
+        : [st, ...personalizedStickers];
+      setSavingPersonalized(true);
+      try {
+        await zaloApi.stickers.updatePersonalized(
+          aid,
+          nextList.map((p) => p.id),
+        );
+        setPersonalizedStickers(nextList);
+        if (selectedCatKeyRef.current === "personalized") {
+          setStickers(nextList);
+        }
+        toast.add({ title: t.inbox.stickersSavedToast, type: "success" });
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error ? err.message : t.common.errorGeneric,
+          type: "error",
+        });
+      } finally {
+        setSavingPersonalized(false);
+      }
+    },
+    [personalizedStickers, savingPersonalized, t.common.errorGeneric, t.inbox.stickersSavedToast, thread.account_id],
+  );
+
   const handleSearchStickers = React.useCallback(
     (q: string, immediate = false) => {
       setStickerQuery(q);
@@ -569,6 +647,7 @@ export function ChatComposer({
       }
       const trimmed = q.trim();
       if (!trimmed) {
+        setSuggestedStickerItems([]);
         if (selectedCatKey !== null) {
           void handleSelectStickerCategory(selectedCatKey);
         }
@@ -584,14 +663,25 @@ export function ChatComposer({
         }
         setLoadingStickers(true);
         try {
-          const list = await fetchCached(
-            cacheKey,
-            () => zaloApi.stickers.search(thread.account_id, trimmed),
-            { ttlMs: 5 * 60_000 },
-          );
-          if (stickerSearchSeqRef.current === seq) {
-            setStickers(list);
+          const [searchRes, suggestRes] = await Promise.allSettled([
+            fetchCached(
+              cacheKey,
+              () => zaloApi.stickers.search(thread.account_id, trimmed),
+              { ttlMs: 5 * 60_000 },
+            ),
+            zaloApi.stickers.suggest(thread.account_id, trimmed),
+          ]);
+          if (stickerSearchSeqRef.current !== seq) return;
+          if (searchRes.status === "fulfilled") {
+            setStickers(searchRes.value);
+          } else if (suggestRes.status === "rejected") {
+            throw searchRes.reason;
+          } else {
+            setStickers([]);
           }
+          setSuggestedStickerItems(
+            suggestRes.status === "fulfilled" ? suggestRes.value.slice(0, 8) : [],
+          );
         } catch (err) {
           if (stickerSearchSeqRef.current === seq) {
             setStickersError(err instanceof Error ? err.message : t.common.errorGeneric);
@@ -1578,7 +1668,9 @@ export function ChatComposer({
                       </div>
                     ) : null}
 
-                    {(recentStickers.length > 0 || stickerCategories.length > 0) &&
+                    {(recentStickers.length > 0 ||
+                      personalizedStickers.length > 0 ||
+                      stickerCategories.length > 0) &&
                     !stickerQuery ? (
                       <ScrollArea
                         className="w-full"
@@ -1597,6 +1689,8 @@ export function ChatComposer({
                             if (!next) return;
                             if (next === "recent") {
                               void handleSelectStickerCategory("recent");
+                            } else if (next === "personalized") {
+                              void handleSelectStickerCategory("personalized");
                             } else {
                               void handleSelectStickerCategory(Number(next));
                             }
@@ -1608,6 +1702,13 @@ export function ChatComposer({
                               <span>{t.inbox.recentStickersTab}</span>
                             </ToggleGroupItem>
                           ) : null}
+                          <ToggleGroupItem
+                            value="personalized"
+                            aria-label={t.inbox.personalizedStickersTab}
+                          >
+                            <StarIcon data-icon="inline-start" aria-hidden="true" />
+                            <span>{t.inbox.personalizedStickersTab}</span>
+                          </ToggleGroupItem>
                           {stickerCategories.map((cat) => {
                             const safeIcon = sanitizeImageSrc(cat.icon_url);
                             return (
@@ -1654,7 +1755,7 @@ export function ChatComposer({
                           }
                         }}
                       />
-                    ) : stickers.length === 0 ? (
+                    ) : stickers.length === 0 && suggestedStickerItems.length === 0 ? (
                       <Empty size="sm">
                         <EmptyHeader>
                           <EmptyMedia variant="icon">
@@ -1665,41 +1766,107 @@ export function ChatComposer({
                       </Empty>
                     ) : (
                       <ScrollArea className="max-h-56" viewportClassName="scroll-fade-y">
-                        <div className="grid grid-cols-4 gap-1.5 pe-1">
-                          {stickers.map((st) => {
-                            const safeStickerUrl = sanitizeImageSrc(
-                              resolveStickerDisplayUrl(
-                                st.sticker_sprite_url || st.sticker_url,
-                                prefersReducedMotion,
-                              ),
-                            );
-                            return (
-                              <Button
-                                key={`${st.cat_id}-${st.id}`}
-                                type="button"
-                                variant="ghost"
-                                onClick={() => handlePickSticker(st)}
-                                className="h-auto w-full rounded-xl p-1"
-                                aria-label={st.text || t.inbox.stickerLabel}
-                              >
-                                <AspectRatio ratio="square" className="flex items-center justify-center">
-                                  {safeStickerUrl ? (
-                                    <img
-                                      src={safeStickerUrl}
-                                      alt={st.text || t.inbox.stickerLabel}
-                                      width={64}
-                                      height={64}
-                                      loading="lazy"
-                                      decoding="async"
-                                      className="size-full object-contain motion-safe:transition-transform motion-safe:duration-150 motion-safe:hover:scale-105"
+                        <div className="flex flex-col gap-2 pe-1">
+                          {suggestedStickerItems.length > 0 && stickerQuery.trim() ? (
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs font-medium text-muted-foreground">
+                                {t.inbox.suggestedStickersHeading}
+                              </span>
+                              <div className="grid grid-cols-4 gap-1.5">
+                                {suggestedStickerItems.map((st) => {
+                                  const safeStickerUrl = sanitizeImageSrc(
+                                    resolveStickerDisplayUrl(
+                                      st.sticker_sprite_url || st.sticker_url,
+                                      prefersReducedMotion,
+                                    ),
+                                  );
+                                  return (
+                                    <Button
+                                      key={`sug-${st.cat_id}-${st.id}`}
+                                      type="button"
+                                      variant="ghost"
+                                      onClick={() => handlePickSticker(st)}
+                                      className="h-auto w-full rounded-xl p-1"
+                                      aria-label={st.text || t.inbox.stickerLabel}
+                                    >
+                                      <AspectRatio ratio="square" className="flex items-center justify-center">
+                                        {safeStickerUrl ? (
+                                          <img
+                                            src={safeStickerUrl}
+                                            alt={st.text || t.inbox.stickerLabel}
+                                            width={64}
+                                            height={64}
+                                            loading="lazy"
+                                            decoding="async"
+                                            className="size-full object-contain"
+                                          />
+                                        ) : (
+                                          <SmileIcon aria-hidden="true" className="text-muted-foreground" />
+                                        )}
+                                      </AspectRatio>
+                                    </Button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ) : null}
+
+                          <div className="grid grid-cols-4 gap-1.5">
+                            {stickers.map((st) => {
+                              const safeStickerUrl = sanitizeImageSrc(
+                                resolveStickerDisplayUrl(
+                                  st.sticker_sprite_url || st.sticker_url,
+                                  prefersReducedMotion,
+                                ),
+                              );
+                              const isFav = personalizedStickers.some((p) => p.id === st.id);
+                              return (
+                                <div
+                                  key={`${st.cat_id}-${st.id}`}
+                                  className="group/sticker relative"
+                                >
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    onClick={() => handlePickSticker(st)}
+                                    className="h-auto w-full rounded-xl p-1"
+                                    aria-label={st.text || t.inbox.stickerLabel}
+                                  >
+                                    <AspectRatio ratio="square" className="flex items-center justify-center">
+                                      {safeStickerUrl ? (
+                                        <img
+                                          src={safeStickerUrl}
+                                          alt={st.text || t.inbox.stickerLabel}
+                                          width={64}
+                                          height={64}
+                                          loading="lazy"
+                                          decoding="async"
+                                          className="size-full object-contain motion-safe:transition-transform motion-safe:duration-150 motion-safe:hover:scale-105"
+                                        />
+                                      ) : (
+                                        <SmileIcon aria-hidden="true" className="text-muted-foreground" />
+                                      )}
+                                    </AspectRatio>
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant={isFav ? "secondary" : "ghost"}
+                                    size="icon-xs"
+                                    disabled={savingPersonalized}
+                                    aria-label={t.inbox.saveStickersAction}
+                                    aria-pressed={isFav}
+                                    onClick={() => void handleTogglePersonalizedSticker(st)}
+                                    className="absolute top-0.5 end-0.5 size-5 opacity-80 sm:opacity-0 sm:group-hover/sticker:opacity-100 sm:group-focus-within/sticker:opacity-100"
+                                  >
+                                    <StarIcon
+                                      aria-hidden="true"
+                                      className={cn("size-3", isFav && "fill-current text-warning-text")}
                                     />
-                                  ) : (
-                                    <SmileIcon aria-hidden="true" className="text-muted-foreground" />
-                                  )}
-                                </AspectRatio>
-                              </Button>
-                            );
-                          })}
+                                  </Button>
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
                       </ScrollArea>
                     )}

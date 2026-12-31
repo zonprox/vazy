@@ -27,6 +27,10 @@ import {
   AccountColorDot,
   AccountHoverCardContent,
 } from "@/components/account-badge";
+import {
+  AccountReconnectBanner,
+  isReconnectBannerAccount,
+} from "@/components/account-reconnect-banner";
 import { VazyBrandCredit } from "@/components/brand-credit";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -99,6 +103,12 @@ import {
 
 const CommandPalette = React.lazy(() =>
   import("@/components/command-palette").then((m) => ({ default: m.CommandPalette })),
+);
+
+const RelinkQRDialogHost = React.lazy(() =>
+  import("@/components/relink-qr-dialog-host").then((m) => ({
+    default: m.RelinkQRDialogHost,
+  })),
 );
 
 type NavGroupId = "workspace" | "manage";
@@ -462,6 +472,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     wsConnected,
     route,
     navigate,
+    relinkAccountId,
     signOut,
   } = useWorkspace();
   const { locale, setLocale, t } = useI18n();
@@ -565,8 +576,27 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const activeSubBreadcrumb = activeShell?.subBreadcrumb ?? null;
   const isViewportLockedRoute = route === "inbox" || Boolean(activeShell?.viewportLocked);
 
+  const [relinkMounted, setRelinkMounted] = React.useState(false);
+  React.useEffect(() => {
+    if (relinkAccountId !== null) setRelinkMounted(true);
+  }, [relinkAccountId]);
+
+  const bannerAccount = React.useMemo(() => {
+    if (route === "connections" || route === "inbox") return null;
+    if (activeAccountId) {
+      const selected = accounts.find((acc) => acc.id === activeAccountId);
+      return isReconnectBannerAccount(selected) ? (selected ?? null) : null;
+    }
+    return accounts.find((acc) => isReconnectBannerAccount(acc)) ?? null;
+  }, [accounts, activeAccountId, route]);
+
   return (
     <SidebarProvider>
+        {relinkMounted ? (
+          <React.Suspense fallback={null}>
+            <RelinkQRDialogHost />
+          </React.Suspense>
+        ) : null}
         {commandMounted ? (
           <React.Suspense fallback={null}>
             <CommandPalette
@@ -873,6 +903,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               isViewportLockedRoute && "lg:min-h-0 lg:overflow-clip",
             )}
           >
+            {bannerAccount ? <AccountReconnectBanner account={bannerAccount} /> : null}
             {children}
           </main>
 

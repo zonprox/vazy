@@ -431,6 +431,10 @@ func (a *Agent) HandleZaloEvent(ctx context.Context, ev zalo.IncomingEvent) erro
 			msg := fmt.Sprintf("*Alert*: Zalo account `%s` was paused (%s). Reconnect it in Vazy.", sanitizeBotMarkdown(ev.AccountID), sanitizeBotMarkdown(ev.Reason))
 			_ = a.botMgr.SendNotification(ctx, ev.AccountID, msg, "markdown")
 		}
+		if ev.NewStatus == zalo.StatusSessionExpired && a.botMgr != nil {
+			msg := fmt.Sprintf("*Alert*: Zalo account `%s` session expired. Scan a new QR code in the Vazy web console to relink.", sanitizeBotMarkdown(ev.AccountID))
+			_ = a.botMgr.SendNotification(ctx, ev.AccountID, msg, "markdown")
+		}
 		return nil
 
 	case zalo.EventTyping:
@@ -654,6 +658,9 @@ func (a *Agent) HandleZaloEvent(ctx context.Context, ev zalo.IncomingEvent) erro
 		}
 		if inserted {
 			a.emitWS("zalo.message", ev.AccountID, a.buildWSMessagePayload(ctx, msgID, ev))
+		}
+		if ev.MsgType == "group_event" {
+			return nil
 		}
 
 		if a.botMgr != nil && !ev.IsSelf && ev.ThreadType == threadTypeGroup && len(ev.Mentions) > 0 {
@@ -3405,7 +3412,7 @@ func normalizeAttachmentKind(attType, mimeType string) string {
 		return "video"
 	case t == "voice" || t == "audio" || strings.HasPrefix(m, "audio/"):
 		return "audio"
-	case t == "sticker" || t == "gif" || t == "link" || t == "call" || t == "card" || t == "bank_card" || t == "poll" || t == "note" || t == "reminder":
+	case t == "sticker" || t == "gif" || t == "link" || t == "call" || t == "card" || t == "bank_card" || t == "location" || t == "unsupported" || t == "group_event" || t == "poll" || t == "note" || t == "reminder":
 		return t
 	default:
 		return "file"

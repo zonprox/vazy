@@ -15,10 +15,16 @@ import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
 
 export function isAttentionAccountStatus(status: AccountStatus): boolean {
-  return status === "paused_duplicate_session" || status === "rate_limited" || status === "error";
+  return (
+    status === "paused_duplicate_session" ||
+    status === "session_expired" ||
+    status === "rate_limited" ||
+    status === "error"
+  );
 }
 
 export function accountHasSession(acc: ZaloAccountDTO): boolean {
+  if (acc.status === "session_expired") return false;
   if (acc.has_session !== undefined) return acc.has_session;
   return Boolean(
     acc.zalo_uid ||
@@ -190,6 +196,7 @@ export function AccountStatusBadge({
         </Badge>
       );
     case "paused_duplicate_session":
+    case "session_expired":
     case "error":
       return (
         <Badge variant="destructive" data-status-indicator="" className={className}>

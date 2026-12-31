@@ -6,9 +6,13 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"log/slog"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -120,10 +124,10 @@ func TestClientAll12EndpointsAndUTF16Chunker(t *testing.T) {
 	if _, err := client.SendSticker(ctx, token, SendStickerRequest{ChatID: "owner-1", Sticker: "stk-1"}); err != nil {
 		t.Fatalf("SendSticker: %v", err)
 	}
-	if _, err := client.SendVoice(ctx, token, SendVoiceRequest{ChatID: "owner-1", Voice: "https://audio/v.aac"}); err != nil {
+	if _, err := client.SendVoice(ctx, token, SendVoiceRequest{ChatID: "owner-1", VoiceURL: "https://audio/v.aac"}); err != nil {
 		t.Fatalf("SendVoice: %v", err)
 	}
-	if _, err := client.SendFile(ctx, token, SendFileRequest{ChatID: "owner-1", File: "https://files/report.pdf"}); err != nil {
+	if _, err := client.SendFile(ctx, token, SendFileRequest{ChatID: "owner-1", FileURL: "https://files/report.pdf"}); err != nil {
 		t.Fatalf("SendFile: %v", err)
 	}
 	if err := client.SendChatAction(ctx, token, "owner-1", "typing"); err != nil {
@@ -630,7 +634,7 @@ func TestSendMessageParseModeOmitsTextStyles(t *testing.T) {
 	client := NewClient(srv.URL, srv.Client())
 	ctx := t.Context()
 	token := "12345:secret"
-	styles := []TextStyle{{Offset: 0, Length: 2, Style: "bold"}}
+	styles := []TextStyle{{Start: 0, Len: 2, St: []string{"b"}}}
 
 	if _, err := client.SendMessage(ctx, token, SendMessageRequest{
 		ChatID:     "owner-1",
@@ -662,5 +666,454 @@ func TestSendMessageParseModeOmitsTextStyles(t *testing.T) {
 	}
 	if _, hasStyles := rawBodies[1]["text_styles"]; !hasStyles {
 		t.Fatalf("expected text_styles when parse_mode is empty, got %#v", rawBodies[1])
+	}
+}
+
+func TestWireJSONGoldenDTOs(t *testing.T) {
+	t.Parallel()
+
+	var captured []struct {
+		method string
+		body   map[string]any
+	}
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		method := parts[len(parts)-1]
+		raw, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		_ = json.Unmarshal(raw, &decoded)
+
+		mu.Lock()
+		captured = append(captured, struct {
+			method string
+			body   map[string]any
+		}{method: method, body: decoded})
+		mu.Unlock()
+
+		out, _ := json.Marshal(map[string]any{
+			"ok":     true,
+			"result": Message{MessageID: "out-1", Chat: Chat{ID: "owner-1"}},
+		})
+		_, _ = w.Write(out)
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, srv.Client())
+	ctx := t.Context()
+	token := "12345:secret"
+
+	if _, err := client.SendMessage(ctx, token, SendMessageRequest{
+		ChatID:           "owner-1",
+		Text:             "Hello",
+		TextStyles:       []TextStyle{{Start: 0, Len: 5, St: []string{"b", "i"}}},
+		ReplyToMessageID: "msg-orig-1",
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if _, err := client.SendPhoto(ctx, token, SendPhotoRequest{
+		ChatID:           "owner-1",
+		Photo:            "https://cdn.example.com/p.png",
+		Caption:          "Chart",
+		ReplyToMessageID: "msg-orig-2",
+	}); err != nil {
+		t.Fatalf("SendPhoto: %v", err)
+	}
+	if _, err := client.SendSticker(ctx, token, SendStickerRequest{
+		ChatID:           "owner-1",
+		Sticker:          "stk-9",
+		ReplyToMessageID: "msg-orig-3",
+	}); err != nil {
+		t.Fatalf("SendSticker: %v", err)
+	}
+	if _, err := client.SendVoice(ctx, token, SendVoiceRequest{
+		ChatID:           "owner-1",
+		VoiceURL:         "https://cdn.example.com/v.aac",
+		ReplyToMessageID: "msg-orig-4",
+	}); err != nil {
+		t.Fatalf("SendVoice: %v", err)
+	}
+	if _, err := client.SendFile(ctx, token, SendFileRequest{
+		ChatID:           "owner-1",
+		FileURL:          "https://cdn.example.com/spec.pdf",
+		FileName:         "spec.pdf",
+		Caption:          "Spec sheet",
+		ReplyToMessageID: "msg-orig-5",
+	}); err != nil {
+		t.Fatalf("SendFile: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 5 {
+		t.Fatalf("captured %d requests, want 5", len(captured))
+	}
+
+	// sendMessage golden check: text_styles uses start/len/st, plus reply_to_message_id
+	msgBody := captured[0].body
+	if msgBody["reply_to_message_id"] != "msg-orig-1" {
+		t.Fatalf("sendMessage reply_to_message_id = %#v", msgBody["reply_to_message_id"])
+	}
+	rawStyles, ok := msgBody["text_styles"].([]any)
+	if !ok || len(rawStyles) != 1 {
+		t.Fatalf("sendMessage text_styles = %#v", msgBody["text_styles"])
+	}
+	stObj, ok := rawStyles[0].(map[string]any)
+	if !ok || stObj["start"] != float64(0) || stObj["len"] != float64(5) {
+		t.Fatalf("TextStyle wire shape mismatch: %#v", rawStyles[0])
+	}
+	if stArr, ok := stObj["st"].([]any); !ok || len(stArr) != 2 || stArr[0] != "b" || stArr[1] != "i" {
+		t.Fatalf("TextStyle.st wire shape mismatch: %#v", stObj["st"])
+	}
+
+	// sendPhoto / sendSticker reply_to_message_id
+	if captured[1].body["reply_to_message_id"] != "msg-orig-2" {
+		t.Fatalf("sendPhoto reply_to_message_id = %#v", captured[1].body["reply_to_message_id"])
+	}
+	if captured[2].body["reply_to_message_id"] != "msg-orig-3" {
+		t.Fatalf("sendSticker reply_to_message_id = %#v", captured[2].body["reply_to_message_id"])
+	}
+
+	// sendVoice golden check: voice_url + reply_to_message_id
+	voiceBody := captured[3].body
+	if voiceBody["voice_url"] != "https://cdn.example.com/v.aac" || voiceBody["reply_to_message_id"] != "msg-orig-4" {
+		t.Fatalf("sendVoice wire body = %#v", voiceBody)
+	}
+	if _, legacy := voiceBody["voice"]; legacy {
+		t.Fatalf("sendVoice unexpectedly emitted legacy 'voice' key: %#v", voiceBody)
+	}
+
+	// sendFile golden check: file_url, file_name, caption, reply_to_message_id
+	fileBody := captured[4].body
+	if fileBody["file_url"] != "https://cdn.example.com/spec.pdf" ||
+		fileBody["file_name"] != "spec.pdf" ||
+		fileBody["caption"] != "Spec sheet" ||
+		fileBody["reply_to_message_id"] != "msg-orig-5" {
+		t.Fatalf("sendFile wire body = %#v", fileBody)
+	}
+	if _, legacy := fileBody["file"]; legacy {
+		t.Fatalf("sendFile unexpectedly emitted legacy 'file' key: %#v", fileBody)
+	}
+}
+
+func TestMultipartUploadHelpersAndSizeLimits(t *testing.T) {
+	t.Parallel()
+
+	type capturedMultipart struct {
+		method   string
+		fields   map[string]string
+		fileKey  string
+		fileName string
+		fileData []byte
+	}
+	var mu sync.Mutex
+	var uploads []capturedMultipart
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		method := parts[len(parts)-1]
+
+		mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || !strings.HasPrefix(mediaType, "multipart/form-data") {
+			t.Errorf("unexpected Content-Type %q (err=%v)", r.Header.Get("Content-Type"), err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mr := multipart.NewReader(r.Body, params["boundary"])
+		rec := capturedMultipart{
+			method: method,
+			fields: make(map[string]string),
+		}
+		for {
+			part, pErr := mr.NextPart()
+			if errors.Is(pErr, io.EOF) {
+				break
+			}
+			if pErr != nil {
+				t.Errorf("NextPart: %v", pErr)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			b, _ := io.ReadAll(part)
+			if part.FileName() != "" {
+				rec.fileKey = part.FormName()
+				rec.fileName = part.FileName()
+				rec.fileData = b
+			} else {
+				rec.fields[part.FormName()] = string(b)
+			}
+		}
+		mu.Lock()
+		uploads = append(uploads, rec)
+		mu.Unlock()
+
+		out, _ := json.Marshal(map[string]any{
+			"ok":     true,
+			"result": Message{MessageID: "up-" + method, Chat: Chat{ID: rec.fields["chat_id"]}},
+		})
+		_, _ = w.Write(out)
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, srv.Client())
+	ctx := t.Context()
+	token := "12345:secret"
+
+	pMsg, err := client.SendPhotoBytes(ctx, token, "owner-1", "../../charts/q4.png", []byte("PNGDATA"), "Q4 chart", "reply-1")
+	if err != nil || pMsg == nil || pMsg.MessageID != "up-sendPhoto" {
+		t.Fatalf("SendPhotoBytes = (%+v, %v)", pMsg, err)
+	}
+	vMsg, err := client.SendVoiceBytes(ctx, token, "owner-1", "memo.aac", []byte("AACDATA"), "reply-2")
+	if err != nil || vMsg == nil || vMsg.MessageID != "up-sendVoice" {
+		t.Fatalf("SendVoiceBytes = (%+v, %v)", vMsg, err)
+	}
+	fMsg, err := client.SendFileBytes(ctx, token, "owner-1", "report.pdf", []byte("PDFDATA"), "Monthly PDF", "reply-3")
+	if err != nil || fMsg == nil || fMsg.MessageID != "up-sendFile" {
+		t.Fatalf("SendFileBytes = (%+v, %v)", fMsg, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(uploads) != 3 {
+		t.Fatalf("got %d multipart uploads, want 3", len(uploads))
+	}
+	if uploads[0].method != "sendPhoto" || uploads[0].fileKey != "photo" || uploads[0].fileName != "q4.png" ||
+		string(uploads[0].fileData) != "PNGDATA" || uploads[0].fields["chat_id"] != "owner-1" ||
+		uploads[0].fields["caption"] != "Q4 chart" || uploads[0].fields["reply_to_message_id"] != "reply-1" {
+		t.Fatalf("unexpected photo multipart upload: %+v", uploads[0])
+	}
+	if uploads[1].method != "sendVoice" || uploads[1].fileKey != "voice" || uploads[1].fileName != "memo.aac" ||
+		string(uploads[1].fileData) != "AACDATA" || uploads[1].fields["chat_id"] != "owner-1" ||
+		uploads[1].fields["reply_to_message_id"] != "reply-2" {
+		t.Fatalf("unexpected voice multipart upload: %+v", uploads[1])
+	}
+	if uploads[2].method != "sendFile" || uploads[2].fileKey != "file" || uploads[2].fileName != "report.pdf" ||
+		string(uploads[2].fileData) != "PDFDATA" || uploads[2].fields["chat_id"] != "owner-1" ||
+		uploads[2].fields["caption"] != "Monthly PDF" || uploads[2].fields["reply_to_message_id"] != "reply-3" {
+		t.Fatalf("unexpected file multipart upload: %+v", uploads[2])
+	}
+
+	// Enforce empty payload and per-type byte limits without hitting network.
+	if _, err := client.SendPhotoBytes(ctx, token, "owner-1", "a.png", nil, "", ""); err == nil {
+		t.Fatal("expected error for empty photo bytes")
+	}
+	if _, err := client.SendPhotoBytes(ctx, token, "owner-1", "a.png", make([]byte, MaxPhotoUploadBytes+1), "", ""); err == nil {
+		t.Fatal("expected error for photo exceeding 15 MiB")
+	}
+	if _, err := client.SendVoiceBytes(ctx, token, "owner-1", "v.aac", make([]byte, MaxVoiceUploadBytes+1), ""); err == nil {
+		t.Fatal("expected error for voice exceeding 16 MiB")
+	}
+	if _, err := client.SendFileBytes(ctx, token, "owner-1", "f.bin", make([]byte, MaxFileUploadBytes+1), "", ""); err == nil {
+		t.Fatal("expected error for file exceeding 25 MiB")
+	}
+}
+
+func TestFlatMessageFieldsMediaHelpersAndFilters(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		rawJSON   string
+		wantPhoto bool
+		wantStk   bool
+		wantVoice bool
+		wantFile  bool
+		wantType  string
+		wantURL   string
+		wantSize  int64
+		wantLinks []string
+	}{
+		{
+			name:      "flat photo",
+			rawJSON:   `{"message_id":"m1","message_type":"photo","photo_url":"https://cdn.zalo.me/p.jpg","file_size":4200}`,
+			wantPhoto: true,
+			wantType:  "photo",
+			wantURL:   "https://cdn.zalo.me/p.jpg",
+			wantSize:  4200,
+		},
+		{
+			name:     "flat sticker",
+			rawJSON:  `{"message_id":"m2","message_type":"sticker","sticker_url":"https://cdn.zalo.me/s.webp"}`,
+			wantStk:  true,
+			wantType: "sticker",
+			wantURL:  "https://cdn.zalo.me/s.webp",
+		},
+		{
+			name:      "flat voice",
+			rawJSON:   `{"message_id":"m3","message_type":"voice","voice_url":"https://cdn.zalo.me/v.aac","file_size":8192}`,
+			wantVoice: true,
+			wantType:  "voice",
+			wantURL:   "https://cdn.zalo.me/v.aac",
+			wantSize:  8192,
+		},
+		{
+			name:     "flat file",
+			rawJSON:  `{"message_id":"m4","message_type":"file","file_url":"https://cdn.zalo.me/doc.pdf","file_name":"doc.pdf","file_size":65536}`,
+			wantFile: true,
+			wantType: "file",
+			wantURL:  "https://cdn.zalo.me/doc.pdf",
+			wantSize: 65536,
+		},
+		{
+			name:      "flat link",
+			rawJSON:   `{"message_id":"m5","message_type":"link","link_url":"https://vazy.dev/release","title":"Vazy Release","description":"Notes","thumbnail_url":"https://vazy.dev/og.png"}`,
+			wantLinks: []string{"https://vazy.dev/release"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var msg Message
+			if err := json.Unmarshal([]byte(tc.rawJSON), &msg); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			if msg.HasPhoto() != tc.wantPhoto || FilterPhoto(&msg) != tc.wantPhoto {
+				t.Fatalf("HasPhoto/FilterPhoto = %t/%t, want %t", msg.HasPhoto(), FilterPhoto(&msg), tc.wantPhoto)
+			}
+			if msg.HasSticker() != tc.wantStk || FilterSticker(&msg) != tc.wantStk {
+				t.Fatalf("HasSticker/FilterSticker = %t/%t, want %t", msg.HasSticker(), FilterSticker(&msg), tc.wantStk)
+			}
+			if msg.HasVoice() != tc.wantVoice || FilterVoice(&msg) != tc.wantVoice {
+				t.Fatalf("HasVoice/FilterVoice = %t/%t, want %t", msg.HasVoice(), FilterVoice(&msg), tc.wantVoice)
+			}
+			if msg.HasFile() != tc.wantFile || FilterFile(&msg) != tc.wantFile {
+				t.Fatalf("HasFile/FilterFile = %t/%t, want %t", msg.HasFile(), FilterFile(&msg), tc.wantFile)
+			}
+			if tc.wantType != "" {
+				ref := msg.PrimaryMediaRef()
+				if ref == nil || ref.Type != tc.wantType || ref.URL != tc.wantURL || ref.FileSize != tc.wantSize {
+					t.Fatalf("PrimaryMediaRef = %+v, want type=%q url=%q size=%d", ref, tc.wantType, tc.wantURL, tc.wantSize)
+				}
+			} else if ref := msg.PrimaryMediaRef(); ref != nil {
+				t.Fatalf("expected nil PrimaryMediaRef for link-only message, got %+v", ref)
+			}
+			if links := msg.ExtractLinks(); !slices.Equal(links, tc.wantLinks) {
+				t.Fatalf("ExtractLinks = %v, want %v (FilterLink=%t)", links, tc.wantLinks, FilterLink(&msg))
+			}
+		})
+	}
+}
+
+func TestForbidden403MapsToErrTransientWrappingAPIError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("json error_code 403", func(t *testing.T) {
+		t.Parallel()
+		client := NewClient("https://bot-api.zaloplatforms.com", &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusForbidden,
+					Body:       io.NopCloser(strings.NewReader(`{"ok":false,"error_code":403,"description":"temporary access deny for /bot123:tok/"}`)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		})
+		_, err := client.GetMe(t.Context(), "123:tok")
+		if !errors.Is(err, ErrTransient) {
+			t.Fatalf("expected ErrTransient, got %v", err)
+		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) {
+			t.Fatalf("expected wrapped *APIError, got %T (%v)", err, err)
+		}
+		if apiErr.ErrorCode != http.StatusForbidden || apiErr.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("unexpected APIError codes: %+v", apiErr)
+		}
+		if strings.Contains(apiErr.Description, "123:tok") {
+			t.Fatalf("bot token leaked in APIError description: %q", apiErr.Description)
+		}
+	})
+
+	t.Run("plain text http 403", func(t *testing.T) {
+		t.Parallel()
+		client := NewClient("https://bot-api.zaloplatforms.com", &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusForbidden,
+					Body:       io.NopCloser(strings.NewReader("Forbidden")),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		})
+		_, err := client.GetMe(t.Context(), "123:tok")
+		if !errors.Is(err, ErrTransient) {
+			t.Fatalf("expected ErrTransient, got %v", err)
+		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("expected wrapped *APIError with 403, got %v", err)
+		}
+	})
+}
+
+type captureSlogHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *captureSlogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *captureSlogHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, r.Clone())
+	h.mu.Unlock()
+	return nil
+}
+func (h *captureSlogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureSlogHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestUnsupportedMessageEventLogsAtInfoLevel(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db, err := storage.Open(ctx, filepath.Join(t.TempDir(), "unsupported.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	vault, err := storage.NewVault(db, testMasterKey())
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+
+	logHandler := &captureSlogHandler{}
+	logger := slog.New(logHandler)
+
+	mgr, err := NewManager(db, vault, NewClient("https://bot-api.zaloplatforms.com", nil), "", logger)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	mgr.processUpdate(ctx, "bot-test-1", Update{
+		EventName: "message.unsupported.received",
+		Message: &Message{
+			MessageID: "u-unsup-1",
+			From:      User{ID: "owner-1"},
+			Chat:      Chat{ID: "owner-1", ChatType: "PRIVATE"},
+			Text:      "raw secret payload",
+		},
+	})
+
+	logHandler.mu.Lock()
+	defer logHandler.mu.Unlock()
+	if len(logHandler.records) != 1 {
+		t.Fatalf("expected 1 log record, got %d", len(logHandler.records))
+	}
+	rec := logHandler.records[0]
+	if rec.Level != slog.LevelInfo {
+		t.Fatalf("log level = %v, want %v", rec.Level, slog.LevelInfo)
+	}
+	attrs := make(map[string]string)
+	rec.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.String()
+		return true
+	})
+	if attrs["bot_id"] != "bot-test-1" || attrs["event_name"] != "message.unsupported.received" {
+		t.Fatalf("unexpected log attrs: %+v", attrs)
+	}
+	if _, leaked := attrs["text"]; leaked {
+		t.Fatalf("unexpected text attribute in unsupported log: %+v", attrs)
 	}
 }

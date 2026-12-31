@@ -24,6 +24,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -1096,5 +1098,157 @@ func TestSignURLWithOptionsRejectsForgedOrCrossAccountProxyPaths(t *testing.T) {
 	smuggled := "/api/v1/zalo/accounts/acct-a/../../admin/logout?/media/proxy?token=abc.def"
 	if res := signer.SignURL("acct-a", smuggled, false); res != "" {
 		t.Fatalf("smuggled path must be rejected, got %q", res)
+	}
+}
+
+func TestMediaProxyJXLPathAndExpiredCache(t *testing.T) {
+	t.Parallel()
+
+	jpgBytes := append([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01}, []byte("JPEG-SEGMENT-DATA")...)
+	jxlBytes := append([]byte{0xFF, 0x0A, 0xFA, 0x27, 0x10, 0x00, 0x00, 0x00}, []byte("JXL-FALLBACK-DATA")...)
+	var expiredHits atomic.Int64
+	var seenPaths []string
+	var pathsMu sync.Mutex
+
+	cert, pool := mustProxyTestCert(t, "cdn.zadn.vn")
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pathsMu.Lock()
+		seenPaths = append(seenPaths, r.URL.RequestURI())
+		pathsMu.Unlock()
+		switch r.URL.Path {
+		case "/jpg/photo.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("Content-Length", strconv.Itoa(len(jpgBytes)))
+			_, _ = w.Write(jpgBytes)
+		case "/jxl/fallback.jxl":
+			w.Header().Set("Content-Type", "image/jxl")
+			w.Header().Set("Content-Length", strconv.Itoa(len(jxlBytes)))
+			_, _ = w.Write(jxlBytes)
+		case "/gone.png":
+			expiredHits.Add(1)
+			http.Error(w, "expired", http.StatusGone)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	upstream.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	srvAddr := upstream.Listener.Addr().String()
+	fetcher := netguard.NewFetcherWithHooks(netguard.FetcherHooks{
+		RootCAs: pool,
+		LookupIP: func(_ context.Context, _ string, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+		DialAddr: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, srvAddr)
+		},
+	})
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "jxl_gone.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	masterKey := bytes.Repeat([]byte{0x55}, 32)
+	vault, _ := storage.NewVault(db, masterKey)
+	authSvc, _ := auth.NewService(t.Context(), db, auth.Options{RequireSetupCode: false, SetupOutput: io.Discard})
+	policyEng, _ := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	taskSvc, _ := task.NewService(db, nil, nil)
+	appQ, _ := approval.NewQueue(db, nil, policyEng, taskSvc, nil)
+	reg, _ := ai.NewRegistry(t.Context(), db, vault, "")
+	wsHub := NewWSHub(slog.New(slog.DiscardHandler))
+	agent, _ := ai.NewAgent(db, reg, policyEng, appQ, taskSvc, nil, nil, nil, nil, ai.AgentConfig{EventSink: wsHub.Broadcast})
+
+	srv, err := New(Dependencies{
+		Config: config.Config{
+			ListenAddr:     "127.0.0.1:8080",
+			MasterKey:      masterKey,
+			AllowedOrigins: []string{"http://127.0.0.1:8080"},
+			Timezone:       "Asia/Ho_Chi_Minh",
+		},
+		DB:        db,
+		Auth:      authSvc,
+		PolicyEng: policyEng,
+		Approvals: appQ,
+		Tasks:     taskSvc,
+		Agent:     agent,
+		Registry:  reg,
+		WSHub:     wsHub,
+		Fetcher:   fetcher,
+		StaticFS:  fstest.MapFS{"index.html": {Data: []byte(`<!doctype html><html><body></body></html>`)}},
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		ts.Close()
+	})
+	cookie := setupAuthedTestSession(t, ts.URL)
+
+	acctID := uuid.NewV7().String()
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, created_at, updated_at)
+		VALUES (?, 'self-jxl', 'Main', 'imei', 'ua', 'connected', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+
+	// 1. /jxl/photo.jxl?jxlstatus=1 rewrites to /jpg/photo.jpg (stripping jxlstatus) and serves JPEG.
+	proxyJXL := srv.mediaSigner.SignURL(acctID, "https://cdn.zadn.vn/jxl/photo.jxl?jxlstatus=1", false)
+	req1, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+proxyJXL, nil)
+	req1.AddCookie(cookie)
+	req1.Header.Set("Accept", "image/webp,image/png,*/*")
+	resp1, err := ts.Client().Do(req1)
+	if err != nil {
+		t.Fatalf("GET /jxl/photo.jxl: %v", err)
+	}
+	b1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || resp1.Header.Get("Content-Type") != "image/jpeg" || !bytes.Equal(b1, jpgBytes) {
+		t.Fatalf("expected /jpg/photo.jpg rewrite, status=%d ct=%q len=%d", resp1.StatusCode, resp1.Header.Get("Content-Type"), len(b1))
+	}
+
+	// 2. /jxl/fallback.jxl falls back to original .jxl when /jpg/fallback.jpg returns 404.
+	proxyFB := srv.mediaSigner.SignURL(acctID, "https://cdn.zadn.vn/jxl/fallback.jxl?jxlstatus=1", false)
+	req2, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+proxyFB, nil)
+	req2.AddCookie(cookie)
+	resp2, err := ts.Client().Do(req2)
+	if err != nil {
+		t.Fatalf("GET /jxl/fallback.jxl: %v", err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || resp2.Header.Get("Content-Type") != "image/jxl" || !bytes.Equal(b2, jxlBytes) {
+		t.Fatalf("expected fallback to /jxl/fallback.jxl, status=%d ct=%q", resp2.StatusCode, resp2.Header.Get("Content-Type"))
+	}
+
+	// 3. Upstream 410 Gone returns 410 media_expired and negative cache prevents repeated upstream fetches.
+	proxyGone := srv.mediaSigner.SignURL(acctID, "https://cdn.zadn.vn/gone.png", false)
+	for range 3 {
+		rg, gErr := ts.Client().Do(func() *http.Request {
+			r, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+proxyGone, nil)
+			r.AddCookie(cookie)
+			return r
+		}())
+		if gErr != nil {
+			t.Fatalf("GET gone.png: %v", gErr)
+		}
+		_ = rg.Body.Close()
+		if rg.StatusCode != http.StatusGone {
+			t.Fatalf("expected 410 Gone, got %d", rg.StatusCode)
+		}
+	}
+	if expiredHits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit for 410 Gone due to negative cache, got %d", expiredHits.Load())
 	}
 }

@@ -2462,6 +2462,7 @@ test.describe("Vazy Web UI (Mocked API + Strict Trusted Types CSP)", () => {
         lock_create_post: false,
         lock_create_poll: false,
         lock_send_msg: false,
+        lock_view_member: false,
       },
     });
     await expect(saveGroupSettingsBtn).toBeDisabled();

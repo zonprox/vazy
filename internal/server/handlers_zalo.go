@@ -1,16 +1,30 @@
 package server
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
+	"io"
 	"maps"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"vazy/internal/ai"
+	"vazy/internal/netguard"
+	"vazy/internal/storage"
 	"vazy/internal/zalo"
 	"vazy/internal/zalo/antiban"
+	"vazy/internal/zalo/ws"
 	"vazy/internal/zalobot"
 )
 
@@ -27,6 +41,10 @@ const (
 	eventSyncBatch    = "zalo.sync_batch"
 	bucketPriority    = "priority"
 	bucketOther       = "other"
+
+	proxyErrInvalidURL     = "invalid_proxy_url"
+	proxyErrDisallowedHost = "disallowed_proxy_host"
+	proxyErrTimeout        = "timeout"
 )
 
 func (s *Server) signAccountDTO(dto zalo.AccountDTO) zalo.AccountDTO {
@@ -41,8 +59,8 @@ func (s *Server) handleListZaloAccounts(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{keyAccounts: []zalo.AccountDTO{}})
 		return
 	}
-	if mgr, ok := s.zaloMgr.(*zalo.Manager); ok {
-		accounts, err := mgr.ListAccounts(r.Context())
+	if lister, ok := s.zaloMgr.(zaloAccountLister); ok {
+		accounts, err := lister.ListAccounts(r.Context())
 		if err != nil {
 			s.writeInternalError(w, "accounts_list_failed", "Failed to load Zalo accounts", err)
 			return
@@ -246,9 +264,14 @@ func (s *Server) handleReconnectZaloAccount(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
+	s.ClearAccountSocialNegativeCache(id)
 	if err := s.zaloMgr.ReconnectAccount(r.Context(), id); err != nil {
 		if errors.Is(err, zalo.ErrAccountNotFound) {
 			writeError(w, http.StatusNotFound, "account_not_found", err.Error())
+			return
+		}
+		if errors.Is(err, zalo.ErrSessionExpired) || errors.Is(err, ws.ErrSessionExpired) {
+			writeError(w, http.StatusConflict, "session_expired", err.Error())
 			return
 		}
 		writeError(w, http.StatusBadRequest, "reconnect_failed", err.Error())
@@ -304,17 +327,20 @@ func (s *Server) handleUpdateZaloAccount(w http.ResponseWriter, r *http.Request)
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	var req struct {
-		Label    *string `json:"label"`
-		ColorTag *string `json:"color_tag"`
-		ProxyURL *string `json:"proxy_url"`
-		Enabled  *bool   `json:"enabled"`
+		Label           *string `json:"label"`
+		ColorTag        *string `json:"color_tag"`
+		ProxyURL        *string `json:"proxy_url"`
+		Enabled         *bool   `json:"enabled"`
+		AutoRecoverKick *bool   `json:"auto_recover_kick"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if mgr, ok := s.zaloMgr.(*zalo.Manager); ok {
-		dto, err := mgr.UpdateAccountMetadata(r.Context(), id, req.Label, req.ColorTag, req.ProxyURL, req.Enabled)
+
+	hasMetadataFields := req.Label != nil || req.ColorTag != nil || req.ProxyURL != nil || req.Enabled != nil
+	if !hasMetadataFields && req.AutoRecoverKick != nil {
+		dto, err := s.zaloMgr.SetAccountAutoRecoverKick(r.Context(), id, *req.AutoRecoverKick)
 		if err != nil {
 			if errors.Is(err, zalo.ErrAccountNotFound) {
 				writeError(w, http.StatusNotFound, "account_not_found", err.Error())
@@ -323,11 +349,453 @@ func (s *Server) handleUpdateZaloAccount(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, "account_update_failed", err.Error())
 			return
 		}
+		s.recordAudit(r.Context(), "zalo.account_updated", id, "Updated kick auto-recovery policy for "+dto.Label)
+		writeJSON(w, http.StatusOK, map[string]any{keyAccount: s.signAccountDTO(dto)})
+		return
+	}
+
+	if mgr, ok := s.zaloMgr.(*zalo.Manager); ok {
+		var (
+			dto zalo.AccountDTO
+			err error
+		)
+		if hasMetadataFields {
+			dto, err = mgr.UpdateAccountMetadata(r.Context(), id, req.Label, req.ColorTag, req.ProxyURL, req.Enabled)
+			if err != nil {
+				if errors.Is(err, zalo.ErrAccountNotFound) {
+					writeError(w, http.StatusNotFound, "account_not_found", err.Error())
+					return
+				}
+				writeError(w, http.StatusBadRequest, "account_update_failed", err.Error())
+				return
+			}
+		} else {
+			dto, err = mgr.GetAccount(r.Context(), id)
+			if err != nil {
+				if errors.Is(err, zalo.ErrAccountNotFound) {
+					writeError(w, http.StatusNotFound, "account_not_found", err.Error())
+					return
+				}
+				writeError(w, http.StatusBadRequest, "account_update_failed", err.Error())
+				return
+			}
+		}
+		if req.AutoRecoverKick != nil {
+			dto, err = mgr.SetAccountAutoRecoverKick(r.Context(), id, *req.AutoRecoverKick)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "account_update_failed", err.Error())
+				return
+			}
+		}
 		s.recordAudit(r.Context(), "zalo.account_updated", id, "Updated Personal Zalo account "+dto.Label)
 		writeJSON(w, http.StatusOK, map[string]any{keyAccount: s.signAccountDTO(dto)})
 		return
 	}
 	writeError(w, http.StatusNotImplemented, "not_implemented", "Account update unavailable")
+}
+
+type zaloProxyTestHooks struct {
+	lookupIP   func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	dialAddr   func(ctx context.Context, network, addr string) (net.Conn, error)
+	rootCAs    *x509.CertPool
+	targetHost string
+	targetPort string
+}
+
+type zaloProxyTestResult struct {
+	OK        bool   `json:"ok"`
+	LatencyMs int64  `json:"latency_ms"`
+	ErrorCode string `json:"error_code,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+var errProxyAuthFailed = errors.New("proxy authentication failed")
+
+type bufferedProxyConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufferedProxyConn) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
+func (s *Server) handleTestZaloProxy(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProxyURL  string `json:"proxy_url"`
+		AccountID string `json:"account_id"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	proxyURL := strings.TrimSpace(req.ProxyURL)
+	if proxyURL == "" {
+		accountID := strings.TrimSpace(req.AccountID)
+		if accountID == "" {
+			writeJSON(w, http.StatusOK, zaloProxyTestResult{
+				OK:        false,
+				ErrorCode: proxyErrInvalidURL,
+				Error:     "proxy_url or account_id is required",
+			})
+			return
+		}
+		if !s.accountExists(r.Context(), accountID) {
+			writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+			return
+		}
+		if s.vault == nil {
+			writeJSON(w, http.StatusOK, zaloProxyTestResult{
+				OK:        false,
+				ErrorCode: proxyErrInvalidURL,
+				Error:     "Proxy vault unavailable",
+			})
+			return
+		}
+		stored, err := s.vault.Open(r.Context(), storage.PurposeZaloProxy, accountID)
+		if err != nil || strings.TrimSpace(string(stored)) == "" {
+			writeJSON(w, http.StatusOK, zaloProxyTestResult{
+				OK:        false,
+				ErrorCode: proxyErrInvalidURL,
+				Error:     "No stored proxy configured for this account",
+			})
+			return
+		}
+		proxyURL = strings.TrimSpace(string(stored))
+	}
+
+	res := s.runZaloProxyTest(r.Context(), proxyURL)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) runZaloProxyTest(parentCtx context.Context, rawProxyURL string) zaloProxyTestResult {
+	trimmed := strings.TrimSpace(rawProxyURL)
+	if trimmed == "" || len(trimmed) > 512 {
+		return zaloProxyTestResult{OK: false, ErrorCode: proxyErrInvalidURL, Error: "Invalid proxy URL"}
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return zaloProxyTestResult{OK: false, ErrorCode: proxyErrInvalidURL, Error: "Proxy URL contains control characters"}
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return zaloProxyTestResult{OK: false, ErrorCode: proxyErrInvalidURL, Error: "Malformed proxy URL"}
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if !slices.Contains([]string{schemeHTTP, schemeHTTPS, "socks5", "socks5h"}, scheme) {
+		return zaloProxyTestResult{OK: false, ErrorCode: proxyErrInvalidURL, Error: "Unsupported proxy scheme"}
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), "."))
+	if host == "" {
+		return zaloProxyTestResult{OK: false, ErrorCode: proxyErrInvalidURL, Error: "Missing proxy host"}
+	}
+	port := strings.TrimSpace(parsed.Port())
+	if port == "" {
+		switch scheme {
+		case schemeHTTP:
+			port = "80"
+		case schemeHTTPS:
+			port = "443"
+		default:
+			port = "1080"
+		}
+	}
+	if portNum, pErr := strconv.Atoi(port); pErr != nil || portNum < 1 || portNum > 65535 {
+		return zaloProxyTestResult{OK: false, ErrorCode: proxyErrInvalidURL, Error: "Invalid proxy port"}
+	}
+
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		host == "r2.vazy.internal" || strings.HasSuffix(host, ".vazy.internal") ||
+		host == "metadata.google.internal" || host == "metadata.goog" {
+		return zaloProxyTestResult{OK: false, ErrorCode: proxyErrDisallowedHost, Error: "Disallowed proxy host"}
+	}
+
+	lookupIP := net.DefaultResolver.LookupNetIP
+	dialAddr := (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+	var rootCAs *x509.CertPool
+	targetHost := "id.zalo.me"
+	targetPort := "443"
+	if s.proxyTestHooks != nil {
+		if s.proxyTestHooks.lookupIP != nil {
+			lookupIP = s.proxyTestHooks.lookupIP
+		}
+		if s.proxyTestHooks.dialAddr != nil {
+			dialAddr = s.proxyTestHooks.dialAddr
+		}
+		rootCAs = s.proxyTestHooks.rootCAs
+		if s.proxyTestHooks.targetHost != "" {
+			targetHost = s.proxyTestHooks.targetHost
+		}
+		if s.proxyTestHooks.targetPort != "" {
+			targetPort = s.proxyTestHooks.targetPort
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
+	defer cancel()
+	start := time.Now()
+
+	var addrs []netip.Addr
+	if literalIP, ipErr := netip.ParseAddr(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")); ipErr == nil {
+		if netguard.IsDisallowedAddr(literalIP) {
+			return zaloProxyTestResult{OK: false, ErrorCode: proxyErrDisallowedHost, Error: "Proxy IP address is disallowed"}
+		}
+		addrs = []netip.Addr{literalIP.Unmap()}
+	} else {
+		resolved, resErr := lookupIP(ctx, "ip", host)
+		if resErr != nil {
+			if isProxyTimeoutErr(resErr) {
+				return zaloProxyTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), ErrorCode: proxyErrTimeout, Error: "Proxy DNS lookup timed out"}
+			}
+			return zaloProxyTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), ErrorCode: "dns_failed", Error: "Failed to resolve proxy hostname"}
+		}
+		if len(resolved) == 0 {
+			return zaloProxyTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), ErrorCode: "dns_failed", Error: "Proxy hostname returned no IP addresses"}
+		}
+		var v4, v6 []netip.Addr
+		for _, ip := range resolved {
+			if netguard.IsDisallowedAddr(ip) {
+				return zaloProxyTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), ErrorCode: proxyErrDisallowedHost, Error: "Proxy host resolved to a disallowed IP address"}
+			}
+			unmapped := ip.Unmap()
+			if unmapped.Is4() {
+				v4 = append(v4, unmapped)
+			} else {
+				v6 = append(v6, unmapped)
+			}
+		}
+		addrs = make([]netip.Addr, 0, len(v4)+len(v6))
+		addrs = append(addrs, v4...)
+		addrs = append(addrs, v6...)
+	}
+
+	var (
+		conn    net.Conn
+		dialErr error
+	)
+	for _, ip := range addrs {
+		conn, dialErr = dialAddr(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+		if dialErr == nil {
+			break
+		}
+	}
+	if dialErr != nil {
+		code := "connect_failed"
+		if isProxyTimeoutErr(dialErr) {
+			code = proxyErrTimeout
+		}
+		return zaloProxyTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), ErrorCode: code, Error: "Failed to connect to proxy"}
+	}
+	defer func() {
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+
+	if scheme == schemeHTTPS {
+		proxyTLS := tls.Client(conn, &tls.Config{
+			ServerName: host,
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    rootCAs,
+		})
+		if err := proxyTLS.HandshakeContext(ctx); err != nil {
+			code := "tls_failed"
+			if isProxyTimeoutErr(err) {
+				code = proxyErrTimeout
+			}
+			return zaloProxyTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), ErrorCode: code, Error: "Proxy TLS handshake failed"}
+		}
+		conn = proxyTLS
+	}
+
+	targetAddr := net.JoinHostPort(targetHost, targetPort)
+	var tunnelErr error
+	if scheme == schemeHTTP || scheme == schemeHTTPS {
+		conn, tunnelErr = dialHTTPConnectTunnel(ctx, conn, targetAddr, parsed.User)
+	} else {
+		tunnelErr = dialSOCKS5ConnectTunnel(conn, targetHost, targetPort, parsed.User)
+	}
+	if tunnelErr != nil {
+		code := "connect_failed"
+		msg := "Proxy tunnel failed"
+		switch {
+		case errors.Is(tunnelErr, errProxyAuthFailed):
+			code = "proxy_auth_failed"
+			msg = "Proxy authentication failed"
+		case isProxyTimeoutErr(tunnelErr):
+			code = proxyErrTimeout
+			msg = "Proxy tunnel timed out"
+		}
+		return zaloProxyTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), ErrorCode: code, Error: msg}
+	}
+
+	targetTLS := tls.Client(conn, &tls.Config{
+		ServerName: targetHost,
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    rootCAs,
+	})
+	if err := targetTLS.HandshakeContext(ctx); err != nil {
+		code := "tls_failed"
+		if isProxyTimeoutErr(err) {
+			code = proxyErrTimeout
+		}
+		return zaloProxyTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), ErrorCode: code, Error: "Target TLS handshake through proxy failed"}
+	}
+	_ = targetTLS.Close()
+	conn = nil
+
+	return zaloProxyTestResult{
+		OK:        true,
+		LatencyMs: time.Since(start).Milliseconds(),
+	}
+}
+
+func dialHTTPConnectTunnel(ctx context.Context, conn net.Conn, targetAddr string, user *url.Userinfo) (net.Conn, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "http://"+targetAddr, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Host = targetAddr
+	var sb strings.Builder
+	sb.WriteString("CONNECT ")
+	sb.WriteString(targetAddr)
+	sb.WriteString(" HTTP/1.1\r\nHost: ")
+	sb.WriteString(targetAddr)
+	sb.WriteString("\r\n")
+	if user != nil {
+		pw, _ := user.Password()
+		creds := base64.StdEncoding.EncodeToString([]byte(user.Username() + ":" + pw))
+		sb.WriteString("Proxy-Authorization: Basic ")
+		sb.WriteString(creds)
+		sb.WriteString("\r\n")
+	}
+	sb.WriteString("\r\n")
+	if _, err := io.WriteString(conn, sb.String()); err != nil {
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		return nil, err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusProxyAuthRequired {
+		return nil, errProxyAuthFailed
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, errors.New("proxy CONNECT rejected")
+	}
+	if br.Buffered() > 0 {
+		return &bufferedProxyConn{Conn: conn, r: br}, nil
+	}
+	return conn, nil
+}
+
+func dialSOCKS5ConnectTunnel(conn net.Conn, targetHost, targetPort string, user *url.Userinfo) error {
+	portNum, err := strconv.Atoi(targetPort)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return errors.New("invalid target port")
+	}
+	if len(targetHost) == 0 || len(targetHost) > 255 {
+		return errors.New("invalid target host")
+	}
+
+	greeting := []byte{0x05, 0x01, 0x00}
+	if user != nil {
+		greeting = []byte{0x05, 0x02, 0x00, 0x02}
+	}
+	if _, err := conn.Write(greeting); err != nil {
+		return err
+	}
+	var methodResp [2]byte
+	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
+		return err
+	}
+	if methodResp[0] != 0x05 {
+		return errors.New("invalid SOCKS5 greeting version")
+	}
+	switch methodResp[1] {
+	case 0x00:
+	case 0x02:
+		if user == nil {
+			return errProxyAuthFailed
+		}
+		uname := user.Username()
+		pw, _ := user.Password()
+		if len(uname) > 255 || len(pw) > 255 {
+			return errProxyAuthFailed
+		}
+		authBuf := make([]byte, 0, 3+len(uname)+len(pw))
+		authBuf = append(authBuf, 0x01, byte(len(uname))) // #nosec G115 -- uname length validated <= 255 above
+		authBuf = append(authBuf, uname...)
+		authBuf = append(authBuf, byte(len(pw))) // #nosec G115 -- pw length validated <= 255 above
+		authBuf = append(authBuf, pw...)
+		if _, err := conn.Write(authBuf); err != nil {
+			return err
+		}
+		var authResp [2]byte
+		if _, err := io.ReadFull(conn, authResp[:]); err != nil {
+			return err
+		}
+		if authResp[1] != 0x00 {
+			return errProxyAuthFailed
+		}
+	default:
+		return errProxyAuthFailed
+	}
+
+	reqBuf := make([]byte, 0, 7+len(targetHost))
+	reqBuf = append(reqBuf, 0x05, 0x01, 0x00, 0x03, byte(len(targetHost))) // #nosec G115 -- targetHost length validated <= 255 above
+	reqBuf = append(reqBuf, targetHost...)
+	reqBuf = binary.BigEndian.AppendUint16(reqBuf, uint16(portNum)) // #nosec G115 -- validated 1..65535
+	if _, err := conn.Write(reqBuf); err != nil {
+		return err
+	}
+
+	var hdr [4]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return err
+	}
+	if hdr[0] != 0x05 {
+		return errors.New("invalid SOCKS5 reply version")
+	}
+	var addrLen int
+	switch hdr[3] {
+	case 0x01:
+		addrLen = 4
+	case 0x04:
+		addrLen = 16
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(conn, l[:]); err != nil {
+			return err
+		}
+		addrLen = int(l[0])
+	default:
+		return errors.New("invalid SOCKS5 address type")
+	}
+	drain := make([]byte, addrLen+2)
+	if _, err := io.ReadFull(conn, drain); err != nil {
+		return err
+	}
+	if hdr[1] != 0x00 {
+		return errors.New("SOCKS5 CONNECT rejected")
+	}
+	return nil
+}
+
+func isProxyTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func (s *Server) handleDeleteZaloAccount(w http.ResponseWriter, r *http.Request) {
@@ -348,6 +816,7 @@ func (s *Server) handleDeleteZaloAccount(w http.ResponseWriter, r *http.Request)
 	delete(s.uploadSlots, id)
 	s.uploadMu.Unlock()
 	s.invalidateAccountExistsCache(id)
+	s.ClearAccountSocialNegativeCache(id)
 	s.recordAudit(r.Context(), "zalo.account_deleted", id, "Deleted Personal Zalo account "+id)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -965,6 +1434,7 @@ func (s *Server) watchQRUpdates(ctx context.Context, accountID, sessionID string
 			})
 			switch saved.Status {
 			case "confirmed":
+				s.ClearAccountSocialNegativeCache(accountID)
 				s.wsHub.Broadcast(ai.RealtimeEvent{
 					Type:      "zalo.account_status",
 					AccountID: accountID,

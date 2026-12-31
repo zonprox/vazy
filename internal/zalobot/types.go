@@ -194,18 +194,28 @@ type MessageAttachment struct {
 
 // Message models an incoming or outgoing Zalo Bot Platform message.
 type Message struct {
-	MessageID   string              `json:"message_id"`
-	From        User                `json:"from"`
-	Chat        Chat                `json:"chat"`
-	Date        int64               `json:"date"`
-	Text        string              `json:"text"`
-	Caption     string              `json:"caption,omitempty"`
-	Photo       FlexibleMediaRef    `json:"photo,omitzero"`
-	Sticker     FlexibleMediaRef    `json:"sticker,omitzero"`
-	Voice       FlexibleMediaRef    `json:"voice,omitzero"`
-	File        FlexibleMediaRef    `json:"file,omitzero"`
-	FileName    string              `json:"file_name,omitempty"`
-	Attachments []MessageAttachment `json:"attachments,omitempty"`
+	MessageID    string              `json:"message_id"`
+	From         User                `json:"from"`
+	Chat         Chat                `json:"chat"`
+	Date         int64               `json:"date"`
+	Text         string              `json:"text"`
+	Caption      string              `json:"caption,omitempty"`
+	Photo        FlexibleMediaRef    `json:"photo,omitzero"`
+	Sticker      FlexibleMediaRef    `json:"sticker,omitzero"`
+	Voice        FlexibleMediaRef    `json:"voice,omitzero"`
+	File         FlexibleMediaRef    `json:"file,omitzero"`
+	FileName     string              `json:"file_name,omitempty"`
+	PhotoURL     string              `json:"photo_url,omitempty"`
+	StickerURL   string              `json:"sticker_url,omitempty"`
+	VoiceURL     string              `json:"voice_url,omitempty"`
+	FileURL      string              `json:"file_url,omitempty"`
+	FileSize     int64               `json:"file_size,omitempty"`
+	LinkURL      string              `json:"link_url,omitempty"`
+	Title        string              `json:"title,omitempty"`
+	Description  string              `json:"description,omitempty"`
+	ThumbnailURL string              `json:"thumbnail_url,omitempty"`
+	MessageType  string              `json:"message_type,omitempty"`
+	Attachments  []MessageAttachment `json:"attachments,omitempty"`
 }
 
 // EffectiveText returns the trimmed message Text, falling back to Caption.
@@ -224,7 +234,7 @@ func (m *Message) HasPhoto() bool {
 	if m == nil {
 		return false
 	}
-	return m.Photo.IsSet() || m.hasAttachmentType("photo", "image")
+	return m.Photo.IsSet() || strings.TrimSpace(m.PhotoURL) != "" || m.hasAttachmentType("photo", "image")
 }
 
 // HasSticker reports whether the message carries a sticker payload.
@@ -232,7 +242,7 @@ func (m *Message) HasSticker() bool {
 	if m == nil {
 		return false
 	}
-	return m.Sticker.IsSet() || m.hasAttachmentType("sticker")
+	return m.Sticker.IsSet() || strings.TrimSpace(m.StickerURL) != "" || m.hasAttachmentType("sticker")
 }
 
 // HasVoice reports whether the message carries a voice or audio payload.
@@ -240,7 +250,7 @@ func (m *Message) HasVoice() bool {
 	if m == nil {
 		return false
 	}
-	return m.Voice.IsSet() || m.hasAttachmentType("voice", "audio")
+	return m.Voice.IsSet() || strings.TrimSpace(m.VoiceURL) != "" || m.hasAttachmentType("voice", "audio")
 }
 
 // HasFile reports whether the message carries a file or document payload.
@@ -248,7 +258,7 @@ func (m *Message) HasFile() bool {
 	if m == nil {
 		return false
 	}
-	return m.File.IsSet() || m.hasAttachmentType("file", "document")
+	return m.File.IsSet() || strings.TrimSpace(m.FileURL) != "" || m.hasAttachmentType("file", "document")
 }
 
 func (m *Message) hasAttachmentType(types ...string) bool {
@@ -286,6 +296,12 @@ func (m *Message) ExtractLinks() []string {
 			add(match)
 		}
 	}
+	if link := strings.TrimSpace(m.LinkURL); link != "" {
+		low := strings.ToLower(link)
+		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+			add(link)
+		}
+	}
 	for _, att := range m.Attachments {
 		if strings.EqualFold(strings.TrimSpace(att.Type), "link") && att.URL != "" {
 			add(att.URL)
@@ -299,51 +315,52 @@ func (m *Message) PrimaryMediaRef() *MessageAttachment {
 	if m == nil {
 		return nil
 	}
-	if m.Voice.IsSet() {
+	if m.Voice.IsSet() || strings.TrimSpace(m.VoiceURL) != "" {
 		return &MessageAttachment{
 			Type:     "voice",
-			URL:      m.Voice.EffectiveURL(),
+			URL:      firstNonEmpty(m.Voice.EffectiveURL(), m.VoiceURL),
 			FileID:   m.Voice.FileID,
 			FileName: firstNonEmpty(m.Voice.FileName, m.FileName),
-			FileSize: m.Voice.FileSize,
+			FileSize: firstNonZero(m.Voice.FileSize, m.FileSize),
 			MimeType: m.Voice.MimeType,
 		}
 	}
-	if m.Photo.IsSet() {
+	if m.Photo.IsSet() || strings.TrimSpace(m.PhotoURL) != "" {
 		return &MessageAttachment{
 			Type:     "photo",
-			URL:      m.Photo.EffectiveURL(),
+			URL:      firstNonEmpty(m.Photo.EffectiveURL(), m.PhotoURL),
 			FileID:   m.Photo.FileID,
 			FileName: firstNonEmpty(m.Photo.FileName, m.FileName),
-			FileSize: m.Photo.FileSize,
+			FileSize: firstNonZero(m.Photo.FileSize, m.FileSize),
 			MimeType: m.Photo.MimeType,
 		}
 	}
-	if m.File.IsSet() {
+	if m.File.IsSet() || strings.TrimSpace(m.FileURL) != "" {
 		return &MessageAttachment{
 			Type:     "file",
-			URL:      m.File.EffectiveURL(),
+			URL:      firstNonEmpty(m.File.EffectiveURL(), m.FileURL),
 			FileID:   m.File.FileID,
 			FileName: firstNonEmpty(m.File.FileName, m.FileName),
-			FileSize: m.File.FileSize,
+			FileSize: firstNonZero(m.File.FileSize, m.FileSize),
 			MimeType: m.File.MimeType,
 		}
 	}
-	if m.Sticker.IsSet() {
+	if m.Sticker.IsSet() || strings.TrimSpace(m.StickerURL) != "" {
 		return &MessageAttachment{
 			Type:     "sticker",
-			URL:      m.Sticker.EffectiveURL(),
+			URL:      firstNonEmpty(m.Sticker.EffectiveURL(), m.StickerURL),
 			FileID:   m.Sticker.FileID,
 			FileName: m.Sticker.FileName,
-			FileSize: m.Sticker.FileSize,
+			FileSize: firstNonZero(m.Sticker.FileSize, m.FileSize),
 			MimeType: m.Sticker.MimeType,
-			Sticker:  firstNonEmpty(m.Sticker.FileID, m.Sticker.Raw),
+			Sticker:  firstNonEmpty(m.Sticker.FileID, m.Sticker.Raw, m.StickerURL),
 		}
 	}
 	for _, att := range m.Attachments {
 		if att.URL != "" || att.FileID != "" || att.FileName != "" || att.Sticker != "" {
 			cp := att
 			cp.FileName = firstNonEmpty(cp.FileName, m.FileName)
+			cp.FileSize = firstNonZero(cp.FileSize, m.FileSize)
 			return &cp
 		}
 	}
@@ -357,6 +374,15 @@ func (m *Message) PrimaryMediaURL() string {
 		return ""
 	}
 	return strings.TrimSpace(ref.URL)
+}
+
+func firstNonZero(values ...int64) int64 {
+	for _, v := range values {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
 }
 
 func firstNonEmpty(values ...string) string {
@@ -382,42 +408,49 @@ type GetUpdatesRequest struct {
 
 // TextStyle specifies a UTF-16 offset style span on sendMessage.
 type TextStyle struct {
-	Offset int    `json:"offset"`
-	Length int    `json:"length"`
-	Style  string `json:"style"`
+	Start int      `json:"start"`
+	Len   int      `json:"len"`
+	St    []string `json:"st"`
 }
 
 // SendMessageRequest configures sendMessage.
 type SendMessageRequest struct {
-	ChatID     string      `json:"chat_id"`
-	Text       string      `json:"text"`
-	ParseMode  string      `json:"parse_mode,omitempty"` // "" | "markdown" | "html"
-	TextStyles []TextStyle `json:"text_styles,omitempty"`
+	ChatID           string      `json:"chat_id"`
+	Text             string      `json:"text"`
+	ParseMode        string      `json:"parse_mode,omitempty"` // "" | "markdown" | "html"
+	TextStyles       []TextStyle `json:"text_styles,omitempty"`
+	ReplyToMessageID string      `json:"reply_to_message_id,omitempty"`
 }
 
 // SendPhotoRequest configures sendPhoto.
 type SendPhotoRequest struct {
-	ChatID  string `json:"chat_id"`
-	Photo   string `json:"photo"`
-	Caption string `json:"caption,omitempty"`
+	ChatID           string `json:"chat_id"`
+	Photo            string `json:"photo"`
+	Caption          string `json:"caption,omitempty"`
+	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
 }
 
 // SendStickerRequest configures sendSticker.
 type SendStickerRequest struct {
-	ChatID  string `json:"chat_id"`
-	Sticker string `json:"sticker"`
+	ChatID           string `json:"chat_id"`
+	Sticker          string `json:"sticker"`
+	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
 }
 
 // SendVoiceRequest configures sendVoice (.aac).
 type SendVoiceRequest struct {
-	ChatID string `json:"chat_id"`
-	Voice  string `json:"voice"`
+	ChatID           string `json:"chat_id"`
+	VoiceURL         string `json:"voice_url"`
+	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
 }
 
 // SendFileRequest configures sendFile.
 type SendFileRequest struct {
-	ChatID string `json:"chat_id"`
-	File   string `json:"file"`
+	ChatID           string `json:"chat_id"`
+	FileURL          string `json:"file_url"`
+	FileName         string `json:"file_name,omitempty"`
+	Caption          string `json:"caption,omitempty"`
+	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
 }
 
 // WebhookInfo models the response of getWebhookInfo.

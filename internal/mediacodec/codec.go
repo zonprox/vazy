@@ -161,22 +161,7 @@ func ZaloSiblingWebpcURL(rawURL string) (string, bool) {
 // ResolveZaloJXLCompatURL rewrites Zalo CDN .jxl photo/avatar URLs to their sibling .jpg
 // compatibility URL when preferJPEG is true.
 func ResolveZaloJXLCompatURL(rawURL string, preferJPEG bool) (string, bool) {
-	if !preferJPEG {
-		return rawURL, false
-	}
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || !strings.EqualFold(u.Scheme, "https") {
-		return rawURL, false
-	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if !strings.HasSuffix(host, ".zadn.vn") && !strings.HasSuffix(host, ".zdn.vn") {
-		return rawURL, false
-	}
-	if !strings.HasSuffix(strings.ToLower(u.Path), ".jxl") {
-		return rawURL, false
-	}
-	u.Path = u.Path[:len(u.Path)-4] + ".jpg"
-	return u.String(), true
+	return zalo.RewriteZaloJXLURL(rawURL, preferJPEG)
 }
 
 // IsAnimatedPNG reports whether data is a PNG stream containing an APNG acTL chunk before IDAT.

@@ -92,6 +92,8 @@ import {
 } from "@/components/ui/empty";
 import {
   Field,
+  FieldContent,
+  FieldDescription,
   FieldError,
   FieldGroup,
   FieldLabel,
@@ -129,6 +131,7 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import {
   Table,
   TableBody,
@@ -263,6 +266,7 @@ export default function TasksView() {
   const [visibility, setVisibility] = React.useState<"private" | "shared">("private");
   const [dueAtInput, setDueAtInput] = React.useState("");
   const [note, setNote] = React.useState("");
+  const [syncToZalo, setSyncToZalo] = React.useState(false);
 
   const loadTasks = React.useCallback(
     async (opts?: { silent?: boolean; refresh?: boolean }) => {
@@ -811,6 +815,7 @@ export default function TasksView() {
     setVisibility("private");
     setDueAtInput("");
     setNote("");
+    setSyncToZalo(false);
     setTitleError(false);
     setTitleTouched(false);
     setDialogOpen(true);
@@ -827,6 +832,7 @@ export default function TasksView() {
     setVisibility(task.visibility);
     setDueAtInput(epochToLocalDateTimeInput(task.due_at));
     setNote("");
+    setSyncToZalo(Boolean(task.zalo_todo_id));
     setTitleError(false);
     setTitleTouched(false);
     setDialogOpen(true);
@@ -846,7 +852,7 @@ export default function TasksView() {
     try {
       const dueAtEpoch = localDateTimeInputToEpochSec(dueAtInput);
       if (editing) {
-        await api.tasks.update(editing.id, {
+        const res = await api.tasks.update(editing.id, {
           title: title.trim(),
           description: description.trim(),
           status,
@@ -854,26 +860,34 @@ export default function TasksView() {
           progress_pct: progressPct,
           visibility,
           due_at: dueAtEpoch,
+          sync_to_zalo: syncToZalo,
           ...(note.trim() ? { note: note.trim() } : {}),
         });
         invalidateCache("tasks:");
         toast.add({ title: t.tasks.savedToast, type: "success" });
+        if (res.zalo_sync_fallback) {
+          toast.add({ title: t.tasks.zaloTodoFallbackNotice, type: "info" });
+        }
       } else {
         const targetAccountId = accountId || accounts[0]?.id || "";
         if (!targetAccountId) {
           toast.add({ title: t.connections.noAccountsTitle, type: "error" });
           return;
         }
-        await api.tasks.create({
+        const res = await api.tasks.create({
           account_id: targetAccountId,
           title: title.trim(),
           description: description.trim(),
           priority,
           visibility,
+          ...(syncToZalo ? { sync_to_zalo: true } : {}),
           ...(dueAtEpoch > 0 ? { due_at: dueAtEpoch } : {}),
         });
         invalidateCache("tasks:");
         toast.add({ title: t.tasks.createdToast, type: "success" });
+        if (res.zalo_sync_fallback) {
+          toast.add({ title: t.tasks.zaloTodoFallbackNotice, type: "info" });
+        }
       }
       setDialogOpen(false);
       await loadTasks({ silent: true });
@@ -884,6 +898,35 @@ export default function TasksView() {
       });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSyncToZalo = async (task: TaskDTO) => {
+    if (busyTaskIdsRef.current.has(task.id)) return;
+    busyTaskIdsRef.current.add(task.id);
+    setBusyTaskIds((prev) => new Set(prev).add(task.id));
+    try {
+      const res = await api.tasks.syncZalo(task.id);
+      invalidateCache("tasks:");
+      toast.add({
+        title: res.zalo_sync_fallback
+          ? t.tasks.zaloTodoFallbackNotice
+          : t.tasks.zaloTodoSyncedToast,
+        type: res.zalo_sync_fallback ? "info" : "success",
+      });
+      await loadTasks({ silent: true });
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      busyTaskIdsRef.current.delete(task.id);
+      setBusyTaskIds((prev) => {
+        const next = new Set(prev);
+        next.delete(task.id);
+        return next;
+      });
     }
   };
 
@@ -1079,6 +1122,13 @@ export default function TasksView() {
                 <span>{t.tasks.openThreadAction}</span>
               </DropdownMenuItem>
             ) : null}
+            <DropdownMenuItem
+              disabled={isActionDisabled}
+              onClick={() => void handleSyncToZalo(task)}
+            >
+              <RefreshCwIcon aria-hidden="true" />
+              <span>{t.tasks.syncToZaloAction}</span>
+            </DropdownMenuItem>
           </DropdownMenuGroup>
           {task.status !== "done" ? (
             <>
@@ -1153,6 +1203,13 @@ export default function TasksView() {
               <span>{t.tasks.openThreadAction}</span>
             </ContextMenuItem>
           ) : null}
+          <ContextMenuItem
+            disabled={isActionDisabled}
+            onClick={() => void handleSyncToZalo(task)}
+          >
+            <RefreshCwIcon aria-hidden="true" />
+            <span>{t.tasks.syncToZaloAction}</span>
+          </ContextMenuItem>
         </ContextMenuGroup>
         {task.status !== "done" ? (
           <>
@@ -1748,6 +1805,12 @@ export default function TasksView() {
                                             <span>{t.tasks.linkedReminderBadge}</span>
                                           </Badge>
                                         ) : null}
+                                        {task.zalo_todo_id ? (
+                                          <Badge variant="secondary">
+                                            <ListTodoIcon data-icon="inline-start" aria-hidden="true" />
+                                            <span>{t.tasks.zaloTodoSyncedBadge}</span>
+                                          </Badge>
+                                        ) : null}
                                       </div>
                                       <Progress
                                         value={clampedProgress}
@@ -1921,6 +1984,12 @@ export default function TasksView() {
                                     <Badge variant="secondary">
                                       <CalendarClockIcon data-icon="inline-start" aria-hidden="true" />
                                       <span>{t.tasks.linkedReminderBadge}</span>
+                                    </Badge>
+                                  ) : null}
+                                  {task.zalo_todo_id ? (
+                                    <Badge variant="secondary">
+                                      <ListTodoIcon data-icon="inline-start" aria-hidden="true" />
+                                      <span>{t.tasks.zaloTodoSyncedBadge}</span>
                                     </Badge>
                                   ) : null}
                                 </div>
@@ -2226,6 +2295,23 @@ export default function TasksView() {
                       <span>{t.tasks.visibilityLabels.shared}</span>
                     </ToggleGroupItem>
                   </ToggleGroup>
+                </Field>
+
+                <Field
+                  orientation="horizontal"
+                  className="items-center justify-between"
+                  data-disabled={saving || undefined}
+                >
+                  <FieldContent>
+                    <FieldLabel htmlFor="task-sync-zalo">{t.tasks.syncZaloTodoLabel}</FieldLabel>
+                    <FieldDescription>{t.tasks.syncZaloTodoHint}</FieldDescription>
+                  </FieldContent>
+                  <Switch
+                    id="task-sync-zalo"
+                    checked={syncToZalo}
+                    disabled={saving}
+                    onCheckedChange={setSyncToZalo}
+                  />
                 </Field>
 
                 {editing ? (

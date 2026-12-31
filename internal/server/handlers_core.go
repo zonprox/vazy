@@ -27,85 +27,98 @@ import (
 )
 
 const (
-	paramAccountID        = "account_id"
-	keyAction             = "action"
-	mimeAudioAAC          = "audio/aac"
-	keyAvatarURL          = "avatar_url"
-	keyBin                = "bin"
-	keyBoardID            = "board_id"
-	keyBoardType          = "board_type"
-	keyContent            = "content"
-	keyCreatedAt          = "created_at"
-	keyCreatorUID         = "creator_uid"
-	keyDescription        = "description"
-	keyDirection          = "direction"
-	keyDisplayName        = "display_name"
-	keyTakeoverUntil      = "takeover_until"
-	keyEmoji              = "emoji"
-	keyEnabled            = "enabled"
-	keyFile               = "file"
-	keyFriends            = "friends"
-	threadTypeGroup       = "group"
-	keyGroupID            = "group_id"
-	keyHasMore            = "has_more"
-	mimeImageJPEG         = "image/jpeg"
-	mimeImagePNG          = "image/png"
-	mimeImageWebP         = "image/webp"
-	keyIsClosed           = "is_closed"
-	keyIsPinned           = "is_pinned"
-	keyIsSeen             = "is_seen"
-	keyLink               = "link"
-	keyMessage            = "message"
-	keyMessages           = "messages"
-	keyName               = "name"
-	keyNote               = "note"
-	keyOwner              = "owner"
-	keyPayload            = "payload"
-	keyPhoneNumber        = "phone_number"
-	keyRole               = "role"
-	roleMember            = "member"
-	keySenderUID          = "sender_uid"
-	keyPoll               = "poll"
-	keyReminder           = "reminder"
-	keyRepeatMode         = "repeat_mode"
-	keySelf               = "self"
-	keySettings           = "settings"
-	keySource             = "source"
-	keyStartAt            = "start_at"
-	keySubType            = "sub_type"
-	keyText               = "text"
-	keyThreadID           = "thread_id"
-	keyThumbURL           = "thumb_url"
-	keyTitle              = "title"
-	keyTotalMembers       = "total_members"
-	keyTotalProducts      = "total_products"
-	keyUpdatedAt          = "updated_at"
-	keyURL                = "url"
-	threadTypeUser        = "user"
-	keyUserID             = "user_id"
-	keyUsers              = "users"
-	mimeVideoMP4          = "video/mp4"
-	wsEventMessageUpdated = "zalo.message_updated"
-	keyZaloMsgID          = "zalo_msg_id"
-	keyCliMsgID           = "cli_msg_id"
-	keyIsRecalled         = "is_recalled"
-	kindVideo             = "video"
-	kindAudio             = "audio"
-	kindImage             = "image"
-	kindSticker           = "sticker"
-	keySupported          = "supported"
-	keyAlias              = "alias"
-	keyOriginalName       = "original_name"
-	keySenderName         = "sender_name"
-	keySenderAlias        = "sender_alias"
-	keySenderOriginalName = "sender_original_name"
-	keyIsEncrypted        = "is_encrypted"
-	keyHydrated           = "hydrated"
-	keyScope              = "scope"
-	keyGroups             = "groups"
-	keyMode               = "mode"
-	eventScopesUpdated    = "zalo.scopes_updated"
-	eventSyncProgress     = "zalo.sync_progress"
+	paramAccountID         = "account_id"
+	keyAction              = "action"
+	mimeAudioAAC           = "audio/aac"
+	keyAvatarURL           = "avatar_url"
+	keyBin                 = "bin"
+	keyBoardID             = "board_id"
+	keyBoardType           = "board_type"
+	keyContent             = "content"
+	keyCreatedAt           = "created_at"
+	keyCreatorUID          = "creator_uid"
+	keyDescription         = "description"
+	keyDirection           = "direction"
+	keyDisplayName         = "display_name"
+	keyTakeoverUntil       = "takeover_until"
+	keyEmoji               = "emoji"
+	keyEnabled             = "enabled"
+	keyFile                = "file"
+	keyFriends             = "friends"
+	threadTypeGroup        = "group"
+	keyGroupID             = "group_id"
+	keyHasMore             = "has_more"
+	mimeImageJPEG          = "image/jpeg"
+	mimeImagePNG           = "image/png"
+	mimeImageWebP          = "image/webp"
+	keyIsClosed            = "is_closed"
+	keyIsPinned            = "is_pinned"
+	keyIsSeen              = "is_seen"
+	keyLink                = "link"
+	keyMessage             = "message"
+	keyMessages            = "messages"
+	keyName                = "name"
+	keyNote                = "note"
+	keyOwner               = "owner"
+	keyPayload             = "payload"
+	keyPhoneNumber         = "phone_number"
+	keyRole                = "role"
+	roleMember             = "member"
+	keySenderUID           = "sender_uid"
+	keyPoll                = "poll"
+	keyReminder            = "reminder"
+	keyRepeatMode          = "repeat_mode"
+	keySelf                = "self"
+	keySettings            = "settings"
+	keySource              = "source"
+	keyStartAt             = "start_at"
+	keySubType             = "sub_type"
+	keyText                = "text"
+	keyThreadID            = "thread_id"
+	keyThumbURL            = "thumb_url"
+	keyTitle               = "title"
+	keyTotalMembers        = "total_members"
+	keyTotalProducts       = "total_products"
+	keyUpdatedAt           = "updated_at"
+	keyURL                 = "url"
+	threadTypeUser         = "user"
+	keyUserID              = "user_id"
+	keyUsers               = "users"
+	mimeVideoMP4           = "video/mp4"
+	wsEventMessageUpdated  = "zalo.message_updated"
+	keyZaloMsgID           = "zalo_msg_id"
+	keyCliMsgID            = "cli_msg_id"
+	keyIsRecalled          = "is_recalled"
+	kindVideo              = "video"
+	kindAudio              = "audio"
+	kindImage              = "image"
+	kindSticker            = "sticker"
+	keySupported           = "supported"
+	keyAlias               = "alias"
+	keyOriginalName        = "original_name"
+	keySenderName          = "sender_name"
+	keySenderAlias         = "sender_alias"
+	keySenderOriginalName  = "sender_original_name"
+	keyIsEncrypted         = "is_encrypted"
+	keyHydrated            = "hydrated"
+	keyScope               = "scope"
+	keyGroups              = "groups"
+	keyMode                = "mode"
+	eventScopesUpdated     = "zalo.scopes_updated"
+	eventSyncProgress      = "zalo.sync_progress"
+	kindPhoto              = "photo"
+	kindCard               = "card"
+	kindBankCard           = "bank_card"
+	kindLocation           = "location"
+	kindGIF                = "gif"
+	actionZinstantBankCard = "zinstant.bankcard"
+	keyBankBin             = "bank_bin"
+	keyBankName            = "bank_name"
+	keyIsBusiness          = "is_business"
+	keyBankNumber          = "bank_number"
+	keyHolderName          = "holder_name"
+	keyTask                = "task"
+	keyStickers            = "stickers"
 )
 
 // --- Scopes & Personas ---
@@ -1483,37 +1496,21 @@ func (s *Server) buildMessageDTO(
 			} else if len(parsedAtts) > 0 || cleanText != trimmedContent {
 				dto["content_text"] = cleanText
 				if len(atts) == 0 && len(parsedAtts) > 0 {
-					atts = make([]richMessageAttachment, 0, len(parsedAtts))
-					for _, pa := range parsedAtts {
-						atts = append(atts, richMessageAttachment{
-							Kind:       pa.Type,
-							URL:        pa.URL,
-							ThumbURL:   pa.ThumbURL,
-							FileName:   pa.FileName,
-							FileSize:   pa.FileSize,
-							MIME:       pa.MIME,
-							Width:      pa.Width,
-							Height:     pa.Height,
-							DurationMs: pa.Duration,
-							Title:      pa.FileName,
-							Href:       pa.URL,
-							StickerID:  pa.StickerID,
-							StickerCat: pa.StickerCat,
-							Payload:    pa.Payload,
-						})
-					}
+					atts = attachmentMetasToRich(parsedAtts)
 				}
 			}
 		} else if zalo.IsCallPlaceholderText(trimmedContent) || (zalo.IsCallMsgType(msgType) && len(atts) == 0) {
-			// Self-heal legacy call log rows persisted with literal "sendBubbleMessage" content_text.
-			callAtt := zalo.SynthesizeCallAttachment(msgType, "")
+			// Self-heal legacy call log rows persisted with literal "sendBubbleMessage" / "sendGroupCallMessage" content_text.
 			dto["content_text"] = ""
 			dto["is_self"] = false
-			atts = []richMessageAttachment{{
-				Kind:       callAtt.Type,
-				DurationMs: callAtt.Duration,
-				Payload:    callAtt.Payload,
-			}}
+			if len(atts) == 0 {
+				callAtt := zalo.SynthesizeCallAttachment(msgType, "")
+				atts = []richMessageAttachment{{
+					Kind:       callAtt.Type,
+					DurationMs: callAtt.Duration,
+					Payload:    callAtt.Payload,
+				}}
+			}
 		}
 		if len(atts) > 0 {
 			for i := range atts {
@@ -1529,12 +1526,13 @@ func (s *Server) buildMessageDTO(
 					atts[i].DurationMs = atts[i].DurationAlt
 				}
 				atts[i].DurationAlt = 0
+				selfHealAttachment(msgType, &atts[i])
 				switch strings.ToLower(strings.TrimSpace(atts[i].Kind)) {
 				case "":
 					atts[i].Kind = keyFile
 				case "voice":
 					atts[i].Kind = kindAudio
-				case "photo":
+				case kindPhoto:
 					atts[i].Kind = kindImage
 				case "call":
 					atts[i].Kind = "call"
@@ -1581,7 +1579,7 @@ func (s *Server) buildMessageDTO(
 				} else if ref.ThumbStatus == blobStatusStored {
 					thumbBid = ref.ThumbBlobID
 				}
-				if atts[i].URL != "" {
+				if atts[i].URL != "" && atts[i].Kind != kindLocation && atts[i].Kind != keyLink {
 					if atts[i].Kind == kindSticker {
 						atts[i].URL = s.signMediaURLWithBlobs(accountID, atts[i].URL, primaryBid, staticBid, false, atts[i].DurationMs)
 					} else {
@@ -1624,6 +1622,411 @@ func (s *Server) buildMessageDTO(
 		}
 	}
 	return dto
+}
+
+func attachmentMetasToRich(parsedAtts []zalo.AttachmentMeta) []richMessageAttachment {
+	out := make([]richMessageAttachment, 0, len(parsedAtts))
+	for _, pa := range parsedAtts {
+		out = append(out, richMessageAttachment{
+			Kind:       pa.Type,
+			URL:        pa.URL,
+			ThumbURL:   pa.ThumbURL,
+			FileName:   pa.FileName,
+			FileSize:   pa.FileSize,
+			MIME:       pa.MIME,
+			Width:      pa.Width,
+			Height:     pa.Height,
+			DurationMs: pa.Duration,
+			Title:      pa.FileName,
+			Href:       pa.URL,
+			StickerID:  pa.StickerID,
+			StickerCat: pa.StickerCat,
+			Payload:    pa.Payload,
+		})
+	}
+	return out
+}
+
+func payloadStringVal(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if m == nil {
+			continue
+		}
+		if v, ok := m[k]; ok && v != nil {
+			switch tv := v.(type) {
+			case string:
+				if s := strings.TrimSpace(tv); s != "" {
+					return s
+				}
+			case float64:
+				return strconv.FormatInt(int64(tv), 10)
+			case int64:
+				return strconv.FormatInt(tv, 10)
+			case int:
+				return strconv.Itoa(tv)
+			}
+		}
+	}
+	return ""
+}
+
+func payloadBoolVal(m map[string]any, keys ...string) bool {
+	for _, k := range keys {
+		if m == nil {
+			continue
+		}
+		if v, ok := m[k]; ok && v != nil {
+			switch tv := v.(type) {
+			case bool:
+				return tv
+			case float64:
+				return tv != 0
+			case int:
+				return tv != 0
+			case string:
+				if strings.EqualFold(strings.TrimSpace(tv), "true") || strings.TrimSpace(tv) == "1" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func payloadFloatVal(m map[string]any, keys ...string) float64 {
+	for _, k := range keys {
+		if m == nil {
+			continue
+		}
+		if v, ok := m[k]; ok && v != nil {
+			switch tv := v.(type) {
+			case float64:
+				return tv
+			case int:
+				return float64(tv)
+			case int64:
+				return float64(tv)
+			case string:
+				if f, err := strconv.ParseFloat(strings.TrimSpace(tv), 64); err == nil {
+					return f
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func isASCIIUIDDigits(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 6 || len(s) > 24 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isCardWireAction(action string) bool {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "recommened.user", "recommend.user", "recommended.user",
+		"recommender.user", "recommender.userinfo", "recommender.biz",
+		"recommender.user.qr", "recommender.phone", "show.profile":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCardWireMsgType(msgType string) bool {
+	switch strings.ToLower(strings.TrimSpace(msgType)) {
+	case "chat.contact", "chat.vcard", "chat.card", "share.contact", "chat.ecard":
+		return true
+	default:
+		return false
+	}
+}
+
+func selfHealAttachment(msgType string, att *richMessageAttachment) {
+	if att == nil {
+		return
+	}
+	// Check if any text/URL field contains a raw JSON wire envelope.
+	for _, cand := range []string{att.Href, att.URL, att.Title, att.Description, att.FileName} {
+		trimmed := strings.TrimSpace(cand)
+		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "\"{") || strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "\"[") {
+			if _, parsed, enc := zalo.ParseWireContentFull(msgType, []byte(trimmed)); !enc && len(parsed) > 0 {
+				pa := parsed[0]
+				att.Kind = pa.Type
+				if pa.URL != "" {
+					att.URL = pa.URL
+					att.Href = pa.URL
+				}
+				if pa.ThumbURL != "" {
+					att.ThumbURL = pa.ThumbURL
+				}
+				if pa.FileName != "" {
+					att.FileName = pa.FileName
+					att.Title = pa.FileName
+				}
+				if len(pa.Payload) > 0 {
+					att.Payload = pa.Payload
+				}
+				break
+			}
+		}
+	}
+
+	lowKind := strings.ToLower(strings.TrimSpace(att.Kind))
+	lowMsgType := strings.ToLower(strings.TrimSpace(msgType))
+	action := payloadStringVal(att.Payload, "action")
+
+	// Extract legacy contact card fields if Description carried JSON or UID.
+	var descUID, descPhone, descQR, descName string
+	var descBiz bool
+	if trimmedDesc := strings.TrimSpace(att.Description); strings.HasPrefix(trimmedDesc, "{") {
+		var d map[string]any
+		if json.Unmarshal([]byte(trimmedDesc), &d) == nil {
+			descUID = payloadStringVal(d, "contactUid", "contact_uid", "userId", "user_id", "uid", "id")
+			descPhone = payloadStringVal(d, "phone", "phoneNumber", "phone_number")
+			descQR = payloadStringVal(d, "qrCodeUrl", "qr_code_url", "qrUrl")
+			descName = payloadStringVal(d, "displayName", "display_name", "dName", "zaloName", "title")
+			descBiz = payloadBoolVal(d, "isBusiness", "is_business", "isBiz")
+		}
+	} else if isASCIIUIDDigits(trimmedDesc) {
+		descUID = trimmedDesc
+	}
+
+	uid := payloadStringVal(att.Payload, keyUserID, "contactUid", "contact_uid", "uid")
+	if uid == "" {
+		uid = descUID
+	}
+	qrFromPayload := payloadStringVal(att.Payload, "qr_code_url", "qrCodeUrl", "qrUrl")
+	if qrFromPayload == "" {
+		qrFromPayload = descQR
+	}
+	linkCand := strings.TrimSpace(att.URL)
+	if linkCand == "" {
+		linkCand = strings.TrimSpace(att.Href)
+	}
+	isQRLink := strings.Contains(strings.ToLower(linkCand), "zaloapp.com/qr") ||
+		strings.Contains(strings.ToLower(linkCand), "/qr/")
+
+	isCard := lowKind == kindCard ||
+		isCardWireMsgType(lowMsgType) ||
+		isCardWireAction(action) ||
+		((lowKind == keyLink || lowKind == kindImage || lowKind == kindPhoto || lowKind == "") &&
+			(qrFromPayload != "" || isQRLink || (uid != "" && (lowMsgType == "chat.recommended" || descUID != "" || isCardWireAction(action)))))
+
+	if isCard {
+		att.Kind = kindCard
+		displayName := payloadStringVal(att.Payload, keyDisplayName, "displayName", "dName", "zaloName")
+		if displayName == "" {
+			displayName = descName
+		}
+		if displayName == "" {
+			displayName = strings.TrimSpace(att.Title)
+		}
+		if displayName == "" {
+			displayName = strings.TrimSpace(att.FileName)
+		}
+		if displayName == "" {
+			displayName = uid
+		}
+		phone := payloadStringVal(att.Payload, keyPhoneNumber, "phoneNumber", "phone")
+		if phone == "" {
+			phone = descPhone
+		}
+		qrURL := qrFromPayload
+		if qrURL == "" && (isQRLink || (lowKind != kindImage && lowKind != kindPhoto)) {
+			qrURL = linkCand
+		}
+		thumb := strings.TrimSpace(att.ThumbURL)
+		if thumb == "" {
+			thumb = payloadStringVal(att.Payload, keyAvatarURL, "avatarUrl", "avatar", "thumb")
+		}
+		if thumb == "" && (lowKind == kindImage || lowKind == kindPhoto) && !isQRLink && linkCand != "" {
+			thumb = linkCand
+		}
+		isBiz := payloadBoolVal(att.Payload, keyIsBusiness, "isBusiness", "isBiz") || descBiz
+
+		att.Title = displayName
+		if att.FileName == "" {
+			att.FileName = displayName
+		}
+		att.URL = qrURL
+		if thumb != "" {
+			att.ThumbURL = thumb
+		}
+		att.Payload = map[string]any{
+			keyUserID:      uid,
+			keyDisplayName: displayName,
+			keyPhoneNumber: phone,
+			"qr_code_url":  qrURL,
+			keyIsBusiness:  isBiz,
+		}
+		return
+	}
+
+	if lowKind == kindBankCard ||
+		strings.EqualFold(action, actionZinstantBankCard) ||
+		payloadStringVal(att.Payload, keyBankBin, keyBin, keyBankNumber, "numAccBank") != "" {
+		att.Kind = kindBankCard
+		var parsedPayload map[string]any
+		var parsedTitle string
+		if strings.EqualFold(action, actionZinstantBankCard) ||
+			strings.Contains(att.Title, "<") ||
+			strings.Contains(att.Description, "<") {
+			env := map[string]any{
+				keyAction:      action,
+				keyTitle:       att.Title,
+				keyDescription: att.Description,
+			}
+			if action == "" {
+				env[keyAction] = actionZinstantBankCard
+			}
+			if len(att.Payload) > 0 {
+				if rawParams, ok := att.Payload["params"]; ok && rawParams != nil {
+					env["params"] = rawParams
+				} else if b, err := json.Marshal(att.Payload); err == nil {
+					env["params"] = string(b)
+				}
+			}
+			if envBytes, err := json.Marshal(env); err == nil {
+				if _, parsed, _ := zalo.ParseWireContentFull("chat.recommended", envBytes); len(parsed) > 0 && parsed[0].Type == kindBankCard {
+					parsedPayload = parsed[0].Payload
+					parsedTitle = strings.TrimSpace(parsed[0].FileName)
+				}
+			}
+		}
+
+		bin := payloadStringVal(parsedPayload, keyBankBin, keyBin)
+		if bin == "" {
+			bin = payloadStringVal(att.Payload, keyBankBin, keyBin, "binBank")
+		}
+		bankName := payloadStringVal(parsedPayload, keyBankName)
+		if bankName == "" {
+			bankName = payloadStringVal(att.Payload, keyBankName, "bankName")
+		}
+		if bankName == "" && bin != "" {
+			if info, ok := api.VietnamBankBINs[bin]; ok {
+				bankName = info.ShortName
+				if bankName == "" {
+					bankName = info.Name
+				}
+			}
+		}
+		if bankName == "" && parsedTitle != "" {
+			bankName = parsedTitle
+		}
+		if bankName == "" && !strings.Contains(att.FileName, "<") {
+			bankName = strings.TrimSpace(att.FileName)
+		}
+		bankNum := payloadStringVal(parsedPayload, keyBankNumber)
+		if bankNum == "" {
+			bankNum = payloadStringVal(att.Payload, keyBankNumber, "bankNumber", "numAccBank")
+		}
+		holder := payloadStringVal(parsedPayload, keyHolderName)
+		if holder == "" {
+			holder = payloadStringVal(att.Payload, keyHolderName, "holderName", "nameAcc", "nameAccBank")
+		}
+		if holder == "" && !strings.Contains(att.Title, "<") {
+			holder = strings.TrimSpace(att.Title)
+		}
+		if strings.Contains(att.Title, "<") || att.Title == "" {
+			if bankName != "" {
+				att.Title = bankName
+			} else {
+				att.Title = holder
+			}
+		}
+		if strings.Contains(att.FileName, "<") || att.FileName == "" {
+			att.FileName = bankName
+		}
+		if strings.Contains(att.Description, "<") {
+			att.Description = ""
+		}
+		nextPayload := map[string]any{
+			keyBankBin:    bin,
+			keyBin:        bin,
+			keyBankName:   bankName,
+			keyBankNumber: bankNum,
+			keyHolderName: holder,
+		}
+		if amt, ok := parsedPayload["amount"]; ok && amt != nil {
+			nextPayload["amount"] = amt
+		} else if amt, ok := att.Payload["amount"]; ok && amt != nil {
+			nextPayload["amount"] = amt
+		}
+		if n := payloadStringVal(parsedPayload, keyNote); n != "" {
+			nextPayload[keyNote] = n
+		} else if n := payloadStringVal(att.Payload, keyNote); n != "" {
+			nextPayload[keyNote] = n
+		}
+		att.Payload = nextPayload
+		return
+	}
+
+	if lowKind == kindLocation || lowMsgType == "chat.location.new" {
+		att.Kind = kindLocation
+		lat := payloadFloatVal(att.Payload, "latitude", "lat")
+		lon := payloadFloatVal(att.Payload, "longitude", "lon", "lng")
+		addr := payloadStringVal(att.Payload, "address")
+		if addr == "" {
+			addr = strings.TrimSpace(att.Description)
+		}
+		locTitle := payloadStringVal(att.Payload, keyTitle, keyName)
+		if locTitle == "" {
+			locTitle = strings.TrimSpace(att.Title)
+		}
+		if locTitle == "" {
+			locTitle = strings.TrimSpace(att.FileName)
+		}
+		if locTitle == "" {
+			locTitle = addr
+		}
+		if locTitle == "" {
+			locTitle = "Location"
+		}
+		att.Title = locTitle
+		if att.FileName == "" {
+			att.FileName = locTitle
+		}
+		if att.URL == "" && (lat != 0 || lon != 0) {
+			att.URL = fmt.Sprintf("https://maps.google.com/?q=%.6f,%.6f", lat, lon)
+		}
+		att.Payload = map[string]any{
+			"latitude":  lat,
+			"longitude": lon,
+			"address":   addr,
+			keyTitle:    locTitle,
+		}
+		return
+	}
+
+	if lowKind == "unsupported" || lowMsgType == "chat.webcontent" || lowMsgType == "chat.webcontent.v2" {
+		att.Kind = "unsupported"
+		safeTitle := payloadStringVal(att.Payload, keyTitle)
+		if safeTitle == "" {
+			safeTitle = strings.TrimSpace(att.Title)
+		}
+		if safeTitle == "" {
+			safeTitle = strings.TrimSpace(att.FileName)
+		}
+		lowTitle := strings.ToLower(safeTitle)
+		if lowTitle == "chat.webcontent" || lowTitle == "chat.webcontent.v2" || strings.EqualFold(safeTitle, msgType) {
+			safeTitle = ""
+		}
+		att.Title = safeTitle
+		att.FileName = safeTitle
+		nextPayload := map[string]any{}
+		if safeTitle != "" {
+			nextPayload[keyTitle] = safeTitle
+		}
+		att.Payload = nextPayload
+	}
 }
 
 func groupStoredReactions(reactsJSON, ownUID string) []reactionSummaryDTO {
@@ -1715,7 +2118,7 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 	var mediaAtts []richMessageAttachment
 	for _, att := range req.Attachments {
 		switch att.Kind {
-		case kindVideo, kindAudio, "gif", keyLink:
+		case kindVideo, kindAudio, kindGIF, keyLink:
 			mediaAtts = append(mediaAtts, att)
 		default:
 			rawURL := s.unwrapMediaURL(accountID, att.URL)
@@ -1805,7 +2208,7 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 				FileSize:   att.FileSize,
 				TTL:        int(req.TTLMs),
 			})
-		case "gif", keyLink:
+		case kindGIF, keyLink:
 			href := rawURL
 			if att.Href != "" {
 				href = att.Href
@@ -2209,6 +2612,20 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
 }
 
+func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	t, err := s.tasks.GetTask(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, task.ErrTaskNotFound) {
+			writeError(w, http.StatusNotFound, "task_not_found", err.Error())
+			return
+		}
+		s.writeInternalError(w, "task_get_failed", "Failed to load task", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{keyTask: t})
+}
+
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AccountID      string `json:"account_id"`
@@ -2218,6 +2635,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		Visibility     string `json:"visibility"`
 		DueAt          int64  `json:"due_at"`
 		SourceThreadID string `json:"source_thread_id"`
+		SyncToZalo     bool   `json:"sync_to_zalo"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -2232,6 +2650,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		DueAt:          req.DueAt,
 		SourceThreadID: req.SourceThreadID,
 		AuthorRole:     keyOwner,
+		SyncToZalo:     req.SyncToZalo,
 	})
 	if err != nil {
 		if errors.Is(err, task.ErrInvalidTask) {
@@ -2241,7 +2660,11 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		s.writeInternalError(w, "task_create_failed", "Failed to create task", err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"task": created})
+	resp := map[string]any{keyTask: created}
+	if created.ZaloSyncFallback {
+		resp["zalo_sync_fallback"] = true
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
@@ -2255,6 +2678,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		Visibility  *string `json:"visibility"`
 		DueAt       *int64  `json:"due_at"`
 		Note        *string `json:"note"`
+		SyncToZalo  bool    `json:"sync_to_zalo"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -2270,6 +2694,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		DueAt:       req.DueAt,
 		Note:        req.Note,
 		AuthorRole:  keyOwner,
+		SyncToZalo:  req.SyncToZalo,
 	})
 	if err != nil {
 		switch {
@@ -2282,7 +2707,29 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"task": updated})
+	resp := map[string]any{keyTask: updated}
+	if updated.ZaloSyncFallback {
+		resp["zalo_sync_fallback"] = true
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSyncTaskToZalo(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	synced, err := s.tasks.SyncTaskToZalo(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, task.ErrTaskNotFound) {
+			writeError(w, http.StatusNotFound, "task_not_found", err.Error())
+			return
+		}
+		s.writeZaloDomainError(w, "task_sync_zalo_failed", err)
+		return
+	}
+	resp := map[string]any{
+		keyTask:              synced,
+		"zalo_sync_fallback": synced.ZaloSyncFallback,
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {

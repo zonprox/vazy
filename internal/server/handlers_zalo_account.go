@@ -520,8 +520,8 @@ func (s *Server) handleListBanks(w http.ResponseWriter, r *http.Request) {
 			"id":          a.ID,
 			keyBin:        a.BIN,
 			"bank_name":   a.BankName,
-			"bank_number": a.BankNumber,
-			"holder_name": a.HolderName,
+			keyBankNumber: a.BankNumber,
+			keyHolderName: a.HolderName,
 			"is_default":  a.IsDefault,
 		}
 	}
@@ -719,7 +719,7 @@ func (s *Server) handleGetBusiness(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"is_business":  biz.IsBusiness,
+		keyIsBusiness:  biz.IsBusiness,
 		"package_name": biz.PackageName,
 		"verified":     biz.IsBusiness,
 		"auto_replies": autoRepliesOut,
@@ -905,6 +905,23 @@ func (s *Server) handleDeleteAutoReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleRegisterCatalog(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	if err := s.zaloMgr.RegisterCatalog(r.Context(), accountID); err != nil {
+		s.writeZaloDomainError(w, "register_catalog_failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleCreateCatalog(w http.ResponseWriter, r *http.Request) {

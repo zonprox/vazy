@@ -94,6 +94,7 @@ export function FriendDetailDialog({
 
   const [detailContact, setDetailContact] = React.useState<ZaloContactDTO | null>(null);
   const [mutualGroups, setMutualGroups] = React.useState<ZaloGroupDTO[]>([]);
+  const [extraInfo, setExtraInfo] = React.useState<Array<[string, string]>>([]);
   const [loading, setLoading] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [aliasDraft, setAliasDraft] = React.useState("");
@@ -108,11 +109,29 @@ export function FriendDetailDialog({
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await zaloApi.contacts.getDetail(accountId, targetUid);
+      const [detailRes, extraRes] = await Promise.allSettled([
+        zaloApi.contacts.getDetail(accountId, targetUid),
+        zaloApi.contacts.getProfileExtra(accountId, targetUid),
+      ]);
       if (reqIdRef.current !== reqId) return;
-      setDetailContact(res.contact);
-      setMutualGroups(res.mutual_groups ?? []);
-      setAliasDraft(res.contact.alias ?? "");
+      if (detailRes.status === "rejected") {
+        throw detailRes.reason;
+      }
+      setDetailContact(detailRes.value.contact);
+      setMutualGroups(detailRes.value.mutual_groups ?? []);
+      setAliasDraft(detailRes.value.contact.alias ?? "");
+      if (extraRes.status === "fulfilled" && extraRes.value.extra) {
+        const pairs: Array<[string, string]> = [];
+        for (const [k, v] of Object.entries(extraRes.value.extra)) {
+          if (v === null || v === undefined || v === "") continue;
+          if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+            pairs.push([k, String(v)]);
+          }
+        }
+        setExtraInfo(pairs);
+      } else {
+        setExtraInfo([]);
+      }
     } catch (err) {
       if (reqIdRef.current !== reqId) return;
       setLoadError(err instanceof Error ? err.message : t.common.errorGeneric);
@@ -128,6 +147,7 @@ export function FriendDetailDialog({
       reqIdRef.current += 1;
       setDetailContact(null);
       setMutualGroups([]);
+      setExtraInfo([]);
       setLoadError(null);
       setLoading(false);
       return;
@@ -351,6 +371,27 @@ export function FriendDetailDialog({
                   </Field>
                 </FieldGroup>
               </form>
+
+              {extraInfo.length > 0 ? (
+                <>
+                  <Separator />
+                  <div className="flex flex-col gap-2">
+                    <h3 className="font-heading text-sm font-medium">{t.contacts.extraInfoHeading}</h3>
+                    <ItemGroup className="gap-1.5">
+                      {extraInfo.map(([key, val]) => (
+                        <Item key={key} variant="muted" size="xs">
+                          <ItemContent className="min-w-0">
+                            <ItemTitle className="text-xs text-muted-foreground">{key}</ItemTitle>
+                            <ItemDescription className="truncate text-xs text-foreground">
+                              {val}
+                            </ItemDescription>
+                          </ItemContent>
+                        </Item>
+                      ))}
+                    </ItemGroup>
+                  </div>
+                </>
+              ) : null}
 
               <Separator />
 

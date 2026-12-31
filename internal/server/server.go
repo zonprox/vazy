@@ -127,6 +127,12 @@ type Server struct {
 	detailRefreshInFlight map[detailRefreshKey]bool
 	detailRefreshLastAt   map[detailRefreshKey]time.Time
 
+	negCacheMu       sync.RWMutex
+	negEndpointCache map[string]time.Time
+
+	vault          *storage.Vault
+	proxyTestHooks *zaloProxyTestHooks
+
 	chatSettingsMu     sync.RWMutex
 	chatSettings       ChatSettingsDTO
 	chatSettingsLoaded bool
@@ -172,8 +178,13 @@ func New(deps Dependencies) (*Server, error) {
 	}
 
 	var mediaSigner *MediaProxySigner
+	var vault *storage.Vault
 	if len(deps.Config.MasterKey) >= 32 {
 		mediaSigner, err = NewMediaProxySigner(deps.Config.MasterKey)
+		if err != nil {
+			return nil, err
+		}
+		vault, err = storage.NewVault(deps.DB, deps.Config.MasterKey)
 		if err != nil {
 			return nil, err
 		}
@@ -218,6 +229,8 @@ func New(deps Dependencies) (*Server, error) {
 		syncInFlight:          make(map[string]string),
 		detailRefreshInFlight: make(map[detailRefreshKey]bool),
 		detailRefreshLastAt:   make(map[detailRefreshKey]time.Time),
+		negEndpointCache:      make(map[string]time.Time),
+		vault:                 vault,
 		bgCtx:                 bgCtx,
 		bgCancel:              bgCancel,
 	}
@@ -245,6 +258,27 @@ func New(deps Dependencies) (*Server, error) {
 					deps.Registry.InvalidateCache()
 				}
 				return 0, 0
+			},
+		})
+		deps.CacheRegistry.Register("zalo_social_negative_cache", &storage.FuncCache{
+			CacheName: "zalo_social_negative_cache",
+			StatsFn: func() storage.CacheStats {
+				s.negCacheMu.RLock()
+				n := len(s.negEndpointCache)
+				s.negCacheMu.RUnlock()
+				return storage.CacheStats{
+					Name:       "zalo_social_negative_cache",
+					Enabled:    true,
+					Entries:    n,
+					TTLSeconds: int64(socialNegativeCacheTTL.Seconds()),
+				}
+			},
+			FlushFn: func() (int, int64) {
+				s.negCacheMu.Lock()
+				n := len(s.negEndpointCache)
+				clear(s.negEndpointCache)
+				s.negCacheMu.Unlock()
+				return n, 0
 			},
 		})
 	}
@@ -397,6 +431,7 @@ func (s *Server) registerRoutes() {
 
 	// Connections Hub: Personal Zalo Accounts
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts", s.authedAPI(s.handleListZaloAccounts))
+	s.mux.HandleFunc("POST /api/v1/zalo/proxy/test", s.authedMutationAPI(s.handleTestZaloProxy))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/qr", s.authedMutationAPI(s.handleStartQRLogin))
 	s.preMux.HandleFunc("GET /api/v1/zalo/accounts/qr/{session_id}", s.authedAPI(s.handleGetQRStatus))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/cookie", s.authedMutationAPI(s.handleImportCookie))
@@ -424,6 +459,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-sticker", s.authedMutationAPI(s.handleSendSticker))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-card", s.authedMutationAPI(s.handleSendCard))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-bank-card", s.authedMutationAPI(s.handleSendBankCard))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-gif", s.authedMutationAPI(s.handleSendGIF))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/threads/{tid}/messages/{mid}/status", s.authedAPI(s.handleGetMessageStatus))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/messages/forward", s.authedMutationAPI(s.handleForwardMessage))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/messages/{mid}/reaction", s.authedMutationAPI(s.handleAddReaction))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/messages/{mid}/undo", s.authedMutationAPI(s.handleUndoMessage))
@@ -436,6 +473,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/stickers/categories/{cid}", s.authedAPI(s.handleGetStickerCategoryDetail))
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/stickers/search", s.authedAPI(s.handleSearchStickers))
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/stickers/suggestions", s.authedAPI(s.handleStickerSuggestions))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/stickers/suggestion", s.authedAPI(s.handleGetStickerSuggestion))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/stickers/personalized", s.authedAPI(s.handleGetPersonalizedStickers))
+	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/stickers/personalized", s.authedMutationAPI(s.handleUpdatePersonalizedStickers))
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/giphy/categories", s.authedAPI(s.handleListGiphyCategories))
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/giphy/trending", s.authedAPI(s.handleTrendingGiphy))
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/giphy/search", s.authedAPI(s.handleSearchGiphy))
@@ -457,6 +497,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends", s.authedAPI(s.handleListFriends))
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends/online", s.authedAPI(s.handleListOnlineFriends))
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends/close", s.authedAPI(s.handleListCloseFriends))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends/blocked", s.authedAPI(s.handleListBlockedFriends))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/search", s.authedMutationAPI(s.handleSearchFriends))
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends/requests", s.authedAPI(s.handleListFriendRequests))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/requests", s.authedMutationAPI(s.handleSendFriendRequest))
@@ -464,6 +505,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/requests/{uid}/reject", s.authedMutationAPI(s.handleRejectFriendRequest))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/friends/requests/{uid}/undo", s.authedMutationAPI(s.handleUndoFriendRequest))
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends/{uid}", s.authedAPI(s.handleGetFriendDetail))
+	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/friends/{uid}/extra", s.authedAPI(s.handleGetProfileExtra))
 	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/friends/{uid}", s.authedMutationAPI(s.handleRemoveFriend))
 	s.mux.HandleFunc("PUT /api/v1/zalo/accounts/{id}/friends/{uid}/alias", s.authedMutationAPI(s.handleSetFriendAlias))
 	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/friends/{uid}/alias", s.authedMutationAPI(s.handleRemoveFriendAlias))
@@ -549,6 +591,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/business/auto-replies/{arid}", s.authedMutationAPI(s.handleUpdateAutoReply))
 	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/business/auto-replies/{arid}", s.authedMutationAPI(s.handleDeleteAutoReply))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/business/catalogs", s.authedMutationAPI(s.handleCreateCatalog))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/business/catalogs/register", s.authedMutationAPI(s.handleRegisterCatalog))
 	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/business/catalogs/{cid}", s.authedMutationAPI(s.handleUpdateCatalog))
 	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/business/catalogs/{cid}", s.authedMutationAPI(s.handleDeleteCatalog))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/business/products", s.authedMutationAPI(s.handleCreateProduct))
@@ -588,7 +631,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/tasks", s.authedAPI(s.handleListTasks))
 	s.mux.HandleFunc("POST /api/v1/tasks", s.authedMutationAPI(s.handleCreateTask))
 	s.mux.HandleFunc("POST /api/v1/tasks/bulk", s.authedMutationAPI(s.handleBulkTasks))
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}", s.authedAPI(s.handleGetTask))
 	s.mux.HandleFunc("PATCH /api/v1/tasks/{id}", s.authedMutationAPI(s.handleUpdateTask))
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/sync-zalo", s.authedMutationAPI(s.handleSyncTaskToZalo))
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}", s.authedMutationAPI(s.handleDeleteTask))
 
 	// Knowledge Base & Assistant Studio

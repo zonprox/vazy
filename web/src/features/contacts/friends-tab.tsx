@@ -81,13 +81,14 @@ import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
 import { contactLabel } from "./contact-helpers";
 
-type FriendFilter = "all" | "online" | "close";
+type FriendFilter = "all" | "online" | "close" | "blocked";
 
 const FRIENDS_PAGE_SIZE = 24;
 
 export function FriendsTab({
   accountId,
   friends,
+  blockedFriends = [],
   onlineIds,
   closeIds,
   loading,
@@ -99,6 +100,7 @@ export function FriendsTab({
 }: {
   accountId: string;
   friends: ZaloContactDTO[];
+  blockedFriends?: ZaloContactDTO[] | undefined;
   onlineIds: Set<string>;
   closeIds: Set<string>;
   loading: boolean;
@@ -154,6 +156,17 @@ export function FriendsTab({
     [closeIds],
   );
 
+  const blockedMap = React.useMemo(() => {
+    const map = new Map<string, ZaloContactDTO>();
+    for (const c of friends) {
+      if (c.is_blocked) map.set(c.user_id, c);
+    }
+    for (const c of blockedFriends) {
+      map.set(c.user_id, { ...c, is_blocked: true });
+    }
+    return map;
+  }, [friends, blockedFriends]);
+
   const counts = React.useMemo(() => {
     let online = 0;
     let close = 0;
@@ -161,12 +174,13 @@ export function FriendsTab({
       if (isContactOnline(c)) online += 1;
       if (isContactClose(c)) close += 1;
     }
-    return { all: friends.length, online, close };
-  }, [friends, isContactOnline, isContactClose]);
+    return { all: friends.length, online, close, blocked: blockedMap.size };
+  }, [friends, isContactOnline, isContactClose, blockedMap.size]);
 
   const deferredQuery = React.useDeferredValue(query);
   const filtered = React.useMemo(() => {
-    return friends.filter((c) => {
+    const source = filter === "blocked" ? [...blockedMap.values()] : friends;
+    return source.filter((c) => {
       if (filter === "online" && !isContactOnline(c)) return false;
       if (filter === "close" && !isContactClose(c)) return false;
       return matchesSearchQuery(
@@ -180,7 +194,7 @@ export function FriendsTab({
         c.user_id,
       );
     });
-  }, [friends, filter, deferredQuery, isContactOnline, isContactClose]);
+  }, [friends, blockedMap, filter, deferredQuery, isContactOnline, isContactClose]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / FRIENDS_PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -310,7 +324,7 @@ export function FriendsTab({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <ToggleGroup<"all" | "online" | "close">
+        <ToggleGroup<"all" | "online" | "close" | "blocked">
           size="sm"
           variant="outline"
           spacing={0}
@@ -330,6 +344,9 @@ export function FriendsTab({
           <ToggleGroupItem value="close" className="tabular-nums">
             {interpolate(t.contacts.filterClose, { count: formatNumber(counts.close, locale) })}
           </ToggleGroupItem>
+          <ToggleGroupItem value="blocked" className="tabular-nums">
+            {interpolate(t.contacts.filterBlocked, { count: formatNumber(counts.blocked, locale) })}
+          </ToggleGroupItem>
         </ToggleGroup>
 
         <SearchInput
@@ -344,9 +361,9 @@ export function FriendsTab({
         <LoadErrorAlert message={loadError} onRetry={() => void onReload()} />
       ) : null}
 
-      {loading && friends.length === 0 ? (
+      {loading && friends.length === 0 && blockedMap.size === 0 ? (
         <SectionLoadingSkeleton variant="grid" rows={6} />
-      ) : friends.length === 0 && !loadError ? (
+      ) : friends.length === 0 && blockedMap.size === 0 && !loadError ? (
         <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -664,16 +681,29 @@ export function FriendsTab({
                     <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
                     <span>{t.contacts.messageAction}</span>
                   </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => startAliasEdit(contact)}
-                    aria-label={`${t.inbox.aliasLabel} — ${name}`}
-                  >
-                    <PencilIcon data-icon="inline-start" aria-hidden="true" />
-                    <span>{t.inbox.aliasLabel}</span>
-                  </Button>
+                  {contact.is_blocked ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => void handleUnblock(contact)}
+                    >
+                      <UserCheckIcon data-icon="inline-start" aria-hidden="true" />
+                      <span>{t.contacts.unblockAction}</span>
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => startAliasEdit(contact)}
+                      aria-label={`${t.inbox.aliasLabel} — ${name}`}
+                    >
+                      <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                      <span>{t.inbox.aliasLabel}</span>
+                    </Button>
+                  )}
                 </CardFooter>
                 </ContextMenuTrigger>
                 <ContextMenuContent finalFocus={menuFinalFocus}>

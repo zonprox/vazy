@@ -1,5 +1,7 @@
 import * as React from "react";
+import { CircleCheckIcon, PlugZapIcon, TriangleAlertIcon } from "lucide-react";
 import { AccountColorPicker, accountHasSession } from "@/components/account-badge";
+import { Badge } from "@/components/ui/badge";
 import {
   ResponsiveDialog,
   ResponsiveDialogBody,
@@ -27,7 +29,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
-import { useI18n } from "@/i18n/context";
+import { interpolate, useI18n } from "@/i18n/context";
+import { formatNumber } from "@/i18n/formatters";
 import { api, type ZaloAccountDTO } from "@/lib/api";
 import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
@@ -44,7 +47,7 @@ export function EditAccountDialog({
   onCompositionEnd: React.CompositionEventHandler<HTMLElement>;
   blockImeEnter: (e: React.KeyboardEvent<HTMLInputElement>) => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const { onCompositionEnd: onFormCompositionEnd, isImeComposing } = useImeEnterGuard();
   const labelInputRef = React.useRef<HTMLInputElement | null>(null);
 
@@ -53,11 +56,22 @@ export function EditAccountDialog({
   const [proxyUrl, setProxyUrl] = React.useState("");
   const [clearProxy, setClearProxy] = React.useState(false);
   const [enabled, setEnabled] = React.useState(true);
+  const [autoRecoverKick, setAutoRecoverKick] = React.useState(false);
+  const [testingProxy, setTestingProxy] = React.useState(false);
+  const [proxyTestResult, setProxyTestResult] = React.useState<{
+    ok: boolean;
+    latencyMs: number;
+    errorCode?: string | undefined;
+    error?: string | undefined;
+  } | null>(null);
   const [labelError, setLabelError] = React.useState<string | null>(null);
   const [labelTouched, setLabelTouched] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
 
   const hasSession = account ? accountHasSession(account) : false;
+  const canTestProxy = Boolean(
+    !clearProxy && (proxyUrl.trim().length > 0 || account?.has_proxy),
+  );
 
   React.useEffect(() => {
     if (!account) return;
@@ -66,9 +80,47 @@ export function EditAccountDialog({
     setProxyUrl("");
     setClearProxy(false);
     setEnabled(account.enabled);
+    setAutoRecoverKick(Boolean(account.auto_recover_kick));
+    setProxyTestResult(null);
+    setTestingProxy(false);
     setLabelError(null);
     setLabelTouched(false);
   }, [account]);
+
+  const handleTestProxy = async () => {
+    if (!account || testingProxy || !canTestProxy) return;
+    setTestingProxy(true);
+    setProxyTestResult(null);
+    try {
+      const trimmedProxy = proxyUrl.trim();
+      const res = await api.accounts.testProxy(
+        trimmedProxy ? { proxy_url: trimmedProxy } : { account_id: account.id },
+      );
+      setProxyTestResult({
+        ok: res.ok,
+        latencyMs: res.latency_ms,
+        errorCode: res.error_code,
+        error: res.error,
+      });
+    } catch (err) {
+      setProxyTestResult({
+        ok: false,
+        latencyMs: 0,
+        error: err instanceof Error ? err.message : t.connections.proxyTestFailed,
+      });
+    } finally {
+      setTestingProxy(false);
+    }
+  };
+
+  const proxyErrorText = React.useMemo(() => {
+    if (!proxyTestResult || proxyTestResult.ok) return "";
+    const code = proxyTestResult.errorCode;
+    if (code && code in t.connections.proxyTestErrors) {
+      return t.connections.proxyTestErrors[code as keyof typeof t.connections.proxyTestErrors];
+    }
+    return proxyTestResult.error || t.connections.proxyTestFailed;
+  }, [proxyTestResult, t.connections.proxyTestErrors, t.connections.proxyTestFailed]);
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -88,6 +140,7 @@ export function EditAccountDialog({
         color_tag?: string;
         proxy_url?: string;
         enabled?: boolean;
+        auto_recover_kick?: boolean;
       } = {
         label: trimmedLabel,
         color_tag: colorTag,
@@ -101,6 +154,10 @@ export function EditAccountDialog({
 
       if (enabled !== account.enabled && (!enabled || hasSession)) {
         payload.enabled = enabled;
+      }
+
+      if (autoRecoverKick !== Boolean(account.auto_recover_kick)) {
+        payload.auto_recover_kick = autoRecoverKick;
       }
 
       await api.accounts.update(account.id, payload);
@@ -191,22 +248,66 @@ export function EditAccountDialog({
 
               <Field data-disabled={clearProxy || submitting ? true : undefined}>
                 <FieldLabel htmlFor="edit-acc-proxy">{t.connections.proxyUrlField}</FieldLabel>
-                <Input
-                  id="edit-acc-proxy"
-                  inputMode="url"
-                  autoComplete="off"
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  placeholder={t.connections.proxyPlaceholder}
-                  disabled={clearProxy || submitting}
-                  value={proxyUrl}
-                  onCompositionEnd={onCompositionEnd}
-                  onKeyDown={blockImeEnter}
-                  onChange={(e) => setProxyUrl(e.target.value)}
-                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    id="edit-acc-proxy"
+                    className="min-w-0 flex-1"
+                    inputMode="url"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    placeholder={t.connections.proxyPlaceholder}
+                    disabled={clearProxy || submitting}
+                    value={proxyUrl}
+                    onCompositionEnd={onCompositionEnd}
+                    onKeyDown={blockImeEnter}
+                    onChange={(e) => {
+                      setProxyUrl(e.target.value);
+                      setProxyTestResult(null);
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={!canTestProxy || testingProxy || submitting}
+                    onClick={() => void handleTestProxy()}
+                  >
+                    {testingProxy ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <PlugZapIcon data-icon="inline-start" aria-hidden="true" />
+                    )}
+                    <span>
+                      {testingProxy ? t.connections.testingProxy : t.connections.testProxyAction}
+                    </span>
+                  </Button>
+                </div>
                 {account?.has_proxy ? (
                   <FieldDescription>{t.connections.proxyKeepHint}</FieldDescription>
+                ) : null}
+                {proxyTestResult ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <Badge
+                      variant={proxyTestResult.ok ? "success" : "destructive"}
+                      data-status-indicator=""
+                      className="tabular-nums"
+                    >
+                      {proxyTestResult.ok ? (
+                        <CircleCheckIcon data-icon="inline-start" aria-hidden="true" />
+                      ) : (
+                        <TriangleAlertIcon data-icon="inline-start" aria-hidden="true" />
+                      )}
+                      <span>
+                        {proxyTestResult.ok
+                          ? interpolate(t.connections.proxyTestSuccess, {
+                              ms: formatNumber(proxyTestResult.latencyMs, locale),
+                            })
+                          : proxyErrorText}
+                      </span>
+                    </Badge>
+                  </div>
                 ) : null}
               </Field>
 
@@ -219,6 +320,7 @@ export function EditAccountDialog({
                     onCheckedChange={(checked) => {
                       const next = Boolean(checked);
                       setClearProxy(next);
+                      setProxyTestResult(null);
                       if (next) setProxyUrl("");
                     }}
                   />
@@ -248,6 +350,25 @@ export function EditAccountDialog({
                   checked={enabled}
                   disabled={(!hasSession && !enabled) || submitting}
                   onCheckedChange={setEnabled}
+                />
+              </Field>
+
+              <Field
+                orientation="horizontal"
+                className="items-center justify-between"
+                data-disabled={submitting || undefined}
+              >
+                <FieldContent>
+                  <FieldLabel htmlFor="edit-acc-auto-recover">
+                    {t.connections.autoRecoverKickLabel}
+                  </FieldLabel>
+                  <FieldDescription>{t.connections.autoRecoverKickHint}</FieldDescription>
+                </FieldContent>
+                <Switch
+                  id="edit-acc-auto-recover"
+                  checked={autoRecoverKick}
+                  disabled={submitting}
+                  onCheckedChange={setAutoRecoverKick}
                 />
               </Field>
             </FieldGroup>

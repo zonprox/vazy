@@ -557,6 +557,15 @@ export default function ConnectionsView() {
       }
       await refreshAccounts();
     } catch (err) {
+      if (
+        action === "reconnect" &&
+        err instanceof ApiError &&
+        err.code === "session_expired"
+      ) {
+        await refreshAccounts();
+        void handleRestartQRForAccount(account.id);
+        return;
+      }
       toast.add({
         title: err instanceof Error ? err.message : t.common.errorGeneric,
         type: "error",

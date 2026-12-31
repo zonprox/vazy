@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -2567,5 +2569,118 @@ func TestRequesterVsAssigneeTaskConfirmationFlow(t *testing.T) {
 	}
 	if reqConfs := agent.listPendingRequesterTaskConfirmations(t.Context(), acctID, "u-assignee"); len(reqConfs) != 0 {
 		t.Fatalf("assignee mode must not populate pending_task_confirmations, got %+v", reqConfs)
+	}
+}
+
+func TestAgentGroupEventBypassesAIAndCoalescer(t *testing.T) {
+	t.Parallel()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "ai-group-event.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 41)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	now := time.Now().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO admin_accounts (id, username, display_name, password_hash, preferred_locale, created_at, updated_at)
+		VALUES (1, 'admin', 'Admin', 'hash', 'en', ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("insert admin: %v", err)
+	}
+	acctID := uuid.NewV7().String()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, created_at, updated_at)
+		VALUES (?, 'self-1', 'Work', 'imei-ge', 'ua-ge', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+
+	reg, err := NewRegistry(t.Context(), db, vault, "")
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", time.Now)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	typeGroup := "group"
+	modeAuto := policy.ModeAutonomous
+	if _, err := pol.UpsertScope(t.Context(), acctID, "g-1", policy.ScopeUpdate{
+		ThreadType: &typeGroup,
+		Mode:       &modeAuto,
+	}); err != nil {
+		t.Fatalf("UpsertScope: %v", err)
+	}
+	taskSvc, err := task.NewService(db, nil, time.Now)
+	if err != nil {
+		t.Fatalf("task.NewService: %v", err)
+	}
+	zm := &fakeZaloMgr{}
+	appQ, err := approval.NewQueue(db, zm, pol, taskSvc, time.Now)
+	if err != nil {
+		t.Fatalf("approval.NewQueue: %v", err)
+	}
+	var wsMu sync.Mutex
+	var wsEvents []string
+	var batchCalled atomic.Bool
+	coal := NewCoalescer(t.Context(), 10*time.Millisecond, 20*time.Millisecond, time.Now, func(context.Context, CoalescedBatch) {
+		batchCalled.Store(true)
+	})
+	agent, err := NewAgent(db, reg, pol, appQ, taskSvc, zm, nil, nil, nil, AgentConfig{
+		EventSink: func(ev RealtimeEvent) {
+			wsMu.Lock()
+			wsEvents = append(wsEvents, ev.Type)
+			wsMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	agent.coalescer = coal
+
+	ev := zalo.IncomingEvent{
+		AccountID:  acctID,
+		Type:       zalo.EventMessage,
+		ThreadID:   "g-1",
+		ThreadType: "group",
+		ZaloMsgID:  "grp-join-1",
+		SenderUID:  "actor-1",
+		SenderName: "Actor",
+		MsgType:    "group_event",
+		Mentions:   []zalo.Mention{{UID: "self-1", Pos: 0, Len: 5}},
+		Attachments: []zalo.AttachmentMeta{{
+			Type:    "group_event",
+			Payload: map[string]any{"sub_type": "join", "actor_uid": "actor-1", "actor_name": "Actor"},
+		}},
+		TimestampMs: now * 1000,
+	}
+	if err := agent.HandleZaloEvent(t.Context(), ev); err != nil {
+		t.Fatalf("HandleZaloEvent: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	if batchCalled.Load() {
+		t.Fatal("group_event must NEVER enter AI coalescer")
+	}
+	wsMu.Lock()
+	hasMsgWS := slices.Contains(wsEvents, "zalo.message")
+	wsMu.Unlock()
+	if !hasMsgWS {
+		t.Fatalf("expected zalo.message WS broadcast for persisted group_event, got %v", wsEvents)
+	}
+	var msgCount int
+	if err := db.SQL().QueryRowContext(t.Context(), `
+		SELECT COUNT(*) FROM messages WHERE account_id = ? AND zalo_msg_id = 'grp-join-1' AND msg_type = 'group_event'
+	`, acctID).Scan(&msgCount); err != nil || msgCount != 1 {
+		t.Fatalf("expected 1 persisted group_event message, got %d (err=%v)", msgCount, err)
 	}
 }
