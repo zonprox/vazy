@@ -1735,3 +1735,178 @@ func TestSanitizeFriendRequestMessageAndParseList(t *testing.T) {
 		t.Fatalf("expected clean reqWire message, got %+v", wireItems)
 	}
 }
+
+func TestSendCustomStickerWireFormat(t *testing.T) {
+	t.Parallel()
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	var (
+		userParams  map[string]any
+		groupParams map[string]any
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		_ = r.ParseForm()
+		plain, err := crypto.DecryptSessionPayload(zpwEnk, r.FormValue("params"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(plain, &payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		switch r.URL.Path {
+		case "/api/message/photo_url":
+			userParams = payload
+			respondEnc(w, zpwEnk, map[string]any{"msgId": "cstick-u-1"})
+		case "/api/group/photo_url":
+			groupParams = payload
+			respondEnc(w, zpwEnk, map[string]any{"msgId": "cstick-g-1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	limiter := antiban.NewLimiter(antiban.Config{
+		Capacity:         50,
+		RefillPerSecond:  50,
+		FailureThreshold: 5,
+		OpenCooldown:     time.Minute,
+	})
+	client, err := NewClient(srv.Client(), limiter, auth.PersistedSession{
+		UID:      "self-1",
+		IMEI:     "imei-custom-sticker",
+		ZpwEnk:   zpwEnk,
+		Language: "vi",
+		ServiceMapV3: map[string][]string{
+			svcFile: {srv.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx := t.Context()
+
+	// Validation errors.
+	if _, err := client.SendCustomSticker(ctx, SendCustomStickerInput{
+		ThreadID:        "",
+		AnimatedWebPURL: "https://cdn.example.com/s.webp",
+		StaticThumbURL:  "https://cdn.example.com/s.png",
+		Width:           256,
+		Height:          128,
+	}); err == nil {
+		t.Fatalf("expected error for empty ThreadID")
+	}
+	if _, err := client.SendCustomSticker(ctx, SendCustomStickerInput{
+		ThreadID:        "u-10",
+		AnimatedWebPURL: "https://cdn.example.com/s.webp",
+		StaticThumbURL:  "https://cdn.example.com/s.png",
+		Width:           0,
+		Height:          128,
+	}); err == nil {
+		t.Fatalf("expected error for non-positive Width")
+	}
+
+	// 1-1 custom sticker send.
+	uMsgID, err := client.SendCustomSticker(ctx, SendCustomStickerInput{
+		ThreadID:        "u-10",
+		ThreadType:      "user",
+		AnimatedWebPURL: "https://f.zdn.vn/sticker.webp",
+		StaticThumbURL:  "https://f.zdn.vn/thumb.png",
+		Width:           256,
+		Height:          128,
+		TTL:             60000,
+	})
+	if err != nil || uMsgID != "cstick-u-1" {
+		t.Fatalf("SendCustomSticker(user) = (%q, %v)", uMsgID, err)
+	}
+	if userParams["toid"] != "u-10" || userParams["oriUrl"] != "https://f.zdn.vn/sticker.webp" ||
+		userParams["hdUrl"] != "https://f.zdn.vn/sticker.webp" || userParams["thumbUrl"] != "https://f.zdn.vn/thumb.png" {
+		t.Fatalf("unexpected 1-1 photo_url params: %+v", userParams)
+	}
+	if _, hasGrid := userParams["grid"]; hasGrid {
+		t.Fatalf("1-1 photo_url must not set grid: %+v", userParams)
+	}
+
+	verifyStickerPayload := func(label string, params map[string]any) {
+		t.Helper()
+		webpStr, ok := params["webp"].(string)
+		if !ok {
+			t.Fatalf("%s: webp must be JSON string, got %#v", label, params["webp"])
+		}
+		var webpObj struct {
+			Width  int    `json:"width"`
+			Height int    `json:"height"`
+			URL    string `json:"url"`
+		}
+		if err := json.Unmarshal([]byte(webpStr), &webpObj); err != nil {
+			t.Fatalf("%s: unmarshal webp: %v", label, err)
+		}
+		if webpObj.Width != 256 || webpObj.Height != 128 || webpObj.URL != "https://f.zdn.vn/sticker.webp" {
+			t.Fatalf("%s: unexpected webp JSON: %+v", label, webpObj)
+		}
+
+		jcpStr, ok := params["jcp"].(string)
+		if !ok {
+			t.Fatalf("%s: jcp must be JSON string, got %#v", label, params["jcp"])
+		}
+		var jcpObj struct {
+			PStickerType int `json:"pStickerType"`
+		}
+		if err := json.Unmarshal([]byte(jcpStr), &jcpObj); err != nil {
+			t.Fatalf("%s: unmarshal jcp: %v", label, err)
+		}
+		if jcpObj.PStickerType != 1 {
+			t.Fatalf("%s: unexpected jcp JSON: %+v", label, jcpObj)
+		}
+
+		propsStr, ok := params["properties"].(string)
+		if !ok {
+			t.Fatalf("%s: properties must be JSON string, got %#v", label, params["properties"])
+		}
+		var propsObj struct {
+			Type int    `json:"type"`
+			Ext  string `json:"ext"`
+		}
+		if err := json.Unmarshal([]byte(propsStr), &propsObj); err != nil {
+			t.Fatalf("%s: unmarshal properties: %v", label, err)
+		}
+		if propsObj.Type != 3 || !strings.HasPrefix(propsObj.Ext, "{") {
+			t.Fatalf("%s: unexpected properties JSON: %+v", label, propsObj)
+		}
+		var extObj map[string]any
+		if err := json.Unmarshal([]byte(propsObj.Ext), &extObj); err != nil {
+			t.Fatalf("%s: properties.ext must be valid JSON string: %v", label, err)
+		}
+	}
+	verifyStickerPayload("1-1", userParams)
+
+	// Group custom sticker send.
+	gMsgID, err := client.SendCustomSticker(ctx, SendCustomStickerInput{
+		ThreadID:        "g-20",
+		ThreadType:      "group",
+		AnimatedWebPURL: "https://f.zdn.vn/sticker.webp",
+		StaticThumbURL:  "https://f.zdn.vn/thumb.png",
+		Width:           256,
+		Height:          128,
+	})
+	if err != nil || gMsgID != "cstick-g-1" {
+		t.Fatalf("SendCustomSticker(group) = (%q, %v)", gMsgID, err)
+	}
+	if groupParams["grid"] != "g-20" || groupParams["visibility"] != float64(0) {
+		t.Fatalf("unexpected group photo_url params: %+v", groupParams)
+	}
+	if _, hasToID := groupParams["toid"]; hasToID {
+		t.Fatalf("group photo_url must not set toid: %+v", groupParams)
+	}
+	verifyStickerPayload("group", groupParams)
+}

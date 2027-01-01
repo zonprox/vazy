@@ -1056,7 +1056,7 @@ func (s *Server) handleListThreadMessages(w http.ResponseWriter, r *http.Request
 			limit = min(parsed, maxInboxMessagesLimit)
 		}
 	}
-	var beforeSentAt, afterSentAt int64
+	var beforeSentAt, afterSentAt, aroundSentAt int64
 	if rawBefore := strings.TrimSpace(q.Get("before_sent_at")); rawBefore != "" {
 		parsed, err := strconv.ParseInt(rawBefore, 10, 64)
 		if err != nil || parsed < 0 {
@@ -1073,15 +1073,60 @@ func (s *Server) handleListThreadMessages(w http.ResponseWriter, r *http.Request
 		}
 		afterSentAt = parsed
 	}
+	if rawAround := strings.TrimSpace(q.Get("around_sent_at")); rawAround != "" {
+		parsed, err := strconv.ParseInt(rawAround, 10, 64)
+		if err != nil || parsed <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_around_sent_at", "around_sent_at must be a positive integer")
+			return
+		}
+		aroundSentAt = parsed
+	}
+	aroundMsgID := strings.TrimSpace(q.Get("around_msg_id"))
+	if (aroundSentAt > 0 || aroundMsgID != "") && (beforeSentAt > 0 || afterSentAt > 0) {
+		writeError(w, http.StatusBadRequest, "invalid_pagination_params", "around_sent_at and around_msg_id cannot be combined with before_sent_at or after_sent_at")
+		return
+	}
+
+	if aroundSentAt > 0 || aroundMsgID != "" {
+		messages, hasMoreOlder, hasMoreNewer, anchorMsgID, err := s.loadThreadMessagesAroundDTO(r.Context(), accountID, threadID, limit, aroundSentAt, aroundMsgID)
+		if errors.Is(err, errAnchorMessageNotFound) {
+			writeError(w, http.StatusNotFound, "message_not_found", "Anchor message not found")
+			return
+		}
+		if err != nil {
+			s.writeInternalError(w, "messages_list_failed", "Failed to load messages", err)
+			return
+		}
+		resp := map[string]any{
+			keyMessages:      messages,
+			keyHasMore:       hasMoreOlder || hasMoreNewer,
+			"has_more_older": hasMoreOlder,
+			"has_more_newer": hasMoreNewer,
+		}
+		if anchorMsgID != "" {
+			resp["anchor_msg_id"] = anchorMsgID
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 
 	messages, hasMore, err := s.loadThreadMessagesPageDTO(r.Context(), accountID, threadID, limit, beforeSentAt, afterSentAt)
 	if err != nil {
 		s.writeInternalError(w, "messages_list_failed", "Failed to load messages", err)
 		return
 	}
+	hasMoreOlder := false
+	hasMoreNewer := false
+	if afterSentAt > 0 && beforeSentAt == 0 {
+		hasMoreNewer = hasMore
+	} else {
+		hasMoreOlder = hasMore
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		keyMessages: messages,
-		keyHasMore:  hasMore,
+		keyMessages:      messages,
+		keyHasMore:       hasMore,
+		"has_more_older": hasMoreOlder,
+		"has_more_newer": hasMoreNewer,
 	})
 }
 
@@ -1447,7 +1492,7 @@ func (s *Server) queryThreadMessagesRaw(ctx context.Context, accountID, threadID
 	isAfterAsc := afterSentAt > 0 && beforeSentAt == 0
 	var fullQuery string
 	if isAfterAsc {
-		fullQuery = baseSelect + ` AND sent_at > ? ORDER BY sent_at ASC LIMIT ?`
+		fullQuery = baseSelect + ` AND sent_at > ? ORDER BY sent_at ASC, id ASC LIMIT ?`
 		args = append(args, afterSentAt, limit+1)
 	} else {
 		innerQuery := baseSelect
@@ -1459,9 +1504,9 @@ func (s *Server) queryThreadMessagesRaw(ctx context.Context, accountID, threadID
 			innerQuery += ` AND sent_at > ?`
 			args = append(args, afterSentAt)
 		}
-		innerQuery += ` ORDER BY sent_at DESC LIMIT ?`
+		innerQuery += ` ORDER BY sent_at DESC, id DESC LIMIT ?`
 		args = append(args, limit+1)
-		fullQuery = `SELECT * FROM (` + innerQuery + `) ORDER BY sent_at ASC`
+		fullQuery = `SELECT * FROM (` + innerQuery + `) ORDER BY sent_at ASC, id ASC`
 	}
 
 	rows, err := s.db.SQL().QueryContext(ctx, fullQuery, args...)
@@ -1555,19 +1600,76 @@ func (s *Server) loadThreadMessagesDTO(ctx context.Context, accountID, threadID 
 	return msgs, err
 }
 
-func (s *Server) loadThreadMessagesPageDTO(ctx context.Context, accountID, threadID string, limit int, beforeSentAt, afterSentAt int64) ([]map[string]any, bool, error) {
-	if limit <= 0 || limit > maxInboxMessagesLimit {
-		limit = defaultInboxMessagesLimit
-	}
-	var ownUID string
-	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COALESCE(zalo_uid, '') FROM zalo_accounts WHERE id = ?`, accountID).Scan(&ownUID)
+var errAnchorMessageNotFound = errors.New("anchor message not found")
 
-	pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles := s.loadPinnedBoardMatchers(ctx, accountID, threadID)
-	rawMsgs, msgIDs, uidList, hasMore, err := s.queryThreadMessagesRaw(ctx, accountID, threadID, limit, beforeSentAt, afterSentAt, pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles)
-	if err != nil {
-		return nil, false, err
+func scanRawThreadMsgRow(rows *sql.Rows, pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles map[string]struct{}) (rawThreadMsgRow, bool, error) {
+	var r rawThreadMsgRow
+	if err := rows.Scan(
+		&r.id, &r.aid, &r.tid, &r.zMsgID, &r.cliMsgID, &r.senderUID, &r.senderName,
+		&r.msgType, &r.contentText, &r.mediaExtract, &r.isSelf, &r.isBot, &r.sentAt,
+		&r.replyToMsgID, &r.replyQuoteJSON, &r.mentionsJSON, &r.stylesJSON,
+		&r.attsJSON, &r.rawMetaJSON, &r.reactsJSON,
+		&r.isRecalled, &r.recalledAt, &r.recalledBy, &r.recallPreserved,
+		&r.isDeletedLocal, &r.isPinned, &r.deliveryStatus, &r.seenByJSON, &r.ttlMs, &r.urgency,
+	); err != nil {
+		return rawThreadMsgRow{}, false, err
 	}
+	if zalo.IsControlMessage(r.msgType, r.contentText) {
+		return rawThreadMsgRow{}, false, nil
+	}
+	effectivePinned := r.isPinned == 1
+	if !effectivePinned {
+		if r.zMsgID != "" {
+			_, effectivePinned = pinnedBoardMsgIDs[r.zMsgID]
+		}
+		if !effectivePinned && r.cliMsgID != "" {
+			_, effectivePinned = pinnedBoardCliIDs[r.cliMsgID]
+		}
+		if !effectivePinned && r.id != "" {
+			_, effectivePinned = pinnedBoardMsgIDs[r.id]
+		}
+		if !effectivePinned {
+			if trimmed := strings.TrimSpace(r.contentText); trimmed != "" {
+				_, effectivePinned = pinnedBoardTitles[trimmed]
+			}
+		}
+	}
+	r.effectivePinned = effectivePinned
+	return r, true, nil
+}
 
+func collectRawMsgMetadata(rawMsgs []rawThreadMsgRow) ([]string, []string) {
+	msgIDs := make([]string, len(rawMsgs))
+	uidSet := make(map[string]struct{}, 16)
+	uidList := make([]string, 0, 16)
+	addUID := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		if _, dup := uidSet[u]; !dup {
+			uidSet[u] = struct{}{}
+			uidList = append(uidList, u)
+		}
+	}
+	for i, r := range rawMsgs {
+		msgIDs[i] = r.id
+		if r.isSelf == 0 {
+			addUID(r.senderUID)
+		}
+		if r.replyQuoteJSON != "" && r.replyQuoteJSON != "{}" {
+			var rq struct {
+				SenderUID string `json:"sender_uid"`
+			}
+			if json.Unmarshal([]byte(r.replyQuoteJSON), &rq) == nil && rq.SenderUID != "" {
+				addUID(rq.SenderUID)
+			}
+		}
+	}
+	return msgIDs, uidList
+}
+
+func (s *Server) buildThreadMessageDTOs(ctx context.Context, accountID, threadID, ownUID string, rawMsgs []rawThreadMsgRow, msgIDs, uidList []string) []map[string]any {
 	blobLookup := s.batchLoadMessageBlobs(ctx, accountID, msgIDs)
 	contactNames := s.loadActorNamesForThread(ctx, accountID, threadID, ownUID, uidList)
 	quoteCache := make(map[string]quoteMsgAuthorFallback)
@@ -1589,7 +1691,165 @@ func (s *Server) loadThreadMessagesPageDTO(ctx context.Context, accountID, threa
 		}
 		messages[i] = dto
 	}
-	return messages, hasMore, nil
+	return messages
+}
+
+func (s *Server) loadThreadMessagesPageDTO(ctx context.Context, accountID, threadID string, limit int, beforeSentAt, afterSentAt int64) ([]map[string]any, bool, error) {
+	if limit <= 0 || limit > maxInboxMessagesLimit {
+		limit = defaultInboxMessagesLimit
+	}
+	var ownUID string
+	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COALESCE(zalo_uid, '') FROM zalo_accounts WHERE id = ?`, accountID).Scan(&ownUID)
+
+	pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles := s.loadPinnedBoardMatchers(ctx, accountID, threadID)
+	rawMsgs, msgIDs, uidList, hasMore, err := s.queryThreadMessagesRaw(ctx, accountID, threadID, limit, beforeSentAt, afterSentAt, pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles)
+	if err != nil {
+		return nil, false, err
+	}
+	return s.buildThreadMessageDTOs(ctx, accountID, threadID, ownUID, rawMsgs, msgIDs, uidList), hasMore, nil
+}
+
+func (s *Server) loadThreadMessagesAroundDTO(ctx context.Context, accountID, threadID string, limit int, aroundSentAt int64, aroundMsgID string) ([]map[string]any, bool, bool, string, error) {
+	if limit <= 0 || limit > maxInboxMessagesLimit {
+		limit = defaultInboxMessagesLimit
+	}
+
+	var (
+		anchorSentAt int64
+		anchorID     string
+		anchorOutID  string
+	)
+	if aroundMsgID != "" {
+		var id, zMsgID, msgType, contentText string
+		var sentAt int64
+		err := s.db.SQL().QueryRowContext(ctx, `
+			SELECT id, zalo_msg_id, sent_at, msg_type, content_text
+			FROM messages
+			WHERE account_id = ? AND thread_id = ? AND is_deleted_local = 0
+			  AND (id = ? OR zalo_msg_id = ? OR cli_msg_id = ?)
+			ORDER BY sent_at DESC, id DESC
+			LIMIT 1
+		`, accountID, threadID, aroundMsgID, aroundMsgID, aroundMsgID).Scan(&id, &zMsgID, &sentAt, &msgType, &contentText)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && zalo.IsControlMessage(msgType, contentText)) {
+			return nil, false, false, "", errAnchorMessageNotFound
+		}
+		if err != nil {
+			return nil, false, false, "", err
+		}
+		anchorSentAt = sentAt
+		anchorID = id
+		anchorOutID = firstNonEmptyStr(strings.TrimSpace(zMsgID), id)
+	} else {
+		resolveAnchor := func(predicate, order string) (int64, string, string, bool, error) {
+			rows, err := s.db.SQL().QueryContext(ctx, `
+				SELECT id, zalo_msg_id, sent_at, msg_type, content_text
+				FROM messages
+				WHERE account_id = ? AND thread_id = ? AND is_deleted_local = 0 AND `+predicate+`
+				ORDER BY `+order+`
+				LIMIT 16
+			`, accountID, threadID, aroundSentAt)
+			if err != nil {
+				return 0, "", "", false, err
+			}
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+				var id, zMsgID, mt, ct string
+				var ts int64
+				if scanErr := rows.Scan(&id, &zMsgID, &ts, &mt, &ct); scanErr != nil {
+					return 0, "", "", false, scanErr
+				}
+				if zalo.IsControlMessage(mt, ct) {
+					continue
+				}
+				return ts, id, firstNonEmptyStr(strings.TrimSpace(zMsgID), id), true, nil
+			}
+			return 0, "", "", false, rows.Err()
+		}
+		ts, id, outID, found, err := resolveAnchor("sent_at >= ?", "sent_at ASC, id ASC")
+		if err != nil {
+			return nil, false, false, "", err
+		}
+		if !found {
+			ts, id, outID, found, err = resolveAnchor("sent_at < ?", "sent_at DESC, id DESC")
+			if err != nil {
+				return nil, false, false, "", err
+			}
+		}
+		if !found {
+			return []map[string]any{}, false, false, "", nil
+		}
+		anchorSentAt = ts
+		anchorID = id
+		anchorOutID = outID
+	}
+
+	pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles := s.loadPinnedBoardMatchers(ctx, accountID, threadID)
+	const baseSelect = `
+		SELECT id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name,
+		       msg_type, content_text, media_extract, is_self, is_bot_sent, sent_at,
+		       reply_to_msg_id, reply_quote_json, mentions_json, styles_json,
+		       attachments_json, raw_meta_json, reactions_json,
+		       is_recalled, recalled_at, recalled_by, recall_preserved,
+		       is_deleted_local, is_pinned, delivery_status, seen_by_json, ttl_ms, urgency
+		FROM messages
+		WHERE account_id = ? AND thread_id = ? AND is_deleted_local = 0
+	`
+	queryPartition := func(predicate, order string, want int) ([]rawThreadMsgRow, bool, error) {
+		fetchLimit := want + 17
+		rows, err := s.db.SQL().QueryContext(ctx,
+			baseSelect+` AND `+predicate+` ORDER BY `+order+` LIMIT ?`,
+			accountID, threadID, anchorSentAt, anchorSentAt, anchorID, fetchLimit,
+		)
+		if err != nil {
+			return nil, false, err
+		}
+		defer func() { _ = rows.Close() }()
+
+		out := make([]rawThreadMsgRow, 0, min(want+1, 64))
+		hasMore := false
+		for rows.Next() {
+			r, keep, scanErr := scanRawThreadMsgRow(rows, pinnedBoardMsgIDs, pinnedBoardCliIDs, pinnedBoardTitles)
+			if scanErr != nil {
+				return nil, false, scanErr
+			}
+			if !keep {
+				continue
+			}
+			if len(out) >= want {
+				hasMore = true
+				break
+			}
+			out = append(out, r)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, false, err
+		}
+		return out, hasMore, nil
+	}
+
+	half := max(1, (limit+1)/2)
+	newerLimit := max(0, limit-half)
+
+	olderDesc, hasMoreOlder, err := queryPartition(`(sent_at < ? OR (sent_at = ? AND id <= ?))`, `sent_at DESC, id DESC`, half)
+	if err != nil {
+		return nil, false, false, "", err
+	}
+	newerAsc, hasMoreNewer, err := queryPartition(`(sent_at > ? OR (sent_at = ? AND id > ?))`, `sent_at ASC, id ASC`, newerLimit)
+	if err != nil {
+		return nil, false, false, "", err
+	}
+
+	slices.Reverse(olderDesc)
+	rawMsgs := make([]rawThreadMsgRow, 0, len(olderDesc)+len(newerAsc))
+	rawMsgs = append(rawMsgs, olderDesc...)
+	rawMsgs = append(rawMsgs, newerAsc...)
+
+	var ownUID string
+	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COALESCE(zalo_uid, '') FROM zalo_accounts WHERE id = ?`, accountID).Scan(&ownUID)
+
+	msgIDs, uidList := collectRawMsgMetadata(rawMsgs)
+	messages := s.buildThreadMessageDTOs(ctx, accountID, threadID, ownUID, rawMsgs, msgIDs, uidList)
+	return messages, hasMoreOlder, hasMoreNewer, anchorOutID, nil
 }
 
 func (s *Server) loadPinnedBoardMatchers(ctx context.Context, accountID, threadID string) (msgIDs, cliIDs, titles map[string]struct{}) {
@@ -1827,9 +2087,11 @@ func (s *Server) buildMessageDTO(
 				}
 				thumbBid := ""
 				thumbStaticBid := ""
-				if atts[i].Kind == kindSticker && ref.PrimaryStatus == blobStatusStored {
-					thumbBid = ref.PrimaryBlobID
-					thumbStaticBid = ref.StaticStickerBlob
+				if atts[i].Kind == kindSticker && (atts[i].ThumbURL == "" || atts[i].ThumbURL == atts[i].URL || ref.StaticStickerBlob != "") {
+					if ref.PrimaryStatus == blobStatusStored {
+						thumbBid = ref.PrimaryBlobID
+						thumbStaticBid = ref.StaticStickerBlob
+					}
 				} else if ref.ThumbStatus == blobStatusStored {
 					thumbBid = ref.ThumbBlobID
 				}
@@ -2644,6 +2906,11 @@ func (s *Server) persistAndBroadcastOutboundMessageWithClientID(
 		if n, _ := res.RowsAffected(); n > 0 {
 			if allowFTS && strings.TrimSpace(contentText) != "" {
 				_ = storage.InsertMessageFTS(ctx, s.db.SQL(), msgID, accountID, threadID, contentText, "")
+			}
+			if !zalo.IsEncryptedMsgType(msgType) && !zalo.IsEncryptedE2EEPayload(contentText) && !zalo.IsControlMessage(msgType, contentText) {
+				if searchDoc := storage.BuildInboxSearchDocument(contentText, "", attsJSON); searchDoc != "" {
+					_ = storage.InsertInboxMessageFTS(ctx, s.db.SQL(), msgID, accountID, threadID, searchDoc)
+				}
 			}
 			if s.mediaArchiver != nil && len(cleanAtts) > 0 {
 				archiveAtts := make([]zalo.AttachmentMeta, 0, len(cleanAtts))

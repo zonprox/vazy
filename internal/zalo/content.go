@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -765,6 +766,125 @@ func ParseWireContent(msgType string, raw []byte) (string, []AttachmentMeta) {
 	return text, atts
 }
 
+// WireDebugSummary captures zero-PII structural metadata about an incoming Zalo wire payload
+// for runtime debug diagnostics. Field names intentionally avoid sensitive substrings.
+type WireDebugSummary struct {
+	MsgType        string   `json:"msg_type"`
+	IsJSON         bool     `json:"is_json"`
+	TopFields      []string `json:"top_fields,omitempty"`
+	ParamsFields   []string `json:"params_fields,omitempty"`
+	HasWebP        bool     `json:"has_webp"`
+	PStickerType   int64    `json:"p_sticker_type,omitempty"`
+	Action         string   `json:"action,omitempty"`
+	URLHost        string   `json:"url_host,omitempty"`
+	URLExt         string   `json:"url_ext,omitempty"`
+	ParsedAttKinds []string `json:"parsed_att_kinds,omitempty"`
+	ParsedAttCount int      `json:"parsed_att_count"`
+	IsEncrypted    bool     `json:"is_encrypted"`
+}
+
+// InspectWireStructure extracts structural metadata (sorted field names, action, sticker
+// flags, and sanitized URL host/extension) without exposing message text, credentials, or
+// query strings.
+func InspectWireStructure(msgType string, raw []byte) WireDebugSummary {
+	summary := WireDebugSummary{
+		MsgType: strings.TrimSpace(msgType),
+	}
+	_, atts, isEnc := ParseWireContentFull(msgType, raw)
+	summary.IsEncrypted = isEnc
+	summary.ParsedAttCount = len(atts)
+	if len(atts) > 0 {
+		kinds := make([]string, len(atts))
+		for i, a := range atts {
+			kinds[i] = a.Type
+		}
+		summary.ParsedAttKinds = kinds
+	}
+	if isEnc {
+		return summary
+	}
+
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == jsonNullLiteral {
+		return summary
+	}
+	unwrapped := unwrapQuotedString(trimmed)
+	if !strings.HasPrefix(unwrapped, "{") {
+		return summary
+	}
+
+	var topMap map[string]jsontext.Value
+	if err := json.Unmarshal([]byte(unwrapped), &topMap); err != nil {
+		return summary
+	}
+	summary.IsJSON = true
+	if len(topMap) > 0 {
+		fields := make([]string, 0, len(topMap))
+		for k := range topMap {
+			fields = append(fields, k)
+		}
+		slices.Sort(fields)
+		summary.TopFields = fields
+	}
+
+	if rawAction, ok := topMap["action"]; ok {
+		var actionStr string
+		if json.Unmarshal(rawAction, &actionStr) == nil {
+			summary.Action = strings.TrimSpace(actionStr)
+		}
+	}
+
+	var paramsMap map[string]jsontext.Value
+	if rawParams, ok := topMap[wireKeyParams]; ok {
+		paramsStr := unwrapJSONString(rawParams)
+		if strings.HasPrefix(paramsStr, "{") && json.Unmarshal([]byte(paramsStr), &paramsMap) == nil && len(paramsMap) > 0 {
+			fields := make([]string, 0, len(paramsMap))
+			for k := range paramsMap {
+				fields = append(fields, k)
+			}
+			slices.Sort(fields)
+			summary.ParamsFields = fields
+		}
+	}
+
+	var webpURL string
+	for _, rawWebp := range []jsontext.Value{paramsMap["webp"], topMap["webp"]} {
+		webpStr := unwrapJSONString(rawWebp)
+		if webpStr == "" || webpStr == jsonNullLiteral {
+			continue
+		}
+		summary.HasWebP = true
+		if wm, ok := parseWireWebpMeta(rawWebp); ok && webpURL == "" {
+			webpURL = strings.TrimSpace(wm.URL)
+		}
+	}
+
+	var objPType, extraPType flexInt64
+	if rawVal, ok := topMap["pStickerType"]; ok {
+		_ = json.Unmarshal(rawVal, &objPType)
+	}
+	if rawVal, ok := paramsMap["pStickerType"]; ok {
+		_ = json.Unmarshal(rawVal, &extraPType)
+	}
+	summary.PStickerType = resolvePStickerType(objPType, topMap["jcp"], extraPType, paramsMap["jcp"])
+
+	var href string
+	if rawHref, ok := topMap["href"]; ok {
+		var s string
+		if json.Unmarshal(rawHref, &s) == nil {
+			href = strings.TrimSpace(s)
+		}
+	}
+	if urlCand := firstNonEmptyString(webpURL, href); urlCand != "" {
+		if u, err := url.Parse(urlCand); err == nil {
+			summary.URLHost = strings.ToLower(strings.TrimSpace(u.Hostname()))
+			summary.URLExt = strings.ToLower(path.Ext(u.Path))
+		}
+	}
+
+	return summary
+}
+
 // ParseWireContentFull parses a Zalo wire content payload and also reports whether the payload
 // is an undecryptable Signal E2EE message (in which case text is cleared and isEncrypted is true).
 func ParseWireContentFull(msgType string, raw []byte) (string, []AttachmentMeta, bool) {
@@ -855,55 +975,62 @@ func ParseWireContentFull(msgType string, raw []byte) (string, []AttachmentMeta,
 		StickerSpriteURL string              `json:"stickerSpriteUrl"`
 		ThumbURL         string              `json:"thumbUrl"`
 		URI              string              `json:"uri"`
+		Webp             jsontext.Value      `json:"webp"`
+		Jcp              jsontext.Value      `json:"jcp"`
+		PStickerType     flexInt64           `json:"pStickerType"`
 	}
 	if err := json.Unmarshal([]byte(unwrapped), &obj); err != nil {
 		return unwrapped, nil, false
 	}
 
 	var extra struct {
-		FileSize    flexInt64           `json:"fileSize"`
-		Width       flexInt64           `json:"width"`
-		Height      flexInt64           `json:"height"`
-		Duration    flexInt64           `json:"duration"`
-		HD          string              `json:"hd"`
-		OriURL      string              `json:"oriUrl"`
-		RawURL      string              `json:"rawUrl"`
-		FileName    string              `json:"fileName"`
-		Address     string              `json:"address"`
-		Name        string              `json:"name"`
-		Title       string              `json:"title"`
-		UID         wire.FlexibleString `json:"uid"`
-		UserID      wire.FlexibleString `json:"userId"`
-		ContactUID  wire.FlexibleString `json:"contactUid"`
-		ID          wire.FlexibleString `json:"id"`
-		DisplayName string              `json:"displayName"`
-		DName       string              `json:"dName"`
-		ZaloName    string              `json:"zaloName"`
-		Phone       string              `json:"phone"`
-		PhoneNumber string              `json:"phoneNumber"`
-		QRCodeURL   string              `json:"qrCodeUrl"`
-		QRURL       string              `json:"qrUrl"`
-		Avatar      string              `json:"avatar"`
-		AvatarURL   string              `json:"avatarUrl"`
-		Thumb       string              `json:"thumb"`
-		IsBusiness  jsontext.Value      `json:"isBusiness"`
-		IsBiz       jsontext.Value      `json:"isBiz"`
-		BinBank     string              `json:"binBank"`
-		BankBin     string              `json:"bankBin"`
-		NumAccBank  string              `json:"numAccBank"`
-		BankNumber  string              `json:"bankNumber"`
-		NameAcc     string              `json:"nameAcc"`
-		NameAccBank string              `json:"nameAccBank"`
-		HolderName  string              `json:"holderName"`
-		BankName    string              `json:"bankName"`
-		Amount      jsontext.Value      `json:"amount"`
-		Note        string              `json:"note"`
-		Content     string              `json:"content"`
-		Latitude    jsontext.Value      `json:"latitude"`
-		Lat         jsontext.Value      `json:"lat"`
-		Longitude   jsontext.Value      `json:"longitude"`
-		Lon         jsontext.Value      `json:"lon"`
-		Lng         jsontext.Value      `json:"lng"`
+		FileSize     flexInt64           `json:"fileSize"`
+		Width        flexInt64           `json:"width"`
+		Height       flexInt64           `json:"height"`
+		Duration     flexInt64           `json:"duration"`
+		HD           string              `json:"hd"`
+		OriURL       string              `json:"oriUrl"`
+		RawURL       string              `json:"rawUrl"`
+		FileName     string              `json:"fileName"`
+		Address      string              `json:"address"`
+		Name         string              `json:"name"`
+		Title        string              `json:"title"`
+		UID          wire.FlexibleString `json:"uid"`
+		UserID       wire.FlexibleString `json:"userId"`
+		ContactUID   wire.FlexibleString `json:"contactUid"`
+		ID           wire.FlexibleString `json:"id"`
+		DisplayName  string              `json:"displayName"`
+		DName        string              `json:"dName"`
+		ZaloName     string              `json:"zaloName"`
+		Phone        string              `json:"phone"`
+		PhoneNumber  string              `json:"phoneNumber"`
+		QRCodeURL    string              `json:"qrCodeUrl"`
+		QRURL        string              `json:"qrUrl"`
+		Avatar       string              `json:"avatar"`
+		AvatarURL    string              `json:"avatarUrl"`
+		Thumb        string              `json:"thumb"`
+		IsBusiness   jsontext.Value      `json:"isBusiness"`
+		IsBiz        jsontext.Value      `json:"isBiz"`
+		BinBank      string              `json:"binBank"`
+		BankBin      string              `json:"bankBin"`
+		NumAccBank   string              `json:"numAccBank"`
+		BankNumber   string              `json:"bankNumber"`
+		NameAcc      string              `json:"nameAcc"`
+		NameAccBank  string              `json:"nameAccBank"`
+		HolderName   string              `json:"holderName"`
+		BankName     string              `json:"bankName"`
+		Amount       jsontext.Value      `json:"amount"`
+		Note         string              `json:"note"`
+		Content      string              `json:"content"`
+		Latitude     jsontext.Value      `json:"latitude"`
+		Lat          jsontext.Value      `json:"lat"`
+		Longitude    jsontext.Value      `json:"longitude"`
+		Lon          jsontext.Value      `json:"lon"`
+		Lng          jsontext.Value      `json:"lng"`
+		Webp         jsontext.Value      `json:"webp"`
+		Jcp          jsontext.Value      `json:"jcp"`
+		PStickerType flexInt64           `json:"pStickerType"`
+		Action       string              `json:"action"`
 	}
 	paramsStr := unwrapJSONString(obj.Params)
 	if strings.HasPrefix(paramsStr, "{") {
@@ -972,6 +1099,20 @@ func ParseWireContentFull(msgType string, raw []byte) (string, []AttachmentMeta,
 			FileName: safeTitle,
 			Payload:  payload,
 		}}, false
+	}
+
+	if customStickerAtt, isCustomSticker := parseWireCustomPhotoSticker(
+		msgType,
+		firstNonEmptyString(obj.Action, extra.Action),
+		obj.Title,
+		obj.Description,
+		firstNonEmptyString(obj.Href, extra.HD, extra.OriURL, extra.RawURL),
+		firstNonEmptyString(obj.Thumb, extra.Thumb, obj.ThumbURL),
+		obj.Webp, obj.Jcp, obj.PStickerType,
+		extra.Webp, extra.Jcp, extra.PStickerType,
+		obj.Width, obj.Height,
+	); isCustomSticker {
+		return "", []AttachmentMeta{customStickerAtt}, false
 	}
 
 	mediaURL := firstNonEmptyString(obj.Href, extra.HD, extra.OriURL, extra.RawURL, obj.Thumb)
@@ -1453,4 +1594,128 @@ func firstNonEmptyString(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+type wireWebpMeta struct {
+	Width  flexInt64 `json:"width"`
+	Height flexInt64 `json:"height"`
+	URL    string    `json:"url"`
+}
+
+type wireJcpMeta struct {
+	PStickerType flexInt64 `json:"pStickerType"`
+}
+
+func parseWireWebpMeta(raw jsontext.Value) (wireWebpMeta, bool) {
+	s := unwrapJSONString(raw)
+	if !strings.HasPrefix(s, "{") {
+		return wireWebpMeta{}, false
+	}
+	var meta wireWebpMeta
+	if err := json.Unmarshal([]byte(s), &meta); err != nil {
+		return wireWebpMeta{}, false
+	}
+	return meta, true
+}
+
+func parseWireJcpMeta(raw jsontext.Value) (wireJcpMeta, bool) {
+	s := unwrapJSONString(raw)
+	if !strings.HasPrefix(s, "{") {
+		return wireJcpMeta{}, false
+	}
+	var meta wireJcpMeta
+	if err := json.Unmarshal([]byte(s), &meta); err != nil {
+		return wireJcpMeta{}, false
+	}
+	return meta, true
+}
+
+func resolvePStickerType(objPType flexInt64, objJcp jsontext.Value, extraPType flexInt64, extraJcp jsontext.Value) int64 {
+	if extraJcpMeta, ok := parseWireJcpMeta(extraJcp); ok && extraJcpMeta.PStickerType > 0 {
+		return int64(extraJcpMeta.PStickerType)
+	}
+	if objJcpMeta, ok := parseWireJcpMeta(objJcp); ok && objJcpMeta.PStickerType > 0 {
+		return int64(objJcpMeta.PStickerType)
+	}
+	if extraPType > 0 {
+		return int64(extraPType)
+	}
+	if objPType > 0 {
+		return int64(objPType)
+	}
+	return 0
+}
+
+func parseWireCustomPhotoSticker(
+	msgType, action, title, desc, href, thumb string,
+	objWebp, objJcp jsontext.Value, objPStickerType flexInt64,
+	extraWebp, extraJcp jsontext.Value, extraPStickerType, width, height flexInt64,
+) (AttachmentMeta, bool) {
+	extraWebpMeta, _ := parseWireWebpMeta(extraWebp)
+	objWebpMeta, _ := parseWireWebpMeta(objWebp)
+	webpURL := firstNonEmptyString(extraWebpMeta.URL, objWebpMeta.URL)
+	pStickerType := resolvePStickerType(objPStickerType, objJcp, extraPStickerType, extraJcp)
+
+	lowType := strings.ToLower(strings.TrimSpace(msgType))
+	isPhotoOrStickerMsg := lowType == "" ||
+		lowType == "chat.photo" ||
+		lowType == attKindPhoto ||
+		lowType == "chat.sticker" ||
+		lowType == attKindSticker
+
+	if pStickerType != 1 {
+		if webpURL == "" || !isPhotoOrStickerMsg {
+			return AttachmentMeta{}, false
+		}
+		lowAction := strings.ToLower(strings.TrimSpace(action))
+		if strings.HasPrefix(lowAction, "recommender.") ||
+			strings.HasPrefix(lowAction, "recommend.") ||
+			strings.HasPrefix(lowAction, "recommended.") ||
+			lowAction == "show.profile" ||
+			strings.HasPrefix(lowAction, "zinstant.") {
+			return AttachmentMeta{}, false
+		}
+		if strings.TrimSpace(title) != "" && strings.TrimSpace(desc) != "" {
+			return AttachmentMeta{}, false
+		}
+		if mediaCand := firstNonEmptyString(href, thumb); mediaCand != "" {
+			inferred := inferWireAttachmentType(msgType, action, mediaCand, firstNonEmptyString(thumb, href), strings.TrimSpace(title), strings.TrimSpace(desc))
+			if inferred != attKindImage && inferred != attKindSticker {
+				return AttachmentMeta{}, false
+			}
+		}
+	}
+
+	animatedURL := firstNonEmptyString(webpURL, href, thumb)
+	if animatedURL == "" {
+		return AttachmentMeta{}, false
+	}
+	thumbURL := firstNonEmptyString(thumb, href, animatedURL)
+
+	w := int(width)
+	if w <= 0 {
+		w = int(extraWebpMeta.Width)
+	}
+	if w <= 0 {
+		w = int(objWebpMeta.Width)
+	}
+	h := int(height)
+	if h <= 0 {
+		h = int(extraWebpMeta.Height)
+	}
+	if h <= 0 {
+		h = int(objWebpMeta.Height)
+	}
+
+	return AttachmentMeta{
+		Type:     attKindSticker,
+		URL:      animatedURL,
+		ThumbURL: thumbURL,
+		Width:    w,
+		Height:   h,
+		Payload: map[string]any{
+			"custom_sticker": true,
+			"p_sticker_type": pStickerType,
+		},
+	}, true
 }

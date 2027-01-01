@@ -54,6 +54,7 @@ import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
 import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { FormattedMessageContent } from "@/components/formatted-message-content";
+import { HighlightedCodeBlock } from "@/components/highlighted-code-block";
 import { Alert, AlertAction, AlertTitle } from "@/components/ui/alert";
 import { AspectRatio } from "@/components/ui/aspect-ratio";
 import {
@@ -174,6 +175,8 @@ import {
   sanitizeSameOriginMediaUrl,
 } from "@/lib/media-url";
 import { isPreviewableDocument } from "@/lib/doc-preview";
+import { parseMessageSegments } from "@/lib/message-blocks";
+import { HighlightSearchText } from "@/lib/search-highlight";
 import { resolveTextStyleClass } from "@/lib/text-style-colors";
 import {
   getReactionLabel,
@@ -189,6 +192,7 @@ interface RichMessageRowProps {
   isLastInGroup: boolean;
   threadType: "user" | "group";
   highlighted: boolean;
+  highlightQuery?: string | undefined;
   isPinned?: boolean;
   preserveRecalled?: boolean;
   showLinkPreviews?: boolean;
@@ -258,18 +262,58 @@ function parseFiniteCoord(raw: unknown): number {
 // Rich Formatted Text Renderer (TextStyle + @Mentions)
 // ============================================================================
 
+function renderMessageTextWithHighlight(
+  text: string,
+  highlightQuery?: string,
+): React.ReactNode {
+  const q = highlightQuery?.trim();
+  if (!q) {
+    return <FormattedMessageContent text={text} />;
+  }
+  const segments = parseMessageSegments(text);
+  if (segments.length === 1 && segments[0]?.type === "text") {
+    return (
+      <span className="whitespace-pre-wrap">
+        <HighlightSearchText text={segments[0].content} query={q} />
+      </span>
+    );
+  }
+  return (
+    <div className="flex min-w-0 flex-col gap-2.5">
+      {segments.map((segment, idx) =>
+        segment.type === "code" ? (
+          <HighlightedCodeBlock
+            key={`code-${idx}`}
+            code={segment.content}
+            language={segment.language || null}
+            title={segment.language || null}
+            size="sm"
+            wrap
+            contentClassName="max-h-72"
+          />
+        ) : (
+          <p key={`text-${idx}`} className="whitespace-pre-wrap">
+            <HighlightSearchText text={segment.content} query={q} />
+          </p>
+        ),
+      )}
+    </div>
+  );
+}
+
 function renderStyledSegments(
   text: string,
   styles: MessageStyleDTO[] | undefined,
   mentions: MessageMentionDTO[] | undefined,
   isSelf: boolean,
   mentionAliasByUid?: Readonly<Record<string, string>>,
+  highlightQuery?: string,
 ): React.ReactNode {
   if (!text) return null;
   const styleList = styles ?? [];
   const mentionList = mentions ?? [];
   if (styleList.length === 0 && mentionList.length === 0) {
-    return <FormattedMessageContent text={text} />;
+    return renderMessageTextWithHighlight(text, highlightQuery);
   }
 
   const boundaries = new Set<number>([0, text.length]);
@@ -320,9 +364,9 @@ function renderStyledSegments(
       : "";
 
     const contentNode = matchedMention ? (
-      slice
+      <HighlightSearchText text={slice} query={highlightQuery} />
     ) : (
-      <FormattedMessageContent text={slice} />
+      renderMessageTextWithHighlight(slice, highlightQuery)
     );
 
     const combined = cn(...activeStyles, mentionClass);
@@ -1342,6 +1386,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   isLastInGroup,
   threadType,
   highlighted,
+  highlightQuery,
   isPinned = false,
   preserveRecalled = true,
   showLinkPreviews = true,
@@ -1576,8 +1621,11 @@ export const RichMessageRow = React.memo(function RichMessageRow({
         );
       case "sticker":
       case "gif": {
-        const mediaUrl = att.url || att.thumb_url || "";
         const isSticker = att.kind === "sticker";
+        const mediaUrl =
+          isSticker && prefersReducedMotion && att.thumb_url && att.thumb_url !== att.url
+            ? att.thumb_url
+            : att.url || att.thumb_url || "";
         if (isExpired) {
           return (
             <Attachment key={key} state="idle" size="sm">
@@ -1838,7 +1886,12 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               </CardTitle>
             </CardHeader>
             <CardContent className="select-text">
-              <p className="text-xs whitespace-pre-wrap">{att.title || att.description || message.content_text}</p>
+              <p className="text-xs whitespace-pre-wrap">
+                <HighlightSearchText
+                  text={att.title || att.description || message.content_text}
+                  query={highlightQuery}
+                />
+              </p>
             </CardContent>
           </Card>
         );
@@ -1901,7 +1954,9 @@ export const RichMessageRow = React.memo(function RichMessageRow({
               {isExpired ? <ClockIcon aria-hidden="true" /> : <FileIcon aria-hidden="true" />}
             </AttachmentMedia>
             <AttachmentContent>
-              <AttachmentTitle>{displayName}</AttachmentTitle>
+              <AttachmentTitle>
+                <HighlightSearchText text={displayName} query={highlightQuery} />
+              </AttachmentTitle>
               <AttachmentDescription>
                 {isExpired
                   ? t.inbox.mediaExpired
@@ -2765,6 +2820,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                           message.mentions,
                           effectiveIsSelf,
                           mentionAliasByUid,
+                          highlightQuery,
                         )}
                       </BubbleContent>
                       {hasReactions ? (
@@ -2889,7 +2945,9 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                       </AttachmentMedia>
                       <AttachmentContent>
                         <AttachmentTitle>{t.inbox.attachmentLabel}</AttachmentTitle>
-                        <AttachmentDescription>{message.media_extract}</AttachmentDescription>
+                        <AttachmentDescription>
+                          <HighlightSearchText text={message.media_extract} query={highlightQuery} />
+                        </AttachmentDescription>
                       </AttachmentContent>
                     </Attachment>
                   ) : null}

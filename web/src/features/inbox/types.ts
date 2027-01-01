@@ -47,6 +47,7 @@ export interface QueuedAttachment {
   state: "uploading" | "done" | "error";
   errorMessage?: string;
   attachment?: MessageAttachmentDTO;
+  rawFile?: File;
 }
 
 export interface TypingState {

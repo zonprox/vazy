@@ -698,6 +698,27 @@ export const zaloApi = {
         { method: "POST", body: JSON.stringify(body) },
       ),
 
+    sendCustomSticker: (
+      accountId: string,
+      threadId: string,
+      file: File,
+      opts?: { ttl_ms?: number; signal?: AbortSignal },
+    ) => {
+      const formData = new FormData();
+      formData.append("file", file);
+      if (opts?.ttl_ms !== undefined && opts.ttl_ms > 0) {
+        formData.append("ttl_ms", String(opts.ttl_ms));
+      }
+      return requestJSON<{ message: MessageDTO }>(
+        `${acctBase(accountId)}/threads/${encodeURIComponent(threadId)}/send-custom-sticker`,
+        {
+          method: "POST",
+          body: formData,
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        },
+      );
+    },
+
     getMessageStatus: (
       accountId: string,
       threadId: string,

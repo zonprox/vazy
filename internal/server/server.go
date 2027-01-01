@@ -22,7 +22,9 @@ import (
 	"vazy/internal/approval"
 	"vazy/internal/auth"
 	"vazy/internal/config"
+	"vazy/internal/logging"
 	"vazy/internal/mediaarchive"
+	"vazy/internal/mediacodec"
 	"vazy/internal/netguard"
 	"vazy/internal/policy"
 	"vazy/internal/storage"
@@ -54,12 +56,13 @@ type Dependencies struct {
 	Registry       *ai.Registry
 	WSHub          *WSHub
 	Logger         *slog.Logger
-	StaticFS       fs.FS                   // Optional override; defaults to EmbeddedWebDist()
-	Fetcher        *netguard.Fetcher       // Optional override; defaults to netguard.NewFetcher()
-	MediaVault     *mediavault.Vault       // Optional encrypted media blob vault
-	MediaArchiver  *mediaarchive.Archiver  // Optional 2-tier media archive worker pool
-	StorageService *storage.StorageService // Optional storage, quota, and cleanup service
-	CacheRegistry  storage.CacheRegistry   // Optional unified RAM cache registry
+	DebugCtrl      *logging.DebugController // Optional runtime debug mode controller
+	StaticFS       fs.FS                    // Optional override; defaults to EmbeddedWebDist()
+	Fetcher        *netguard.Fetcher        // Optional override; defaults to netguard.NewFetcher()
+	MediaVault     *mediavault.Vault        // Optional encrypted media blob vault
+	MediaArchiver  *mediaarchive.Archiver   // Optional 2-tier media archive worker pool
+	StorageService *storage.StorageService  // Optional storage, quota, and cleanup service
+	CacheRegistry  storage.CacheRegistry    // Optional unified RAM cache registry
 }
 
 type qrSessionState struct {
@@ -87,6 +90,9 @@ type Server struct {
 	registry      *ai.Registry
 	wsHub         *WSHub
 	logger        *slog.Logger
+	debugCtrl     *logging.DebugController
+	ownsDebugCtrl bool
+	debugCtrlMu   sync.Mutex
 	headers       *HeaderPolicy
 	spa           *SPAHandler
 	mux           *http.ServeMux
@@ -103,9 +109,10 @@ type Server struct {
 	qrMu       sync.RWMutex
 	qrSessions map[string]qrSessionState
 
-	uploadMu        sync.Mutex
-	uploadSlots     map[string]chan struct{}
-	globalUploadSem chan struct{}
+	uploadMu         sync.Mutex
+	uploadSlots      map[string]chan struct{}
+	globalUploadSem  chan struct{}
+	customStickerSem chan struct{}
 
 	previewSem chan struct{}
 
@@ -154,6 +161,12 @@ func New(deps Dependencies) (*Server, error) {
 	wsHub := deps.WSHub
 	if wsHub == nil {
 		wsHub = NewWSHub(logger)
+	}
+	debugCtrl := deps.DebugCtrl
+	ownsDebugCtrl := false
+	if debugCtrl == nil {
+		debugCtrl = logging.NewDebugController(slog.LevelInfo)
+		ownsDebugCtrl = true
 	}
 
 	staticFS := deps.StaticFS
@@ -205,6 +218,8 @@ func New(deps Dependencies) (*Server, error) {
 		registry:              deps.Registry,
 		wsHub:                 wsHub,
 		logger:                logger,
+		debugCtrl:             debugCtrl,
+		ownsDebugCtrl:         ownsDebugCtrl,
 		headers:               headers,
 		spa:                   spa,
 		mux:                   http.NewServeMux(),
@@ -220,6 +235,7 @@ func New(deps Dependencies) (*Server, error) {
 		qrSessions:            make(map[string]qrSessionState),
 		uploadSlots:           make(map[string]chan struct{}),
 		globalUploadSem:       make(chan struct{}, maxConcurrentUploadsGlobal),
+		customStickerSem:      make(chan struct{}, mediacodec.CustomStickerEncodeConcurrency),
 		previewSem:            make(chan struct{}, 2),
 		blobTouchPending:      make(map[string]int64),
 		blobTouchLast:         make(map[string]int64),
@@ -327,6 +343,9 @@ func (s *Server) InvalidateChatSettingsCache(_ string) {
 // Close cancels background server goroutines (e.g. QR watchers) and active WebSocket streams,
 // waiting for background tasks to exit.
 func (s *Server) Close() {
+	if s.ownsDebugCtrl && s.debugCtrl != nil {
+		s.debugCtrl.Close()
+	}
 	if s.wsHub != nil {
 		s.wsHub.DisconnectAll()
 	}
@@ -428,6 +447,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/settings/storage/cleanup", s.authedMutationAPI(s.handleCleanupStorage))
 	s.mux.HandleFunc("GET /api/v1/audit-logs", s.authedAPI(s.handleListAuditLogs))
 	s.mux.HandleFunc("GET /api/v1/system/status", s.authedAPI(s.handleGetSystemStatus))
+	s.mux.HandleFunc("GET /api/v1/settings/debug", s.authedAPI(s.handleGetDebugSettings))
+	s.mux.HandleFunc("PUT /api/v1/settings/debug", s.authedMutationAPI(s.handleUpdateDebugSettings))
+	s.mux.HandleFunc("GET /api/v1/system/debug-logs", s.authedAPI(s.handleListDebugLogs))
+	s.mux.HandleFunc("DELETE /api/v1/system/debug-logs", s.authedMutationAPI(s.handleClearDebugLogs))
 
 	// Connections Hub: Personal Zalo Accounts
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts", s.authedAPI(s.handleListZaloAccounts))
@@ -457,6 +480,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-voice", s.authedMutationAPI(s.handleSendVoice))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-link", s.authedMutationAPI(s.handleSendLink))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-sticker", s.authedMutationAPI(s.handleSendSticker))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-custom-sticker", s.authedMultipartOrJSONAPI(s.handleSendCustomSticker))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-card", s.authedMutationAPI(s.handleSendCard))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-bank-card", s.authedMutationAPI(s.handleSendBankCard))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-gif", s.authedMutationAPI(s.handleSendGIF))
@@ -614,9 +638,11 @@ func (s *Server) registerRoutes() {
 
 	// Unified Inbox
 	s.mux.HandleFunc("GET /api/v1/inbox/threads", s.authedAPI(s.handleListInboxThreads))
+	s.mux.HandleFunc("GET /api/v1/inbox/messages/search", s.authedAPI(s.handleSearchInboxMessages))
 	s.mux.HandleFunc("GET /api/v1/inbox/recalled", s.authedAPI(s.handleListRecalledMessages))
 	s.mux.HandleFunc("GET /api/v1/inbox/threads/{account_id}/{thread_id}", s.authedAPI(s.handleGetInboxThread))
 	s.mux.HandleFunc("GET /api/v1/inbox/threads/{account_id}/{thread_id}/messages", s.authedAPI(s.handleListThreadMessages))
+	s.mux.HandleFunc("GET /api/v1/inbox/threads/{account_id}/{thread_id}/messages/search", s.authedAPI(s.handleSearchThreadMessages))
 	s.mux.HandleFunc("POST /api/v1/inbox/threads/{account_id}/{thread_id}/messages", s.authedMutationAPI(s.handleSendThreadMessage))
 	s.mux.HandleFunc("POST /api/v1/inbox/threads/{account_id}/{thread_id}/ai-draft", s.authedMutationAPI(s.handleDraftThreadReplies))
 

@@ -127,6 +127,17 @@ type SendBankCardInput struct {
 	TTL        int64
 }
 
+// SendCustomStickerInput captures parameters for SendCustomSticker.
+type SendCustomStickerInput struct {
+	ThreadID        string
+	ThreadType      string // "user" | "group"
+	AnimatedWebPURL string
+	StaticThumbURL  string
+	Width           int
+	Height          int
+	TTL             int64
+}
+
 // UploadAttachment uploads an image, video, or file attachment for a 1-1 or group thread
 // using dynamic chunk sizing from session.SharefileSettings.ChunkSizeFile and WS cmd 601 callback awaiting
 // for async file/video uploads.
@@ -769,6 +780,87 @@ func (c *Client) SendBankCard(ctx context.Context, in SendBankCardInput) (string
 		"destType":    destType,
 	}
 	data, err := c.DoClassEncryptedPOST(ctx, svcZimsg, "/api/transfer/card", antiban.ClassWrite, in.ThreadID, params)
+	if err != nil {
+		return "", err
+	}
+	var res struct {
+		MsgID wire.FlexibleString `json:"msgId"`
+	}
+	if err := json.Unmarshal(data, &res); err == nil && res.MsgID != "" {
+		return string(res.MsgID), nil
+	}
+	return cliID, nil
+}
+
+// SendCustomSticker sends a custom animated or static WebP sticker via file[0]
+// /api/message/photo_url (1-1) or /api/group/photo_url (group).
+func (c *Client) SendCustomSticker(ctx context.Context, in SendCustomStickerInput) (string, error) {
+	threadID := strings.TrimSpace(in.ThreadID)
+	animatedURL := strings.TrimSpace(in.AnimatedWebPURL)
+	thumbURL := strings.TrimSpace(in.StaticThumbURL)
+	if threadID == "" || animatedURL == "" || thumbURL == "" {
+		return "", errors.New("thread_id, animated_webp_url, and static_thumb_url must not be empty")
+	}
+	if in.Width <= 0 || in.Height <= 0 {
+		return "", errors.New("width and height must be positive")
+	}
+
+	webpJSON, err := json.Marshal(map[string]any{
+		paramWidth:  in.Width,
+		paramHeight: in.Height,
+		"url":       animatedURL,
+	})
+	if err != nil {
+		return "", err
+	}
+	jcpJSON, err := json.Marshal(map[string]any{
+		"pStickerType": 1,
+	})
+	if err != nil {
+		return "", err
+	}
+	extJSON, err := json.Marshal(map[string]any{
+		"sType":     0,
+		paramWidth:  in.Width,
+		paramHeight: in.Height,
+	})
+	if err != nil {
+		return "", err
+	}
+	propsJSON, err := json.Marshal(map[string]any{
+		"color":   -1,
+		"size":    -1,
+		paramType: 3,
+		"subType": 0,
+		"ext":     string(extJSON),
+	})
+	if err != nil {
+		return "", err
+	}
+
+	cliID := newClientID()
+	path := "/api/message/photo_url"
+	params := map[string]any{
+		"oriUrl":      animatedURL,
+		"hdUrl":       animatedURL,
+		"thumbUrl":    thumbURL,
+		paramWidth:    in.Width,
+		paramHeight:   in.Height,
+		"webp":        string(webpJSON),
+		"jcp":         string(jcpJSON),
+		"properties":  string(propsJSON),
+		paramClientID: cliID,
+		paramTTL:      in.TTL,
+		paramToID:     threadID,
+	}
+	if in.ThreadType == threadTypeGroup {
+		path = "/api/group/photo_url"
+		delete(params, paramToID)
+		params[paramGroupID] = threadID
+		params["visibility"] = 0
+	}
+
+	data, err := c.DoClassEncryptedPOST(ctx, svcFile, path, antiban.ClassWrite, threadID, params)
 	if err != nil {
 		return "", err
 	}

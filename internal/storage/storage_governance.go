@@ -1885,6 +1885,9 @@ func (s *StorageService) purgeMessageBatch(ctx context.Context, ids []string) (i
 	if err := DeleteMessageFTSBatch(ctx, tx, ids); err != nil {
 		return 0, fmt.Errorf("delete message_fts: %w", err)
 	}
+	if err := DeleteInboxMessageFTSBatch(ctx, tx, ids); err != nil {
+		return 0, fmt.Errorf("delete inbox_message_fts: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM message_vectors
 		WHERE rowid IN (SELECT vec_rowid FROM message_vector_index WHERE msg_id IN (SELECT value FROM json_each(?)))

@@ -1,12 +1,18 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 type migration struct {
@@ -891,6 +897,32 @@ CREATE INDEX IF NOT EXISTS idx_media_blobs_storage_key ON media_blobs(storage_ke
 			return err
 		},
 	},
+	{
+		version: 7,
+		fn: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `
+CREATE VIRTUAL TABLE IF NOT EXISTS inbox_message_fts USING fts5(
+    search_text,
+    content='',
+    contentless_delete=1,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS inbox_message_fts_index (
+    fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+    msg_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbox_fts_acct_thread
+    ON inbox_message_fts_index(account_id, thread_id, fts_rowid);
+`); err != nil {
+				return err
+			}
+			return backfillInboxMessageFTS(ctx, tx)
+		},
+	},
 }
 
 func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -1039,4 +1071,499 @@ func (d *DB) migrateNoFK(ctx context.Context, m migration) error {
 	}
 	d.MarkDirty()
 	return nil
+}
+
+const (
+	inboxBackfillBatchSize   = 500
+	storageJSONNullLiteral   = "null"
+	storageWireKeyParams     = "params"
+	storageMinSignalBytes    = 40
+	storageMinSignalB64Chars = 52
+	storageMaxE2EEInspectLen = 64 << 10
+	storageSignalVersion33   = 0x33
+	storageCurve25519Tag     = 0x05
+	storageCurve25519Len     = 33
+	storageSignalMACLen      = 8
+	storageSenderKeySigLen   = 64
+	storageChainKeyLen       = 32
+)
+
+type inboxBackfillRow struct {
+	id              string
+	accountID       string
+	threadID        string
+	msgType         string
+	contentText     string
+	mediaExtract    string
+	attachmentsJSON string
+	sentAt          int64
+}
+
+func backfillInboxMessageFTS(ctx context.Context, tx *sql.Tx) error {
+	var (
+		lastSentAt int64
+		lastID     string
+		hasCursor  bool
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		batch, err := fetchInboxBackfillBatch(ctx, tx, hasCursor, lastSentAt, lastID, inboxBackfillBatchSize)
+		if err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		last := batch[len(batch)-1]
+		lastSentAt = last.sentAt
+		lastID = last.id
+		hasCursor = true
+
+		for _, row := range batch {
+			if isStorageEncryptedOrControlMessage(row.msgType, row.contentText) {
+				continue
+			}
+			searchDoc := BuildInboxSearchDocument(row.contentText, row.mediaExtract, row.attachmentsJSON)
+			if searchDoc == "" {
+				continue
+			}
+			if err := InsertInboxMessageFTS(ctx, tx, row.id, row.accountID, row.threadID, searchDoc); err != nil {
+				return fmt.Errorf("backfill inbox_message_fts for %s: %w", row.id, err)
+			}
+		}
+	}
+}
+
+func fetchInboxBackfillBatch(ctx context.Context, tx *sql.Tx, hasCursor bool, lastSentAt int64, lastID string, limit int) ([]inboxBackfillRow, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if !hasCursor {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT id, account_id, thread_id, msg_type, content_text, media_extract, attachments_json, sent_at
+			FROM messages
+			WHERE is_deleted_local = 0
+			  AND msg_type != 'e2ee'
+			  AND LOWER(msg_type) NOT IN ('chat.delete', 'chat.del', 'chat.undo', 'chat.reaction')
+			  AND (is_recalled = 0 OR recall_preserved = 1)
+			ORDER BY sent_at ASC, id ASC
+			LIMIT ?
+		`, limit)
+	} else {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT id, account_id, thread_id, msg_type, content_text, media_extract, attachments_json, sent_at
+			FROM messages
+			WHERE is_deleted_local = 0
+			  AND msg_type != 'e2ee'
+			  AND LOWER(msg_type) NOT IN ('chat.delete', 'chat.del', 'chat.undo', 'chat.reaction')
+			  AND (is_recalled = 0 OR recall_preserved = 1)
+			  AND (sent_at > ? OR (sent_at = ? AND id > ?))
+			ORDER BY sent_at ASC, id ASC
+			LIMIT ?
+		`, lastSentAt, lastSentAt, lastID, limit)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query inbox backfill batch: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]inboxBackfillRow, 0, limit)
+	for rows.Next() {
+		var r inboxBackfillRow
+		if scanErr := rows.Scan(
+			&r.id, &r.accountID, &r.threadID, &r.msgType,
+			&r.contentText, &r.mediaExtract, &r.attachmentsJSON, &r.sentAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("scan inbox backfill row: %w", scanErr)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate inbox backfill batch: %w", err)
+	}
+	return out, nil
+}
+
+// isStorageEncryptedOrControlMessage keeps internal/storage decoupled from internal/zalo
+// while filtering E2EE ciphertexts and Zalo control packets during Migration v7 backfill.
+func isStorageEncryptedOrControlMessage(msgType, contentText string) bool {
+	if isStorageEncryptedMsgType(msgType) {
+		return true
+	}
+	if isStorageControlPayload(msgType, contentText) {
+		return true
+	}
+	return isStorageEncryptedE2EEPayload(contentText)
+}
+
+func isStorageEncryptedMsgType(msgType string) bool {
+	low := strings.ToLower(strings.TrimSpace(msgType))
+	if low == "" {
+		return false
+	}
+	return low == "e2ee" ||
+		low == "e2e" ||
+		strings.HasSuffix(low, ".e2e") ||
+		strings.HasSuffix(low, ".e2ee") ||
+		strings.HasSuffix(low, "_e2e") ||
+		strings.HasSuffix(low, "_e2ee") ||
+		strings.Contains(low, "encrypted")
+}
+
+func unwrapStorageQuotedString(s string) string {
+	unwrapped := strings.TrimSpace(s)
+	for range 2 {
+		if !strings.HasPrefix(unwrapped, `"`) {
+			break
+		}
+		var out string
+		if err := json.Unmarshal([]byte(unwrapped), &out); err != nil {
+			break
+		}
+		unwrapped = strings.TrimSpace(out)
+	}
+	return unwrapped
+}
+
+func isStorageControlPayload(msgType, raw string) bool {
+	mt := strings.ToLower(strings.TrimSpace(msgType))
+	switch mt {
+	case "chat.delete", "chat.del", "chat.undo", "chat.reaction":
+		return true
+	}
+	unwrapped := unwrapStorageQuotedString(raw)
+	if unwrapped == "" {
+		return false
+	}
+	switch unwrapped[0] {
+	case '[':
+		var items []struct {
+			GlobalDelMsgID jsontext.Value `json:"globalDelMsgId"`
+			ClientDelMsgID jsontext.Value `json:"clientDelMsgId"`
+		}
+		if err := json.Unmarshal([]byte(unwrapped), &items); err != nil || len(items) == 0 {
+			return false
+		}
+		for _, it := range items {
+			if len(bytes.TrimSpace(it.GlobalDelMsgID)) == 0 && len(bytes.TrimSpace(it.ClientDelMsgID)) == 0 {
+				return false
+			}
+		}
+		return true
+	case '{':
+		var probe struct {
+			GlobalDelMsgID jsontext.Value   `json:"globalDelMsgId"`
+			ClientDelMsgID jsontext.Value   `json:"clientDelMsgId"`
+			DeleteMsg      jsontext.Value   `json:"deleteMsg"`
+			GlobalMsgID    jsontext.Value   `json:"globalMsgId"`
+			CliMsgID       jsontext.Value   `json:"cliMsgId"`
+			MsgID          jsontext.Value   `json:"msgId"`
+			RealMsgID      jsontext.Value   `json:"realMsgId"`
+			RMsg           []jsontext.Value `json:"rMsg"`
+			RIcon          string           `json:"rIcon"`
+			RType          *int             `json:"rType"`
+		}
+		if err := json.Unmarshal([]byte(unwrapped), &probe); err != nil {
+			return false
+		}
+		if len(bytes.TrimSpace(probe.GlobalDelMsgID)) > 0 || len(bytes.TrimSpace(probe.ClientDelMsgID)) > 0 {
+			return true
+		}
+		delMsg := bytes.TrimSpace(probe.DeleteMsg)
+		if len(delMsg) > 0 && !bytes.Equal(delMsg, []byte(storageJSONNullLiteral)) {
+			if delMsg[0] == '{' {
+				return true
+			}
+			if bytes.Equal(delMsg, []byte("0")) && (len(bytes.TrimSpace(probe.GlobalMsgID)) > 0 ||
+				len(bytes.TrimSpace(probe.CliMsgID)) > 0 ||
+				len(bytes.TrimSpace(probe.MsgID)) > 0 ||
+				len(bytes.TrimSpace(probe.RealMsgID)) > 0) {
+				return true
+			}
+		}
+		if len(probe.RMsg) > 0 && (probe.RIcon != "" || probe.RType != nil) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStorageEncryptedE2EEPayload(raw string) bool {
+	s := unwrapStorageQuotedString(raw)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "{") {
+		return containsStorageEncryptedE2EEObject([]byte(s), 0)
+	}
+	return isStorageRawSignalE2EE(s)
+}
+
+func isStorageKnownE2EEField(key string) bool {
+	switch key {
+	case "id", "stickerId", "catId", "cateId", "type", "extInfo",
+		"href", "thumb", "title", "description", "text", storageWireKeyParams,
+		"hd", "oriUrl", "rawUrl", "fileName", "uri", "stickerUrl",
+		"stickerWebpUrl", "stickerSpriteUrl", "thumbUrl", "address":
+		return true
+	default:
+		return false
+	}
+}
+
+func containsStorageEncryptedE2EEObject(raw []byte, depth int) bool {
+	if depth > 2 {
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || len(trimmed) > storageMaxE2EEInspectLen || trimmed[0] != '{' {
+		return false
+	}
+	var fields map[string]jsontext.Value
+	if err := json.Unmarshal(trimmed, &fields); err != nil || len(fields) == 0 {
+		return false
+	}
+	for k, v := range fields {
+		if !isStorageKnownE2EEField(k) {
+			continue
+		}
+		vt := bytes.TrimSpace(v)
+		if len(vt) == 0 || bytes.Equal(vt, []byte(storageJSONNullLiteral)) {
+			continue
+		}
+		if vt[0] == '"' {
+			var strVal string
+			if err := json.Unmarshal(vt, &strVal); err != nil {
+				continue
+			}
+			strVal = strings.TrimSpace(strVal)
+			if strVal == "" {
+				continue
+			}
+			if isStorageRawSignalE2EE(strVal) {
+				return true
+			}
+			if k == storageWireKeyParams && strings.HasPrefix(strVal, "{") && containsStorageEncryptedE2EEObject([]byte(strVal), depth+1) {
+				return true
+			}
+			continue
+		}
+		if k == storageWireKeyParams && vt[0] == '{' && containsStorageEncryptedE2EEObject(vt, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStorageRawSignalE2EE(raw string) bool {
+	s := unwrapStorageQuotedString(raw)
+	if len(s) < storageMinSignalB64Chars || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	decoded, err := decodeStorageBase64(s)
+	if err != nil || len(decoded) < storageMinSignalBytes {
+		return false
+	}
+	switch decoded[0] {
+	case 0x03:
+		return isStoragePreKeySignalMessage(decoded[1:])
+	case 0x02:
+		return isStorageSignalMessage(decoded[1:])
+	case 0x01:
+		return isStorageSignalMessage(decoded[1:]) || isStoragePreKeySignalMessage(decoded[1:])
+	case 0x04:
+		return isStorageSenderKeyMessage(decoded[1:])
+	case 0x05:
+		return isStorageSenderKeyDistributionMessage(decoded[1:])
+	case storageSignalVersion33:
+		return isStorageSignalMessage(decoded) ||
+			isStoragePreKeySignalMessage(decoded) ||
+			isStorageSenderKeyMessage(decoded) ||
+			isStorageSenderKeyDistributionMessage(decoded)
+	default:
+		return false
+	}
+}
+
+func decodeStorageBase64(s string) ([]byte, error) {
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	return base64.RawURLEncoding.DecodeString(s)
+}
+
+func isStorageSignalMessage(buf []byte) bool {
+	if len(buf) < 1+storageCurve25519Len+4+storageSignalMACLen || buf[0] != storageSignalVersion33 {
+		return false
+	}
+	body := buf[1 : len(buf)-storageSignalMACLen]
+	var hasRatchetKey, hasCounter, hasCiphertext bool
+	for len(body) > 0 {
+		num, typ, n := protowire.ConsumeTag(body)
+		if n < 0 {
+			return false
+		}
+		body = body[n:]
+		switch {
+		case num == 1 && typ == protowire.BytesType:
+			v, m := protowire.ConsumeBytes(body)
+			if m < 0 || len(v) != storageCurve25519Len || v[0] != storageCurve25519Tag {
+				return false
+			}
+			hasRatchetKey = true
+			body = body[m:]
+		case (num == 2 || num == 3) && typ == protowire.VarintType:
+			_, m := protowire.ConsumeVarint(body)
+			if m < 0 {
+				return false
+			}
+			if num == 2 {
+				hasCounter = true
+			}
+			body = body[m:]
+		case num == 4 && typ == protowire.BytesType:
+			v, m := protowire.ConsumeBytes(body)
+			if m < 0 || len(v) == 0 {
+				return false
+			}
+			hasCiphertext = true
+			body = body[m:]
+		default:
+			return false
+		}
+	}
+	return hasRatchetKey && hasCounter && hasCiphertext
+}
+
+func isStoragePreKeySignalMessage(buf []byte) bool {
+	if len(buf) < 1+2*(storageCurve25519Len+2)+storageCurve25519Len || buf[0] != storageSignalVersion33 {
+		return false
+	}
+	body := buf[1:]
+	var hasBaseKey, hasIdentityKey, hasInnerMsg bool
+	for len(body) > 0 {
+		num, typ, n := protowire.ConsumeTag(body)
+		if n < 0 {
+			return false
+		}
+		body = body[n:]
+		switch {
+		case (num == 1 || num == 5 || num == 6) && typ == protowire.VarintType:
+			_, m := protowire.ConsumeVarint(body)
+			if m < 0 {
+				return false
+			}
+			body = body[m:]
+		case (num == 2 || num == 3) && typ == protowire.BytesType:
+			v, m := protowire.ConsumeBytes(body)
+			if m < 0 || len(v) != storageCurve25519Len || v[0] != storageCurve25519Tag {
+				return false
+			}
+			if num == 2 {
+				hasBaseKey = true
+			} else {
+				hasIdentityKey = true
+			}
+			body = body[m:]
+		case num == 4 && typ == protowire.BytesType:
+			v, m := protowire.ConsumeBytes(body)
+			if m < 0 || !isStorageSignalMessage(v) {
+				return false
+			}
+			hasInnerMsg = true
+			body = body[m:]
+		default:
+			return false
+		}
+	}
+	return hasBaseKey && hasIdentityKey && hasInnerMsg
+}
+
+func isStorageSenderKeyMessage(buf []byte) bool {
+	if len(buf) < 1+6+storageSenderKeySigLen || buf[0] != storageSignalVersion33 {
+		return false
+	}
+	body := buf[1 : len(buf)-storageSenderKeySigLen]
+	var hasID, hasIter, hasCiphertext bool
+	for len(body) > 0 {
+		num, typ, n := protowire.ConsumeTag(body)
+		if n < 0 {
+			return false
+		}
+		body = body[n:]
+		switch {
+		case (num == 1 || num == 2) && typ == protowire.VarintType:
+			_, m := protowire.ConsumeVarint(body)
+			if m < 0 {
+				return false
+			}
+			if num == 1 {
+				hasID = true
+			} else {
+				hasIter = true
+			}
+			body = body[m:]
+		case num == 3 && typ == protowire.BytesType:
+			v, m := protowire.ConsumeBytes(body)
+			if m < 0 || len(v) == 0 {
+				return false
+			}
+			hasCiphertext = true
+			body = body[m:]
+		default:
+			return false
+		}
+	}
+	return hasID && hasIter && hasCiphertext
+}
+
+func isStorageSenderKeyDistributionMessage(buf []byte) bool {
+	if len(buf) < 1+storageChainKeyLen+storageCurve25519Len+6 || buf[0] != storageSignalVersion33 {
+		return false
+	}
+	body := buf[1:]
+	var hasID, hasIter, hasChainKey, hasSigningKey bool
+	for len(body) > 0 {
+		num, typ, n := protowire.ConsumeTag(body)
+		if n < 0 {
+			return false
+		}
+		body = body[n:]
+		switch {
+		case (num == 1 || num == 2) && typ == protowire.VarintType:
+			_, m := protowire.ConsumeVarint(body)
+			if m < 0 {
+				return false
+			}
+			if num == 1 {
+				hasID = true
+			} else {
+				hasIter = true
+			}
+			body = body[m:]
+		case num == 3 && typ == protowire.BytesType:
+			v, m := protowire.ConsumeBytes(body)
+			if m < 0 || len(v) != storageChainKeyLen {
+				return false
+			}
+			hasChainKey = true
+			body = body[m:]
+		case num == 4 && typ == protowire.BytesType:
+			v, m := protowire.ConsumeBytes(body)
+			if m < 0 || len(v) != storageCurve25519Len || v[0] != storageCurve25519Tag {
+				return false
+			}
+			hasSigningKey = true
+			body = body[m:]
+		default:
+			return false
+		}
+	}
+	return hasID && hasIter && hasChainKey && hasSigningKey
 }

@@ -589,7 +589,7 @@ func (a *Archiver) enqueueAttachments(ctx context.Context, accountID, messageID 
 			a.ensureAndQueueBlob(ctx, accountID, messageID, idx, rolePrimary, scopeAcct, primaryKind, primaryURL, att.Width, att.Height, att.Duration, pinnedRecall, forceHigh, nowSec)
 		}
 
-		if thumbURL != "" && thumbURL != primaryURL && primaryKind != kindSticker {
+		if thumbURL != "" && thumbURL != primaryURL {
 			a.ensureAndQueueBlob(ctx, accountID, messageID, idx, roleThumb, accountID, kindThumb, thumbURL, att.Width, att.Height, 0, pinnedRecall, forceHigh, nowSec)
 		}
 	}

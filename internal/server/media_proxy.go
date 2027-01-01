@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/netip"
@@ -670,7 +671,34 @@ func (l *lazyArchiveResponseWriter) finalizeEmpty() {
 	}
 }
 
-func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, accountID string, payload MediaProxyPayload, rangeHeader string, staticOnly, rejectsRawJXL, varyAccept bool) bool {
+func (s *Server) logMediaProxyDecision(
+	ctx context.Context,
+	cacheHit, archiveHit, acceptJXL, jxlRewritten bool,
+	detectedMIME string,
+	statusCode int,
+	targetURL string,
+) {
+	if s.logger == nil || !s.logger.Enabled(ctx, slog.LevelDebug) {
+		return
+	}
+	var targetHost, targetExt string
+	if u, err := url.Parse(strings.TrimSpace(targetURL)); err == nil {
+		targetHost = strings.ToLower(strings.TrimSpace(u.Hostname()))
+		targetExt = strings.ToLower(path.Ext(u.Path))
+	}
+	s.logger.Debug("media proxy decision",
+		"cache_hit", cacheHit,
+		"archive_hit", archiveHit,
+		"accept_jxl", acceptJXL,
+		"jxl_rewritten", jxlRewritten,
+		"detected_mime", detectedMIME,
+		"status_code", statusCode,
+		"target_host", targetHost,
+		"target_ext", targetExt,
+	)
+}
+
+func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, accountID string, payload MediaProxyPayload, rangeHeader string, staticOnly, rejectsRawJXL, varyAccept, acceptsJXL, jxlRewritten bool) bool {
 	if s.mediaVault == nil {
 		return false
 	}
@@ -690,10 +718,12 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 		if hit, ok := s.mediaCache.get(archiveCacheKey, time.Now()); ok {
 			if rejectsRawJXL && strings.EqualFold(hit.mime, "image/jxl") {
 				w.Header().Set("Vary", "Accept")
+				s.logMediaProxyDecision(r.Context(), true, true, acceptsJXL, jxlRewritten, hit.mime, http.StatusNotAcceptable, payload.URL)
 				writeError(w, http.StatusNotAcceptable, "unsupported_image_format", "Browser does not accept image/jxl")
 				return true
 			}
 			s.touchBlobAccessAsync(r.Context(), effectiveBlobID)
+			s.logMediaProxyDecision(r.Context(), true, true, acceptsJXL, jxlRewritten, hit.mime, http.StatusOK, payload.URL)
 			writeInlineMediaResponse(w, hit.mime, hit.data, varyAccept || strings.EqualFold(hit.mime, "image/jxl"))
 			return true
 		}
@@ -714,6 +744,7 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 		LIMIT 1
 	`, effectiveBlobID, accountID).Scan(&blobAcct, &shaHex, &mimeType, &byteSize, &storageKey, &status)
 	if err == nil && status == blobStatusExpired {
+		s.logMediaProxyDecision(r.Context(), false, true, acceptsJXL, jxlRewritten, mimeType, http.StatusGone, payload.URL)
 		writeError(w, http.StatusGone, "media_expired", "Media expired on upstream CDN")
 		return true
 	}
@@ -726,11 +757,13 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 	}
 	if rejectsRawJXL && strings.EqualFold(mimeType, "image/jxl") {
 		w.Header().Set("Vary", "Accept")
+		s.logMediaProxyDecision(r.Context(), false, true, acceptsJXL, jxlRewritten, mimeType, http.StatusNotAcceptable, payload.URL)
 		writeError(w, http.StatusNotAcceptable, "unsupported_image_format", "Browser does not accept image/jxl")
 		return true
 	}
 	forceAttachment := payload.DL || isForceAttachmentRiskyMIME(mimeType)
 	if !payload.DL && !isSafeInlineMediaMIME(mimeType) && !isForceAttachmentRiskyMIME(mimeType) {
+		s.logMediaProxyDecision(r.Context(), false, true, acceptsJXL, jxlRewritten, mimeType, http.StatusUnsupportedMediaType, payload.URL)
 		writeError(w, http.StatusUnsupportedMediaType, "disallowed_media_type", "Unsupported media content type")
 		return true
 	}
@@ -739,9 +772,11 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 	if rangeErr != nil {
 		if errors.Is(rangeErr, mediavault.ErrRangeUnsatisfiable) {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", byteSize))
+			s.logMediaProxyDecision(r.Context(), false, true, acceptsJXL, jxlRewritten, mimeType, http.StatusRequestedRangeNotSatisfiable, payload.URL)
 			writeError(w, http.StatusRequestedRangeNotSatisfiable, "range_not_satisfiable", "Requested range not satisfiable")
 			return true
 		}
+		s.logMediaProxyDecision(r.Context(), false, true, acceptsJXL, jxlRewritten, mimeType, http.StatusBadRequest, payload.URL)
 		writeError(w, http.StatusBadRequest, "invalid_range", "Invalid Range header")
 		return true
 	}
@@ -759,6 +794,7 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 				return false
 			}
 			s.logger.Warn("mediaarchive read static fallback failed", "blob_id", effectiveBlobID, "error", readErr)
+			s.logMediaProxyDecision(r.Context(), false, true, acceptsJXL, jxlRewritten, mimeImagePNG, http.StatusBadGateway, payload.URL)
 			writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived media")
 			return true
 		}
@@ -772,6 +808,7 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 			s.mediaCache.setOwned(archiveCacheKey, outBytes, mimeImagePNG, time.Now())
 		}
 		s.touchBlobAccessAsync(r.Context(), effectiveBlobID)
+		s.logMediaProxyDecision(r.Context(), false, true, acceptsJXL, jxlRewritten, mimeImagePNG, http.StatusOK, payload.URL)
 		writeInlineMediaResponse(w, mimeImagePNG, outBytes, varyAccept)
 		return true
 	}
@@ -787,12 +824,14 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 				return false
 			}
 			s.logger.Warn("mediaarchive read cached failed", "blob_id", effectiveBlobID, "error", readErr)
+			s.logMediaProxyDecision(r.Context(), false, true, acceptsJXL, jxlRewritten, mimeType, http.StatusBadGateway, payload.URL)
 			writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived media")
 			return true
 		}
 		outBytes := buf.Bytes()
 		s.mediaCache.setOwned(archiveCacheKey, outBytes, mimeType, time.Now())
 		s.touchBlobAccessAsync(r.Context(), effectiveBlobID)
+		s.logMediaProxyDecision(r.Context(), false, true, acceptsJXL, jxlRewritten, mimeType, http.StatusOK, payload.URL)
 		writeInlineMediaResponse(w, mimeType, outBytes, varyAccept || strings.EqualFold(mimeType, "image/jxl"))
 		return true
 	}
@@ -841,12 +880,14 @@ func (s *Server) tryServeFromArchive(w http.ResponseWriter, r *http.Request, acc
 		}
 		if !lw.wroteHeader {
 			s.logger.Warn("mediaarchive read failed", "blob_id", effectiveBlobID, "error", readErr)
+			s.logMediaProxyDecision(r.Context(), false, true, acceptsJXL, jxlRewritten, mimeType, http.StatusBadGateway, payload.URL)
 			writeError(w, http.StatusBadGateway, "media_archive_read_failed", "Failed to read archived media")
 		}
 		return true
 	}
 	lw.finalizeEmpty()
 	s.touchBlobAccessAsync(r.Context(), effectiveBlobID)
+	s.logMediaProxyDecision(r.Context(), false, true, acceptsJXL, jxlRewritten, mimeType, statusCode, payload.URL)
 	return true
 }
 
@@ -992,7 +1033,7 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 	varyAccept := !payload.DL && (hasJXLCompat || isZaloJXL)
 
 	// Archive-First: stream decrypted bytes from MediaVault without touching Zalo CDN.
-	if s.tryServeFromArchive(w, r, accountID, payload, rangeHeader, staticOnly, rejectsRawJXL, varyAccept) {
+	if s.tryServeFromArchive(w, r, accountID, payload, rangeHeader, staticOnly, rejectsRawJXL, varyAccept, acceptsJXL, hasJXLCompat) {
 		return
 	}
 
@@ -1002,6 +1043,7 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 			if varyAccept {
 				w.Header().Set("Vary", "Accept")
 			}
+			s.logMediaProxyDecision(r.Context(), true, false, acceptsJXL, hasJXLCompat, "", goneStatus, fetchURL)
 			writeError(w, goneStatus, "media_expired", "Media expired on upstream CDN")
 			return
 		}
@@ -1024,9 +1066,11 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 		if hit, ok := s.mediaCache.get(cacheKey, time.Now()); ok {
 			if rejectsRawJXL && strings.EqualFold(hit.mime, "image/jxl") {
 				w.Header().Set("Vary", "Accept")
+				s.logMediaProxyDecision(r.Context(), true, false, acceptsJXL, hasJXLCompat, hit.mime, http.StatusNotAcceptable, fetchURL)
 				writeError(w, http.StatusNotAcceptable, "unsupported_image_format", "Browser does not accept image/jxl")
 				return
 			}
+			s.logMediaProxyDecision(r.Context(), true, false, acceptsJXL, hasJXLCompat, hit.mime, http.StatusOK, fetchURL)
 			writeInlineMediaResponse(w, hit.mime, hit.data, varyAccept || strings.EqualFold(hit.mime, "image/jxl"))
 			return
 		}
@@ -1047,10 +1091,12 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if stErr == nil && cached != nil {
+			s.logMediaProxyDecision(r.Context(), false, false, acceptsJXL, hasJXLCompat, cached.mime, http.StatusOK, fetchURL)
 			writeInlineMediaResponse(w, cached.mime, cached.data, varyAccept)
 			return
 		}
 		if stErr != nil && !errors.Is(stErr, errBypassMediaCache) {
+			s.logMediaProxyPayloadFetchDecision(r.Context(), acceptsJXL, hasJXLCompat, fetchURL, stErr)
 			s.writeMediaProxyPayloadFetchError(w, accountID, targetHost, payload.URL, stErr)
 			return
 		}
@@ -1065,6 +1111,7 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if sfErr == nil && cached != nil {
+			s.logMediaProxyDecision(r.Context(), false, false, acceptsJXL, hasJXLCompat, cached.mime, http.StatusOK, fetchURL)
 			writeInlineMediaResponse(w, cached.mime, cached.data, varyAccept || strings.EqualFold(cached.mime, "image/jxl"))
 			return
 		}
@@ -1074,6 +1121,7 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 			hasJXLCompat = false
 			cacheKey = accountID + "\x00" + fetchURL
 			if hit, ok := s.mediaCache.get(cacheKey, time.Now()); ok {
+				s.logMediaProxyDecision(r.Context(), true, false, acceptsJXL, hasJXLCompat, hit.mime, http.StatusOK, fetchURL)
 				writeInlineMediaResponse(w, hit.mime, hit.data, varyAccept || strings.EqualFold(hit.mime, "image/jxl"))
 				return
 			}
@@ -1082,6 +1130,7 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if sfErr == nil && cached != nil {
+				s.logMediaProxyDecision(r.Context(), false, false, acceptsJXL, hasJXLCompat, cached.mime, http.StatusOK, fetchURL)
 				writeInlineMediaResponse(w, cached.mime, cached.data, varyAccept || strings.EqualFold(cached.mime, "image/jxl"))
 				return
 			}
@@ -1091,6 +1140,7 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Vary", "Accept")
 			}
 			if errors.Is(sfErr, errJXLNotAcceptable) {
+				s.logMediaProxyDecision(r.Context(), false, false, acceptsJXL, hasJXLCompat, "image/jxl", http.StatusNotAcceptable, fetchURL)
 				writeError(w, http.StatusNotAcceptable, "unsupported_image_format", "Browser does not accept image/jxl")
 				return
 			}
@@ -1098,6 +1148,7 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 			if hasJXLCompat {
 				goneTarget = fetchURL
 			}
+			s.logMediaProxyPayloadFetchDecision(r.Context(), acceptsJXL, hasJXLCompat, goneTarget, sfErr)
 			s.writeMediaProxyPayloadFetchError(w, accountID, targetHost, goneTarget, sfErr)
 			return
 		}
@@ -1122,11 +1173,12 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 		if hasJXLCompat {
 			goneTarget = fetchURL
 		}
+		s.logMediaProxyPayloadFetchDecision(r.Context(), acceptsJXL, hasJXLCompat, goneTarget, err)
 		s.writeMediaProxyPayloadFetchError(w, accountID, targetHost, goneTarget, err)
 		return
 	}
 	defer func() { _ = streamRes.Body.Close() }()
-	s.writeMediaProxyStream(w, accountID, targetHost, payload, streamRes, rejectsRawJXL, varyAccept)
+	s.writeMediaProxyStream(r.Context(), w, accountID, targetHost, fetchURL, payload, streamRes, rejectsRawJXL, varyAccept, acceptsJXL, hasJXLCompat)
 }
 
 func (s *Server) fetchAndTranscodeZaloSticker(ctx context.Context, cacheKey, targetURL string, frameMs int, staticOnly bool) (*cachedMediaObject, bool, error) {
@@ -1813,6 +1865,27 @@ func (s *Server) writeMediaProxyFetchError(w http.ResponseWriter, accountID, tar
 	s.writeMediaProxyPayloadFetchError(w, accountID, targetHost, "", err)
 }
 
+func (s *Server) logMediaProxyPayloadFetchDecision(ctx context.Context, acceptJXL, jxlRewritten bool, targetURL string, err error) {
+	if s.logger == nil || !s.logger.Enabled(ctx, slog.LevelDebug) {
+		return
+	}
+	statusCode := http.StatusBadGateway
+	var httpErr *netguard.HTTPStatusError
+	switch {
+	case errors.Is(err, netguard.ErrDisallowedURL), errors.Is(err, netguard.ErrDisallowedIP), errors.Is(err, netguard.ErrTooManyRedirects):
+		statusCode = http.StatusForbidden
+	case errors.Is(err, netguard.ErrInvalidRange):
+		statusCode = http.StatusBadRequest
+	case errors.Is(err, netguard.ErrRangeNotSatisfiable):
+		statusCode = http.StatusRequestedRangeNotSatisfiable
+	case errors.Is(err, netguard.ErrTooLarge):
+		statusCode = http.StatusRequestEntityTooLarge
+	case errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusGone):
+		statusCode = httpErr.StatusCode
+	}
+	s.logMediaProxyDecision(ctx, false, false, acceptJXL, jxlRewritten, "", statusCode, targetURL)
+}
+
 func (s *Server) writeMediaProxyPayloadFetchError(w http.ResponseWriter, accountID, targetHost, targetURL string, err error) {
 	var httpErr *netguard.HTTPStatusError
 	switch {
@@ -1837,21 +1910,25 @@ func (s *Server) writeMediaProxyPayloadFetchError(w http.ResponseWriter, account
 	}
 }
 
-func (s *Server) writeMediaProxyStream(w http.ResponseWriter, accountID, targetHost string, payload MediaProxyPayload, streamRes *netguard.StreamResult, rejectsRawJXL, varyAccept bool) {
+func (s *Server) writeMediaProxyStream(ctx context.Context, w http.ResponseWriter, accountID, targetHost, fetchURL string, payload MediaProxyPayload, streamRes *netguard.StreamResult, rejectsRawJXL, varyAccept, acceptsJXL, jxlRewritten bool) {
 	detectedMIME := streamRes.DetectedMIME
 	if varyAccept || strings.EqualFold(detectedMIME, "image/jxl") {
 		w.Header().Set("Vary", "Accept")
 	}
 	if rejectsRawJXL && strings.EqualFold(detectedMIME, "image/jxl") {
+		s.logMediaProxyDecision(ctx, false, false, acceptsJXL, jxlRewritten, detectedMIME, http.StatusNotAcceptable, fetchURL)
 		writeError(w, http.StatusNotAcceptable, "unsupported_image_format", "Browser does not accept image/jxl")
 		return
 	}
 	forceAttachment := payload.DL || isForceAttachmentRiskyMIME(detectedMIME)
 	if !payload.DL && !isSafeInlineMediaMIME(detectedMIME) && !isForceAttachmentRiskyMIME(detectedMIME) {
 		s.logger.Warn("media proxy rejected unsupported MIME", "account_id", accountID, "host", targetHost, "mime", detectedMIME)
+		s.logMediaProxyDecision(ctx, false, false, acceptsJXL, jxlRewritten, detectedMIME, http.StatusUnsupportedMediaType, fetchURL)
 		writeError(w, http.StatusUnsupportedMediaType, "disallowed_media_type", "Unsupported media content type")
 		return
 	}
+
+	s.logMediaProxyDecision(ctx, false, false, acceptsJXL, jxlRewritten, detectedMIME, streamRes.StatusCode, fetchURL)
 
 	h := w.Header()
 	h.Set("Content-Type", detectedMIME)
@@ -2030,12 +2107,13 @@ func (s *Server) handleMediaResign(w http.ResponseWriter, r *http.Request) {
 				if ref.ThumbStatus == blobStatusStored {
 					thumbBid = ref.ThumbBlobID
 				}
-				if u, ok := att[keyURL].(string); ok {
-					recordResolved(u, primaryBid, staticBid, kind == keyFile)
+				attURL, _ := att[keyURL].(string)
+				if attURL != "" {
+					recordResolved(attURL, primaryBid, staticBid, kind == keyFile)
 				}
 				if u, ok := att[keyThumbURL].(string); ok {
 					tStatic := ""
-					if kind == kindSticker {
+					if kind == kindSticker && (u == "" || u == attURL || staticBid != "") {
 						thumbBid = primaryBid
 						tStatic = staticBid
 					}
@@ -2058,7 +2136,7 @@ func (s *Server) handleMediaResign(w http.ResponseWriter, r *http.Request) {
 					}
 					recordResolved(pa.URL, primaryBid, staticBid, pa.Type == keyFile)
 					tStatic := ""
-					if pa.Type == kindSticker {
+					if pa.Type == kindSticker && (pa.ThumbURL == "" || pa.ThumbURL == pa.URL || staticBid != "") {
 						thumbBid = primaryBid
 						tStatic = staticBid
 					}
@@ -2284,7 +2362,7 @@ func isUnlikelySmallInlineImageURL(rawURL string) bool {
 
 func isSafeInlineMediaMIME(m string) bool {
 	switch strings.ToLower(strings.TrimSpace(m)) {
-	case mimeImageJPEG, mimeImagePNG, mimeImageWebP, "image/gif", "image/avif", "image/jxl", "image/heic",
+	case mimeImageJPEG, mimeImagePNG, mimeImageWebP, mimeImageGIF, "image/avif", "image/jxl", "image/heic",
 		mimeVideoMP4,
 		mimeAudioAAC, "audio/mp4", "audio/mpeg", "audio/ogg":
 		return true

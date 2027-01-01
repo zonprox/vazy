@@ -17,13 +17,16 @@ import {
   ShieldAlertIcon,
   SmartphoneIcon,
   SparklesIcon,
+  TerminalIcon,
   WifiIcon,
   WifiOffIcon,
 } from "lucide-react";
 import { AccountColorDot, AccountStatusBadge } from "@/components/account-badge";
 import { AuditLogsTable } from "@/components/audit-logs-table";
 import { CleanupRunsTable } from "@/components/cleanup-runs-table";
+import { CopyButton } from "@/components/copy-button";
 import { CopyableTableRow, FormattedTimestamp } from "@/components/copyable-table-row";
+import { HighlightedCodeBlock } from "@/components/highlighted-code-block";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
 import { MetricCard } from "@/components/metric-card";
@@ -49,6 +52,13 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+} from "@/components/ui/field";
+import {
   Item,
   ItemActions,
   ItemContent,
@@ -58,8 +68,17 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { Progress, ProgressLabel, ProgressValue } from "@/components/ui/progress";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import {
   Table,
   TableBody,
@@ -79,7 +98,10 @@ import {
   selectPluralCategory,
 } from "@/i18n/formatters";
 import {
+  api,
   fetchSystemStatus,
+  type DebugLogEntry,
+  type DebugState,
   type LatencyProbeDTO,
   type Locale,
   type SystemStatusResult,
@@ -97,6 +119,55 @@ const LATENCY_CHART_TOKENS: readonly ChartColorToken[] = [
   "chart-4",
   "chart-5",
 ];
+
+type LogsTab = "audit" | "cleanup" | "debug";
+type DebugDurationMinutes = "15" | "30" | "60";
+
+const DEFAULT_DEBUG_STATE: DebugState = {
+  enabled: false,
+  env_forced: false,
+  expires_at: 0,
+  remaining_sec: 0,
+  buffered_count: 0,
+};
+
+function normalizeDebugState(raw: unknown): DebugState {
+  if (!raw || typeof raw !== "object") {
+    return DEFAULT_DEBUG_STATE;
+  }
+  const obj = raw as Partial<DebugState>;
+  return {
+    enabled: Boolean(obj.enabled),
+    env_forced: Boolean(obj.env_forced),
+    expires_at: typeof obj.expires_at === "number" && Number.isFinite(obj.expires_at) ? obj.expires_at : 0,
+    remaining_sec:
+      typeof obj.remaining_sec === "number" && Number.isFinite(obj.remaining_sec)
+        ? obj.remaining_sec
+        : 0,
+    buffered_count:
+      typeof obj.buffered_count === "number" && Number.isFinite(obj.buffered_count)
+        ? obj.buffered_count
+        : 0,
+  };
+}
+
+function computeRemainingSeconds(state: DebugState): number {
+  if (!state.enabled || state.env_forced) return 0;
+  if (Number.isFinite(state.remaining_sec) && state.remaining_sec > 0) {
+    return Math.ceil(state.remaining_sec);
+  }
+  if (Number.isFinite(state.expires_at) && state.expires_at > Date.now()) {
+    return Math.max(0, Math.ceil((state.expires_at - Date.now()) / 1000));
+  }
+  return 0;
+}
+
+function formatCountdownMMSS(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
 
 function formatMs(ms: number | null, locale: Locale, unitTemplate: string): string {
   if (ms === null || !Number.isFinite(ms)) return "—";
@@ -116,8 +187,22 @@ export default function StatusView() {
   const [initialError, setInitialError] = React.useState<string | null>(null);
   const [refreshError, setRefreshError] = React.useState<string | null>(null);
 
+  const [logsTab, setLogsTab] = React.useState<LogsTab>("audit");
+  const [debugState, setDebugState] = React.useState<DebugState>(DEFAULT_DEBUG_STATE);
+  const [debugDuration, setDebugDuration] = React.useState<DebugDurationMinutes>("30");
+  const [countdownSec, setCountdownSec] = React.useState(0);
+  const [debugEntries, setDebugEntries] = React.useState<DebugLogEntry[]>([]);
+  const [debugLoading, setDebugLoading] = React.useState(true);
+  const [debugSaving, setDebugSaving] = React.useState(false);
+  const [debugLogsLoading, setDebugLogsLoading] = React.useState(false);
+  const [debugLogsError, setDebugLogsError] = React.useState<string | null>(null);
+  const [debugClearing, setDebugClearing] = React.useState(false);
+
   const reqIdRef = React.useRef(0);
   const activeAbortRef = React.useRef<AbortController | null>(null);
+  const debugReqIdRef = React.useRef(0);
+  const debugAbortRef = React.useRef<AbortController | null>(null);
+  const countdownActiveRef = React.useRef(false);
   const hasDataRef = React.useRef(false);
   const errorGenericRef = React.useRef(t.common.errorGeneric);
   const refreshErrorTitleRef = React.useRef(st.refreshErrorTitle);
@@ -128,6 +213,20 @@ export default function StatusView() {
     refreshErrorTitleRef.current = st.refreshErrorTitle;
   });
 
+  const debugDurationItems = React.useMemo(
+    () => [
+      { value: "15", label: st.logs.debug.duration15m },
+      { value: "30", label: st.logs.debug.duration30m },
+      { value: "60", label: st.logs.debug.duration60m },
+    ],
+    [st.logs.debug.duration15m, st.logs.debug.duration30m, st.logs.debug.duration60m],
+  );
+
+  const debugEntriesJson = React.useMemo(
+    () => (debugEntries.length > 0 ? JSON.stringify(debugEntries, null, 2) : ""),
+    [debugEntries],
+  );
+
   const resolveReason = React.useCallback(
     (reason?: string): string => {
       if (!reason) return "";
@@ -137,26 +236,28 @@ export default function StatusView() {
     [st.reasons],
   );
 
-  const loadStatus = React.useCallback(async (opts?: { refresh?: boolean }) => {
-    activeAbortRef.current?.abort();
+  const loadDebug = React.useCallback(async () => {
+    debugAbortRef.current?.abort();
     const controller = new AbortController();
-    activeAbortRef.current = controller;
-    const reqId = ++reqIdRef.current;
+    debugAbortRef.current = controller;
+    const reqId = ++debugReqIdRef.current;
 
-    if (opts?.refresh || hasDataRef.current) {
-      setRefreshing(true);
-      setRefreshError(null);
-    } else {
-      setLoading(true);
-      setInitialError(null);
-    }
+    setDebugLogsLoading(true);
+    setDebugLogsError(null);
 
     try {
-      const next = await fetchSystemStatus(controller.signal);
-      if (controller.signal.aborted || reqIdRef.current !== reqId) return;
-      setResult(next);
-      setInitialError(null);
-      setRefreshError(null);
+      const [stateRes, logsRes] = await Promise.all([
+        api.settings.getDebug({ signal: controller.signal }),
+        api.system.listDebugLogs({ limit: 200, signal: controller.signal }),
+      ]);
+      if (controller.signal.aborted || debugReqIdRef.current !== reqId) return;
+
+      const nextState = normalizeDebugState(stateRes?.debug);
+      const nextRemaining = computeRemainingSeconds(nextState);
+      countdownActiveRef.current = nextState.enabled && !nextState.env_forced && nextRemaining > 0;
+      setDebugState(nextState);
+      setCountdownSec(nextRemaining);
+      setDebugEntries(logsRes.entries);
     } catch (err) {
       if (
         controller.signal.aborted ||
@@ -164,32 +265,158 @@ export default function StatusView() {
       ) {
         return;
       }
-      if (reqIdRef.current !== reqId) return;
+      if (debugReqIdRef.current !== reqId) return;
       const message = err instanceof Error ? err.message : errorGenericRef.current;
-      if (hasDataRef.current) {
-        setRefreshError(message);
-        toast.add({
-          title: refreshErrorTitleRef.current,
-          description: message,
-          type: "error",
-        });
-      } else {
-        setInitialError(message);
-      }
+      setDebugLogsError(message);
     } finally {
-      if (!controller.signal.aborted && reqIdRef.current === reqId) {
-        setLoading(false);
-        setRefreshing(false);
+      if (!controller.signal.aborted && debugReqIdRef.current === reqId) {
+        setDebugLoading(false);
+        setDebugLogsLoading(false);
       }
     }
   }, []);
 
+  const loadStatus = React.useCallback(
+    async (opts?: { refresh?: boolean }) => {
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      const reqId = ++reqIdRef.current;
+
+      if (opts?.refresh || hasDataRef.current) {
+        setRefreshing(true);
+        setRefreshError(null);
+      } else {
+        setLoading(true);
+        setInitialError(null);
+      }
+
+      if (opts?.refresh) {
+        void loadDebug();
+      }
+
+      try {
+        const next = await fetchSystemStatus(controller.signal);
+        if (controller.signal.aborted || reqIdRef.current !== reqId) return;
+        setResult(next);
+        setInitialError(null);
+        setRefreshError(null);
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        if (reqIdRef.current !== reqId) return;
+        const message = err instanceof Error ? err.message : errorGenericRef.current;
+        if (hasDataRef.current) {
+          setRefreshError(message);
+          toast.add({
+            title: refreshErrorTitleRef.current,
+            description: message,
+            type: "error",
+          });
+        } else {
+          setInitialError(message);
+        }
+      } finally {
+        if (!controller.signal.aborted && reqIdRef.current === reqId) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [loadDebug],
+  );
+
   React.useEffect(() => {
     void loadStatus();
+    void loadDebug();
     return () => {
       activeAbortRef.current?.abort();
+      debugAbortRef.current?.abort();
     };
-  }, [loadStatus]);
+  }, [loadStatus, loadDebug]);
+
+  React.useEffect(() => {
+    if (!debugState.enabled || debugState.env_forced || countdownSec <= 0) {
+      return;
+    }
+    countdownActiveRef.current = true;
+    const timer = window.setInterval(() => {
+      setCountdownSec((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [debugState.enabled, debugState.env_forced, countdownSec > 0]);
+
+  React.useEffect(() => {
+    if (countdownSec === 0 && countdownActiveRef.current) {
+      countdownActiveRef.current = false;
+      void loadDebug();
+    }
+  }, [countdownSec, loadDebug]);
+
+  const handleToggleDebug = async (checked: boolean) => {
+    if (debugSaving || debugState.env_forced) return;
+    setDebugSaving(true);
+    try {
+      const res = await api.settings.setDebug(
+        checked
+          ? { enabled: true, duration_minutes: Number(debugDuration) }
+          : { enabled: false },
+      );
+      const nextState = normalizeDebugState(res?.debug);
+      const nextRemaining = computeRemainingSeconds(nextState);
+      countdownActiveRef.current = nextState.enabled && !nextState.env_forced && nextRemaining > 0;
+      setDebugState(nextState);
+      setCountdownSec(nextRemaining);
+
+      if (nextState.enabled) {
+        toast.add({ title: st.logs.debug.enabledToast, type: "success" });
+        void loadDebug();
+      } else {
+        setDebugEntries([]);
+        setDebugLogsError(null);
+        toast.add({ title: st.logs.debug.disabledToast, type: "info" });
+      }
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setDebugSaving(false);
+    }
+  };
+
+  const handleClearDebugLogs = async () => {
+    if (debugClearing) return;
+    setDebugClearing(true);
+    try {
+      await api.system.clearDebugLogs();
+      setDebugEntries([]);
+      setDebugState((prev) => ({ ...prev, buffered_count: 0 }));
+      setDebugLogsError(null);
+      toast.add({ title: st.logs.debug.clearedToast, type: "success" });
+    } catch (err) {
+      toast.add({
+        title: err instanceof Error ? err.message : t.common.errorGeneric,
+        type: "error",
+      });
+    } finally {
+      setDebugClearing(false);
+    }
+  };
+
+  const handleLogsTabChange = (nextTab: LogsTab) => {
+    setLogsTab(nextTab);
+    if (nextTab === "debug") {
+      void loadDebug();
+    }
+  };
 
   const collectedAt = result?.status.runtime.collected_at ?? 0;
 
@@ -1623,13 +1850,100 @@ export default function StatusView() {
           <CardDescription>{st.logs.description}</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
-          <Alert>
-            <ScrollTextIcon aria-hidden="true" />
-            <AlertTitle>{st.logs.runtimeStreamUnavailableTitle}</AlertTitle>
-            <AlertDescription>{st.logs.runtimeStreamUnavailableBody}</AlertDescription>
-          </Alert>
+          <Card variant="surface" size="sm">
+            <CardContent>
+              <FieldGroup className="gap-4 lg:flex-row lg:items-center lg:justify-between">
+                <Field
+                  orientation="horizontal"
+                  data-disabled={debugLoading || debugSaving || debugState.env_forced ? "true" : undefined}
+                  className="items-start justify-between gap-4 lg:flex-1"
+                >
+                  <FieldContent>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <FieldLabel htmlFor="status-debug-toggle">
+                        {st.logs.debug.toggleLabel}
+                      </FieldLabel>
+                      {debugState.env_forced ? (
+                        <Badge variant="brand">{st.logs.debug.envForcedBadge}</Badge>
+                      ) : debugState.enabled ? (
+                        <Badge variant="success">{st.logs.debug.enabledBadge}</Badge>
+                      ) : (
+                        <Badge variant="muted">{st.logs.debug.disabledBadge}</Badge>
+                      )}
+                      {debugState.enabled || debugEntries.length > 0 ? (
+                        <Badge variant="secondary" className="tabular-nums">
+                          {interpolate(st.logs.debug.bufferedCount, {
+                            count: formatNumber(
+                              debugEntries.length > 0 ? debugEntries.length : debugState.buffered_count,
+                              locale,
+                            ),
+                          })}
+                        </Badge>
+                      ) : null}
+                      {debugState.enabled && !debugState.env_forced && countdownSec > 0 ? (
+                        <Badge variant="outline" className="font-mono tabular-nums">
+                          {interpolate(st.logs.debug.remainingLabel, {
+                            time: formatCountdownMMSS(countdownSec),
+                          })}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <FieldDescription>
+                      {debugState.env_forced
+                        ? st.logs.debug.envForcedHint
+                        : st.logs.debug.toggleDescription}
+                    </FieldDescription>
+                  </FieldContent>
+                  <Switch
+                    id="status-debug-toggle"
+                    checked={debugState.enabled}
+                    disabled={debugLoading || debugSaving || debugState.env_forced}
+                    onCheckedChange={(checked) => void handleToggleDebug(checked)}
+                  />
+                </Field>
 
-          <Tabs defaultValue="audit">
+                <Field
+                  data-disabled={
+                    debugLoading || debugSaving || debugState.env_forced || debugState.enabled
+                      ? "true"
+                      : undefined
+                  }
+                  className="shrink-0 sm:w-48"
+                >
+                  <FieldLabel htmlFor="status-debug-duration">
+                    {st.logs.debug.durationLabel}
+                  </FieldLabel>
+                  <Select<string>
+                    items={debugDurationItems}
+                    value={debugDuration}
+                    disabled={
+                      debugLoading || debugSaving || debugState.env_forced || debugState.enabled
+                    }
+                    onValueChange={(val) => {
+                      if (val === "15" || val === "30" || val === "60") {
+                        setDebugDuration(val);
+                      }
+                    }}
+                  >
+                    <SelectTrigger id="status-debug-duration" size="sm" className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        {debugDurationItems.map((item) => (
+                          <SelectItem key={item.value} value={item.value}>
+                            {item.label}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </Field>
+              </FieldGroup>
+            </CardContent>
+          </Card>
+
+          <Tabs<LogsTab> value={logsTab} onValueChange={handleLogsTabChange}>
             <TabsList>
               <TabsTrigger value="audit">
                 <ScrollTextIcon data-icon="inline-start" aria-hidden="true" />
@@ -1643,6 +1957,13 @@ export default function StatusView() {
                 <span>{st.logs.tabs.cleanup}</span>
                 <Badge variant="secondary" className="tabular-nums">
                   {formatNumber(logs.cleanup_runs.recent.length, locale)}
+                </Badge>
+              </TabsTrigger>
+              <TabsTrigger value="debug">
+                <TerminalIcon data-icon="inline-start" aria-hidden="true" />
+                <span>{st.logs.tabs.debug}</span>
+                <Badge variant="secondary" className="tabular-nums">
+                  {formatNumber(debugEntries.length, locale)}
                 </Badge>
               </TabsTrigger>
             </TabsList>
@@ -1686,6 +2007,85 @@ export default function StatusView() {
                   cardVariant="surface"
                   emptyVariant="outline"
                   emptySize="sm"
+                />
+              )}
+            </TabsContent>
+
+            <TabsContent value="debug" className="flex flex-col gap-4 pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={debugLogsLoading || debugClearing}
+                    onClick={() => void loadDebug()}
+                  >
+                    {debugLogsLoading ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+                    )}
+                    <span>{st.logs.debug.refreshAction}</span>
+                  </Button>
+                  <CopyButton
+                    value={debugEntriesJson}
+                    label={st.logs.debug.copyAction}
+                    iconOnly={false}
+                    variant="outline"
+                    size="sm"
+                    disabled={debugEntries.length === 0}
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={debugClearing || debugEntries.length === 0}
+                    onClick={() => void handleClearDebugLogs()}
+                  >
+                    {debugClearing ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <EraserIcon data-icon="inline-start" aria-hidden="true" />
+                    )}
+                    <span>{st.logs.debug.clearAction}</span>
+                  </Button>
+                </div>
+              </div>
+
+              {debugLogsError ? (
+                <Alert variant="destructive">
+                  <CircleAlertIcon aria-hidden="true" />
+                  <AlertTitle>{t.common.errorTitle}</AlertTitle>
+                  <AlertDescription>{debugLogsError}</AlertDescription>
+                </Alert>
+              ) : null}
+
+              {debugEntries.length === 0 ? (
+                <Empty variant="outline" size="sm">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <TerminalIcon aria-hidden="true" />
+                    </EmptyMedia>
+                    <EmptyTitle>
+                      {debugState.enabled
+                        ? st.logs.debug.emptyActiveTitle
+                        : st.logs.debug.emptyDisabledTitle}
+                    </EmptyTitle>
+                    <EmptyDescription>
+                      {debugState.enabled
+                        ? st.logs.debug.emptyActiveDescription
+                        : st.logs.debug.emptyDisabledDescription}
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              ) : (
+                <HighlightedCodeBlock
+                  code={debugEntriesJson}
+                  language="json"
+                  title={st.logs.debug.tableLabel}
+                  titleIcon={<TerminalIcon aria-hidden="true" />}
+                  contentClassName="max-h-96"
                 />
               )}
             </TabsContent>

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"vazy/internal/ai"
+	"vazy/internal/mediacodec"
 	"vazy/internal/netguard"
 	"vazy/internal/policy"
 	"vazy/internal/zalo"
@@ -30,6 +31,7 @@ const (
 	maxConcurrentUploadsPerAccount = 2
 	maxConcurrentUploadsGlobal     = 2
 	keySafe                        = "safe"
+	mimeImageGIF                   = "image/gif"
 )
 
 type attachmentStreamUploader interface {
@@ -628,6 +630,186 @@ func (s *Server) handleSendSticker(w http.ResponseWriter, r *http.Request) {
 			StickerID:  req.ID,
 			StickerCat: req.CatID,
 		}}, req.TTLMs, scope.Mode != policy.ModeIgnore,
+	)
+	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
+}
+
+func isAllowedCustomStickerMIME(detected string) bool {
+	switch strings.ToLower(strings.TrimSpace(detected)) {
+	case mimeImageGIF, mimeImageWebP, mimeImagePNG:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) handleSendCustomSticker(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	if threadID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_thread_id", "thread_id is required")
+		return
+	}
+
+	const maxStickerBodyBytes = mediacodec.CustomStickerMaxInputBytes + maxAttachmentMultipartOverhead
+	if r.ContentLength > maxStickerBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxStickerBodyBytes)
+	reader, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_multipart", "Expected multipart/form-data upload")
+		return
+	}
+
+	var (
+		rawBytes []byte
+		ttlMs    int64
+	)
+	for {
+		part, partErr := reader.NextPart()
+		if errors.Is(partErr, io.EOF) {
+			break
+		}
+		if partErr != nil {
+			if _, isMax := errors.AsType[*http.MaxBytesError](partErr); isMax {
+				writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
+				return
+			}
+			writeError(w, http.StatusBadRequest, "invalid_multipart", partErr.Error())
+			return
+		}
+
+		formName := part.FormName()
+		switch formName {
+		case "ttl_ms":
+			ttlRaw, readErr := io.ReadAll(io.LimitReader(part, 64))
+			_ = part.Close()
+			if readErr != nil {
+				writeError(w, http.StatusBadRequest, "invalid_ttl_ms", "Failed to read ttl_ms")
+				return
+			}
+			if trimmedTTL := strings.TrimSpace(string(ttlRaw)); trimmedTTL != "" {
+				parsedTTL, convErr := strconv.ParseInt(trimmedTTL, 10, 64)
+				if convErr != nil || parsedTTL < 0 {
+					writeError(w, http.StatusBadRequest, "invalid_ttl_ms", "ttl_ms must be a non-negative integer")
+					return
+				}
+				ttlMs = parsedTTL
+			}
+		case keyFile:
+			data, readErr := io.ReadAll(io.LimitReader(part, mediacodec.CustomStickerMaxInputBytes+1))
+			_ = part.Close()
+			if readErr != nil {
+				if _, isMax := errors.AsType[*http.MaxBytesError](readErr); isMax {
+					writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
+					return
+				}
+				writeError(w, http.StatusBadRequest, "upload_read_failed", readErr.Error())
+				return
+			}
+			if int64(len(data)) > mediacodec.CustomStickerMaxInputBytes {
+				writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
+				return
+			}
+			rawBytes = data
+		default:
+			_ = part.Close()
+		}
+	}
+
+	if len(rawBytes) == 0 {
+		writeError(w, http.StatusBadRequest, "missing_file", "Multipart form field 'file' is required")
+		return
+	}
+
+	detectedMIME := netguard.DetectMagicMIME(rawBytes)
+	if !isAllowedCustomStickerMIME(detectedMIME) {
+		writeError(w, http.StatusUnsupportedMediaType, "disallowed_upload_mime", "Unsupported custom sticker image type: "+detectedMIME)
+		return
+	}
+
+	if s.customStickerSem != nil {
+		select {
+		case s.customStickerSem <- struct{}{}:
+			defer func() { <-s.customStickerSem }()
+		default:
+			writeError(w, http.StatusTooManyRequests, "encode_busy", "Custom sticker encoder is busy")
+			return
+		}
+	}
+
+	assets, encErr := mediacodec.EncodeCustomSticker(rawBytes, mediacodec.CustomStickerOptions{})
+	if encErr != nil {
+		if errors.Is(encErr, mediacodec.ErrInvalidSticker) {
+			writeError(w, http.StatusBadRequest, "invalid_sticker", encErr.Error())
+			return
+		}
+		writeError(w, http.StatusUnprocessableEntity, "sticker_encode_failed", encErr.Error())
+		return
+	}
+
+	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	webpUpload, upErr := s.zaloMgr.UploadAttachment(r.Context(), accountID, threadID, threadType, "sticker.webp", assets.WebPData)
+	if upErr != nil {
+		s.writeZaloDomainError(w, "upload_failed", upErr)
+		return
+	}
+	if strings.TrimSpace(webpUpload.FileURL) == "" {
+		writeError(w, http.StatusBadGateway, "upload_failed", "Uploaded sticker WebP returned empty URL")
+		return
+	}
+
+	thumbUpload, upErr := s.zaloMgr.UploadAttachment(r.Context(), accountID, threadID, threadType, "thumb.png", assets.ThumbPNG)
+	if upErr != nil {
+		s.writeZaloDomainError(w, "upload_failed", upErr)
+		return
+	}
+	if strings.TrimSpace(thumbUpload.FileURL) == "" {
+		writeError(w, http.StatusBadGateway, "upload_failed", "Uploaded sticker thumbnail returned empty URL")
+		return
+	}
+
+	zaloMsgID, err := s.zaloMgr.SendCustomSticker(r.Context(), accountID, threadID, threadType, zalo.SendCustomStickerRequest{
+		AnimatedWebPURL: webpUpload.FileURL,
+		StaticThumbURL:  thumbUpload.FileURL,
+		Width:           assets.Width,
+		Height:          assets.Height,
+		TTL:             ttlMs,
+		FrameCount:      assets.FrameCount,
+		ByteSize:        int64(len(assets.WebPData)),
+		MIME:            mimeImageWebP,
+	})
+	if err != nil {
+		s.writeZaloDomainError(w, "send_custom_sticker_failed", err)
+		return
+	}
+
+	scope, _, _ := s.policyEng.GetScope(r.Context(), accountID, threadID, threadType)
+	dto := s.persistAndBroadcastOutboundMessage(
+		r.Context(), accountID, threadID, threadType, zaloMsgID, kindSticker, "",
+		[]richMessageAttachment{{
+			Kind:     kindSticker,
+			URL:      webpUpload.FileURL,
+			ThumbURL: thumbUpload.FileURL,
+			MIME:     mimeImageWebP,
+			Width:    assets.Width,
+			Height:   assets.Height,
+			Payload: map[string]any{
+				"custom_sticker": true,
+				"p_sticker_type": 1,
+			},
+		}}, ttlMs, scope.Mode != policy.ModeIgnore,
 	)
 	writeJSON(w, http.StatusCreated, map[string]any{keyMessage: dto})
 }
@@ -1809,7 +1991,7 @@ func (s *Server) writeZaloDomainError(w http.ResponseWriter, code string, err er
 func isAllowedUploadMIME(detected string) bool {
 	m := strings.ToLower(strings.TrimSpace(detected))
 	switch {
-	case m == mimeImageJPEG, m == mimeImagePNG, m == mimeImageWebP, m == "image/gif",
+	case m == mimeImageJPEG, m == mimeImagePNG, m == mimeImageWebP, m == mimeImageGIF,
 		m == mimeVideoMP4,
 		m == mimeAudioAAC, m == "audio/mp4", m == "audio/mpeg", m == "audio/ogg", m == "audio/wave", m == "audio/webm",
 		m == "application/pdf", m == "application/zip", m == mimeOctetStream,

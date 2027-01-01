@@ -905,6 +905,70 @@ export interface InboxThreadsPageResponse {
 export interface InboxMessagesPageResponse {
   messages: MessageDTO[];
   has_more: boolean;
+  has_more_older?: boolean;
+  has_more_newer?: boolean;
+  anchor_msg_id?: string;
+}
+
+export type MessageMatchSource = "text" | "media_extract" | "attachment";
+
+export interface ThreadMessageSearchMatchDTO {
+  id: string;
+  zalo_msg_id: string;
+  account_id: string;
+  thread_id: string;
+  sender_uid: string;
+  sender_name: string;
+  is_self: boolean;
+  sent_at: number;
+  snippet: string;
+  match_source: MessageMatchSource;
+  matched_file_name?: string;
+  has_attachments: boolean;
+  is_recalled: boolean;
+}
+
+export interface ThreadMessageSearchResponse {
+  matches: ThreadMessageSearchMatchDTO[];
+  has_more: boolean;
+  query: string;
+}
+
+export interface GlobalMessageSearchMatchDTO extends ThreadMessageSearchMatchDTO {
+  account_label: string;
+  thread_type: "user" | "group";
+  thread_title: string;
+  thread_avatar_url: string;
+}
+
+export interface GlobalMessageSearchResponse {
+  matches: GlobalMessageSearchMatchDTO[];
+  has_more: boolean;
+  query: string;
+}
+
+export interface DebugState {
+  enabled: boolean;
+  env_forced: boolean;
+  expires_at: number;
+  remaining_sec: number;
+  buffered_count: number;
+}
+
+export type DebugStateDTO = DebugState;
+
+export interface DebugLogEntry {
+  timestamp: string;
+  level: string;
+  message: string;
+  attrs?: Record<string, unknown>;
+}
+
+export type DebugLogEntryDTO = DebugLogEntry;
+
+export interface DebugLogsResponse {
+  enabled: boolean;
+  entries: DebugLogEntry[];
 }
 
 export interface WSEventEnvelope {
@@ -1035,6 +1099,23 @@ export async function fetchSystemStatus(signal?: AbortSignal): Promise<SystemSta
 export const api = {
   system: {
     status: (options?: { signal?: AbortSignal }) => fetchSystemStatus(options?.signal),
+    listDebugLogs: async (params?: { limit?: number; signal?: AbortSignal }) => {
+      const qs = new URLSearchParams();
+      if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+      const query = qs.toString();
+      const data = await requestJSON<{ enabled?: boolean; entries?: DebugLogEntry[] }>(
+        `/api/v1/system/debug-logs${query ? `?${query}` : ""}`,
+        params?.signal ? { signal: params.signal } : {},
+      );
+      return {
+        enabled: Boolean(data?.enabled),
+        entries: Array.isArray(data?.entries) ? data.entries : [],
+      } satisfies DebugLogsResponse;
+    },
+    clearDebugLogs: () =>
+      requestJSON<void>("/api/v1/system/debug-logs", {
+        method: "DELETE",
+      }),
   },
   auth: {
     status: () => requestJSON<AuthStatusResponse>("/api/v1/auth/status"),
@@ -1351,6 +1432,8 @@ export const api = {
         limit?: number;
         before_sent_at?: number;
         after_sent_at?: number;
+        around_sent_at?: number;
+        around_msg_id?: string;
         signal?: AbortSignal;
       },
     ): Promise<InboxMessagesPageResponse> => {
@@ -1362,14 +1445,97 @@ export const api = {
       if (options?.after_sent_at !== undefined) {
         params.set("after_sent_at", String(options.after_sent_at));
       }
+      if (options?.around_sent_at !== undefined) {
+        params.set("around_sent_at", String(options.around_sent_at));
+      }
+      if (options?.around_msg_id) {
+        params.set("around_msg_id", options.around_msg_id);
+      }
       const qs = params.toString();
-      const data = await requestJSON<{ messages?: MessageDTO[]; has_more?: boolean }>(
+      const data = await requestJSON<{
+        messages?: MessageDTO[];
+        has_more?: boolean;
+        has_more_older?: boolean;
+        has_more_newer?: boolean;
+        anchor_msg_id?: string;
+      }>(
         `/api/v1/inbox/threads/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}/messages${qs ? `?${qs}` : ""}`,
         options?.signal ? { signal: options.signal } : {},
       );
       return {
         messages: Array.isArray(data?.messages) ? data.messages : [],
         has_more: Boolean(data?.has_more),
+        ...(typeof data?.has_more_older === "boolean"
+          ? { has_more_older: data.has_more_older }
+          : {}),
+        ...(typeof data?.has_more_newer === "boolean"
+          ? { has_more_newer: data.has_more_newer }
+          : {}),
+        ...(typeof data?.anchor_msg_id === "string" && data.anchor_msg_id
+          ? { anchor_msg_id: data.anchor_msg_id }
+          : {}),
+      };
+    },
+    searchThreadMessages: async (
+      accountId: string,
+      threadId: string,
+      params: {
+        q: string;
+        sender_uid?: string;
+        has_attachments?: boolean;
+        before_sent_at?: number;
+        limit?: number;
+        signal?: AbortSignal;
+      },
+    ): Promise<ThreadMessageSearchResponse> => {
+      const qs = new URLSearchParams({ q: params.q });
+      if (params.sender_uid) qs.set("sender_uid", params.sender_uid);
+      if (params.has_attachments) qs.set("has_attachments", "1");
+      if (params.before_sent_at !== undefined) {
+        qs.set("before_sent_at", String(params.before_sent_at));
+      }
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      const data = await requestJSON<{
+        matches?: ThreadMessageSearchMatchDTO[];
+        has_more?: boolean;
+        query?: string;
+      }>(
+        `/api/v1/inbox/threads/${encodeURIComponent(accountId)}/${encodeURIComponent(threadId)}/messages/search?${qs.toString()}`,
+        params.signal ? { signal: params.signal } : {},
+      );
+      return {
+        matches: Array.isArray(data?.matches) ? data.matches : [],
+        has_more: Boolean(data?.has_more),
+        query: typeof data?.query === "string" ? data.query : params.q,
+      };
+    },
+    searchMessages: async (params: {
+      q: string;
+      account_id?: string;
+      has_attachments?: boolean;
+      before_sent_at?: number;
+      limit?: number;
+      signal?: AbortSignal;
+    }): Promise<GlobalMessageSearchResponse> => {
+      const qs = new URLSearchParams({ q: params.q });
+      if (params.account_id) qs.set("account_id", params.account_id);
+      if (params.has_attachments) qs.set("has_attachments", "1");
+      if (params.before_sent_at !== undefined) {
+        qs.set("before_sent_at", String(params.before_sent_at));
+      }
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      const data = await requestJSON<{
+        matches?: GlobalMessageSearchMatchDTO[];
+        has_more?: boolean;
+        query?: string;
+      }>(
+        `/api/v1/inbox/messages/search?${qs.toString()}`,
+        params.signal ? { signal: params.signal } : {},
+      );
+      return {
+        matches: Array.isArray(data?.matches) ? data.matches : [],
+        has_more: Boolean(data?.has_more),
+        query: typeof data?.query === "string" ? data.query : params.q,
       };
     },
     listRecalled: async (params?: {
@@ -1622,5 +1788,15 @@ export const api = {
         await requestJSON<unknown>("/api/v1/audit-logs", { priority: "low" }),
         "logs",
       ),
+    getDebug: (options?: { signal?: AbortSignal }) =>
+      requestJSON<{ debug: DebugState }>(
+        "/api/v1/settings/debug",
+        options?.signal ? { signal: options.signal } : {},
+      ),
+    setDebug: (body: { enabled: boolean; duration_minutes?: number }) =>
+      requestJSON<{ debug: DebugState }>("/api/v1/settings/debug", {
+        method: "PUT",
+        body: JSON.stringify(body),
+      }),
   },
 };

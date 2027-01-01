@@ -6,8 +6,9 @@ export function normalizeSearchText(input: string): string {
   return input
     .normalize("NFD")
     .replace(/\p{Diacritic}/gu, "")
-    .replace(/đ/gi, "d")
+    .replace(/[đĐ]/g, "d")
     .toLowerCase()
+    .replace(/\s+/g, " ")
     .trim();
 }
 

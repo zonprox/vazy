@@ -101,7 +101,9 @@ func runServe() error {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("VAZY_LOG_LEVEL")), "debug") {
 		logLevel = slog.LevelDebug
 	}
-	logger := logging.NewLogger(os.Stderr, logLevel)
+	debugCtrl := logging.NewDebugController(logLevel)
+	defer debugCtrl.Close()
+	logger := logging.NewDynamicLogger(os.Stderr, debugCtrl)
 
 	bootCtx, bootCancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer bootCancel()
@@ -341,6 +343,7 @@ func runServe() error {
 		Registry:       registry,
 		WSHub:          wsHub,
 		Logger:         logger,
+		DebugCtrl:      debugCtrl,
 		StaticFS:       staticFS,
 		Fetcher:        fetcher,
 		MediaVault:     mediaVault,

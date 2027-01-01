@@ -191,6 +191,18 @@ type SendGIFRequest struct {
 	TTL        int64  `json:"ttl,omitempty"`
 }
 
+// SendCustomStickerRequest specifies parameters to send a custom animated or static WebP sticker.
+type SendCustomStickerRequest struct {
+	AnimatedWebPURL string `json:"animated_webp_url"`
+	StaticThumbURL  string `json:"static_thumb_url"`
+	Width           int    `json:"width"`
+	Height          int    `json:"height"`
+	FrameCount      int    `json:"frame_count,omitempty"`
+	ByteSize        int64  `json:"byte_size,omitempty"`
+	MIME            string `json:"mime,omitempty"`
+	TTL             int64  `json:"ttl,omitempty"`
+}
+
 // MessageStatusInfo describes delivery and read receipt status for a sent message.
 type MessageStatusInfo struct {
 	MsgID       string   `json:"msg_id"`
@@ -656,6 +668,7 @@ type MediaOps interface {
 	ParseLink(ctx context.Context, accountID, linkURL string) (LinkPreview, error)
 	ScanURL(ctx context.Context, accountID, targetURL string) (ScanURLResult, error)
 	SendSticker(ctx context.Context, accountID, threadID, threadType string, stickerID, cateID, stickerType int) (string, error)
+	SendCustomSticker(ctx context.Context, accountID, threadID, threadType string, req SendCustomStickerRequest) (string, error)
 	SendCard(ctx context.Context, accountID string, req SendCardRequest) (string, error)
 	SendFriendCard(ctx context.Context, accountID string, req SendFriendCardRequest) (string, error)
 	SendBankCard(ctx context.Context, accountID string, req SendBankCardRequest) (string, error)

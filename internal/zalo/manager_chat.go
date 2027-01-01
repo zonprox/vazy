@@ -6,6 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -848,6 +853,7 @@ func (m *Manager) UploadAttachment(ctx context.Context, accountID, threadID, thr
 		return AttachmentResult{}, err
 	}
 	res, err := cli.UploadAttachment(ctx, threadID, threadType, fileName, data)
+	m.logUploadDebug(ctx, accountID, threadType, fileName, int64(len(data)), data, res, err)
 	if err != nil {
 		return AttachmentResult{}, err
 	}
@@ -862,6 +868,17 @@ func (m *Manager) UploadAttachmentStream(ctx context.Context, accountID, threadI
 		return AttachmentResult{}, err
 	}
 	res, err := cli.UploadAttachmentStream(ctx, threadID, threadType, fileName, r, totalSize, checksum)
+	var sniff []byte
+	if r != nil && totalSize > 0 && m.logger != nil && m.logger.Enabled(ctx, slog.LevelDebug) {
+		headLen := min(totalSize, int64(512))
+		sniff = make([]byte, headLen)
+		if n, _ := r.ReadAt(sniff, 0); n > 0 {
+			sniff = sniff[:n]
+		} else {
+			sniff = nil
+		}
+	}
+	m.logUploadDebug(ctx, accountID, threadType, fileName, totalSize, sniff, res, err)
 	if err != nil {
 		return AttachmentResult{}, err
 	}
@@ -1011,6 +1028,111 @@ func (m *Manager) SendSticker(ctx context.Context, accountID, threadID, threadTy
 	}
 	m.recordOwnSendEcho(accountID, id)
 	return id, nil
+}
+
+func (m *Manager) SendCustomSticker(ctx context.Context, accountID, threadID, threadType string, req SendCustomStickerRequest) (string, error) {
+	cli, err := m.getAPIClient(accountID)
+	if err != nil {
+		return "", err
+	}
+	id, err := cli.SendCustomSticker(ctx, api.SendCustomStickerInput{
+		ThreadID:        threadID,
+		ThreadType:      threadType,
+		AnimatedWebPURL: req.AnimatedWebPURL,
+		StaticThumbURL:  req.StaticThumbURL,
+		Width:           req.Width,
+		Height:          req.Height,
+		TTL:             req.TTL,
+	})
+	if m.logger != nil && m.logger.Enabled(ctx, slog.LevelDebug) {
+		sendPath := "/api/message/photo_url"
+		if threadType == defaultThreadGroup {
+			sendPath = "/api/group/photo_url"
+		}
+		resHost, resExt := safeURLHostAndExt(req.AnimatedWebPURL)
+		mimeType := strings.TrimSpace(req.MIME)
+		if mimeType == "" {
+			mimeType = "image/webp"
+		}
+		m.logger.Debug("zalo custom sticker send",
+			"account_id", accountID,
+			"thread_type", normalizeThreadType(threadType),
+			"upload_path", sendPath,
+			"mime", mimeType,
+			"byte_size", req.ByteSize,
+			"dimensions", fmt.Sprintf("%dx%d", req.Width, req.Height),
+			"frame_count", req.FrameCount,
+			"result_url_host", resHost,
+			"result_url_ext", resExt,
+			"error_code", extractZaloErrorCode(err),
+		)
+	}
+	if err != nil {
+		return "", err
+	}
+	m.recordOwnSendEcho(accountID, id)
+	return id, nil
+}
+
+func (m *Manager) logUploadDebug(ctx context.Context, accountID, threadType, fileName string, byteSize int64, sniff []byte, res api.UploadResult, err error) {
+	if m.logger == nil || !m.logger.Enabled(ctx, slog.LevelDebug) {
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(fileName)))
+	isGroup := threadType == defaultThreadGroup
+	isImage := ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp"
+	var uploadPath string
+	switch {
+	case isImage && isGroup:
+		uploadPath = "/api/group/photo_original/upload"
+	case isImage:
+		uploadPath = "/api/message/photo_original/upload"
+	case isGroup:
+		uploadPath = "/api/group/asyncfile/upload"
+	default:
+		uploadPath = "/api/message/asyncfile/upload"
+	}
+	mimeType := "application/octet-stream"
+	if len(sniff) > 0 {
+		mimeType = http.DetectContentType(sniff)
+	}
+	resHost, resExt := safeURLHostAndExt(res.FileURL)
+	m.logger.Debug("zalo attachment upload",
+		"account_id", accountID,
+		"thread_type", normalizeThreadType(threadType),
+		"upload_path", uploadPath,
+		"mime", mimeType,
+		"byte_size", byteSize,
+		"dimensions", fmt.Sprintf("%dx%d", res.Width, res.Height),
+		"result_url_host", resHost,
+		"result_url_ext", resExt,
+		"error_code", extractZaloErrorCode(err),
+	)
+}
+
+func safeURLHostAndExt(rawURL string) (host, ext string) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Hostname())), strings.ToLower(path.Ext(u.Path))
+}
+
+func extractZaloErrorCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	if apiErr, ok := errors.AsType[*wire.APIError](err); ok {
+		return apiErr.Code
+	}
+	if httpErr, ok := errors.AsType[*api.HTTPStatusError](err); ok {
+		return httpErr.StatusCode
+	}
+	return 0
 }
 
 func (m *Manager) SendCard(ctx context.Context, accountID string, req SendCardRequest) (string, error) {

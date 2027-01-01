@@ -1205,6 +1205,9 @@ func (m *Manager) DeleteAccount(ctx context.Context, accountID string) error {
 	`, accountID); err != nil {
 		return fmt.Errorf("delete account message_fts: %w", err)
 	}
+	if err := storage.DeleteInboxMessageFTSByAccount(ctx, tx, accountID); err != nil {
+		return fmt.Errorf("delete account inbox_message_fts: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM message_vectors
 		WHERE rowid IN (
@@ -3430,14 +3433,35 @@ func (m *Manager) emitMessageBatchesCount(ctx context.Context, accountID, selfUI
 			mentions := parseWireMentions(msg.Mentions)
 			quoteID, replyQuote := parseWireQuote(msg.Quote)
 			styles := parseWireStyles(msg.ParamsExt, msg.PropertyExt, msg.Content)
+			subType := ""
+			if msg.SubType != 0 {
+				subType = strconv.Itoa(msg.SubType)
+			}
+
 			isSelf := sender != "" && sender == selfUID
 			if callSelf, _, isCall := ResolveCallDirectionAndSelf(attachments, selfUID, rawUIDFrom); isCall {
 				isSelf = callSelf
 			}
 
-			subType := ""
-			if msg.SubType != 0 {
-				subType = strconv.Itoa(msg.SubType)
+			if m.logger != nil && m.logger.Enabled(ctx, slog.LevelDebug) {
+				summary := InspectWireStructure(msg.MsgType, msg.Content)
+				m.logger.Debug("zalo wire message structure",
+					"account_id", accountID,
+					"thread_type", threadType,
+					"is_self", isSelf,
+					"msg_type", summary.MsgType,
+					"is_json", summary.IsJSON,
+					"top_fields", summary.TopFields,
+					"params_fields", summary.ParamsFields,
+					"has_webp", summary.HasWebP,
+					"p_sticker_type", summary.PStickerType,
+					"action", summary.Action,
+					"url_host", summary.URLHost,
+					"url_ext", summary.URLExt,
+					"parsed_att_kinds", summary.ParsedAttKinds,
+					"parsed_att_count", summary.ParsedAttCount,
+					"is_encrypted", summary.IsEncrypted,
+				)
 			}
 
 			ev := IncomingEvent{
@@ -3640,11 +3664,11 @@ func (m *Manager) persistIncomingMessageDB(ctx context.Context, ev *IncomingEven
 		m.logger.Warn("query pending_recalls failed", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", pErr)
 		return "", false, false, 0, ""
 	}
+	recallPreserved := 0
 	if pErr == nil {
 		isRecalled = true
 		recalledAt = pendingAt
 		recalledBy = pendingBy
-		recallPreserved := 0
 		if !isEncrypted && (strings.TrimSpace(contentText) != "" || (attsJSON != "" && attsJSON != "[]")) {
 			recallPreserved = 1
 		}
@@ -3667,6 +3691,16 @@ func (m *Manager) persistIncomingMessageDB(ctx context.Context, ev *IncomingEven
 		`, ev.AccountID, zaloMsgID, zaloMsgID, ev.CliMsgID, ev.CliMsgID, ev.RealMsgID, ev.RealMsgID); dErr != nil {
 			m.logger.Warn("delete consumed pending_recall failed", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", dErr)
 			return "", false, false, 0, ""
+		}
+	}
+
+	if !isEncrypted && (!isRecalled || recallPreserved == 1) {
+		searchDoc := storage.BuildInboxSearchDocument(contentText, "", attsJSON)
+		if searchDoc != "" {
+			if fErr := storage.InsertInboxMessageFTS(ctx, tx, msgID, ev.AccountID, ev.ThreadID, searchDoc); fErr != nil {
+				m.logger.Warn("insert inbox_message_fts failed", "account_id", ev.AccountID, "thread_id", ev.ThreadID, "error", fErr)
+				return "", false, false, 0, ""
+			}
 		}
 	}
 
@@ -3925,6 +3959,17 @@ func (m *Manager) markMessageRecalledDB(
 			m.logger.Warn("delete recalled message_fts failed", "account_id", accountID, "error", err)
 			return nil, ""
 		}
+		var recallPreserved int
+		if err := tx.QueryRowContext(ctx, `SELECT recall_preserved FROM messages WHERE account_id = ? AND id = ?`, accountID, id).Scan(&recallPreserved); err != nil {
+			m.logger.Warn("read recall_preserved failed", "account_id", accountID, "error", err)
+			return nil, ""
+		}
+		if recallPreserved == 0 {
+			if err := storage.DeleteInboxMessageFTS(ctx, tx, id); err != nil {
+				m.logger.Warn("delete recalled inbox_message_fts failed", "account_id", accountID, "error", err)
+				return nil, ""
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE media_blobs
 			SET pinned_recall = 1, expires_at = 0
@@ -4016,6 +4061,7 @@ func (m *Manager) markMessageDeletedLocalDB(ctx context.Context, accountID, zalo
 	for _, id := range msgIDs {
 		_, _ = m.db.SQL().ExecContext(ctx, `UPDATE messages SET is_deleted_local = 1 WHERE id = ? AND account_id = ?`, id, accountID)
 		_ = storage.DeleteMessageFTS(ctx, m.db.SQL(), id)
+		_ = storage.DeleteInboxMessageFTS(ctx, m.db.SQL(), id)
 	}
 	for _, tid := range threadIDs {
 		m.refreshConversationLastMessageDB(ctx, accountID, tid)

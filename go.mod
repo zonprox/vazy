@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	github.com/anthropics/anthropic-sdk-go/v2 v2.27.0
 	github.com/coder/websocket v1.8.17
+	github.com/gen2brain/webp v0.6.4
 	github.com/klauspost/compress v1.21.0
 	github.com/ncruces/go-sqlite3 v0.39.1
 	github.com/openai/openai-go/v4 v4.16.1
@@ -24,6 +25,7 @@ require (
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
 	github.com/buger/jsonparser v1.8.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/ebitengine/purego v0.10.1 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect

@@ -7,10 +7,11 @@ import {
 } from "../src/lib/search-normalize.ts";
 
 describe("Vietnamese-aware search normalization", () => {
-  it("strips Vietnamese diacritics and folds đ/Đ cleanly", () => {
+  it("strips Vietnamese diacritics, folds đ/Đ, and collapses internal whitespace cleanly", () => {
     assert.equal(normalizeSearchText("Cài đặt hệ thống"), "cai dat he thong");
     assert.equal(normalizeSearchText("Đánh dấu đã đọc"), "danh dau da doc");
     assert.equal(normalizeSearchText("  Hộp Thư Đến  "), "hop thu den");
+    assert.equal(normalizeSearchText("Hợp   đồng\t\nmẫu"), "hop dong mau");
   });
 
   it("scores exact, prefix, substring, and multi-token matches accurately", () => {
@@ -30,5 +31,7 @@ describe("Vietnamese-aware search normalization", () => {
     assert.equal(matchesSearchQuery("đặc biệt", "Dac biet"), true);
     assert.equal(matchesSearchQuery("khong khop", "Nguyễn Văn A", undefined), false);
     assert.equal(matchesSearchQuery("abc", null, undefined, ""), false);
+    assert.equal(matchesSearchQuery("hop dong", "Hợp   đồng"), true);
+    assert.equal(scoreSearchMatch("Hợp   đồng", "hop dong"), 1);
   });
 });

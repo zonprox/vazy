@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"vazy/internal/storage"
 	"vazy/internal/zalo/api"
 )
 
@@ -419,6 +420,9 @@ func (m *Manager) DeleteChat(ctx context.Context, accountID, threadID, threadTyp
 		return err
 	}
 	_, _ = m.db.SQL().ExecContext(ctx, `UPDATE messages SET is_deleted_local = 1 WHERE account_id = ? AND thread_id = ?`, accountID, threadID)
+	if err := storage.DeleteInboxMessageFTSByThread(ctx, m.db.SQL(), accountID, threadID); err != nil && m.logger != nil {
+		m.logger.Warn("delete chat inbox_message_fts failed", "account_id", accountID, "thread_id", threadID, "error", err)
+	}
 	_, _ = m.db.SQL().ExecContext(ctx, `DELETE FROM zalo_conversations WHERE account_id = ? AND thread_id = ? AND is_my_cloud = 0`, accountID, threadID)
 	m.db.MarkDirty()
 	return nil

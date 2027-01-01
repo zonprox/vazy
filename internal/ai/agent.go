@@ -2666,6 +2666,12 @@ func (a *Agent) persistIncomingMessage(ctx context.Context, ev *zalo.IncomingEve
 		if ev.IsRecalled {
 			return ev.PersistedMsgID, true, nil
 		}
+		if !isEncrypted {
+			attsJSON := marshalAttachmentDTOs(ev.Attachments)
+			if searchDoc := storage.BuildInboxSearchDocument(contentText, "", attsJSON); searchDoc != "" {
+				_ = storage.EnsureInboxMessageFTS(ctx, a.db.SQL(), ev.PersistedMsgID, ev.AccountID, ev.ThreadID, searchDoc)
+			}
+		}
 		if allowRAGIndex && !isEncrypted && strings.TrimSpace(contentText) != "" {
 			if !ev.FTSIndexed {
 				_ = storage.EnsureMessageFTS(ctx, a.db.SQL(), ev.PersistedMsgID, ev.AccountID, ev.ThreadID, contentText, "")
@@ -2763,6 +2769,7 @@ func (a *Agent) persistIncomingMessage(ctx context.Context, ev *zalo.IncomingEve
 
 	var pendingBy string
 	var pendingAt int64
+	recallPreserved := 0
 	if pErr := tx.QueryRowContext(ctx, `
 		SELECT recalled_by, recalled_at
 		FROM pending_recalls
@@ -2778,7 +2785,6 @@ func (a *Agent) persistIncomingMessage(ctx context.Context, ev *zalo.IncomingEve
 		ev.IsRecalled = true
 		ev.RecalledAt = pendingAt
 		ev.RecalledBy = pendingBy
-		recallPreserved := 0
 		if !isEncrypted && (strings.TrimSpace(contentText) != "" || (attsJSON != "" && attsJSON != "[]")) {
 			recallPreserved = 1
 		}
@@ -2796,6 +2802,12 @@ func (a *Agent) persistIncomingMessage(ctx context.Context, ev *zalo.IncomingEve
 			   OR (? != '' AND real_msg_id != '' AND real_msg_id = ?)
 			  )
 		`, ev.AccountID, zaloMsgID, zaloMsgID, ev.CliMsgID, ev.CliMsgID, ev.RealMsgID, ev.RealMsgID)
+	}
+
+	if !isEncrypted && (!ev.IsRecalled || recallPreserved == 1) {
+		if searchDoc := storage.BuildInboxSearchDocument(contentText, "", attsJSON); searchDoc != "" {
+			_ = storage.InsertInboxMessageFTS(ctx, tx, msgID, ev.AccountID, ev.ThreadID, searchDoc)
+		}
 	}
 
 	if !ev.IsRecalled && allowRAGIndex && !isEncrypted && strings.TrimSpace(contentText) != "" {
@@ -3656,6 +3668,11 @@ func (a *Agent) persistBotSentMessage(ctx context.Context, accountID, threadID, 
 		if ftsErr := storage.EnsureMessageFTS(ctx, a.db.SQL(), persistedID, accountID, threadID, text, ""); ftsErr != nil {
 			a.logger.Warn("ensure bot message FTS failed", keyAccountID, accountID, keyThreadID, threadID, "msg_id", persistedID, "error", ftsErr)
 		}
+		if searchDoc := storage.BuildInboxSearchDocument(text, "", ""); searchDoc != "" {
+			if inboxErr := storage.EnsureInboxMessageFTS(ctx, a.db.SQL(), persistedID, accountID, threadID, searchDoc); inboxErr != nil {
+				a.logger.Warn("ensure bot message inbox FTS failed", keyAccountID, accountID, keyThreadID, threadID, "msg_id", persistedID, "error", inboxErr)
+			}
+		}
 		a.enqueueMessageEmbedding(ctx, persistedID, accountID, threadID, text)
 	}
 	a.db.MarkDirty()
@@ -3669,14 +3686,27 @@ func (a *Agent) syncMessageMediaExtract(ctx context.Context, accountID, threadID
 		return
 	}
 
-	var msgID, contentText string
+	var (
+		msgID, contentText, attachmentsJSON, msgType string
+		isRecalled, recallPreserved, isDeletedLocal  int
+	)
 	if err := a.db.SQL().QueryRowContext(ctx, `
-		SELECT id, content_text FROM messages WHERE account_id = ? AND zalo_msg_id = ?
-	`, accountID, zaloMsgID).Scan(&msgID, &contentText); err != nil {
+		SELECT id, content_text, attachments_json, is_recalled, recall_preserved, is_deleted_local, msg_type
+		FROM messages
+		WHERE account_id = ? AND zalo_msg_id = ?
+	`, accountID, zaloMsgID).Scan(&msgID, &contentText, &attachmentsJSON, &isRecalled, &recallPreserved, &isDeletedLocal, &msgType); err != nil {
 		return
 	}
 
 	_ = storage.UpdateMessageFTSMediaExtract(ctx, a.db.SQL(), msgID, accountID, threadID, contentText, mediaExtract)
+
+	isEncrypted := zalo.IsEncryptedMsgType(msgType) || zalo.IsEncryptedE2EEPayload(contentText)
+	if isDeletedLocal == 0 && !isEncrypted && !zalo.IsControlMessage(msgType, contentText) && (isRecalled == 0 || recallPreserved == 1) {
+		searchDoc := storage.BuildInboxSearchDocument(contentText, mediaExtract, attachmentsJSON)
+		_ = storage.UpdateInboxMessageFTS(ctx, a.db.SQL(), msgID, accountID, threadID, searchDoc)
+	} else {
+		_ = storage.DeleteInboxMessageFTS(ctx, a.db.SQL(), msgID)
+	}
 
 	combined := strings.TrimSpace(strings.TrimSpace(contentText) + "\n" + strings.TrimSpace(mediaExtract))
 	a.enqueueMessageEmbedding(ctx, msgID, accountID, threadID, combined)

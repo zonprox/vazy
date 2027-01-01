@@ -13,6 +13,7 @@ import {
   FilmIcon,
   FlameIcon,
   ImageIcon,
+  ImagePlusIcon,
   ItalicIcon,
   LandmarkIcon,
   Link2Icon,
@@ -26,6 +27,7 @@ import {
   SparklesIcon,
   SquareIcon,
   StarIcon,
+  StickerIcon,
   StickyNoteIcon,
   StrikethroughIcon,
   TimerIcon,
@@ -140,6 +142,22 @@ import {
 } from "./types";
 
 const STICKER_SWR_TTL_MS = 10 * 60_000;
+const CUSTOM_STICKER_MAX_BYTES = 8 * 1024 * 1024;
+const ALLOWED_CUSTOM_STICKER_MIMES = new Set(["image/gif", "image/webp", "image/png"]);
+
+function isValidCustomStickerFile(file: File): boolean {
+  if (file.size <= 0 || file.size > CUSTOM_STICKER_MAX_BYTES) {
+    return false;
+  }
+  const mime = file.type.toLowerCase();
+  if (ALLOWED_CUSTOM_STICKER_MIMES.has(mime)) {
+    return true;
+  }
+  if (mime === "" || mime === "application/octet-stream") {
+    return /\.(gif|webp|png)$/i.test(file.name);
+  }
+  return false;
+}
 
 interface ChatComposerProps {
   thread: InboxThreadDTO;
@@ -169,6 +187,7 @@ interface ChatComposerProps {
   sending: boolean;
   onSend: () => void;
   onSendSticker: (sticker: StickerItemDTO) => Promise<void>;
+  onSendCustomSticker?: ((file: File) => Promise<void>) | undefined;
   onSendGif: (gif: GiphyGifDTO) => Promise<void>;
   onSendVoiceBlob: (blob: Blob, fileName: string, durationMs: number) => Promise<void>;
   onOpenModal: (modal: ComposerModalKind) => void;
@@ -207,6 +226,7 @@ export function ChatComposer({
   sending,
   onSend,
   onSendSticker,
+  onSendCustomSticker,
   onSendGif,
   onSendVoiceBlob,
   onOpenModal,
@@ -223,6 +243,7 @@ export function ChatComposer({
   const composerAnchorRef = React.useRef<HTMLDivElement | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const audioInputRef = React.useRef<HTMLInputElement | null>(null);
+  const customStickerInputRef = React.useRef<HTMLInputElement | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
 
   React.useEffect(() => {
@@ -268,6 +289,10 @@ export function ChatComposer({
   const [activeSuggestionIdx, setActiveSuggestionIdx] = React.useState(0);
   const [dismissedPopupKey, setDismissedPopupKey] = React.useState<string | null>(null);
   const [sendingVoice, setSendingVoice] = React.useState(false);
+  const [uploadingCustomSticker, setUploadingCustomSticker] = React.useState(false);
+  const [sendingAttachmentStickerId, setSendingAttachmentStickerId] = React.useState<
+    string | null
+  >(null);
 
   const selectedCatKeyRef = React.useRef(selectedCatKey);
   React.useLayoutEffect(() => {
@@ -764,6 +789,27 @@ export function ChatComposer({
     [thread.account_id, onSendSticker],
   );
 
+  const handleCustomStickerFiles = React.useCallback(
+    async (files: FileList) => {
+      const file = files[0];
+      if (!file || !onSendCustomSticker || uploadingCustomSticker) return;
+      if (!isValidCustomStickerFile(file)) {
+        toast.add({ title: t.inbox.customStickerInvalidFile, type: "warning" });
+        return;
+      }
+      setUploadingCustomSticker(true);
+      try {
+        await onSendCustomSticker(file);
+        setStickerPopoverOpen(false);
+      } catch {
+        // Caller handles error toast; keep popover open on failure.
+      } finally {
+        setUploadingCustomSticker(false);
+      }
+    },
+    [onSendCustomSticker, uploadingCustomSticker, t.inbox.customStickerInvalidFile],
+  );
+
   // Detect @mention query at the current caret position — always prefer alias over original name.
   const effectiveCaret = Math.min(caretPos, draft.length);
   const textBeforeCaret = draft.slice(0, effectiveCaret);
@@ -1242,6 +1288,14 @@ export function ChatComposer({
                   : /\.(pdf|docx?|xlsx?|pptx?|txt|md|csv|json)$/i.test(lowerName)
                     ? FileTextIcon
                     : PaperclipIcon;
+            const canSendAsSticker = Boolean(
+              onSendCustomSticker &&
+                item.state === "done" &&
+                item.rawFile &&
+                (/\.(gif|webp)$/i.test(item.fileName) ||
+                  item.mimeType.toLowerCase() === "image/gif" ||
+                  item.mimeType.toLowerCase() === "image/webp"),
+            );
             return (
               <Attachment key={item.localId} state={item.state} size="sm">
                 <AttachmentMedia variant="icon">
@@ -1253,7 +1307,52 @@ export function ChatComposer({
                     {item.errorMessage ?? formatFileSize(item.fileSize, locale)}
                   </AttachmentDescription>
                 </AttachmentContent>
-                <AttachmentActions>
+                <AttachmentActions className="gap-1">
+                  {canSendAsSticker && item.rawFile ? (
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <AttachmentAction
+                            size="xs"
+                            disabled={sendingAttachmentStickerId === item.localId}
+                            aria-label={t.inbox.sendAsStickerAction}
+                            onClick={() => {
+                              const rawFile = item.rawFile;
+                              if (!rawFile || !onSendCustomSticker) return;
+                              if (!isValidCustomStickerFile(rawFile)) {
+                                toast.add({
+                                  title: t.inbox.customStickerInvalidFile,
+                                  type: "warning",
+                                });
+                                return;
+                              }
+                              setSendingAttachmentStickerId(item.localId);
+                              void onSendCustomSticker(rawFile)
+                                .then(() => {
+                                  onRemoveQueuedAttachment(item.localId);
+                                })
+                                .catch(() => {
+                                  // Caller handles error toast; keep attachment queued on failure.
+                                })
+                                .finally(() => {
+                                  setSendingAttachmentStickerId((prev) =>
+                                    prev === item.localId ? null : prev,
+                                  );
+                                });
+                            }}
+                          />
+                        }
+                      >
+                        {sendingAttachmentStickerId === item.localId ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : (
+                          <StickerIcon data-icon="inline-start" aria-hidden="true" />
+                        )}
+                        <span>{t.inbox.sendAsStickerAction}</span>
+                      </TooltipTrigger>
+                      <TooltipContent>{t.inbox.sendAsStickerAction}</TooltipContent>
+                    </Tooltip>
+                  ) : null}
                   <Tooltip>
                     <TooltipTrigger
                       render={
@@ -1656,6 +1755,44 @@ export function ChatComposer({
                       onValueChange={(val) => handleSearchStickers(val)}
                       placeholder={t.inbox.searchStickers}
                     />
+
+                    {onSendCustomSticker ? (
+                      <div className="flex items-center">
+                        <FileInput
+                          ref={customStickerInputRef}
+                          accept="image/gif,image/webp,image/png"
+                          onFilesChange={(files) => void handleCustomStickerFiles(files)}
+                        />
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                disabled={uploadingCustomSticker}
+                                className="w-full justify-center"
+                                onClick={() => customStickerInputRef.current?.click()}
+                              />
+                            }
+                          >
+                            {uploadingCustomSticker ? (
+                              <Spinner data-icon="inline-start" />
+                            ) : (
+                              <ImagePlusIcon data-icon="inline-start" aria-hidden="true" />
+                            )}
+                            <span>
+                              {uploadingCustomSticker
+                                ? t.inbox.customStickerUploading
+                                : t.inbox.customStickerAction}
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent side="top">
+                            {t.inbox.customStickerTooltip}
+                          </TooltipContent>
+                        </Tooltip>
+                      </div>
+                    ) : null}
 
                     {stickerSuggestions.length > 0 && !stickerQuery ? (
                       <div className="flex flex-wrap gap-1">

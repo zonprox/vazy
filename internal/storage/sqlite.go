@@ -184,6 +184,9 @@ func (d *DB) Compact(ctx context.Context, maxPages int, optimizeFTS bool) error 
 		if _, err := d.sqlDB.ExecContext(ctx, `INSERT INTO message_fts(message_fts) VALUES('optimize')`); err != nil {
 			return fmt.Errorf("optimize message_fts: %w", err)
 		}
+		if _, err := d.sqlDB.ExecContext(ctx, `INSERT INTO inbox_message_fts(inbox_message_fts) VALUES('optimize')`); err != nil {
+			return fmt.Errorf("optimize inbox_message_fts: %w", err)
+		}
 	}
 
 	var autoVacuum int

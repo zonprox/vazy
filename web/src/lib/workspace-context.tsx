@@ -64,6 +64,9 @@ export interface SyncProgressState {
 export interface InboxThreadTarget {
   accountId: string;
   threadId: string;
+  msgId?: string;
+  sentAt?: number;
+  searchQuery?: string;
 }
 
 export interface PageShellState {
@@ -95,7 +98,11 @@ interface WorkspaceContextValue {
   route: AppRoute;
   navigate: (next: AppRoute, options?: { replace?: boolean }) => void;
   pendingInboxTarget: InboxThreadTarget | null;
-  openInboxThread: (accountId: string, threadId: string) => void;
+  openInboxThread: (
+    accountId: string,
+    threadId: string,
+    options?: { msgId?: string; sentAt?: number; searchQuery?: string },
+  ) => void;
   consumePendingInboxTarget: () => void;
   relinkAccountId: string | null;
   requestRelinkQR: (accountId: string) => void;
@@ -170,9 +177,19 @@ export function WorkspaceProvider({
   }, []);
 
   const openInboxThread = React.useCallback(
-    (accountId: string, threadId: string) => {
+    (
+      accountId: string,
+      threadId: string,
+      options?: { msgId?: string; sentAt?: number; searchQuery?: string },
+    ) => {
       setActiveAccountId(accountId);
-      setPendingInboxTarget({ accountId, threadId });
+      setPendingInboxTarget({
+        accountId,
+        threadId,
+        ...(options?.msgId !== undefined ? { msgId: options.msgId } : {}),
+        ...(options?.sentAt !== undefined ? { sentAt: options.sentAt } : {}),
+        ...(options?.searchQuery !== undefined ? { searchQuery: options.searchQuery } : {}),
+      });
       navigate("inbox");
     },
     [navigate],

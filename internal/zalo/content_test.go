@@ -1,11 +1,24 @@
 package zalo
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/json/v2"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
+
+	"vazy/internal/logging"
+	"vazy/internal/zalo/antiban"
+	"vazy/internal/zalo/api"
+	"vazy/internal/zalo/auth"
+	"vazy/internal/zalo/crypto"
+	"vazy/internal/zalo/wire"
 )
 
 func TestParseWireContentRichMediaAndPlainText(t *testing.T) {
@@ -385,5 +398,385 @@ func TestParseWireContentCardsBankLocationAndUnsupported(t *testing.T) {
 	}
 	if holder, _ := xssAtts[0].Payload["holder_name"].(string); strings.Contains(holder, "<script>") || holder != "TRAN VAN B" {
 		t.Fatalf("holder_name = %q, want TRAN VAN B", holder)
+	}
+}
+
+func TestParseWireCustomPhotoSticker(t *testing.T) {
+	t.Parallel()
+
+	// 1. Incoming chat.photo with stringified params.webp + stringified params.jcp.pStickerType=1.
+	stringifiedPayload := `{"title":"","description":"","href":"https://photo-stal-11.zdn.vn/gr/fallback.webp","thumb":"https://photo-stal-11.zdn.vn/gr/thumb.png","params":"{\"width\":256,\"height\":192,\"webp\":\"{\\\"width\\\":256,\\\"height\\\":192,\\\"url\\\":\\\"https://f10-zpg-r.zdn.vn/sticker.webp\\\"}\",\"jcp\":\"{\\\"pStickerType\\\":1}\"}"}`
+	text, atts, enc := ParseWireContentFull("chat.photo", []byte(stringifiedPayload))
+	if enc || text != "" || len(atts) != 1 {
+		t.Fatalf("stringified custom sticker parse failed: text=%q atts=%+v enc=%v", text, atts, enc)
+	}
+	att := atts[0]
+	if att.Type != attKindSticker || att.URL != "https://f10-zpg-r.zdn.vn/sticker.webp" || att.ThumbURL != "https://photo-stal-11.zdn.vn/gr/thumb.png" {
+		t.Fatalf("unexpected custom sticker URLs/type: %+v", att)
+	}
+	if att.Width != 256 || att.Height != 192 {
+		t.Fatalf("unexpected custom sticker dimensions: %dx%d", att.Width, att.Height)
+	}
+	if att.Payload["custom_sticker"] != true || att.Payload["p_sticker_type"] != int64(1) {
+		t.Fatalf("unexpected custom sticker payload: %+v", att.Payload)
+	}
+	if prev := FormatContentPreview(text, atts); prev != "[Sticker]" {
+		t.Fatalf("FormatContentPreview = %q, want [Sticker]", prev)
+	}
+
+	// 2. Object (non-stringified) webp + jcp at top-level and inside params.
+	objectPayload := `{"href":"https://photo-stal-11.zdn.vn/gr/a.webp","thumb":"https://photo-stal-11.zdn.vn/gr/a.png","webp":{"width":200,"height":200,"url":"https://f10-zpg-r.zdn.vn/obj.webp"},"jcp":{"pStickerType":1}}`
+	text2, atts2, enc2 := ParseWireContentFull("photo", []byte(objectPayload))
+	if enc2 || text2 != "" || len(atts2) != 1 || atts2[0].Type != attKindSticker || atts2[0].URL != "https://f10-zpg-r.zdn.vn/obj.webp" {
+		t.Fatalf("object custom sticker parse failed: text=%q atts=%+v enc=%v", text2, atts2, enc2)
+	}
+
+	// 3. Fallback when pStickerType != 1 but webp URL is present on photo/sticker msgTypes.
+	for _, mt := range []string{"", "chat.photo", "photo", "chat.sticker", "sticker"} {
+		webpOnly := `{"href":"https://photo-stal-11.zdn.vn/gr/a.jpg","thumb":"https://photo-stal-11.zdn.vn/gr/t.png","params":{"webp":{"width":180,"height":180,"url":"https://f10-zpg-r.zdn.vn/anim.webp"}}}`
+		_, fbAtts, fbEnc := ParseWireContentFull(mt, []byte(webpOnly))
+		if fbEnc || len(fbAtts) != 1 || fbAtts[0].Type != attKindSticker || fbAtts[0].URL != "https://f10-zpg-r.zdn.vn/anim.webp" {
+			t.Fatalf("msgType=%q webp fallback failed: %+v enc=%v", mt, fbAtts, fbEnc)
+		}
+	}
+
+	// 4. Non-photo link message with a stray webp field (pStickerType != 1) must NOT be misclassified as sticker,
+	// including when msgType is empty (e.g. SanitizeQuoteText or empty last_msg_type fallback).
+	linkWithStrayWebp := `{"title":"Article Title","description":"Article summary","href":"https://example.com/news","thumb":"https://example.com/thumb.jpg","action":"recommender.link","params":{"webp":{"width":120,"height":120,"url":"https://example.com/stray.webp"}}}`
+	for _, mt := range []string{"chat.recommended", ""} {
+		lText, lAtts, lEnc := ParseWireContentFull(mt, []byte(linkWithStrayWebp))
+		if lEnc || len(lAtts) != 1 || lAtts[0].Type != attKindLink || lText != "Article Title" {
+			t.Fatalf("msgType=%q link message with stray webp misclassified: text=%q atts=%+v enc=%v", mt, lText, lAtts, lEnc)
+		}
+	}
+	if qt, qEnc := SanitizeQuoteText(linkWithStrayWebp); qEnc || qt != "Article Title" {
+		t.Fatalf("SanitizeQuoteText(linkWithStrayWebp) = (%q, %v), want (\"Article Title\", false)", qt, qEnc)
+	}
+	// Empty msgType + empty action with title & description and stray params.webp must still parse as link.
+	richLinkNoAction := `{"title":"Rich Link","description":"Detailed description","href":"https://example.com/post","thumb":"https://example.com/thumb.jpg","params":"{\"webp\":{\"width\":120,\"height\":120,\"url\":\"https://example.com/stray.webp\"}}"}`
+	rlText, rlAtts, rlEnc := ParseWireContentFull("", []byte(richLinkNoAction))
+	if rlEnc || len(rlAtts) != 1 || rlAtts[0].Type != attKindLink || rlText != "Rich Link" {
+		t.Fatalf("rich link without action and msgType=\"\" misclassified: text=%q atts=%+v enc=%v", rlText, rlAtts, rlEnc)
+	}
+}
+
+func TestInspectWireStructureZeroPII(t *testing.T) {
+	t.Parallel()
+
+	raw := `{"title":"SECRET MESSAGE TEXT","description":"PRIVATE DESC","href":"https://user:pass@cdn.zdn.vn/secret/path/sticker.webp?token=secret123&sig=abc","thumb":"https://thumb.zdn.vn/t.png?auth=xyz","action":"custom.action","params":"{\"width\":256,\"height\":256,\"webp\":{\"url\":\"https://user:secretpass@webp.zdn.vn/anim/item.webp?zpw_sek=topsecret\"},\"jcp\":{\"pStickerType\":1}}"}`
+	summary := InspectWireStructure("chat.photo", []byte(raw))
+	if !summary.IsJSON || !summary.HasWebP || summary.PStickerType != 1 {
+		t.Fatalf("unexpected summary flags: %+v", summary)
+	}
+	if summary.Action != "custom.action" {
+		t.Fatalf("Action = %q, want custom.action", summary.Action)
+	}
+	if summary.URLHost != "webp.zdn.vn" || summary.URLExt != ".webp" {
+		t.Fatalf("URLHost/URLExt = (%q, %q), want (webp.zdn.vn, .webp)", summary.URLHost, summary.URLExt)
+	}
+	if summary.ParsedAttCount != 1 || !slices.Equal(summary.ParsedAttKinds, []string{attKindSticker}) {
+		t.Fatalf("ParsedAtt = (%d, %v), want (1, [sticker])", summary.ParsedAttCount, summary.ParsedAttKinds)
+	}
+	if !slices.IsSorted(summary.TopFields) || !slices.IsSorted(summary.ParamsFields) {
+		t.Fatalf("fields must be sorted: top=%v params=%v", summary.TopFields, summary.ParamsFields)
+	}
+
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("json.Marshal(summary): %v", err)
+	}
+	encodedStr := string(encoded)
+	for _, forbidden := range []string{
+		"SECRET MESSAGE TEXT",
+		"PRIVATE DESC",
+		"user:pass",
+		"secretpass",
+		"token=secret123",
+		"zpw_sek",
+		"topsecret",
+		"top_keys",
+		"params_keys",
+	} {
+		if strings.Contains(encodedStr, forbidden) {
+			t.Fatalf("InspectWireStructure leaked forbidden substring %q in %s", forbidden, encodedStr)
+		}
+	}
+
+	// E2EE payload must never expose JSON structure.
+	e2eeSummary := InspectWireStructure("webchat", []byte(`"`+makeSyntheticPreKeySignalB64(91)+`"`))
+	if !e2eeSummary.IsEncrypted || len(e2eeSummary.TopFields) != 0 || len(e2eeSummary.ParamsFields) != 0 {
+		t.Fatalf("E2EE summary leaked fields: %+v", e2eeSummary)
+	}
+
+	// Plain text payload must never leak text.
+	plainSummary := InspectWireStructure("webchat", []byte(`"Xin chao bi mat"`))
+	if plainSummary.IsJSON || plainSummary.IsEncrypted {
+		t.Fatalf("unexpected plain summary: %+v", plainSummary)
+	}
+	plainJSON, _ := json.Marshal(plainSummary)
+	if strings.Contains(string(plainJSON), "Xin chao bi mat") {
+		t.Fatalf("plain text leaked in WireDebugSummary: %s", plainJSON)
+	}
+}
+
+func TestInboxMessageFTSLifecycleAndDebugWireTrace(t *testing.T) {
+	t.Parallel()
+
+	mgr, db, _ := newRecallTestManager(t)
+	var logBuf bytes.Buffer
+	debugCtrl := logging.NewDebugController(slog.LevelDebug)
+	t.Cleanup(debugCtrl.Close)
+	mgr.logger = logging.NewDynamicLogger(&logBuf, debugCtrl)
+
+	const accountID = "acct-fts-1"
+	const selfUID = "10001"
+	seedRecallAccount(t, mgr, db, accountID, selfUID)
+
+	ctx := t.Context()
+
+	// 1. Insert incoming message with NO thread_policies row (independent of AI policy).
+	content := wire.WSContentWire{
+		Msgs: []wire.WSMessageWire{
+			{
+				UIDFrom:  "20002",
+				IDTo:     selfUID,
+				MsgID:    "zmsg-1",
+				CliMsgID: "cmsg-1",
+				MsgType:  "webchat",
+				Content:  []byte(`"Hợp đồng mới cần ký gấp"`),
+				TS:       1700000001000,
+			},
+			{
+				UIDFrom:  "20002",
+				IDTo:     selfUID,
+				MsgID:    "zmsg-e2ee",
+				CliMsgID: "cmsg-e2ee",
+				MsgType:  "webchat",
+				Content:  []byte(`"` + makeSyntheticPreKeySignalB64(55) + `"`),
+				TS:       1700000002000,
+			},
+			{
+				UIDFrom:  "20002",
+				IDTo:     selfUID,
+				MsgID:    "zmsg-empty",
+				CliMsgID: "cmsg-empty",
+				MsgType:  "chat.photo",
+				Content:  []byte(`{"title":"","href":"https://photo-stal-11.zdn.vn/gr/p.jpg","thumb":"https://photo-stal-11.zdn.vn/gr/p.jpg"}`),
+				TS:       1700000003000,
+			},
+		},
+	}
+
+	if got := mgr.emitMessageBatchesCount(ctx, accountID, selfUID, content, false); got != 3 {
+		t.Fatalf("emitMessageBatchesCount = %d, want 3", got)
+	}
+
+	// Verify Debug wire log contains top_fields/parsed_att_kinds and zero raw Vietnamese text.
+	logOut := logBuf.String()
+	if !strings.Contains(logOut, "zalo wire message structure") || !strings.Contains(logOut, "top_fields") {
+		t.Fatalf("expected debug wire structure trace in logs, got: %s", logOut)
+	}
+	if strings.Contains(logOut, "Hợp đồng mới") {
+		t.Fatalf("debug wire trace leaked raw message text: %s", logOut)
+	}
+
+	countInboxFTS := func(query string) int {
+		var cnt int
+		if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_message_fts WHERE inbox_message_fts MATCH ?`, query).Scan(&cnt); err != nil {
+			t.Fatalf("query inbox_message_fts(%q): %v", query, err)
+		}
+		return cnt
+	}
+	if got := countInboxFTS(`"hop"* "dong"*`); got != 1 {
+		t.Fatalf("expected 1 inbox_message_fts hit for hop dong, got %d", got)
+	}
+	var aiFTSCount int
+	if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM message_fts`).Scan(&aiFTSCount); err != nil {
+		t.Fatalf("query message_fts: %v", err)
+	}
+	if aiFTSCount != 0 {
+		t.Fatalf("expected 0 AI message_fts rows without thread_policy, got %d", aiFTSCount)
+	}
+
+	// 2. Recall zmsg-1 (has content_text -> recall_preserved=1) -> remains in inbox_message_fts.
+	mgr.markMessageRecalledDB(ctx, accountID, selfUID, "zmsg-1", "cmsg-1", "", "20002", 1700000004000)
+	if got := countInboxFTS(`"hop"*`); got != 1 {
+		t.Fatalf("expected recall_preserved=1 message to stay in inbox_message_fts, got %d", got)
+	}
+
+	// 3. Local delete zmsg-1 -> removed from inbox_message_fts.
+	mgr.markMessageDeletedLocalDB(ctx, accountID, "zmsg-1", "cmsg-1")
+	if got := countInboxFTS(`"hop"*`); got != 0 {
+		t.Fatalf("expected locally deleted message to be removed from inbox_message_fts, got %d", got)
+	}
+
+	// 4. Insert a second message, verify indexed, then delete account -> inbox_message_fts cleaned up.
+	msg2 := wire.WSContentWire{
+		Msgs: []wire.WSMessageWire{
+			{
+				UIDFrom:  "20002",
+				IDTo:     selfUID,
+				MsgID:    "zmsg-2",
+				CliMsgID: "cmsg-2",
+				MsgType:  "webchat",
+				Content:  []byte(`"Báo giá dự án mới"`),
+				TS:       1700000005000,
+			},
+		},
+	}
+	mgr.emitMessageBatchesCount(ctx, accountID, selfUID, msg2, false)
+	if got := countInboxFTS(`"bao"* "gia"*`); got != 1 {
+		t.Fatalf("expected 1 hit for bao gia, got %d", got)
+	}
+
+	// Verify recall with recall_preserved=0 removes from inbox_message_fts.
+	if _, err := db.SQL().ExecContext(ctx, `UPDATE messages SET content_text = '', attachments_json = '[]' WHERE account_id = ? AND zalo_msg_id = 'zmsg-2'`, accountID); err != nil {
+		t.Fatalf("clear content for recall_preserved=0 test: %v", err)
+	}
+	mgr.markMessageRecalledDB(ctx, accountID, selfUID, "zmsg-2", "cmsg-2", "", "20002", 1700000006000)
+	if got := countInboxFTS(`"bao"*`); got != 0 {
+		t.Fatalf("expected recall_preserved=0 message to be removed from inbox_message_fts, got %d", got)
+	}
+
+	// Re-insert zmsg-3 and delete the account -> DeleteInboxMessageFTSByAccount cleans up.
+	msg3 := wire.WSContentWire{
+		Msgs: []wire.WSMessageWire{
+			{
+				UIDFrom:  "20002",
+				IDTo:     selfUID,
+				MsgID:    "zmsg-3",
+				CliMsgID: "cmsg-3",
+				MsgType:  "webchat",
+				Content:  []byte(`"Tài liệu bàn giao"`),
+				TS:       1700000007000,
+			},
+		},
+	}
+	mgr.emitMessageBatchesCount(ctx, accountID, selfUID, msg3, false)
+	if got := countInboxFTS(`"tai"* "lieu"*`); got != 1 {
+		t.Fatalf("expected 1 hit for tai lieu before account delete, got %d", got)
+	}
+	if err := mgr.DeleteAccount(ctx, accountID); err != nil {
+		t.Fatalf("DeleteAccount: %v", err)
+	}
+	if got := countInboxFTS(`"tai"*`); got != 0 {
+		t.Fatalf("expected 0 hits after deleteAccountFromDB, got %d", got)
+	}
+}
+
+func TestManagerSendCustomStickerAndDeleteChatFTS(t *testing.T) {
+	t.Parallel()
+
+	mgr, db, _ := newRecallTestManager(t)
+	var logBuf bytes.Buffer
+	debugCtrl := logging.NewDebugController(slog.LevelDebug)
+	t.Cleanup(debugCtrl.Close)
+	mgr.logger = logging.NewDynamicLogger(&logBuf, debugCtrl)
+
+	const accountID = "acct-custom-sticker"
+	const selfUID = "10002"
+	rt := seedRecallAccount(t, mgr, db, accountID, selfUID)
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/api/message/photo_url"):
+			raw, _ := json.Marshal(map[string]any{"msgId": "zsticker-999"})
+			enc, _ := crypto.EncryptSessionPayload(zpwEnk, raw)
+			env, _ := json.Marshal(map[string]any{"error_code": 0, "error_message": "", "data": enc})
+			_, _ = w.Write(env)
+		case strings.Contains(r.URL.Path, "/api/message/deleteconver"):
+			raw, _ := json.Marshal(map[string]any{"status": 0})
+			enc, _ := crypto.EncryptSessionPayload(zpwEnk, raw)
+			env, _ := json.Marshal(map[string]any{"error_code": 0, "error_message": "", "data": enc})
+			_, _ = w.Write(env)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	lim := antiban.NewLimiter(antiban.Config{Capacity: 100, RefillPerSecond: 100})
+	cli, err := api.NewClient(srv.Client(), lim, auth.PersistedSession{
+		UID:      selfUID,
+		IMEI:     "imei-cs",
+		ZpwEnk:   zpwEnk,
+		Language: "vi",
+		ServiceMapV3: map[string][]string{
+			"file":         {srv.URL},
+			"conversation": {srv.URL},
+			"chat":         {srv.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("api.NewClient: %v", err)
+	}
+	rt.mu.Lock()
+	rt.apiClient = cli
+	rt.mu.Unlock()
+
+	ctx := t.Context()
+	msgID, err := mgr.SendCustomSticker(ctx, accountID, "friend-1", "user", SendCustomStickerRequest{
+		AnimatedWebPURL: "https://f10-zpg-r.zdn.vn/anim/custom.webp?token=secret-query",
+		StaticThumbURL:  "https://f10-zpg-r.zdn.vn/thumb/custom.png?token=secret-query",
+		Width:           256,
+		Height:          192,
+		FrameCount:      24,
+		ByteSize:        12345,
+		MIME:            "image/webp",
+	})
+	if err != nil {
+		t.Fatalf("SendCustomSticker: %v", err)
+	}
+	if msgID != "zsticker-999" {
+		t.Fatalf("SendCustomSticker msgID = %q, want zsticker-999", msgID)
+	}
+	if !mgr.consumeOwnSendEcho(accountID, "zsticker-999") {
+		t.Fatal("expected SendCustomSticker to record own send echo")
+	}
+
+	logOut := logBuf.String()
+	if !strings.Contains(logOut, "zalo custom sticker send") || !strings.Contains(logOut, `"result_url_host":"f10-zpg-r.zdn.vn"`) || !strings.Contains(logOut, `"result_url_ext":".webp"`) {
+		t.Fatalf("expected custom sticker debug trace in logs, got: %s", logOut)
+	}
+	if strings.Contains(logOut, "secret-query") {
+		t.Fatalf("custom sticker debug trace leaked query string: %s", logOut)
+	}
+
+	// Verify DeleteChat cleans up inbox_message_fts for the target thread only.
+	content := wire.WSContentWire{
+		Msgs: []wire.WSMessageWire{
+			{
+				UIDFrom:  "friend-1",
+				IDTo:     selfUID,
+				MsgID:    "m-del-1",
+				CliMsgID: "c-del-1",
+				MsgType:  "webchat",
+				Content:  []byte(`"Hóa đơn tháng mười"`),
+				TS:       1700000010000,
+			},
+			{
+				UIDFrom:  "friend-2",
+				IDTo:     selfUID,
+				MsgID:    "m-keep-1",
+				CliMsgID: "c-keep-1",
+				MsgType:  "webchat",
+				Content:  []byte(`"Hóa đơn giữ lại"`),
+				TS:       1700000011000,
+			},
+		},
+	}
+	if got := mgr.emitMessageBatchesCount(ctx, accountID, selfUID, content, false); got != 2 {
+		t.Fatalf("emitMessageBatchesCount = %d, want 2", got)
+	}
+	if err := mgr.DeleteChat(ctx, accountID, "friend-1", "user", "m-del-1", "c-del-1"); err != nil {
+		t.Fatalf("DeleteChat: %v", err)
+	}
+	var remaining int
+	if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_message_fts WHERE inbox_message_fts MATCH '"hoa"* "don"*'`).Scan(&remaining); err != nil {
+		t.Fatalf("query inbox_message_fts: %v", err)
+	}
+	if remaining != 1 {
+		t.Fatalf("expected 1 remaining inbox_message_fts hit after DeleteChat, got %d", remaining)
 	}
 }

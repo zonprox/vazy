@@ -532,11 +532,53 @@ async function installBaseRoutes(
     locale?: "en" | "vi";
     onStatusGet?: (reqIndex: number) => { status: number; body: unknown };
     onMutatingRequest?: (method: string, path: string) => void;
+    initialDebugEnabled?: boolean;
+    onDebugMutated?: (event: string) => void;
   },
 ) {
   let { initialized, authenticated } = options;
   let currentLocale: "en" | "vi" = options.locale ?? "en";
   let statusCalls = 0;
+  let debugGetCalls = 0;
+  let debugLogsGetCalls = 0;
+  let debugState = {
+    enabled: options.initialDebugEnabled ?? false,
+    env_forced: false,
+    expires_at: options.initialDebugEnabled ? Date.now() + 30 * 60_000 : 0,
+    remaining_sec: options.initialDebugEnabled ? 1800 : 0,
+    buffered_count: options.initialDebugEnabled ? 2 : 0,
+  };
+  let debugEntries: Array<{
+    timestamp: string;
+    level: string;
+    message: string;
+    attrs?: Record<string, unknown>;
+  }> = options.initialDebugEnabled
+    ? [
+        {
+          timestamp: new Date(Date.now() - 5000).toISOString(),
+          level: "DEBUG",
+          message: "zalo wire message structure",
+          attrs: {
+            account_id: "acc-1",
+            thread_type: "group",
+            msg_type: "chat.photo",
+            top_fields: ["content", "msgId"],
+            has_webp: true,
+          },
+        },
+        {
+          timestamp: new Date(Date.now() - 2000).toISOString(),
+          level: "DEBUG",
+          message: "media proxy decision",
+          attrs: {
+            cache_hit: false,
+            detected_mime: "image/webp",
+            status_code: 200,
+          },
+        },
+      ]
+    : [];
 
   // Enforce strict Trusted Types CSP & Permissions-Policy on HTML document navigations
   await page.route("http://127.0.0.1:4173/**", async (route) => {
@@ -687,6 +729,132 @@ async function installBaseRoutes(
       return;
     }
 
+    if (path === "/api/v1/settings/debug") {
+      if (!authenticated) {
+        await route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({ error: { code: "unauthorized", message: "Authentication required" } }),
+        });
+        return;
+      }
+      if (method === "GET") {
+        debugGetCalls += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ debug: debugState }),
+        });
+        return;
+      }
+      if (method === "PUT") {
+        const body = req.postDataJSON() as { enabled?: boolean; duration_minutes?: number };
+        const enabled = Boolean(body?.enabled);
+        const mins =
+          body?.duration_minutes === 15 ||
+          body?.duration_minutes === 30 ||
+          body?.duration_minutes === 60
+            ? body.duration_minutes
+            : 30;
+        options.onDebugMutated?.(`put:${enabled}:${mins}`);
+        if (enabled) {
+          debugEntries = [
+            {
+              timestamp: new Date(Date.now() - 4000).toISOString(),
+              level: "DEBUG",
+              message: "zalo wire message structure",
+              attrs: {
+                account_id: "acc-1",
+                thread_type: "group",
+                msg_type: "chat.photo",
+                top_fields: ["content", "msgId"],
+                has_webp: true,
+              },
+            },
+            {
+              timestamp: new Date(Date.now() - 1500).toISOString(),
+              level: "DEBUG",
+              message: "media proxy decision",
+              attrs: {
+                cache_hit: true,
+                detected_mime: "image/webp",
+                status_code: 200,
+              },
+            },
+          ];
+          debugState = {
+            enabled: true,
+            env_forced: false,
+            expires_at: Date.now() + mins * 60_000,
+            remaining_sec: mins * 60,
+            buffered_count: debugEntries.length,
+          };
+        } else {
+          debugEntries = [];
+          debugState = {
+            enabled: false,
+            env_forced: false,
+            expires_at: 0,
+            remaining_sec: 0,
+            buffered_count: 0,
+          };
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ debug: debugState }),
+        });
+        return;
+      }
+    }
+
+    if (path === "/api/v1/system/debug-logs") {
+      if (!authenticated) {
+        await route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({ error: { code: "unauthorized", message: "Authentication required" } }),
+        });
+        return;
+      }
+      if (method === "GET") {
+        debugLogsGetCalls += 1;
+        if (debugState.enabled && debugLogsGetCalls >= 4 && debugEntries.length === 2) {
+          debugEntries = [
+            ...debugEntries,
+            {
+              timestamp: new Date().toISOString(),
+              level: "DEBUG",
+              message: "zalo custom sticker upload",
+              attrs: {
+                account_id: "acc-1",
+                thread_type: "user",
+                frame_count: 12,
+                dimensions: "256x256",
+              },
+            },
+          ];
+          debugState = { ...debugState, buffered_count: debugEntries.length };
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            enabled: debugState.enabled,
+            entries: debugState.enabled ? debugEntries : [],
+          }),
+        });
+        return;
+      }
+      if (method === "DELETE") {
+        options.onDebugMutated?.("delete_logs");
+        debugEntries = [];
+        debugState = { ...debugState, buffered_count: 0 };
+        await route.fulfill({ status: 204, body: "" });
+        return;
+      }
+    }
+
     if (path === "/api/v1/zalo/accounts") {
       await route.fulfill({
         status: 200,
@@ -731,6 +899,8 @@ async function installBaseRoutes(
 
   return {
     getStatusCalls: () => statusCalls,
+    getDebugGetCalls: () => debugGetCalls,
+    getDebugLogsGetCalls: () => debugLogsGetCalls,
   };
 }
 
@@ -1096,6 +1266,84 @@ test.describe("System Status Page (/status — Read-Only, Telemetry, Refresh, A1
     // Switch VI -> EN
     await page.getByRole("button", { name: /Chuyển ngôn ngữ: English/i }).click();
     await expect(page.getByRole("heading", { name: "System status" })).toBeVisible();
+
+    expect(await listeners.collectCspViolations()).toEqual([]);
+    expect(listeners.consoleErrors).toEqual([]);
+    expect(listeners.pageErrors).toEqual([]);
+  });
+
+  test("toggles runtime Debug Mode, selects duration, shows countdown, inspects Debug trace tab, and clears logs (WCAG 2.2 AA & CSP)", async ({
+    page,
+  }) => {
+    const listeners = await attachSecurityAndTelemetryListeners(page);
+    const debugMutations: string[] = [];
+
+    const controller = await installBaseRoutes(page, {
+      initialized: true,
+      authenticated: true,
+      onDebugMutated: (ev) => debugMutations.push(ev),
+    });
+
+    await page.goto("/status");
+    await expect(page.getByRole("heading", { name: "System status" })).toBeVisible();
+
+    const debugSwitch = page.getByRole("switch", { name: "Debug logging" });
+    await expect(debugSwitch).toBeVisible();
+    await expect(debugSwitch).not.toBeChecked();
+    await expect(page.getByText("Off", { exact: true }).first()).toBeVisible();
+
+    // Verify Debug trace tab shows disabled empty state initially
+    await page.getByRole("tab", { name: /Debug trace/i }).click();
+    await expect(page.getByText("Debug logging is off")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Clear log" })).toBeDisabled();
+
+    // Select 15 minutes duration before enabling (and verify 60m option is available)
+    const durationTrigger = page.locator("#status-debug-duration");
+    await expect(durationTrigger).toBeEnabled();
+    await durationTrigger.click();
+    await expect(page.getByRole("option", { name: "60 minutes" })).toBeVisible();
+    await page.getByRole("option", { name: "15 minutes" }).click();
+
+    // Toggle Debug Mode ON -> Active badge, buffered count badge, countdown badge, and duration selector locked
+    await debugSwitch.click();
+    await expect.poll(() => debugMutations.includes("put:true:15")).toBe(true);
+    await expect(debugSwitch).toBeChecked();
+    await expect(page.getByText("Active", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("2 entries")).toBeVisible();
+    await expect(page.getByText(/Turns off in \d{2}:\d{2}/)).toBeVisible();
+    await expect(durationTrigger).toBeDisabled();
+
+    // Verify sanitized trace entries render in Debug trace tab
+    await expect(page.getByText(/zalo wire message structure/).first()).toBeVisible();
+    await expect(page.getByText(/media proxy decision/).first()).toBeVisible();
+
+    // Refresh trace pulls updated entries
+    const prevLogsCalls = controller.getDebugLogsGetCalls();
+    await page.getByRole("button", { name: "Refresh trace" }).click();
+    await expect.poll(() => controller.getDebugLogsGetCalls()).toBeGreaterThan(prevLogsCalls);
+    await expect(page.getByText(/zalo custom sticker upload/).first()).toBeVisible();
+    await expect(page.getByText("3 entries")).toBeVisible();
+
+    // Clear log empties ring buffer and shows active empty state
+    const clearBtn = page.getByRole("button", { name: "Clear log" });
+    await expect(clearBtn).toBeEnabled();
+    await clearBtn.click();
+    await expect.poll(() => debugMutations.includes("delete_logs")).toBe(true);
+    await expect(page.getByText("No trace entries yet")).toBeVisible();
+
+    // Toggle Debug Mode OFF -> Off badge, countdown cleared, duration selector re-enabled
+    await debugSwitch.click();
+    await expect.poll(() => debugMutations.includes("put:false:30")).toBe(true);
+    await expect(debugSwitch).not.toBeChecked();
+    await expect(page.getByText("Off", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText(/Turns off in \d{2}:\d{2}/)).toHaveCount(0);
+    await expect(durationTrigger).toBeEnabled();
+    await expect(page.getByText("Debug logging is off")).toBeVisible();
+
+    const statusAxe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(statusAxe.violations).toEqual([]);
 
     expect(await listeners.collectCspViolations()).toEqual([]);
     expect(listeners.consoleErrors).toEqual([]);

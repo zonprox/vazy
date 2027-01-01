@@ -472,6 +472,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     wsConnected,
     route,
     navigate,
+    openInboxThread,
     relinkAccountId,
     signOut,
   } = useWorkspace();
@@ -608,6 +609,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               pendingCount={pendingCount}
               themePreference={preference}
               onNavigate={navigate}
+              onOpenInboxThread={openInboxThread}
               onSelectAccount={setActiveAccountId}
               onSetTheme={setPreference}
               onToggleLocale={() => void handleToggleLocale()}

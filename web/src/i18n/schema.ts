@@ -112,6 +112,7 @@ export interface Messages {
     commandGroupNavigation: string;
     commandGroupAccounts: string;
     commandGroupPreferences: string;
+    commandGroupMessages: string;
   };
   auth: {
     setupTitle: string;
@@ -1182,6 +1183,33 @@ export interface Messages {
       sweatSmile: string;
       thinking: string;
     };
+    searchMessagesAction: string;
+    searchInThreadPlaceholder: string;
+    searchSenderFilter: string;
+    searchAllSenders: string;
+    searchHasAttachments: string;
+    searchMatchCounter: string;
+    searchPrevMatch: string;
+    searchNextMatch: string;
+    searchClose: string;
+    searchSearching: string;
+    searchNoResults: string;
+    searchMinCharsHint: string;
+    searchMatchesSection: string;
+    searchLoadMoreMatches: string;
+    searchAttachmentSource: string;
+    searchMediaExtractSource: string;
+    loadingNewerHistory: string;
+    detachedWindowNotice: string;
+    backToLatestAction: string;
+    searchFailed: string;
+    customStickerAction: string;
+    customStickerUploading: string;
+    customStickerTooltip: string;
+    sendAsStickerAction: string;
+    customStickerSentToast: string;
+    customStickerError: string;
+    customStickerInvalidFile: string;
   };
   approvals: {
     eyebrow: string;
@@ -1872,9 +1900,35 @@ export interface Messages {
       tabs: {
         audit: string;
         cleanup: string;
+        debug: string;
       };
       auditTableLabel: string;
       cleanupTableLabel: string;
+      debug: {
+        toggleLabel: string;
+        toggleDescription: string;
+        enabledBadge: string;
+        disabledBadge: string;
+        envForcedBadge: string;
+        envForcedHint: string;
+        durationLabel: string;
+        duration15m: string;
+        duration30m: string;
+        duration60m: string;
+        remainingLabel: string;
+        bufferedCount: string;
+        refreshAction: string;
+        copyAction: string;
+        clearAction: string;
+        clearedToast: string;
+        enabledToast: string;
+        disabledToast: string;
+        emptyDisabledTitle: string;
+        emptyDisabledDescription: string;
+        emptyActiveTitle: string;
+        emptyActiveDescription: string;
+        tableLabel: string;
+      };
     };
     reasons: {
       streamed_to_process_stderr: string;

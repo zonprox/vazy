@@ -935,6 +935,11 @@ func (q *Queue) recordBotMessage(ctx context.Context, accountID, threadID, zaloM
 		if ftsErr := storage.EnsureMessageFTS(ctx, q.db.SQL(), persistedID, accountID, threadID, text, ""); ftsErr != nil {
 			slog.Warn("ensure approved bot message FTS failed", "account_id", accountID, "msg_id", persistedID, "error", ftsErr)
 		}
+		if searchDoc := storage.BuildInboxSearchDocument(text, "", ""); searchDoc != "" {
+			if inboxErr := storage.EnsureInboxMessageFTS(ctx, q.db.SQL(), persistedID, accountID, threadID, searchDoc); inboxErr != nil {
+				slog.Warn("ensure approved bot message inbox FTS failed", "account_id", accountID, "msg_id", persistedID, "error", inboxErr)
+			}
+		}
 	}
 	q.db.MarkDirty()
 }

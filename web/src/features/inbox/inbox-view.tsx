@@ -1,6 +1,7 @@
 import * as React from "react";
 import { cn } from "cn";
 import {
+  ArrowDownIcon,
   ArrowLeftIcon,
   BotIcon,
   BotOffIcon,
@@ -14,6 +15,7 @@ import {
   PanelRightIcon,
   PinIcon,
   RefreshCwIcon,
+  SearchIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
   TriangleAlertIcon,
@@ -164,6 +166,7 @@ import { ChatComposer } from "./chat-composer";
 import { CopilotDock, type BusyApprovalState } from "./copilot-dock";
 import { RichMessageRow } from "./rich-message";
 import { ThreadRail } from "./thread-rail";
+import { ThreadSearchBar } from "./thread-search-bar";
 import {
   buildMessageStylesForText,
   buildScopeDefaults,
@@ -219,6 +222,7 @@ const FriendDetailDialog = React.lazy(() =>
 
 function MessageScrollerJumpBridge({
   scrollToMessageRef,
+  scrollToEndRef,
 }: {
   scrollToMessageRef: React.RefObject<
     | ((
@@ -230,14 +234,23 @@ function MessageScrollerJumpBridge({
       ) => boolean)
     | null
   >;
+  scrollToEndRef: React.RefObject<
+    | ((options?: {
+        align?: "start" | "center" | "end" | "nearest";
+        behavior?: ScrollBehavior;
+      }) => boolean)
+    | null
+  >;
 }) {
-  const { scrollToMessage } = useMessageScroller();
+  const { scrollToMessage, scrollToEnd } = useMessageScroller();
   React.useLayoutEffect(() => {
     scrollToMessageRef.current = scrollToMessage;
+    scrollToEndRef.current = scrollToEnd;
     return () => {
       scrollToMessageRef.current = null;
+      scrollToEndRef.current = null;
     };
-  }, [scrollToMessage, scrollToMessageRef]);
+  }, [scrollToMessage, scrollToEnd, scrollToMessageRef, scrollToEndRef]);
   return null;
 }
 
@@ -647,10 +660,12 @@ export default function InboxView() {
   const unreadByAccountCacheRef = React.useRef<Record<string, number>>({});
   const messageViewportRef = React.useRef<HTMLDivElement | null>(null);
   const topHistorySentinelRef = React.useRef<HTMLDivElement | null>(null);
+  const bottomNewerSentinelRef = React.useRef<HTMLDivElement | null>(null);
   const initialScrollReadyRef = React.useRef(false);
   const userScrolledUpRef = React.useRef(false);
   const lastViewportScrollTopRef = React.useRef(0);
   const topSentinelIntersectingRef = React.useRef(false);
+  const bottomSentinelIntersectingRef = React.useRef(false);
   const pinnedBarRef = React.useRef<HTMLDivElement | null>(null);
   const prevPinnedCountRef = React.useRef(0);
   const stableMemberAvatarRef = React.useRef<{
@@ -666,6 +681,7 @@ export default function InboxView() {
 
   // Active Thread & Messages State
   const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
+  const selectedKeyRef = React.useRef<string | null>(null);
   const [loadedMessagesKey, setLoadedMessagesKey] = React.useState<string | null>(null);
   const [messages, setMessages] = React.useState<MessageDTO[]>([]);
   const [loadingMessages, setLoadingMessages] = React.useState(false);
@@ -674,6 +690,25 @@ export default function InboxView() {
   const loadingHistoryRef = React.useRef(false);
   const [historyError, setHistoryError] = React.useState<string | null>(null);
   const [hasMoreOlder, setHasMoreOlder] = React.useState(true);
+  const [hasMoreNewer, setHasMoreNewer] = React.useState(false);
+  const [loadingNewer, setLoadingNewer] = React.useState(false);
+  const hasMoreNewerRef = React.useRef(false);
+  const loadingNewerRef = React.useRef(false);
+  const isDetachedWindow = hasMoreNewer;
+  const isDetachedWindowRef = React.useRef(false);
+  const [jumpSuppressAutoLoad, setJumpSuppressAutoLoad] = React.useState(false);
+  const jumpSuppressAutoLoadRef = React.useRef(false);
+  const [pendingJumpAnchorId, setPendingJumpAnchorId] = React.useState<string | null>(null);
+  const pendingDeepLinkRef = React.useRef<{
+    targetKey: string;
+    msgId?: string;
+    sentAt?: number;
+    searchQuery?: string;
+  } | null>(null);
+  const newerReqIdRef = React.useRef(0);
+  const [threadSearchOpen, setThreadSearchOpen] = React.useState(false);
+  const [threadSearchQuery, setThreadSearchQuery] = React.useState("");
+  const [threadSearchFocusNonce, setThreadSearchFocusNonce] = React.useState(0);
   const [highlightedMsgId, setHighlightedMsgId] = React.useState<string | null>(null);
   const highlightTimerRef = React.useRef<number | undefined>(undefined);
   React.useEffect(
@@ -893,8 +928,11 @@ export default function InboxView() {
     activeThreadKeyRef.current =
       selectedAccountId && selectedThreadId ? `${selectedAccountId}:${selectedThreadId}` : null;
     selectedThreadRef.current = selectedThread;
+    selectedKeyRef.current = selectedKey;
     threadsRef.current = threads;
     messagesRef.current = messages;
+    hasMoreNewerRef.current = hasMoreNewer;
+    isDetachedWindowRef.current = isDetachedWindow;
   });
 
   const patchThreadAfterSend = React.useCallback(
@@ -934,23 +972,36 @@ export default function InboxView() {
   );
 
   const upsertMessageInThreadStateAndCache = React.useCallback(
-    (aid: string, tid: string, msg: MessageDTO) => {
+    (
+      aid: string,
+      tid: string,
+      msg: MessageDTO,
+      opts?: { skipDetachedState?: boolean },
+    ) => {
       const targetKey = `${aid}:${tid}`;
       const cacheKey = `inbox:messages:${targetKey}`;
       const cached = getCached<MessageDTO[]>(cacheKey);
       const ownsCurrentMessages =
         activeThreadKeyRef.current === targetKey && messagesOwnerKeyRef.current === targetKey;
+      const isDetached = ownsCurrentMessages && isDetachedWindowRef.current;
+
       if (cached) {
         setCached(cacheKey, reconcileMessageIntoList(cached.data, msg), 60_000);
-      } else if (ownsCurrentMessages) {
+      } else if (ownsCurrentMessages && !isDetached) {
         setCached(cacheKey, reconcileMessageIntoList(messagesRef.current, msg), 60_000);
       }
       if (ownsCurrentMessages) {
+        if (isDetached && opts?.skipDetachedState) {
+          return;
+        }
         setMessages((prev) => {
           if (messagesOwnerKeyRef.current !== targetKey) return prev;
+          if (isDetachedWindowRef.current && opts?.skipDetachedState) return prev;
           const next = reconcileMessageIntoList(prev, msg);
           messagesRef.current = next;
-          setCached(cacheKey, next, 60_000);
+          if (!isDetachedWindowRef.current) {
+            setCached(cacheKey, next, 60_000);
+          }
           return next;
         });
       }
@@ -959,19 +1010,28 @@ export default function InboxView() {
   );
 
   const patchMessagesInThreadStateAndCache = React.useCallback(
-    (aid: string, tid: string, updater: (prev: MessageDTO[]) => MessageDTO[]) => {
+    (
+      aid: string,
+      tid: string,
+      updater: (prev: MessageDTO[]) => MessageDTO[],
+      opts?: { skipCache?: boolean },
+    ) => {
       const targetKey = `${aid}:${tid}`;
       const cacheKey = `inbox:messages:${targetKey}`;
-      const cached = getCached<MessageDTO[]>(cacheKey);
-      if (cached) {
-        setCached(cacheKey, updater(cached.data), 60_000);
+      if (!opts?.skipCache) {
+        const cached = getCached<MessageDTO[]>(cacheKey);
+        if (cached) {
+          setCached(cacheKey, updater(cached.data), 60_000);
+        }
       }
       if (activeThreadKeyRef.current === targetKey && messagesOwnerKeyRef.current === targetKey) {
         setMessages((prev) => {
           if (messagesOwnerKeyRef.current !== targetKey) return prev;
           const next = updater(prev);
           messagesRef.current = next;
-          setCached(cacheKey, next, 60_000);
+          if (!isDetachedWindowRef.current && !opts?.skipCache) {
+            setCached(cacheKey, next, 60_000);
+          }
           return next;
         });
       }
@@ -1110,7 +1170,18 @@ export default function InboxView() {
       const canCache = effectiveFilter !== "hidden";
       const cached = canCache ? getCached<InboxThreadDTO[]>(cacheKey) : null;
       if (cached && !silent) {
-        setThreads(cached.data);
+        const curSelectedKey = selectedKeyRef.current;
+        const keptCached =
+          userSelectedThreadRef.current &&
+          curSelectedKey &&
+          (!activeAccountId || curSelectedKey.startsWith(`${activeAccountId}:`)) &&
+          effectiveFilter === "all" &&
+          !cached.data.some((th) => `${th.account_id}:${th.thread_id}` === curSelectedKey)
+            ? threadsRef.current.find(
+                (th) => `${th.account_id}:${th.thread_id}` === curSelectedKey,
+              )
+            : undefined;
+        setThreads(keptCached ? mergeThreadList(cached.data, [keptCached]) : cached.data);
         setLoadingThreads(false);
       } else if (!silent) {
         setLoadingThreads(true);
@@ -1147,16 +1218,33 @@ export default function InboxView() {
         if (canCache) {
           setCached(cacheKey, list, 30_000);
         }
+        const curSelectedKey = selectedKeyRef.current;
+        const keptThread =
+          userSelectedThreadRef.current &&
+          curSelectedKey &&
+          (!activeAccountId || curSelectedKey.startsWith(`${activeAccountId}:`)) &&
+          effectiveFilter === "all" &&
+          !list.some((th) => `${th.account_id}:${th.thread_id}` === curSelectedKey)
+            ? threadsRef.current.find(
+                (th) => `${th.account_id}:${th.thread_id}` === curSelectedKey,
+              )
+            : undefined;
+        const nextThreads = keptThread ? mergeThreadList(list, [keptThread]) : list;
         setNowMs(Date.now());
         React.startTransition(() => {
-          setThreads(list);
-          if (list.length > 0) {
+          setThreads(nextThreads);
+          if (nextThreads.length > 0) {
             setSelectedKey((prev) => {
-              if (prev && list.some((th) => `${th.account_id}:${th.thread_id}` === prev)) {
+              if (
+                prev &&
+                nextThreads.some((th) => `${th.account_id}:${th.thread_id}` === prev)
+              ) {
                 return prev;
               }
-              const firstPriority = list.find((th) => resolveThreadBucket(th) === "priority");
-              const first = firstPriority ?? list[0];
+              const firstPriority = nextThreads.find(
+                (th) => resolveThreadBucket(th) === "priority",
+              );
+              const first = firstPriority ?? nextThreads[0];
               return first ? `${first.account_id}:${first.thread_id}` : null;
             });
           } else {
@@ -1324,24 +1412,65 @@ export default function InboxView() {
     void loadThreads();
   }, [loadThreads]);
 
-  // Honor pending deep-link thread target from Contacts / Tasks navigation
+  const handleJumpToMessageRef = React.useRef<
+    (
+      zaloMsgId: string,
+      sentAt?: number,
+      overrideTarget?: { accountId: string; threadId: string },
+    ) => Promise<void>
+  >(async () => {});
+
+  // Honor pending deep-link thread target from Contacts / Tasks / Search navigation
   React.useEffect(() => {
     if (!pendingInboxTarget) return;
-    const { accountId, threadId } = pendingInboxTarget;
+    const { accountId, threadId, msgId, sentAt, searchQuery } = pendingInboxTarget;
     const targetKey = `${accountId}:${threadId}`;
+    const hasDeepJump = Boolean(msgId || sentAt !== undefined || searchQuery);
+
+    if (activeThreadKeyRef.current === targetKey) {
+      setMobileThreadsOpen(false);
+      if (searchQuery) {
+        setThreadSearchOpen(true);
+        setThreadSearchQuery(searchQuery);
+      }
+      if (msgId || sentAt !== undefined) {
+        void handleJumpToMessageRef.current(msgId ?? "", sentAt, { accountId, threadId });
+      }
+      consumePendingInboxTarget();
+      return;
+    }
+
     const existing = threads.find((th) => `${th.account_id}:${th.thread_id}` === targetKey);
     if (existing) {
+      if (hasDeepJump) {
+        pendingDeepLinkRef.current = {
+          targetKey,
+          ...(msgId ? { msgId } : {}),
+          ...(sentAt !== undefined ? { sentAt } : {}),
+          ...(searchQuery ? { searchQuery } : {}),
+        };
+      }
       setThreadBucket(resolveThreadBucket(existing));
       if (!existing.is_hidden) {
         setThreadFilter("all");
         setSelectedLabelKey(null);
       }
       userSelectedThreadRef.current = true;
+      selectedKeyRef.current = targetKey;
       setSelectedKey(targetKey);
+      setMobileThreadsOpen(false);
       consumePendingInboxTarget();
       return;
     }
     if (!loadingThreads) {
+      if (hasDeepJump) {
+        pendingDeepLinkRef.current = {
+          targetKey,
+          ...(msgId ? { msgId } : {}),
+          ...(sentAt !== undefined ? { sentAt } : {}),
+          ...(searchQuery ? { searchQuery } : {}),
+        };
+      }
       const acc = accounts.find((a) => a.id === accountId);
       setThreads((prev) => {
         if (prev.some((th) => `${th.account_id}:${th.thread_id}` === targetKey)) return prev;
@@ -1366,7 +1495,9 @@ export default function InboxView() {
       setThreadFilter("all");
       setSelectedLabelKey(null);
       userSelectedThreadRef.current = true;
+      selectedKeyRef.current = targetKey;
       setSelectedKey(targetKey);
+      setMobileThreadsOpen(false);
       consumePendingInboxTarget();
       void fetchSingleThread(accountId, threadId);
     }
@@ -1399,13 +1530,24 @@ export default function InboxView() {
       setMessagesError(null);
       localHasMoreOlderRef.current = true;
       setHasMoreOlder(true);
+      hasMoreNewerRef.current = false;
+      setHasMoreNewer(false);
+      loadingNewerRef.current = false;
+      setLoadingNewer(false);
+      jumpSuppressAutoLoadRef.current = false;
+      setJumpSuppressAutoLoad(false);
+      setPendingJumpAnchorId(null);
       try {
         const res = await api.inbox.listMessagesPage(accountId, threadId, {
           limit: 50,
           signal: ctrl.signal,
         });
         if (ctrl.signal.aborted || activeThreadKeyRef.current !== targetKey) return;
-        localHasMoreOlderRef.current = res.has_more;
+        const nextHasMoreOlder =
+          typeof res.has_more_older === "boolean" ? res.has_more_older : Boolean(res.has_more);
+        localHasMoreOlderRef.current = nextHasMoreOlder;
+        hasMoreNewerRef.current = false;
+        setHasMoreNewer(false);
         const pendingLocal = (getCached<MessageDTO[]>(cacheKey)?.data ?? []).filter(
           (m) => m.delivery_status === "sending" || m.delivery_status === "failed",
         );
@@ -1439,6 +1581,45 @@ export default function InboxView() {
     },
     [t.common.errorGeneric],
   );
+
+  const scrollerJumpRef = React.useRef<
+    | ((
+        messageId: string,
+        options?: {
+          align?: "start" | "center" | "end" | "nearest";
+          behavior?: ScrollBehavior;
+        },
+      ) => boolean)
+    | null
+  >(null);
+  const scrollToEndRef = React.useRef<
+    | ((options?: {
+        align?: "start" | "center" | "end" | "nearest";
+        behavior?: ScrollBehavior;
+      }) => boolean)
+    | null
+  >(null);
+  const groupMessageIdByMsgIdRef = React.useRef<Map<string, string>>(new Map());
+
+  const handleBackToLatest = React.useCallback(async () => {
+    const cur = selectedThreadRef.current;
+    if (!cur) return;
+    jumpSuppressAutoLoadRef.current = false;
+    setJumpSuppressAutoLoad(false);
+    hasMoreNewerRef.current = false;
+    setHasMoreNewer(false);
+    loadingNewerRef.current = false;
+    setLoadingNewer(false);
+    setPendingJumpAnchorId(null);
+    await loadMessages(cur.account_id, cur.thread_id);
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        scrollToEndRef.current?.({
+          behavior: prefersReducedMotion ? "auto" : "smooth",
+        });
+      });
+    });
+  }, [loadMessages, prefersReducedMotion]);
 
   React.useEffect(() => {
     return () => {
@@ -1490,27 +1671,58 @@ export default function InboxView() {
     prevThreadKeyRef.current = nextKey;
 
     historyReqIdRef.current += 1;
+    newerReqIdRef.current += 1;
     loadingHistoryRef.current = false;
     setLoadingHistory(false);
     setHistoryError(null);
+    hasMoreNewerRef.current = false;
+    setHasMoreNewer(false);
+    loadingNewerRef.current = false;
+    setLoadingNewer(false);
+    jumpSuppressAutoLoadRef.current = false;
+    setJumpSuppressAutoLoad(false);
+    setPendingJumpAnchorId(null);
     wsOlderExhaustedRef.current = false;
     initialScrollReadyRef.current = false;
     userScrolledUpRef.current = false;
     lastViewportScrollTopRef.current = 0;
     topSentinelIntersectingRef.current = false;
+    bottomSentinelIntersectingRef.current = false;
     prevPinnedCountRef.current = 0;
     setReplyTo(null);
     setQueuedAttachments([]);
     setGroupError(null);
+
+    const deepLink =
+      nextKey && pendingDeepLinkRef.current?.targetKey === nextKey
+        ? pendingDeepLinkRef.current
+        : null;
+    if (deepLink) {
+      pendingDeepLinkRef.current = null;
+    }
+    const skipInitialLatestLoad = Boolean(
+      deepLink && (deepLink.msgId || deepLink.sentAt !== undefined),
+    );
+
     if (prevKey !== nextKey) {
+      if (deepLink?.searchQuery) {
+        setThreadSearchOpen(true);
+        setThreadSearchQuery(deepLink.searchQuery);
+      } else {
+        setThreadSearchOpen(false);
+        setThreadSearchQuery("");
+      }
       setInfoDrawerTabRequest(null);
-      const nextCacheKey = nextKey ? `inbox:messages:${nextKey}` : null;
+      const nextCacheKey = nextKey && !skipInitialLatestLoad ? `inbox:messages:${nextKey}` : null;
       const hydratedMessages = nextCacheKey
         ? (getCached<MessageDTO[]>(nextCacheKey)?.data ?? [])
         : [];
       messagesOwnerKeyRef.current = nextKey;
       messagesRef.current = hydratedMessages;
       setMessages(hydratedMessages);
+      if (skipInitialLatestLoad) {
+        setLoadedMessagesKey(null);
+      }
       setThreadApprovals([]);
       setBoards([]);
       setContactDetail(null);
@@ -1536,6 +1748,14 @@ export default function InboxView() {
       setMessages([]);
       setLoadedMessagesKey(null);
       setThreadApprovals([]);
+      return;
+    }
+    if (skipInitialLatestLoad && deepLink) {
+      messagesAbortRef.current?.abort();
+      void handleJumpToMessageRef.current(deepLink.msgId ?? "", deepLink.sentAt, {
+        accountId: selectedAccountId,
+        threadId: selectedThreadId,
+      });
       return;
     }
     void loadMessages(selectedAccountId, selectedThreadId);
@@ -1911,6 +2131,12 @@ export default function InboxView() {
       if (wsMessagesTimerRef.current !== undefined) clearTimeout(wsMessagesTimerRef.current);
       wsMessagesTimerRef.current = setTimeout(() => {
         wsMessagesTimerRef.current = undefined;
+        if (
+          activeThreadKeyRef.current === `${aid}:${tid}` &&
+          isDetachedWindowRef.current
+        ) {
+          return;
+        }
         void loadMessages(aid, tid, true);
       }, 120);
     },
@@ -2069,7 +2295,9 @@ export default function InboxView() {
               ),
           );
           if (isTargetActive || hasOptimisticInCache) {
-            upsertMessageInThreadStateAndCache(msgAid, msgTid, incomingMsg);
+            upsertMessageInThreadStateAndCache(msgAid, msgTid, incomingMsg, {
+              skipDetachedState: true,
+            });
           } else {
             const cached = getCached<MessageDTO[]>(`inbox:messages:${msgAid}:${msgTid}`);
             if (cached) {
@@ -2462,6 +2690,9 @@ export default function InboxView() {
             syncBatchMsgTimerRef.current = setTimeout(() => {
               syncBatchMsgTimerRef.current = null;
               const targetKey = `${curAid}:${curTid}`;
+              if (activeThreadKeyRef.current === targetKey && isDetachedWindowRef.current) {
+                return;
+              }
               const currentMessages =
                 messagesOwnerKeyRef.current === targetKey
                   ? messagesRef.current
@@ -2486,6 +2717,18 @@ export default function InboxView() {
                     await yieldToMain();
                   }
                   if (res.messages.length > 0) {
+                    if (activeThreadKeyRef.current === targetKey && isDetachedWindowRef.current) {
+                      const cacheKey = `inbox:messages:${targetKey}`;
+                      const cached = getCached<MessageDTO[]>(cacheKey);
+                      if (cached) {
+                        setCached(
+                          cacheKey,
+                          mergeMessagesIntoList(cached.data, res.messages),
+                          60_000,
+                        );
+                      }
+                      return;
+                    }
                     React.startTransition(() => {
                       patchMessagesInThreadStateAndCache(curAid, curTid, (prev) =>
                         mergeMessagesIntoList(prev, res.messages),
@@ -2501,7 +2744,12 @@ export default function InboxView() {
         case "zalo.sync_progress":
           if (event.payload.done === true) {
             scheduleLoadThreads();
-            if (selectedAccountId && selectedThreadId && (!evAid || evAid === selectedAccountId)) {
+            if (
+              selectedAccountId &&
+              selectedThreadId &&
+              (!evAid || evAid === selectedAccountId) &&
+              !isDetachedWindowRef.current
+            ) {
               scheduleLoadMessages(selectedAccountId, selectedThreadId);
             }
           }
@@ -3239,6 +3487,7 @@ export default function InboxView() {
           fileSize: file.size,
           mimeType: file.type,
           state: "uploading",
+          rawFile: file,
         },
       ]);
       try {
@@ -3569,6 +3818,48 @@ export default function InboxView() {
     }
   };
 
+  const handleSendCustomSticker = React.useCallback(
+    async (file: File) => {
+      const cur = selectedThreadRef.current;
+      if (!cur) return;
+      const { account_id: aid, thread_id: tid } = cur;
+      try {
+        const res = await zaloApi.inbox.sendCustomSticker(aid, tid, file, {
+          ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
+        });
+        upsertMessageInThreadStateAndCache(aid, tid, res.message);
+        patchThreadAfterSend(
+          aid,
+          tid,
+          res.message.content_text || t.inbox.stickerLabel,
+          res.message.sent_at,
+        );
+        if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+          setTtlMs(0);
+          if (isDetachedWindowRef.current) {
+            void handleBackToLatest();
+          }
+        }
+        toast.add({ title: t.inbox.customStickerSentToast, type: "success" });
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error && err.message ? err.message : t.inbox.customStickerError,
+          type: "error",
+        });
+        throw err;
+      }
+    },
+    [
+      ttlMs,
+      upsertMessageInThreadStateAndCache,
+      patchThreadAfterSend,
+      handleBackToLatest,
+      t.inbox.stickerLabel,
+      t.inbox.customStickerSentToast,
+      t.inbox.customStickerError,
+    ],
+  );
+
   const handleSendGif = async (gif: GiphyGifDTO) => {
     if (!selectedThread) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
@@ -3674,8 +3965,11 @@ export default function InboxView() {
             await yieldToMain();
           }
           React.startTransition(() => {
-            patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
-              mergeMessagesIntoList(localMsgs, prev),
+            patchMessagesInThreadStateAndCache(
+              aid,
+              tid,
+              (prev) => mergeMessagesIntoList(localMsgs, prev),
+              { skipCache: isDetachedWindowRef.current },
             );
           });
           return;
@@ -3700,8 +3994,11 @@ export default function InboxView() {
             await yieldToMain();
           }
           React.startTransition(() => {
-            patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
-              mergeMessagesIntoList(wsMsgs, prev),
+            patchMessagesInThreadStateAndCache(
+              aid,
+              tid,
+              (prev) => mergeMessagesIntoList(wsMsgs, prev),
+              { skipCache: isDetachedWindowRef.current },
             );
           });
           return;
@@ -3729,8 +4026,11 @@ export default function InboxView() {
               await yieldToMain();
             }
             React.startTransition(() => {
-              patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
-                mergeMessagesIntoList(cloudMsgs, prev),
+              patchMessagesInThreadStateAndCache(
+                aid,
+                tid,
+                (prev) => mergeMessagesIntoList(cloudMsgs, prev),
+                { skipCache: isDetachedWindowRef.current },
               );
             });
             if (cloudRes?.has_more) {
@@ -3810,11 +4110,13 @@ export default function InboxView() {
       initialScrollReadyRef.current = false;
       return;
     }
+    if (jumpSuppressAutoLoadRef.current) return;
     if (initialScrollReadyRef.current) return;
     let raf1 = 0;
     let raf2 = 0;
     raf1 = window.requestAnimationFrame(() => {
       raf2 = window.requestAnimationFrame(() => {
+        if (jumpSuppressAutoLoadRef.current) return;
         const vp = messageViewportRef.current;
         if (vp) {
           lastViewportScrollTopRef.current = vp.scrollTop;
@@ -3862,6 +4164,108 @@ export default function InboxView() {
     return () => window.cancelAnimationFrame(raf);
   }, [loadingHistory, maybeTriggerOlderHistory]);
 
+  const handleLoadNewer = React.useCallback(async () => {
+    const cur = selectedThreadRef.current;
+    if (
+      !cur ||
+      !hasMoreNewerRef.current ||
+      loadingNewerRef.current ||
+      jumpSuppressAutoLoadRef.current
+    ) {
+      return;
+    }
+    const { account_id: aid, thread_id: tid } = cur;
+    const expectedKey = `${aid}:${tid}`;
+    const currentMessages = messagesRef.current;
+    const latest = currentMessages[currentMessages.length - 1];
+    if (!latest) return;
+    const afterSentAt = normalizeEpochMs(latest.sent_at);
+    if (afterSentAt <= 0) return;
+
+    const reqId = ++newerReqIdRef.current;
+    loadingNewerRef.current = true;
+    setLoadingNewer(true);
+    try {
+      const res = await api.inbox.listMessagesPage(aid, tid, {
+        limit: 50,
+        after_sent_at: afterSentAt,
+      });
+      if (activeThreadKeyRef.current !== expectedKey || newerReqIdRef.current !== reqId) {
+        return;
+      }
+      const nextHasMoreNewer =
+        typeof res.has_more_newer === "boolean" ? res.has_more_newer : Boolean(res.has_more);
+      const merged =
+        res.messages.length > 0
+          ? mergeMessagesIntoList(messagesRef.current, res.messages)
+          : messagesRef.current;
+      hasMoreNewerRef.current = nextHasMoreNewer;
+      setHasMoreNewer(nextHasMoreNewer);
+      messagesRef.current = merged;
+      setMessages(merged);
+      if (!nextHasMoreNewer) {
+        setCached(`inbox:messages:${expectedKey}`, merged, 60_000);
+      }
+    } catch {
+      // Keep current detached slice on transient error; user can click Back to latest
+    } finally {
+      if (newerReqIdRef.current === reqId) {
+        loadingNewerRef.current = false;
+        setLoadingNewer(false);
+      }
+    }
+  }, []);
+
+  const maybeTriggerNewerHistory = React.useCallback(() => {
+    if (jumpSuppressAutoLoadRef.current) return;
+    if (!hasMoreNewerRef.current || loadingNewerRef.current || loadingMessages) return;
+    if (messagesRef.current.length === 0) return;
+    const vp = messageViewportRef.current;
+    if (!vp) return;
+    const distFromBottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight;
+    const isNonScrollable = vp.clientHeight > 0 && vp.scrollHeight <= vp.clientHeight;
+    if (isNonScrollable || bottomSentinelIntersectingRef.current || distFromBottom <= 240) {
+      void handleLoadNewer();
+    }
+  }, [loadingMessages, handleLoadNewer]);
+
+  React.useEffect(() => {
+    const vp = messageViewportRef.current;
+    const sentinel = bottomNewerSentinelRef.current;
+    if (!vp || !sentinel || !selectedKey || !hasVisibleMessages || !hasMoreNewer) {
+      bottomSentinelIntersectingRef.current = false;
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const isIntersecting = entries.some((entry) => entry.isIntersecting);
+        bottomSentinelIntersectingRef.current = isIntersecting;
+        if (isIntersecting) {
+          maybeTriggerNewerHistory();
+        }
+      },
+      { root: vp, rootMargin: "0px 0px 240px 0px", threshold: 0 },
+    );
+    observer.observe(sentinel);
+    return () => {
+      observer.disconnect();
+      bottomSentinelIntersectingRef.current = false;
+    };
+  }, [selectedKey, hasVisibleMessages, hasMoreNewer, maybeTriggerNewerHistory]);
+
+  React.useEffect(() => {
+    if (!selectedAccountId || !selectedThreadId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setThreadSearchOpen(true);
+        setThreadSearchFocusNonce((n) => n + 1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedAccountId, selectedThreadId]);
+
   // Message Row Actions (memoized to avoid re-rendering every RichMessageRow on composer typing)
   const handleReplyMessage = React.useCallback((m: MessageDTO) => {
     setReplyTo(m);
@@ -3901,54 +4305,163 @@ export default function InboxView() {
   );
 
   const seenApprovalIdsRef = React.useRef<Set<string>>(new Set());
-  const scrollerJumpRef = React.useRef<
-    | ((
-        messageId: string,
-        options?: {
-          align?: "start" | "center" | "end" | "nearest";
-          behavior?: ScrollBehavior;
-        },
-      ) => boolean)
-    | null
-  >(null);
-  const groupMessageIdByMsgIdRef = React.useRef<Map<string, string>>(new Map());
 
   const handleJumpToMessage = React.useCallback(
-    (zaloMsgId: string) => {
+    async (
+      zaloMsgId: string,
+      sentAt?: number,
+      overrideTarget?: { accountId: string; threadId: string },
+    ) => {
+      const cur = selectedThreadRef.current;
+      const aid = overrideTarget?.accountId ?? cur?.account_id;
+      const tid = overrideTarget?.threadId ?? cur?.thread_id;
+      if (!aid || !tid) return;
+      const targetKey = `${aid}:${tid}`;
       const behavior: ScrollBehavior = prefersReducedMotion ? "auto" : "smooth";
-      const groupMessageId = groupMessageIdByMsgIdRef.current.get(zaloMsgId);
-      const el = document.getElementById(`msg-${zaloMsgId}`);
-      if (el && groupMessageId && groupMessageId !== zaloMsgId) {
-        el.scrollIntoView({ behavior, block: "center" });
-      } else if (
-        groupMessageId &&
-        scrollerJumpRef.current?.(groupMessageId, { align: "center", behavior })
-      ) {
-        if (groupMessageId !== zaloMsgId) {
-          requestAnimationFrame(() => {
-            document.getElementById(`msg-${zaloMsgId}`)?.scrollIntoView({
-              behavior,
-              block: "center",
-            });
-          });
+
+      const triggerHighlight = (targetId: string) => {
+        setHighlightedMsgId(targetId);
+        if (highlightTimerRef.current !== undefined) {
+          window.clearTimeout(highlightTimerRef.current);
         }
-      } else if (el) {
-        el.scrollIntoView({ behavior, block: "center" });
-      } else {
+        highlightTimerRef.current = window.setTimeout(() => {
+          highlightTimerRef.current = undefined;
+          setHighlightedMsgId((prev) => (prev === targetId ? null : prev));
+        }, 2_000);
+      };
+
+      const scrollToDomOrScroller = (targetId: string): boolean => {
+        const groupMessageId = groupMessageIdByMsgIdRef.current.get(targetId);
+        const el = document.getElementById(`msg-${targetId}`);
+        if (el && groupMessageId && groupMessageId !== targetId) {
+          el.scrollIntoView({ behavior, block: "center" });
+          return true;
+        }
+        if (
+          groupMessageId &&
+          scrollerJumpRef.current?.(groupMessageId, { align: "center", behavior })
+        ) {
+          if (groupMessageId !== targetId) {
+            window.requestAnimationFrame(() => {
+              document.getElementById(`msg-${targetId}`)?.scrollIntoView({
+                behavior,
+                block: "center",
+              });
+            });
+          }
+          return true;
+        }
+        if (el) {
+          el.scrollIntoView({ behavior, block: "center" });
+          return true;
+        }
+        return false;
+      };
+
+      const isAlreadyLoaded =
+        !overrideTarget &&
+        messagesOwnerKeyRef.current === targetKey &&
+        zaloMsgId !== "" &&
+        messagesRef.current.some((m) => m.zalo_msg_id === zaloMsgId || m.id === zaloMsgId);
+
+      if (isAlreadyLoaded && scrollToDomOrScroller(zaloMsgId)) {
+        triggerHighlight(zaloMsgId);
+        return;
+      }
+
+      if (!zaloMsgId && (sentAt === undefined || sentAt <= 0)) {
         toast.add({ title: t.inbox.messageNotLoadedToast, type: "info" });
         return;
       }
-      setHighlightedMsgId(zaloMsgId);
-      if (highlightTimerRef.current !== undefined) {
-        window.clearTimeout(highlightTimerRef.current);
+
+      messagesAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      messagesAbortRef.current = ctrl;
+      jumpSuppressAutoLoadRef.current = true;
+      setJumpSuppressAutoLoad(true);
+      initialScrollReadyRef.current = false;
+      if (messagesRef.current.length === 0 || messagesOwnerKeyRef.current !== targetKey) {
+        setLoadingMessages(true);
       }
-      highlightTimerRef.current = window.setTimeout(() => {
-        highlightTimerRef.current = undefined;
-        setHighlightedMsgId((prev) => (prev === zaloMsgId ? null : prev));
-      }, 2_000);
+      setMessagesError(null);
+
+      try {
+        const res = await api.inbox.listMessagesPage(aid, tid, {
+          ...(sentAt !== undefined && sentAt > 0 ? { around_sent_at: sentAt } : {}),
+          ...(zaloMsgId ? { around_msg_id: zaloMsgId } : {}),
+          limit: 50,
+          signal: ctrl.signal,
+        });
+        if (ctrl.signal.aborted || activeThreadKeyRef.current !== targetKey) return;
+
+        const nextHasMoreOlder =
+          typeof res.has_more_older === "boolean" ? res.has_more_older : Boolean(res.has_more);
+        const nextHasMoreNewer = Boolean(res.has_more_newer);
+        const anchorId = res.anchor_msg_id || zaloMsgId;
+
+        localHasMoreOlderRef.current = nextHasMoreOlder;
+        setHasMoreOlder(
+          nextHasMoreOlder ||
+            !wsOlderExhaustedRef.current ||
+            !cloudAttemptedThreadsRef.current.has(targetKey) ||
+            cloudPagingKeyRef.current === targetKey,
+        );
+        hasMoreNewerRef.current = nextHasMoreNewer;
+        setHasMoreNewer(nextHasMoreNewer);
+
+        if (!nextHasMoreNewer) {
+          setCached(`inbox:messages:${targetKey}`, res.messages, 60_000);
+        }
+
+        messagesOwnerKeyRef.current = targetKey;
+        messagesRef.current = res.messages;
+        setPendingJumpAnchorId(anchorId || null);
+        setMessages(res.messages);
+        setLoadedMessagesKey(targetKey);
+        setLoadingMessages(false);
+
+        if (anchorId) {
+          triggerHighlight(anchorId);
+        }
+
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            if (activeThreadKeyRef.current !== targetKey) return;
+            if (anchorId) {
+              scrollToDomOrScroller(anchorId);
+            }
+            window.setTimeout(() => {
+              if (activeThreadKeyRef.current !== targetKey) return;
+              const vp = messageViewportRef.current;
+              if (vp) {
+                lastViewportScrollTopRef.current = vp.scrollTop;
+              }
+              initialScrollReadyRef.current = true;
+              jumpSuppressAutoLoadRef.current = false;
+              setJumpSuppressAutoLoad(false);
+              setPendingJumpAnchorId(null);
+            }, 120);
+          });
+        });
+      } catch (err) {
+        if (ctrl.signal.aborted) return;
+        jumpSuppressAutoLoadRef.current = false;
+        setJumpSuppressAutoLoad(false);
+        setPendingJumpAnchorId(null);
+        setLoadingMessages(false);
+        toast.add({
+          title:
+            err instanceof Error && err.message ? err.message : t.inbox.messageNotLoadedToast,
+          type: "info",
+        });
+      }
     },
     [prefersReducedMotion, t.inbox.messageNotLoadedToast],
   );
+
+  React.useLayoutEffect(() => {
+    handleJumpToMessageRef.current = handleJumpToMessage;
+  });
 
   const handleForwardMessage = React.useCallback((m: MessageDTO) => {
     setComposerModal({ kind: "forward", message: m });
@@ -4556,6 +5069,37 @@ export default function InboxView() {
     return map;
   }, [selectedFriends, activeGroupDetail?.members]);
 
+  const searchSenderOptions = React.useMemo(() => {
+    if (!selectedThread || selectedThread.thread_type !== "group") return [];
+    const seen = new Set<string>();
+    const list: Array<{ uid: string; name: string }> = [];
+    for (const m of activeGroupDetail?.members ?? []) {
+      if (!m.user_id || seen.has(m.user_id)) continue;
+      seen.add(m.user_id);
+      list.push({
+        uid: m.user_id,
+        name: memberNameById[m.user_id] || m.display_name || m.user_id,
+      });
+    }
+    return list;
+  }, [selectedThread, activeGroupDetail?.members, memberNameById]);
+
+  const jumpAnchorGroupId = React.useMemo(() => {
+    if (!pendingJumpAnchorId) return null;
+    for (const section of daySections) {
+      for (const group of section.groups) {
+        if (
+          group.some(
+            (m) => m.zalo_msg_id === pendingJumpAnchorId || m.id === pendingJumpAnchorId,
+          )
+        ) {
+          return group[0]?.id ?? null;
+        }
+      }
+    }
+    return null;
+  }, [daySections, pendingJumpAnchorId]);
+
   const mentionAliasByUid = React.useMemo(() => {
     const map: Record<string, string> = {};
     for (const f of selectedFriends) {
@@ -5127,6 +5671,29 @@ export default function InboxView() {
                   </div>
 
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5 @lg/card-header:shrink-0">
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Toggle
+                            variant="outline"
+                            size="icon-sm"
+                            pressed={threadSearchOpen}
+                            aria-label={t.inbox.searchMessagesAction}
+                            onPressedChange={(pressed) => {
+                              setThreadSearchOpen(pressed);
+                              if (pressed) {
+                                setThreadSearchFocusNonce((n) => n + 1);
+                              } else {
+                                setThreadSearchQuery("");
+                              }
+                            }}
+                          />
+                        }
+                      >
+                        <SearchIcon aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">{t.inbox.searchMessagesAction}</TooltipContent>
+                    </Tooltip>
                     <Popover>
                       <Tooltip>
                         <TooltipTrigger
@@ -5401,6 +5968,23 @@ export default function InboxView() {
                 </CardHeader>
                 <Separator />
 
+                {threadSearchOpen ? (
+                  <ThreadSearchBar
+                    accountId={selectedThread.account_id}
+                    threadId={selectedThread.thread_id}
+                    threadType={selectedThread.thread_type}
+                    query={threadSearchQuery}
+                    onQueryChange={setThreadSearchQuery}
+                    senderOptions={searchSenderOptions}
+                    focusNonce={threadSearchFocusNonce}
+                    onJumpToMatch={(msgId, sentAt) => void handleJumpToMessage(msgId, sentAt)}
+                    onClose={() => {
+                      setThreadSearchOpen(false);
+                      setThreadSearchQuery("");
+                    }}
+                  />
+                ) : null}
+
                 {selectedThreadAccount && isReconnectBannerAccount(selectedThreadAccount) ? (
                   <div className="px-(--card-spacing) pt-3">
                     <AccountReconnectBanner account={selectedThreadAccount} />
@@ -5479,8 +6063,17 @@ export default function InboxView() {
                       </EmptyHeader>
                     </Empty>
                   ) : (
-                    <MessageScrollerProvider key={selectedKey ?? "none"} autoScroll>
-                      <MessageScrollerJumpBridge scrollToMessageRef={scrollerJumpRef} />
+                    <MessageScrollerProvider
+                      key={selectedKey ?? "none"}
+                      autoScroll={!isDetachedWindow && !jumpSuppressAutoLoad}
+                      defaultScrollPosition={
+                        pendingJumpAnchorId || isDetachedWindow ? "last-anchor" : "end"
+                      }
+                    >
+                      <MessageScrollerJumpBridge
+                        scrollToMessageRef={scrollerJumpRef}
+                        scrollToEndRef={scrollToEndRef}
+                      />
                       <MessageScroller className="min-h-[22rem] max-h-[58dvh] flex-1 lg:min-h-0 lg:max-h-none">
                         <MessageScrollerViewport
                           ref={messageViewportRef}
@@ -5498,11 +6091,16 @@ export default function InboxView() {
                                 if (curTop <= 240) {
                                   maybeTriggerOlderHistory();
                                 }
-                              } else if (
-                                distFromBottom <= 24 &&
-                                vp.scrollHeight > vp.clientHeight + 24
-                              ) {
-                                userScrolledUpRef.current = false;
+                              } else {
+                                if (curTop > prevTop + 2 && distFromBottom <= 240) {
+                                  maybeTriggerNewerHistory();
+                                }
+                                if (
+                                  distFromBottom <= 24 &&
+                                  vp.scrollHeight > vp.clientHeight + 24
+                                ) {
+                                  userScrolledUpRef.current = false;
+                                }
                               }
                             }
                           }}
@@ -5632,7 +6230,8 @@ export default function InboxView() {
                                     <MessageScrollerItem
                                       key={first.id}
                                       messageId={first.id}
-                                      deferred={isDeferredGroup}
+                                      scrollAnchor={jumpAnchorGroupId === first.id}
+                                      deferred={isDeferredGroup && jumpAnchorGroupId !== first.id}
                                     >
                                       <MessageGroup>
                                         {group.map((msg, idx) => {
@@ -5655,6 +6254,11 @@ export default function InboxView() {
                                               threadType={selectedThread.thread_type}
                                               highlighted={
                                                 highlightedMsgId === (msg.zalo_msg_id || msg.id)
+                                              }
+                                              highlightQuery={
+                                                threadSearchOpen && threadSearchQuery.trim()
+                                                  ? threadSearchQuery.trim()
+                                                  : undefined
                                               }
                                               isPinned={msgPinned}
                                               preserveRecalled={chatSettings.preserve_recalled}
@@ -5701,11 +6305,41 @@ export default function InboxView() {
                               );
                             })}
                           </MessageScrollerContent>
+                          {hasMoreNewer ? (
+                            <div
+                              ref={bottomNewerSentinelRef}
+                              className="flex items-center justify-center gap-2 px-1 py-2"
+                            >
+                              {loadingNewer ? (
+                                <Spinner role="status" aria-label={t.inbox.loadingNewerHistory} />
+                              ) : null}
+                            </div>
+                          ) : null}
                         </MessageScrollerViewport>
                         <MessageScrollerButton aria-label={t.inbox.jumpToLatest} />
                       </MessageScroller>
                     </MessageScrollerProvider>
                   )}
+
+                  {isDetachedWindow ? (
+                    <div className="pt-2">
+                      <Alert>
+                        <HistoryIcon aria-hidden="true" />
+                        <AlertTitle>{t.inbox.detachedWindowNotice}</AlertTitle>
+                        <AlertAction>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => void handleBackToLatest()}
+                          >
+                            <ArrowDownIcon data-icon="inline-start" aria-hidden="true" />
+                            <span>{t.inbox.backToLatestAction}</span>
+                          </Button>
+                        </AlertAction>
+                      </Alert>
+                    </div>
+                  ) : null}
 
                   {activeTyping ? (
                     <Marker
@@ -5785,6 +6419,7 @@ export default function InboxView() {
                     sending={sending}
                     onSend={() => void handleSend()}
                     onSendSticker={handleSendSticker}
+                    onSendCustomSticker={handleSendCustomSticker}
                     onSendGif={handleSendGif}
                     onSendVoiceBlob={handleSendVoiceBlob}
                     onOpenModal={setComposerModal}
@@ -6158,7 +6793,10 @@ export default function InboxView() {
                               handleSelectThreadKey(`${msg.account_id}:${msg.thread_id}`);
                               const targetMsgId = msg.zalo_msg_id || msg.id;
                               if (targetMsgId) {
-                                window.setTimeout(() => handleJumpToMessage(targetMsgId), 150);
+                                window.setTimeout(
+                                  () => void handleJumpToMessage(targetMsgId, msg.sent_at),
+                                  150,
+                                );
                               }
                             }}
                           >
