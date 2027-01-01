@@ -198,7 +198,7 @@ jobs:
             os="${target%/*}"
             arch="${target#*/}"
             bin="vazy_${RELEASE_TAG}_${os}_${arch}"
-            GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "dist-release/${bin}" ./cmd/vazy
+            GOOS="$os" GOARCH="$arch" go build -tags nodynamic -trimpath -ldflags="-s -w" -o "dist-release/${bin}" ./cmd/vazy
             tar -C dist-release -czf "dist-release/${bin}.tar.gz" "${bin}"
             rm -f "dist-release/${bin}"
           done

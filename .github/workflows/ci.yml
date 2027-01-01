@@ -123,9 +123,9 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
-          go build ./...
-          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /dev/null ./cmd/vazy
-          GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /dev/null ./cmd/vazy
+          go build -tags nodynamic ./...
+          GOOS=linux GOARCH=amd64 go build -tags nodynamic -trimpath -ldflags="-s -w" -o /dev/null ./cmd/vazy
+          GOOS=linux GOARCH=arm64 go build -tags nodynamic -trimpath -ldflags="-s -w" -o /dev/null ./cmd/vazy
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
@@ -187,7 +187,7 @@ jobs:
       - name: Build Pure-Go Binary for E2E
         env:
           CGO_ENABLED: "0"
-        run: go build -o /tmp/vazy-e2e ./cmd/vazy
+        run: go build -tags nodynamic -o /tmp/vazy-e2e ./cmd/vazy
 
       - name: Run Playwright E2E & WCAG 2.2 AA
         env:
