@@ -3209,3 +3209,73 @@ func TestManagerOfflineCatchUpEchoDedupSyncTypeAndGroupEvent(t *testing.T) {
 		t.Fatalf("expected resolved actor/target names in group_event attachments_json, got: %s", geAtts)
 	}
 }
+
+func TestParseWireQuoteOwnerNameAndPersistence(t *testing.T) {
+	t.Parallel()
+
+	// 1. Captures fromD / dName / senderName while ignoring empty, == ownerId, and "Owner".
+	id, q := parseWireQuote([]byte(`{"globalMsgId":"qm-1","cliMsgId":"qc-1","ownerId":"u-99","fromD":"Chị Hoa","dName":"Ignored","msgType":1,"ts":1700000001000,"msg":"Báo giá mới"}`))
+	if id != "qm-1" || q == nil || q.OwnerName != "Chị Hoa" || q.OwnerUID != "u-99" {
+		t.Fatalf("fromD parseWireQuote = (%q, %+v)", id, q)
+	}
+
+	_, qSkip := parseWireQuote([]byte(`{"globalMsgId":"qm-2","ownerId":"u-77","fromD":"Owner","dName":"u-77","senderName":"Anh Tuấn","msgType":1,"ts":1700000002000,"msg":"Ok"}`))
+	if qSkip == nil || qSkip.OwnerName != "Anh Tuấn" {
+		t.Fatalf("fallback senderName parseWireQuote = %+v", qSkip)
+	}
+
+	_, qOnlyInvalid := parseWireQuote([]byte(`{"globalMsgId":"qm-3","ownerId":"u-55","fromD":"Owner","dName":"u-55","msgType":1,"ts":1700000003000,"msg":"Hi"}`))
+	if qOnlyInvalid == nil || qOnlyInvalid.OwnerName != "" {
+		t.Fatalf("expected empty OwnerName when only Owner/ownerId given, got %+v", qOnlyInvalid)
+	}
+
+	// 2. persistIncomingMessageDB persists sanitized sender_name in reply_quote_json.
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "zalo_quote_db.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	vault, err := storage.NewVault(db, testMasterKey())
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	mgr, err := NewManager(db, vault, netguard.NewFetcher(), nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, enabled, created_at, updated_at)
+		VALUES ('acct-q', 'self-1', 'Main', 'imei-q', 'UA-q', 'connected', 1, ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	msgID, inserted, isRecalled, recalledAt, recalledBy := mgr.persistIncomingMessageDB(t.Context(), &IncomingEvent{
+		AccountID:   "acct-q",
+		Type:        EventMessage,
+		ThreadID:    "grp-1",
+		ThreadType:  "group",
+		ZaloMsgID:   "zm-with-quote",
+		SenderUID:   "u-sender",
+		SenderName:  "Nam",
+		MsgType:     "webchat",
+		Text:        "Đồng ý nhé",
+		QuoteMsgID:  "qm-1",
+		ReplyQuote:  q,
+		TimestampMs: now * 1000,
+	})
+	if !inserted || msgID == "" || isRecalled || recalledAt != 0 || recalledBy != "" {
+		t.Fatalf("unexpected persistIncomingMessageDB result: (%q, %v, %v, %d, %q)", msgID, inserted, isRecalled, recalledAt, recalledBy)
+	}
+	var rqJSON string
+	if err := db.SQL().QueryRowContext(t.Context(), `SELECT reply_quote_json FROM messages WHERE account_id = 'acct-q' AND zalo_msg_id = 'zm-with-quote'`).Scan(&rqJSON); err != nil {
+		t.Fatalf("select reply_quote_json: %v", err)
+	}
+	var rq map[string]any
+	if err := json.Unmarshal([]byte(rqJSON), &rq); err != nil {
+		t.Fatalf("unmarshal reply_quote_json: %v", err)
+	}
+	if rq["sender_name"] != "Chị Hoa" || rq["cli_msg_id"] != "qc-1" {
+		t.Fatalf("unexpected reply_quote_json: %+v", rq)
+	}
+}

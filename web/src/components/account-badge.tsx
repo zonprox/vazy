@@ -3,11 +3,13 @@ import { CircleCheckIcon, RadioIcon, ShieldIcon, TriangleAlertIcon, UnplugIcon }
 import { Avatar, AvatarBadge, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   ACCOUNT_COLOR_SWATCHES,
   getAccountColorDotClass,
+  getAccountColorRingClass,
 } from "@/features/connections/account-colors";
 import { useI18n } from "@/i18n/context";
 import type { AccountStatus, ZaloAccountDTO } from "@/lib/api";
@@ -159,6 +161,110 @@ export function AccountBadge({
       ) : null}
       <span className="truncate">{label}</span>
     </Badge>
+  );
+}
+
+export function AccountCornerAvatar({
+  account,
+  position = "bottom-end",
+  className,
+}: {
+  account: ZaloAccountDTO;
+  position?: "bottom-end" | "top-end";
+  className?: string;
+}) {
+  const avatarSrc = sanitizeImageSrc(account.avatar_url);
+  const initial = initialsFromName(account.label).slice(0, 1);
+
+  return (
+    <span
+      className={cn(
+        "pointer-events-none absolute -end-0.5 z-10 rounded-full ring-2 ring-background",
+        position === "top-end" ? "-top-0.5" : "-bottom-0.5",
+        className,
+      )}
+    >
+      <Avatar
+        size="xs"
+        className={cn("ring-1", getAccountColorRingClass(account.color_tag))}
+      >
+        {avatarSrc ? <AvatarImage src={avatarSrc} alt="" /> : null}
+        <AvatarFallback aria-hidden="true" className="text-xs leading-none">
+          {initial}
+        </AvatarFallback>
+      </Avatar>
+      <span className="sr-only">{account.label}</span>
+    </span>
+  );
+}
+
+export function AccountInlineIndicator({
+  account,
+  onClick,
+  compact = false,
+  className,
+}: {
+  account: ZaloAccountDTO;
+  onClick?: () => void;
+  compact?: boolean;
+  className?: string;
+}) {
+  const avatarSrc = sanitizeImageSrc(account.avatar_url);
+  const initial = initialsFromName(account.label).slice(0, 1);
+  const content = (
+    <>
+      <Avatar
+        size="xs"
+        className={cn("shrink-0 ring-1", getAccountColorRingClass(account.color_tag))}
+      >
+        {avatarSrc ? <AvatarImage src={avatarSrc} alt="" /> : null}
+        <AvatarFallback aria-hidden="true" className="text-xs leading-none">
+          {initial}
+        </AvatarFallback>
+      </Avatar>
+      <span className="truncate">{account.label}</span>
+    </>
+  );
+
+  return (
+    <HoverCard>
+      {onClick ? (
+        <HoverCardTrigger
+          render={
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={onClick}
+              className={cn(
+                "max-w-44 min-w-0 px-1.5 font-normal text-muted-foreground hover:text-foreground",
+                compact && "max-w-28",
+                className,
+              )}
+            />
+          }
+        >
+          {content}
+        </HoverCardTrigger>
+      ) : (
+        <HoverCardTrigger
+          render={
+            <Badge
+              tabIndex={0}
+              variant="ghost"
+              className={cn(
+                "max-w-44 min-w-0 cursor-default font-normal text-muted-foreground",
+                compact && "max-w-28",
+                className,
+              )}
+            />
+          }
+        >
+          {content}
+        </HoverCardTrigger>
+      )}
+      <AccountHoverCardContent account={account} />
+    </HoverCard>
   );
 }
 

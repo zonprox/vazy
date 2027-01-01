@@ -50,6 +50,7 @@ import {
   AttachmentMedia,
   AttachmentTitle,
 } from "@/components/ui/attachment";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -78,7 +79,6 @@ import {
   ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
-import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
 import {
   Popover,
@@ -103,6 +103,7 @@ import { toast } from "@/components/ui/toast";
 import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { getAccountColorRingClass } from "@/features/connections/account-colors";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import {
@@ -111,7 +112,7 @@ import {
 } from "@/hooks/use-prefers-reduced-motion";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatFileSize, formatMediaDuration } from "@/i18n/formatters";
-import type { ApprovalDTO, InboxThreadDTO, MessageDTO } from "@/lib/api";
+import type { ApprovalDTO, InboxThreadDTO, MessageDTO, ZaloAccountDTO } from "@/lib/api";
 import {
   zaloApi,
   type GiphyGifDTO,
@@ -120,6 +121,7 @@ import {
   type ZaloGroupMemberDTO,
   type ZaloQuickMessageDTO,
 } from "@/lib/api-zalo";
+import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc } from "@/lib/media-url";
 import {
   getRecentStickers,
@@ -127,7 +129,6 @@ import {
   replaceRecentStickers,
 } from "@/lib/recent-stickers";
 import { matchesSearchQuery } from "@/lib/search-normalize";
-import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { fetchCached, getCached } from "@/lib/swr-cache";
 import { TEXT_STYLE_COLOR_OPTIONS } from "@/lib/text-style-colors";
 import {
@@ -142,6 +143,8 @@ const STICKER_SWR_TTL_MS = 10 * 60_000;
 
 interface ChatComposerProps {
   thread: InboxThreadDTO;
+  account?: ZaloAccountDTO | null | undefined;
+  showSendingAs?: boolean | undefined;
   allowMicRecording: boolean;
   draft: string;
   onDraftChange: (next: string) => void;
@@ -178,6 +181,8 @@ interface ChatComposerProps {
 
 export function ChatComposer({
   thread,
+  account = null,
+  showSendingAs = false,
   allowMicRecording,
   draft,
   onDraftChange,
@@ -2197,17 +2202,24 @@ export function ChatComposer({
                 {t.inbox.formattingAction}
               </Badge>
             ) : null}
-            <span className="hidden items-center gap-1 text-xs text-muted-foreground xl:inline-flex">
-              {enterToSend ? (
-                <Kbd>Enter</Kbd>
-              ) : (
-                <KbdGroup>
-                  {SUBMIT_SHORTCUT_KEYS.map((key) => (
-                    <Kbd key={key}>{key}</Kbd>
-                  ))}
-                </KbdGroup>
-              )}
-            </span>
+            {showSendingAs && account ? (
+              <span className="inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                <Avatar
+                  size="xs"
+                  className={cn("shrink-0 ring-1", getAccountColorRingClass(account.color_tag))}
+                >
+                  {sanitizeImageSrc(account.avatar_url) ? (
+                    <AvatarImage src={sanitizeImageSrc(account.avatar_url)} alt="" />
+                  ) : null}
+                  <AvatarFallback aria-hidden="true" className="text-xs leading-none">
+                    {initialsFromName(account.label).slice(0, 1)}
+                  </AvatarFallback>
+                </Avatar>
+                <span className="max-w-36 truncate">
+                  {interpolate(t.inbox.sendingAsLabel, { name: account.label })}
+                </span>
+              </span>
+            ) : null}
             <Tooltip>
               <TooltipTrigger
                 render={

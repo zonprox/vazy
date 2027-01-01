@@ -10,6 +10,7 @@ import {
   EyeOffIcon,
   HistoryIcon,
   InboxIcon,
+  LayersIcon,
   LockIcon,
   MailCheckIcon,
   MailOpenIcon,
@@ -24,7 +25,11 @@ import {
   Undo2Icon,
   UsersIcon,
 } from "lucide-react";
-import { AccountBadge, AccountColorDot } from "@/components/account-badge";
+import {
+  AccountColorDot,
+  AccountCornerAvatar,
+  isAttentionAccountStatus,
+} from "@/components/account-badge";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { LoadErrorAlert } from "@/components/load-error-alert";
@@ -63,11 +68,12 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { getAccountColorRingClass } from "@/features/connections/account-colors";
 import { useMenuDialogFocusHandoff } from "@/hooks/use-menu-dialog-focus-handoff";
 import { useVirtualList } from "@/hooks/use-virtual-list";
 import { interpolate, useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
-import type { InboxThreadDTO } from "@/lib/api";
+import type { InboxThreadDTO, ZaloAccountDTO } from "@/lib/api";
 import type { ZaloLabelDTO } from "@/lib/api-zalo";
 import { initialsFromName } from "@/lib/initials";
 import { getLabelDotClass } from "@/lib/label-colors";
@@ -103,6 +109,10 @@ interface ThreadRailProps {
   query: string;
   labelsByAccount: Record<string, ZaloLabelDTO[]>;
   accountColorById?: Record<string, string>;
+  accounts?: ZaloAccountDTO[] | undefined;
+  activeAccountId?: string | null | undefined;
+  onSelectAccountFilter?: ((accountId: string | null) => void) | undefined;
+  unreadByAccountId?: Record<string, number> | undefined;
   onlineByAccountUser: Record<string, boolean>;
   typingByThreadKey: Record<string, TypingState>;
   hiddenUnlocked: boolean;
@@ -364,7 +374,8 @@ const ThreadRow = React.memo(function ThreadRow({
   muted,
   typing,
   preserveRecalled,
-  accountColorTag,
+  account,
+  showAccountOverlay,
   labels,
   menuOpen,
   onSelect,
@@ -377,7 +388,8 @@ const ThreadRow = React.memo(function ThreadRow({
   muted: boolean;
   typing: TypingState | undefined;
   preserveRecalled: boolean;
-  accountColorTag?: string | undefined;
+  account?: ZaloAccountDTO | undefined;
+  showAccountOverlay: boolean;
   labels: ZaloLabelDTO[];
   menuOpen: boolean;
   onSelect: (threadKey: string) => void;
@@ -442,6 +454,16 @@ const ThreadRow = React.memo(function ThreadRow({
                 variant="live"
                 data-status-dot=""
                 aria-label={t.inbox.onlineNow}
+              />
+            ) : null}
+            {showAccountOverlay && account ? (
+              <AccountCornerAvatar
+                account={account}
+                position={
+                  online && thread.thread_type === "user" && !thread.is_my_cloud
+                    ? "top-end"
+                    : "bottom-end"
+                }
               />
             ) : null}
           </Avatar>
@@ -535,37 +557,41 @@ const ThreadRow = React.memo(function ThreadRow({
             </div>
           </div>
 
-          <div className="mt-0.5 flex flex-wrap items-center gap-1">
-            <AccountBadge label={thread.account_label} colorTag={accountColorTag} />
-            {thread.mode === "autonomous" || thread.mode === "copilot" ? (
-              <ScopeModeBadge mode={thread.mode} />
-            ) : null}
-            {thread.pending_approvals > 0 ? (
-              <Badge
-                variant="secondary"
-                aria-label={interpolate(t.nav.pendingBadge, {
-                  count: thread.pending_approvals,
-                })}
-                className="tabular-nums"
-              >
-                {formatNumber(thread.pending_approvals, locale)}
-              </Badge>
-            ) : null}
-            {labels.slice(0, 2).map((lbl) => (
-              <Badge
-                key={lbl.id}
-                variant="outline"
-                className="gap-1"
-              >
-                <span
-                  aria-hidden="true"
-                  data-status-dot=""
-                  className={cn("size-1.5 rounded-full", getLabelDotClass(lbl.color))}
-                />
-                <span className="max-w-20 truncate">{lbl.text}</span>
-              </Badge>
-            ))}
-          </div>
+          {thread.mode === "autonomous" ||
+          thread.mode === "copilot" ||
+          thread.pending_approvals > 0 ||
+          labels.length > 0 ? (
+            <div className="mt-0.5 flex flex-wrap items-center gap-1">
+              {thread.mode === "autonomous" || thread.mode === "copilot" ? (
+                <ScopeModeBadge mode={thread.mode} />
+              ) : null}
+              {thread.pending_approvals > 0 ? (
+                <Badge
+                  variant="secondary"
+                  aria-label={interpolate(t.nav.pendingBadge, {
+                    count: thread.pending_approvals,
+                  })}
+                  className="tabular-nums"
+                >
+                  {formatNumber(thread.pending_approvals, locale)}
+                </Badge>
+              ) : null}
+              {labels.slice(0, 2).map((lbl) => (
+                <Badge
+                  key={lbl.id}
+                  variant="outline"
+                  className="gap-1"
+                >
+                  <span
+                    aria-hidden="true"
+                    data-status-dot=""
+                    className={cn("size-1.5 rounded-full", getLabelDotClass(lbl.color))}
+                  />
+                  <span className="max-w-20 truncate">{lbl.text}</span>
+                </Badge>
+              ))}
+            </div>
+          ) : null}
         </ItemContent>
       </ItemButton>
 
@@ -616,6 +642,10 @@ export const ThreadRail = React.memo(function ThreadRail({
   query,
   labelsByAccount,
   accountColorById,
+  accounts,
+  activeAccountId = null,
+  onSelectAccountFilter,
+  unreadByAccountId,
   onlineByAccountUser,
   typingByThreadKey,
   hiddenUnlocked,
@@ -655,6 +685,13 @@ export const ThreadRail = React.memo(function ThreadRail({
     anchor: ThreadMenuAnchor;
   } | null>(null);
   const lastClosedMenuRef = React.useRef<{ threadKey: string; at: number } | null>(null);
+
+  const accountById = React.useMemo(
+    () => Object.fromEntries((accounts ?? []).map((a) => [a.id, a])),
+    [accounts],
+  );
+  const showAccountStrip = (accounts?.length ?? 0) > 1;
+  const showMultiAccountOverlay = showAccountStrip && activeAccountId === null;
 
   const threadByKey = React.useMemo(() => {
     const map = new Map<string, InboxThreadDTO>();
@@ -857,9 +894,12 @@ export const ThreadRail = React.memo(function ThreadRail({
 
   React.useEffect(() => {
     if (!hasMoreThreads || loadingMoreThreads || loading || !onLoadMoreThreads) return;
-    if (deferredQuery.trim() !== "" || filter !== "all" || bucket !== "priority") return;
-    if (virtual.totalHeight <= 0) return;
-    if (virtual.scrollTop + virtual.clientHeight >= virtual.totalHeight - 240) {
+    if (deferredQuery.trim() !== "" || filter !== "all") return;
+    if (virtual.totalHeight <= 0 && bucket !== "other") return;
+    if (
+      virtual.totalHeight <= virtual.clientHeight ||
+      virtual.scrollTop + virtual.clientHeight >= virtual.totalHeight - 240
+    ) {
       onLoadMoreThreads(false);
     }
   }, [
@@ -893,6 +933,92 @@ export const ThreadRail = React.memo(function ThreadRail({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2.5">
+      {/* Compact Horizontal Account Filter Strip (Multi-Account Only) */}
+      {showAccountStrip && accounts ? (
+        <div
+          role="group"
+          aria-label={t.inbox.accountFilterAria}
+          className="no-scrollbar flex items-center gap-1.5 overflow-x-auto py-0.5"
+        >
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant={activeAccountId === null ? "secondary" : "outline"}
+                  size="sm"
+                  aria-pressed={activeAccountId === null}
+                  onClick={() => onSelectAccountFilter?.(null)}
+                  className="min-h-11 shrink-0 gap-1.5 rounded-full sm:min-h-0"
+                />
+              }
+            >
+              <LayersIcon data-icon="inline-start" aria-hidden="true" />
+              <span>{t.inbox.allAccountsFilter}</span>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{t.inbox.accountFilterAria}</TooltipContent>
+          </Tooltip>
+          {accounts.map((acc) => {
+            const isSelected = activeAccountId === acc.id;
+            const unread = unreadByAccountId?.[acc.id] ?? 0;
+            const needsAttention = isAttentionAccountStatus(acc.status);
+            const avatarSrc = sanitizeImageSrc(acc.avatar_url);
+            const statusLabel = t.connections.statusLabels[acc.status] ?? acc.status;
+            return (
+              <Tooltip key={acc.id}>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant={isSelected ? "secondary" : "ghost"}
+                      size="icon"
+                      aria-label={`${acc.label} (${statusLabel})`}
+                      aria-pressed={isSelected}
+                      onClick={() => onSelectAccountFilter?.(isSelected ? null : acc.id)}
+                      className="relative min-h-11 min-w-11 shrink-0 rounded-full sm:min-h-0 sm:min-w-0"
+                    />
+                  }
+                >
+                  <Avatar
+                    size="sm"
+                    className={cn(
+                      "ring-2",
+                      isSelected ? "ring-offset-2 ring-offset-background" : undefined,
+                      getAccountColorRingClass(acc.color_tag),
+                    )}
+                  >
+                    {avatarSrc ? <AvatarImage src={avatarSrc} alt="" /> : null}
+                    <AvatarFallback aria-hidden="true">
+                      {initialsFromName(acc.label).slice(0, 1)}
+                    </AvatarFallback>
+                  </Avatar>
+                  {unread > 0 ? (
+                    <span
+                      aria-hidden="true"
+                      data-status-dot=""
+                      className="absolute -end-0.5 -top-0.5 size-2.5 rounded-full bg-brand ring-2 ring-background"
+                    />
+                  ) : null}
+                  {needsAttention ? (
+                    <span
+                      aria-hidden="true"
+                      data-status-dot=""
+                      className={cn(
+                        "absolute -end-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background",
+                        acc.status === "rate_limited" ? "bg-chart-3" : "bg-destructive",
+                      )}
+                    />
+                  ) : null}
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  <span>{`${acc.label} · ${statusLabel}`}</span>
+                </TooltipContent>
+              </Tooltip>
+            );
+          })}
+        </div>
+      ) : null}
+
       {/* Search + Quick New Chat / New Group */}
       <div className="flex items-center gap-1.5">
         <SearchInput
@@ -1105,6 +1231,7 @@ export const ThreadRail = React.memo(function ThreadRail({
             const cloudKey = `${cloudThread.account_id}:${cloudThread.thread_id}`;
             const isActiveCloud = selectedKey === cloudKey;
             const isMenuOpen = menuTarget?.threadKey === cloudKey;
+            const cloudAccount = accountById[cloudThread.account_id];
             return (
               <div
                 key={cloudKey}
@@ -1128,20 +1255,17 @@ export const ThreadRail = React.memo(function ThreadRail({
                   className="min-h-11 pe-9"
                 >
                   <ItemMedia>
-                    <Avatar className="shrink-0">
+                    <Avatar size="lg" className="shrink-0">
                       <AvatarFallback className="bg-brand/12 text-brand-text">
                         <CloudIcon aria-hidden="true" />
                       </AvatarFallback>
+                      {showMultiAccountOverlay && cloudAccount ? (
+                        <AccountCornerAvatar account={cloudAccount} position="bottom-end" />
+                      ) : null}
                     </Avatar>
                   </ItemMedia>
                   <ItemContent className="min-w-0">
-                    <div className="flex items-center justify-between gap-2">
-                      <ItemTitle className="truncate">{t.inbox.myCloudTitle}</ItemTitle>
-                      <AccountBadge
-                        label={cloudThread.account_label}
-                        colorTag={accountColorById?.[cloudThread.account_id]}
-                      />
-                    </div>
+                    <ItemTitle className="truncate">{t.inbox.myCloudTitle}</ItemTitle>
                     <ItemDescription className="line-clamp-1 text-xs">
                       <ThreadMessagePreview
                         thread={cloudThread}
@@ -1287,7 +1411,8 @@ export const ThreadRail = React.memo(function ThreadRail({
                       muted={muted}
                       typing={typing}
                       preserveRecalled={preserveRecalled}
-                      accountColorTag={accountColorById?.[th.account_id]}
+                      account={accountById[th.account_id]}
+                      showAccountOverlay={showMultiAccountOverlay}
                       labels={rowLabels}
                       menuOpen={menuTarget?.threadKey === threadKey}
                       onSelect={onSelectThread}
@@ -1299,18 +1424,9 @@ export const ThreadRail = React.memo(function ThreadRail({
             </div>
           </div>
 
-          {hasMoreThreads && onLoadMoreThreads ? (
+          {loadingMoreThreads ? (
             <div className="flex justify-center py-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                disabled={loadingMoreThreads}
-                onClick={() => onLoadMoreThreads(true)}
-              >
-                {loadingMoreThreads ? <Spinner data-icon="inline-start" /> : null}
-                <span>{t.inbox.loadMoreThreadsAction}</span>
-              </Button>
+              <Spinner role="status" aria-label={t.common.loading} />
             </div>
           ) : null}
         </ScrollArea>

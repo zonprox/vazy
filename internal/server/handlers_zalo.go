@@ -49,7 +49,7 @@ const (
 
 func (s *Server) signAccountDTO(dto zalo.AccountDTO) zalo.AccountDTO {
 	if dto.AvatarURL != "" {
-		dto.AvatarURL = s.signMediaURL(dto.ID, dto.AvatarURL, false)
+		dto.AvatarURL = s.signAvatarURL(dto.ID, dto.AvatarURL)
 	}
 	return dto
 }
@@ -1428,7 +1428,7 @@ func (s *Server) watchQRUpdates(ctx context.Context, accountID, sessionID string
 					keyStatus:       saved.Status,
 					"expires_at":    saved.ExpiresAt,
 					keyDisplayName:  saved.DisplayName,
-					keyAvatarURL:    s.signMediaURL(accountID, saved.AvatarURL, false),
+					keyAvatarURL:    s.signAvatarURL(accountID, saved.AvatarURL),
 					"error_message": saved.ErrorMessage,
 				},
 			})

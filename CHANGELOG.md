@@ -6,6 +6,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
+### Added
+- **3-Tier Multi-Account Workspace UX (`web/`):**
+  - Added a compact horizontal account filter strip in `ThreadRail` when multiple accounts are linked, featuring semantic color rings, attention/unread dots, and tooltips.
+  - Added strictly non-interactive `AccountCornerAvatar` (`size="xs"`) overlays for unified inbox rows and borderless `AccountInlineIndicator` hover chips across Inbox, Tasks, Approvals, Scopes, and Assistant, while hiding redundant account chrome in single-account or focused-account mode.
+  - Added a subtle `"Sending as"` indicator in `ChatComposer` when multiple accounts are configured.
+- **Groups Tab Leave & Silent Leave Controls (`web/src/features/contacts/`):**
+  - Added a visible `<CardAction>` menu on group cards matching the Friends tab, exposing both **Leave group** and **Leave silently** in `<DropdownMenu>` and `<ContextMenu>`, synced confirmation dialog states, and an owner-transfer notice when the active user is the group creator.
+- **Non-Sticky Pinned Bar & Shortcut (`web/src/features/inbox/`):**
+  - Added a header `PinIcon` shortcut when pinned messages exist to open the Info Drawer directly on the Pinned tab.
+
+### Changed
+- **Automatic Conversation & Thread History Loading (`internal/server/`, `web/src/features/inbox/`):**
+  - Replaced manual older/cloud/more-threads buttons with automatic `IntersectionObserver` scroll-up loading (local SQLite, WebSocket history, and one-time cloud fallback), empty-thread auto-cloud loading with skeleton states, and automatic `other`-bucket pagination in `ThreadRail`.
+  - Repositioned the Inbox pinned message bar inside `<MessageScrollerViewport>` so it scrolls naturally without covering messages, with scroll-position compensation on asynchronous loads.
+- **Clean Chat Composers & Reaction Picker (`web/src/features/inbox/`, `web/src/features/assistant/`):**
+  - Replaced the wide text `"Remove reaction"` button with an accessible `CircleOffIcon` icon button and tooltip.
+  - Removed redundant `Enter` / `Shift+Enter` `<Kbd>` badges beside chat send buttons while preserving keyboard-accessible shortcut tooltips (`focusableWhenDisabled`).
+
+### Fixed
+- **Avatar Stability, Single-Shot Resigning & JXL Negotiation (`internal/server/`, `web/`):**
+  - Added 24-hour bucketed `SignAvatarURL` signing across all avatar endpoints and legacy avatar upgrades in `/media/resign`, plus `resignAvatarProxyUrl` with bounded caching, in-flight deduplication, and single-shot stop-on-failure handling in `<AvatarImage>`.
+  - Stabilized thread/member avatar URLs during list refreshes so existing sizes do not flicker mid-session.
+  - Emitted `Vary: Accept` and enforced strict non-JXL rejection (`406 Not Acceptable`) on both cached and streamed media proxy paths when browsers do not advertise `image/jxl`.
+- **Quoted Message Author Resolution (`internal/zalo/`, `internal/ai/`, `internal/server/`, `web/`):**
+  - Parsed wire quote author names (`fromD`/`dName`/`senderName`), added 4-level contact/group-member/conversation/message fallback resolution, suppressed raw `"Owner"` or UID labels, and resolved own quotes (`is_self`) to `"You"`.
+- **Cursor-Aware Cloud History (`internal/server/handlers_zalo_chat.go`):**
+  - Resolved `global_msg_id` to `beforeSentAt` so cloud history fetches return the true pre-cursor page and accurate `has_more` state.
+- **Friend Request Payload Sanitization (`internal/zalo/api/social.go`, `internal/server/`, `web/`):**
+  - Stripped raw JSON suggestion payloads (such as `suggestionType`) from friend requests and recommendations across wire parsing, database DTO reads, and Web UI rendering.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
@@ -52,6 +84,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Hardened distroless multi-arch `Dockerfile` (`CGO_ENABLED=0`, non-root `65532:65532`, `/vazy healthcheck`), standalone `compose.yaml` (with optional `cloudflared` webhook profile), and Cloudflare Native deployment (`cloudflare.config.ts` + `cloudflare/worker.ts` singleton `VazyRuntimeDO` + `R2StateGateway` encrypted SQLite snapshots).
   - Atomic single-admin Argon2id bootstrap, optional Cloudflare Turnstile verification, HKDF-SHA256 + AES-256-GCM AAD vault, SSRF-hardened HMAC-signed Media Proxy, memory-only Hidden Chat PIN handling, default `Permissions-Policy: microphone=()` (opt-in via `VAZY_ALLOW_MIC_RECORDING=true`), and Turnstile-aware SHA-256 CSP + Trusted Types.
 
-[Unreleased]: https://github.com/zonprox/vazy/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/zonprox/vazy/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/zonprox/vazy/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/zonprox/vazy/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/zonprox/vazy/releases/tag/v0.1.0

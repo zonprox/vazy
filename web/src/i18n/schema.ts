@@ -823,14 +823,19 @@ export interface Messages {
     sendFailedNotice: string;
     retrySendAction: string;
     discardFailedAction: string;
-    loadMoreThreadsAction: string;
     seenByLabel: string;
     quotedByLabel: string;
     forwardedTitle: string;
     selectTargetThreads: string;
-    loadOlderAction: string;
-    loadCloudAction: string;
+    loadingOlderHistory: string;
+    historyLoadFailed: string;
     noMoreHistory: string;
+    allAccountsFilter: string;
+    accountFilterAria: string;
+    sendingAsLabel: string;
+    pinnedOpenAction: string;
+    confirmLeaveGroupSilentTitle: string;
+    leaveGroupCreatorNotice: string;
     resignMediaAction: string;
     mediaExpired: string;
     imageAlt: string;
@@ -1352,9 +1357,6 @@ export interface Messages {
     contextSwitchedMarker: string;
     kbTab: string;
     promptPlaceholder: string;
-    composerHint: string;
-    composerSendSuffix: string;
-    composerNewlineSuffix: string;
     askAction: string;
     clearChatAction: string;
     suggestions: {

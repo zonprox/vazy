@@ -15,7 +15,7 @@ import {
   UploadIcon,
   WrenchIcon,
 } from "lucide-react";
-import { AccountBadge, AccountColorDot } from "@/components/account-badge";
+import { AccountColorDot, AccountInlineIndicator } from "@/components/account-badge";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { CopyButton, useCopyToClipboard } from "@/components/copy-button";
 import { FormattedTimestamp } from "@/components/copyable-table-row";
@@ -71,7 +71,6 @@ import {
   InputGroup,
   InputGroupAddon,
   InputGroupButton,
-  InputGroupText,
   InputGroupTextarea,
 } from "@/components/ui/input-group";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
@@ -203,11 +202,7 @@ export default function AssistantView() {
     () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
   );
-
-  const activeAccount = activeAccountId ? accountMap.get(activeAccountId) ?? null : null;
-  const activeAccountLabel = activeAccount
-    ? activeAccount.label
-    : activeAccountId ?? t.common.allAccounts;
+  const showAccountIndicator = accounts.length > 1 && activeAccountId === null;
 
   React.useEffect(() => {
     return () => {
@@ -556,15 +551,9 @@ export default function AssistantView() {
 
           {activeTab === "kb" ? (
             <div className="flex flex-wrap items-center gap-2">
-              {activeAccount ? (
-                <AccountBadge
-                  label={activeAccount.label}
-                  colorTag={activeAccount.color_tag}
-                  account={activeAccount}
-                />
-              ) : (
+              {showAccountIndicator ? (
                 <Badge variant="secondary">{t.assistant.kbGlobalScope}</Badge>
-              )}
+              ) : null}
               <FileInput
                 ref={fileInputRef}
                 accept=".txt,.md,.csv,.json,.pdf,.docx"
@@ -619,11 +608,9 @@ export default function AssistantView() {
                 <CardTitle render={<h2 />}>
                   {t.common.appName}
                 </CardTitle>
-                <AccountBadge
-                  label={activeAccountLabel}
-                  colorTag={activeAccount?.color_tag}
-                  account={activeAccount ?? undefined}
-                />
+                {showAccountIndicator ? (
+                  <Badge variant="secondary">{t.common.allAccounts}</Badge>
+                ) : null}
               </div>
               {turns.length > 0 ? (
                 <CardAction>
@@ -832,32 +819,30 @@ export default function AssistantView() {
                     }
                   }}
                 />
-                <InputGroupAddon align="block-end" className="justify-between pt-0">
-                  <InputGroupText className="hidden gap-1.5 text-xs sm:inline-flex">
-                    <Kbd>Enter</Kbd>
-                    <span>{t.assistant.composerSendSuffix}</span>
-                    <span aria-hidden="true">·</span>
-                    <KbdGroup>
-                      <Kbd>Shift</Kbd>
-                      <Kbd>Enter</Kbd>
-                    </KbdGroup>
-                    <span>{t.assistant.composerNewlineSuffix}</span>
-                  </InputGroupText>
-                  <InputGroupButton
-                    type="button"
-                    variant="brand"
-                    size="sm"
-                    className="ms-auto"
-                    disabled={asking || prompt.trim().length === 0}
-                    onClick={() => void sendPrompt(prompt)}
-                  >
-                    {asking ? (
-                      <Spinner data-icon="inline-start" />
-                    ) : (
-                      <SendIcon data-icon="inline-start" aria-hidden="true" />
-                    )}
-                    <span>{t.assistant.askAction}</span>
-                  </InputGroupButton>
+                <InputGroupAddon align="block-end" className="justify-end pt-0">
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <InputGroupButton
+                          type="button"
+                          variant="brand"
+                          size="sm"
+                          focusableWhenDisabled
+                          disabled={asking || prompt.trim().length === 0}
+                          className="aria-disabled:opacity-50"
+                          onClick={() => void sendPrompt(prompt)}
+                        />
+                      }
+                    >
+                      {asking ? (
+                        <Spinner data-icon="inline-start" />
+                      ) : (
+                        <SendIcon data-icon="inline-start" aria-hidden="true" />
+                      )}
+                      <span>{t.assistant.askAction}</span>
+                    </TooltipTrigger>
+                    <TooltipContent>{t.inbox.composerHint}</TooltipContent>
+                  </Tooltip>
                 </InputGroupAddon>
               </InputGroup>
             </CardFooter>
@@ -940,7 +925,9 @@ export default function AssistantView() {
                   <TableHeader>
                     <TableRow>
                       <TableHead>{t.assistant.kbTitleField}</TableHead>
-                      <TableHead>{t.assistant.kbScopeField}</TableHead>
+                      {accounts.length > 1 ? (
+                        <TableHead>{t.assistant.kbScopeField}</TableHead>
+                      ) : null}
                       <TableHead>{t.assistant.kbColAdded}</TableHead>
                       <TableHead className="text-end">{t.common.actions}</TableHead>
                     </TableRow>
@@ -961,17 +948,27 @@ export default function AssistantView() {
                               </Badge>
                             </div>
                           </TableCell>
-                          <TableCell>
-                            {doc.account_id ? (
-                              <AccountBadge
-                                label={accountMap.get(doc.account_id)?.label ?? doc.account_id}
-                                colorTag={accountMap.get(doc.account_id)?.color_tag}
-                                account={accountMap.get(doc.account_id)}
-                              />
-                            ) : (
-                              <Badge variant="secondary">{t.assistant.kbGlobalScope}</Badge>
-                            )}
-                          </TableCell>
+                          {accounts.length > 1 ? (
+                            <TableCell>
+                              {doc.account_id ? (
+                                (() => {
+                                  const docAccount = accountMap.get(doc.account_id);
+                                  if (showAccountIndicator && docAccount) {
+                                    return <AccountInlineIndicator account={docAccount} compact />;
+                                  }
+                                  return (
+                                    <span className="truncate text-xs text-muted-foreground">
+                                      {docAccount?.label ?? doc.account_id}
+                                    </span>
+                                  );
+                                })()
+                              ) : (
+                                <span className="text-xs text-muted-foreground">
+                                  {t.assistant.kbGlobalScope}
+                                </span>
+                              )}
+                            </TableCell>
+                          ) : null}
                           <TableCell className="tabular-nums">
                             <FormattedTimestamp value={doc.created_at} locale={locale} />
                           </TableCell>

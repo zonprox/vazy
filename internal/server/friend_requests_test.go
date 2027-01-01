@@ -530,3 +530,63 @@ func TestFriendRequestAcceptRejectUndoHandlersAndWSBroadcast(t *testing.T) {
 	}
 	_ = errReject.Body.Close()
 }
+
+func TestHandleListFriendRequestsSanitizesPersistedJSONSuggestionPayload(t *testing.T) {
+	t.Parallel()
+
+	mgr := &stubFriendRequestsZaloMgr{
+		sentErr: errors.New("upstream unavailable"),
+		recsErr: errors.New("upstream unavailable"),
+	}
+	db, ts := setupTestServerCustom(t, nil, false, false, mgr)
+	cookie := setupAuthedTestSession(t, ts.URL)
+
+	now := time.Now().UTC().Unix()
+	acctID := uuid.NewV7().String()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, created_at, updated_at)
+		VALUES (?, 'self-uid', 'Main', 'imei-1', 'ua-1', 'connected', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert zalo_account: %v", err)
+	}
+
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_friend_requests (account_id, user_id, direction, display_name, avatar_url, message, source, is_seen, created_at, updated_at)
+		VALUES
+			(?, 'u-json-obj', 'received', 'JSON Obj User', '', '{"suggestionType":55,"enable_chat_suggestion":0}', 30, 0, ?, ?),
+			(?, 'u-json-arr', 'recommendation', 'JSON Arr User', '', '  [{"foo":"bar"}]  ', 10, 0, ?, ?),
+			(?, 'u-clean', 'received', 'Clean User', '', 'Xin chào, mình muốn kết bạn', 30, 0, ?, ?)
+	`, acctID, now, now+2, acctID, now, now+1, acctID, now, now); err != nil {
+		t.Fatalf("seed persisted friend requests: %v", err)
+	}
+
+	resp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/zalo/accounts/"+acctID+"/friends/requests", cookie, "")
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	var body struct {
+		Requests []friendRequestTestDTO `json:"requests"`
+	}
+	if err := json.UnmarshalRead(resp.Body, &body); err != nil {
+		t.Fatalf("decode requests: %v", err)
+	}
+	if len(body.Requests) != 3 {
+		t.Fatalf("expected 3 requests, got %d: %+v", len(body.Requests), body.Requests)
+	}
+
+	byUID := make(map[string]friendRequestTestDTO, len(body.Requests))
+	for _, item := range body.Requests {
+		byUID[item.UserID] = item
+	}
+	if got := byUID["u-json-obj"].Message; got != "" {
+		t.Fatalf("u-json-obj message = %q, want empty string", got)
+	}
+	if got := byUID["u-json-arr"].Message; got != "" {
+		t.Fatalf("u-json-arr message = %q, want empty string", got)
+	}
+	if got := byUID["u-clean"].Message; got != "Xin chào, mình muốn kết bạn" {
+		t.Fatalf("u-clean message = %q, want clean greeting", got)
+	}
+}

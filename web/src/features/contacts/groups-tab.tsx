@@ -1,10 +1,12 @@
 import * as React from "react";
 import {
+  BellOffIcon,
   CheckIcon,
   CopyIcon,
   Link2Icon,
   LogOutIcon,
   MessageSquareIcon,
+  MoreHorizontalIcon,
   PlusIcon,
   SearchIcon,
   TrashIcon,
@@ -33,6 +35,7 @@ import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
   CardFooter,
@@ -49,6 +52,14 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Empty,
   EmptyContent,
@@ -569,6 +580,7 @@ function JoinGroupLinkDialog({
 
 export function GroupsTab({
   accountId,
+  selfUid,
   groups,
   invites,
   friends,
@@ -578,6 +590,7 @@ export function GroupsTab({
   onOpenGroupChat,
 }: {
   accountId: string;
+  selfUid?: string;
   groups: ZaloGroupDTO[];
   invites: ZaloGroupInviteDTO[];
   friends: ZaloContactDTO[];
@@ -941,6 +954,73 @@ export function GroupsTab({
                         </CardDescription>
                       </div>
                     </div>
+
+                    <CardAction>
+                      <DropdownMenu>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <DropdownMenuTrigger
+                                render={
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    aria-label={interpolate(t.common.actionsForAria, {
+                                      name: groupLabel,
+                                    })}
+                                  />
+                                }
+                              />
+                            }
+                          >
+                            <MoreHorizontalIcon aria-hidden="true" />
+                          </TooltipTrigger>
+                          <TooltipContent>{t.common.actions}</TooltipContent>
+                        </Tooltip>
+                        <DropdownMenuContent align="end" finalFocus={menuFinalFocus}>
+                          <DropdownMenuGroup>
+                            <DropdownMenuItem onClick={() => onOpenGroupChat(group)}>
+                              <MessageSquareIcon aria-hidden="true" />
+                              <span>{t.contacts.messageAction}</span>
+                            </DropdownMenuItem>
+                            {group.invite_link_enabled && group.invite_link ? (
+                              <DropdownMenuItem onClick={() => void copy(group.invite_link)}>
+                                <CopyIcon aria-hidden="true" />
+                                <span>{t.inbox.copyLinkAction}</span>
+                              </DropdownMenuItem>
+                            ) : null}
+                          </DropdownMenuGroup>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuGroup>
+                            <DropdownMenuItem
+                              variant="destructive"
+                              onClick={() =>
+                                runDialogAction(() => {
+                                  setLeaveSilent(false);
+                                  setLeaveTarget(group);
+                                })
+                              }
+                            >
+                              <LogOutIcon aria-hidden="true" />
+                              <span>{t.inbox.leaveGroupAction}</span>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              variant="destructive"
+                              onClick={() =>
+                                runDialogAction(() => {
+                                  setLeaveSilent(true);
+                                  setLeaveTarget(group);
+                                })
+                              }
+                            >
+                              <BellOffIcon aria-hidden="true" />
+                              <span>{t.inbox.leaveSilentlyLabel}</span>
+                            </DropdownMenuItem>
+                          </DropdownMenuGroup>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </CardAction>
                   </CardHeader>
 
                   {group.description ? (
@@ -976,7 +1056,7 @@ export function GroupsTab({
                     ) : null}
                   </CardFooter>
                   </ContextMenuTrigger>
-                  <ContextMenuContent>
+                  <ContextMenuContent finalFocus={menuFinalFocus}>
                     <ContextMenuGroup>
                       <ContextMenuLabel className="truncate">
                         {groupLabel}
@@ -1008,6 +1088,18 @@ export function GroupsTab({
                       >
                         <LogOutIcon aria-hidden="true" />
                         <span>{t.inbox.leaveGroupAction}</span>
+                      </ContextMenuItem>
+                      <ContextMenuItem
+                        variant="destructive"
+                        onClick={() =>
+                          runDialogAction(() => {
+                            setLeaveSilent(true);
+                            setLeaveTarget(group);
+                          })
+                        }
+                      >
+                        <BellOffIcon aria-hidden="true" />
+                        <span>{t.inbox.leaveSilentlyLabel}</span>
                       </ContextMenuItem>
                     </ContextMenuGroup>
                   </ContextMenuContent>
@@ -1065,35 +1157,56 @@ export function GroupsTab({
         }}
         title={
           leaveTarget
-            ? interpolate(t.inbox.confirmLeaveGroupTitle, {
-                name: leaveTarget.name || leaveTarget.group_id,
-              })
+            ? interpolate(
+                leaveSilent
+                  ? t.inbox.confirmLeaveGroupSilentTitle
+                  : t.inbox.confirmLeaveGroupTitle,
+                {
+                  name: leaveTarget.name || leaveTarget.group_id,
+                },
+              )
             : t.inbox.leaveGroupAction
         }
         description={t.inbox.confirmLeaveGroupDescription}
-        confirmLabel={t.inbox.leaveGroupAction}
-        confirmIcon={<LogOutIcon data-icon="inline-start" aria-hidden="true" />}
+        confirmLabel={
+          leaveSilent ? t.inbox.leaveSilentlyLabel : t.inbox.leaveGroupAction
+        }
+        confirmIcon={
+          leaveSilent ? (
+            <BellOffIcon data-icon="inline-start" aria-hidden="true" />
+          ) : (
+            <LogOutIcon data-icon="inline-start" aria-hidden="true" />
+          )
+        }
         busy={leavingGroup}
         onConfirm={handleConfirmLeaveGroup}
       >
-        <Field
-          orientation="horizontal"
-          className="items-center justify-between pt-1"
-          data-disabled={leavingGroup || undefined}
-        >
-          <FieldContent>
-            <FieldLabel htmlFor="contacts-leave-group-silent">
-              {t.inbox.leaveSilentlyLabel}
-            </FieldLabel>
-            <FieldDescription>{t.inbox.leaveSilentlyHint}</FieldDescription>
-          </FieldContent>
-          <Switch
-            id="contacts-leave-group-silent"
-            checked={leaveSilent}
-            disabled={leavingGroup}
-            onCheckedChange={setLeaveSilent}
-          />
-        </Field>
+        <div className="flex flex-col gap-3">
+          {selfUid && leaveTarget?.creator_uid === selfUid ? (
+            <Alert variant="warning">
+              <TriangleAlertIcon aria-hidden="true" />
+              <AlertTitle>{t.inbox.leaveGroupCreatorNotice}</AlertTitle>
+            </Alert>
+          ) : null}
+          <Field
+            orientation="horizontal"
+            className="items-center justify-between pt-1"
+            data-disabled={leavingGroup || undefined}
+          >
+            <FieldContent>
+              <FieldLabel htmlFor="contacts-leave-group-silent">
+                {t.inbox.leaveSilentlyLabel}
+              </FieldLabel>
+              <FieldDescription>{t.inbox.leaveSilentlyHint}</FieldDescription>
+            </FieldContent>
+            <Switch
+              id="contacts-leave-group-silent"
+              checked={leaveSilent}
+              disabled={leavingGroup}
+              onCheckedChange={setLeaveSilent}
+            />
+          </Field>
+        </div>
       </ConfirmAlertDialog>
     </div>
   );

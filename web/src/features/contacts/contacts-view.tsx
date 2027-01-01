@@ -878,6 +878,7 @@ export default function ContactsView() {
                 <React.Suspense fallback={<SectionLoadingSkeleton variant="grid" rows={4} />}>
                   <GroupsTab
                     accountId={selectedAccount.id}
+                    selfUid={selectedAccount.zalo_uid}
                     groups={groups}
                     invites={invites}
                     friends={friends}

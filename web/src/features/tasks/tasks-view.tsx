@@ -22,7 +22,7 @@ import {
   TableIcon,
   TrashIcon,
 } from "lucide-react";
-import { AccountBadge, AccountColorDot } from "@/components/account-badge";
+import { AccountColorDot, AccountInlineIndicator } from "@/components/account-badge";
 import { BulkSelectionBar } from "@/components/bulk-selection-bar";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
@@ -255,6 +255,7 @@ export default function TasksView() {
     () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
   );
+  const showAccountIndicator = accounts.length > 1 && activeAccountId === null;
 
   // Form fields
   const [accountId, setAccountId] = React.useState("");
@@ -1771,11 +1772,21 @@ export default function TasksView() {
                                     </CardHeader>
                                     <CardContent className="flex flex-col gap-2.5">
                                       <div className="flex flex-wrap items-center gap-1.5">
-                                        <AccountBadge
-                                          label={task.account_label}
-                                          colorTag={accountMap.get(task.account_id)?.color_tag}
-                                          account={accountMap.get(task.account_id)}
-                                        />
+                                        {showAccountIndicator
+                                          ? (() => {
+                                              const taskAccount = accountMap.get(task.account_id);
+                                              return taskAccount ? (
+                                                <AccountInlineIndicator
+                                                  account={taskAccount}
+                                                  compact
+                                                />
+                                              ) : (
+                                                <span className="truncate text-xs text-muted-foreground">
+                                                  {task.account_label}
+                                                </span>
+                                              );
+                                            })()
+                                          : null}
                                         <TaskPriorityBadge priority={task.priority} />
                                         {hasFollowup && task.status !== "done" ? (
                                           <Badge variant="warning" className="tabular-nums">
@@ -1889,7 +1900,9 @@ export default function TasksView() {
                           </TableHead>
                         ) : null}
                         <TableHead>{t.tasks.titleField}</TableHead>
-                        <TableHead>{t.tasks.accountField}</TableHead>
+                        {showAccountIndicator ? (
+                          <TableHead>{t.tasks.accountField}</TableHead>
+                        ) : null}
                         <TableHead>{t.tasks.statusField}</TableHead>
                         <TableHead>{t.tasks.priorityField}</TableHead>
                         <TableHead>{t.tasks.dueDateField}</TableHead>
@@ -1994,13 +2007,20 @@ export default function TasksView() {
                                   ) : null}
                                 </div>
                               </TableCell>
-                              <TableCell>
-                                <AccountBadge
-                                  label={task.account_label}
-                                  colorTag={accountMap.get(task.account_id)?.color_tag}
-                                  account={accountMap.get(task.account_id)}
-                                />
-                              </TableCell>
+                              {showAccountIndicator ? (
+                                <TableCell>
+                                  {(() => {
+                                    const taskAccount = accountMap.get(task.account_id);
+                                    return taskAccount ? (
+                                      <AccountInlineIndicator account={taskAccount} />
+                                    ) : (
+                                      <span className="truncate text-xs text-muted-foreground">
+                                        {task.account_label}
+                                      </span>
+                                    );
+                                  })()}
+                                </TableCell>
+                              ) : null}
                               <TableCell>
                                 <TaskStatusBadge status={task.status} />
                               </TableCell>

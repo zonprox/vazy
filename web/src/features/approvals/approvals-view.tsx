@@ -13,7 +13,7 @@ import {
   TrashIcon,
   XIcon,
 } from "lucide-react";
-import { AccountBadge } from "@/components/account-badge";
+import { AccountInlineIndicator } from "@/components/account-badge";
 import { BulkSelectionBar } from "@/components/bulk-selection-bar";
 import { ConfirmAlertDialog } from "@/components/confirm-alert-dialog";
 import { ContactName } from "@/components/contact-name";
@@ -152,6 +152,7 @@ export default function ApprovalsView() {
     () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
   );
+  const showAccountIndicator = accounts.length > 1 && activeAccountId === null;
 
   const cacheKey = `approvals:${activeAccountId ?? "all"}`;
   const [items, setItems] = React.useState<ApprovalDTO[]>(
@@ -1081,11 +1082,18 @@ export default function ApprovalsView() {
                       </DropdownMenu>
                     </CardAction>
                     <div className="col-span-full flex flex-wrap items-center gap-1.5 pt-1">
-                      <AccountBadge
-                        label={item.account_label}
-                        colorTag={accountMap.get(item.account_id)?.color_tag}
-                        account={accountMap.get(item.account_id)}
-                      />
+                      {showAccountIndicator
+                        ? (() => {
+                            const itemAccount = accountMap.get(item.account_id);
+                            return itemAccount ? (
+                              <AccountInlineIndicator account={itemAccount} compact />
+                            ) : (
+                              <span className="truncate text-xs text-muted-foreground">
+                                {item.account_label}
+                              </span>
+                            );
+                          })()
+                        : null}
                       <Badge variant="secondary">{t.approvals.actionTypes[item.action_type]}</Badge>
                     </div>
                   </CardHeader>

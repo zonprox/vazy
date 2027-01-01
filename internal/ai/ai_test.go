@@ -2684,3 +2684,159 @@ func TestAgentGroupEventBypassesAIAndCoalescer(t *testing.T) {
 		t.Fatalf("expected 1 persisted group_event message, got %d (err=%v)", msgCount, err)
 	}
 }
+
+func TestAgentBuildWSMessagePayloadQuoteResolution(t *testing.T) {
+	t.Parallel()
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "ai-quote-res.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 51)
+	}
+	vault, err := storage.NewVault(db, masterKey)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO admin_accounts (id, username, display_name, password_hash, preferred_locale, created_at, updated_at)
+		VALUES (1, 'admin', 'Admin', 'hash', 'vi', ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("insert admin: %v", err)
+	}
+	acctID := uuid.NewV7().String()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, enabled, created_at, updated_at)
+		VALUES (?, 'self-uid-1', 'Work', 'imei-qr', 'ua', 'connected', 1, ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+
+	// Seed Level 1 (zalo_contacts), Level 2 (zalo_group_members), Level 3 (zalo_conversations), Level 4 (messages).
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_contacts (account_id, user_id, zalo_name, display_name, alias, updated_at)
+		VALUES (?, 'u-contact', 'Zalo Minh', 'Minh Tran', 'Anh Minh VIP', ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("insert contact: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_group_members (account_id, group_id, user_id, role, display_name, status, updated_at)
+		VALUES
+			(?, 'g-other', 'u-member', 'member', 'Linh (Other Group)', 'active', ?),
+			(?, 'g-main', 'u-member', 'member', 'Linh Group Main', 'active', ?)
+	`, acctID, now+10, acctID, now); err != nil {
+		t.Fatalf("insert group members: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_conversations (account_id, thread_id, thread_type, display_name, updated_at)
+		VALUES (?, 'u-conv', 'user', 'Bình Non-Friend', ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("insert conversation: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name, msg_type, content_text, is_self, sent_at, created_at)
+		VALUES
+			('m-row-hist', ?, 'g-main', 'zm-hist-1', 'cm-hist-1', 'u-msg-only', 'Chị Hương', 'webchat', 'Old msg', 0, ?, ?),
+			('m-row-self', ?, 'g-main', 'zm-self-alt', 'cm-self-alt', 'self', 'Owner', 'webchat', 'My msg', 1, ?, ?)
+	`, acctID, (now-20)*1000, now, acctID, (now-10)*1000, now); err != nil {
+		t.Fatalf("insert messages: %v", err)
+	}
+
+	reg, err := NewRegistry(t.Context(), db, vault, "")
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	pol, err := policy.NewEngine(db, "Asia/Ho_Chi_Minh", time.Now)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	taskSvc, err := task.NewService(db, nil, time.Now)
+	if err != nil {
+		t.Fatalf("task.NewService: %v", err)
+	}
+	appQ, err := approval.NewQueue(db, &fakeZaloMgr{}, pol, taskSvc, time.Now)
+	if err != nil {
+		t.Fatalf("approval.NewQueue: %v", err)
+	}
+	agent, err := NewAgent(db, reg, pol, appQ, taskSvc, &fakeZaloMgr{}, nil, nil, nil, AgentConfig{})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+
+	ctx := t.Context()
+
+	// 1. Self quote via ownUID + "Owner" suppression.
+	selfPayload := agent.buildWSMessagePayload(ctx, "m1", zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "g-main", ThreadType: "group", SenderUID: "u-contact",
+		ReplyQuote: &zalo.QuoteSpec{MsgID: "zm-self", OwnerUID: "self-uid-1", OwnerName: "Owner", Text: "Tôi gửi"},
+	})
+	rqSelf, _ := selfPayload["reply_quote"].(map[string]any)
+	if rqSelf["is_self"] != true {
+		t.Fatalf("expected is_self=true for ownUID quote, got %+v", rqSelf)
+	}
+	if _, hasOwner := rqSelf["sender_name"]; hasOwner {
+		t.Fatalf("expected Owner sender_name suppressed on self quote, got %+v", rqSelf)
+	}
+
+	// 2. Non-friend group member prefers group_id == threadID over newer account-wide group row.
+	memberPayload := agent.buildWSMessagePayload(ctx, "m2", zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "g-main", ThreadType: "group", SenderUID: "u-member",
+		ReplyQuote: &zalo.QuoteSpec{MsgID: "zm-mem", OwnerUID: "u-member", OwnerName: "Owner", Text: "Gửi file"},
+	})
+	rqMember, _ := memberPayload["reply_quote"].(map[string]any)
+	if memberPayload["sender_name"] != "Linh Group Main" || rqMember["sender_name"] != "Linh Group Main" {
+		t.Fatalf("expected preferred group member name, got payload=%v rq=%v", memberPayload["sender_name"], rqMember["sender_name"])
+	}
+
+	// 3. Non-friend 1-1 conversation fallback + wire OwnerName fallback when OwnerName != "Owner".
+	convPayload := agent.buildWSMessagePayload(ctx, "m3", zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "g-main", ThreadType: "group", SenderUID: "u-contact",
+		ReplyQuote: &zalo.QuoteSpec{MsgID: "zm-conv", OwnerUID: "u-conv", Text: "Chốt lịch"},
+	})
+	rqConv, _ := convPayload["reply_quote"].(map[string]any)
+	if rqConv["sender_name"] != "Bình Non-Friend" {
+		t.Fatalf("expected conversation display_name fallback, got %+v", rqConv)
+	}
+
+	// 4. Level 4 messages fallback (non-self sender_name + is_self=1 message) & persistIncomingMessage OwnerName.
+	msgFallbackPayload := agent.buildWSMessagePayload(ctx, "m4", zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "g-main", ThreadType: "group", SenderUID: "u-contact",
+		ReplyQuote: &zalo.QuoteSpec{MsgID: "zm-hist-1", OwnerUID: "u-msg-only", OwnerName: "u-msg-only", Text: "Old msg"},
+	})
+	rqMsg, _ := msgFallbackPayload["reply_quote"].(map[string]any)
+	if rqMsg["sender_name"] != "Chị Hương" {
+		t.Fatalf("expected messages fallback sender_name, got %+v", rqMsg)
+	}
+
+	msgSelfFallback := agent.buildWSMessagePayload(ctx, "m5", zalo.IncomingEvent{
+		AccountID: acctID, ThreadID: "g-main", ThreadType: "group", SenderUID: "u-contact",
+		ReplyQuote: &zalo.QuoteSpec{MsgID: "zm-self-alt", OwnerUID: "unknown-uid", Text: "My msg"},
+	})
+	rqMsgSelf, _ := msgSelfFallback["reply_quote"].(map[string]any)
+	if rqMsgSelf["is_self"] != true {
+		t.Fatalf("expected is_self=true from quoted messages row, got %+v", rqMsgSelf)
+	}
+
+	// 5. persistIncomingMessage persists sanitized OwnerName into reply_quote_json.
+	persistedID, inserted, err := agent.persistIncomingMessage(ctx, &zalo.IncomingEvent{
+		AccountID: acctID, Type: zalo.EventMessage, ThreadID: "g-main", ThreadType: "group",
+		ZaloMsgID: "zm-persist-q", SenderUID: "u-contact", Text: "Reply",
+		ReplyQuote:  &zalo.QuoteSpec{MsgID: "zm-wire", CliMsgID: "cm-wire", OwnerUID: "u-wire", OwnerName: "Cô Lan", Text: "Gốc"},
+		TimestampMs: now * 1000,
+	}, false)
+	if err != nil || !inserted || persistedID == "" {
+		t.Fatalf("persistIncomingMessage = (%q, %v, %v)", persistedID, inserted, err)
+	}
+	var rqStored string
+	if err := db.SQL().QueryRowContext(ctx, `SELECT reply_quote_json FROM messages WHERE id = ?`, persistedID).Scan(&rqStored); err != nil {
+		t.Fatalf("select persisted reply_quote_json: %v", err)
+	}
+	if !strings.Contains(rqStored, `"sender_name":"Cô Lan"`) {
+		t.Fatalf("expected sender_name persisted in reply_quote_json, got %s", rqStored)
+	}
+}

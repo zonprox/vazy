@@ -161,6 +161,11 @@ import {
 interface InfoDrawerProps {
   thread: InboxThreadDTO;
   account?: ZaloAccountDTO | undefined;
+  requestedTab?: {
+    section: "overview" | "members" | "board" | "settings" | "ai";
+    board?: "notes" | "polls" | "reminders" | "pinned";
+    nonce: number;
+  } | null;
   messages: MessageDTO[];
   boards: ZaloBoardItemDTO[];
   contactDetail: ZaloContactDTO | null;
@@ -541,6 +546,7 @@ function SharedFileAttachment({
 export const InfoDrawer = React.memo(function InfoDrawer({
   thread,
   account,
+  requestedTab = null,
   messages,
   boards,
   contactDetail,
@@ -628,6 +634,14 @@ export const InfoDrawer = React.memo(function InfoDrawer({
     setRsvpByReminderId({});
     setLoadingRsvpId(null);
   }, [thread.account_id, thread.thread_id, thread.thread_type]);
+
+  React.useEffect(() => {
+    if (!requestedTab) return;
+    setSectionTab(requestedTab.section);
+    if (requestedTab.board) {
+      setBoardTab(requestedTab.board);
+    }
+  }, [requestedTab]);
 
   const muted = isThreadMuted(thread.mute_until, nowMs);
   const threadKey = `${thread.account_id}:${thread.thread_id}`;

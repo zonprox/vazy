@@ -352,6 +352,31 @@ func (c *Client) SendReport(ctx context.Context, targetID, targetType string, re
 	return err
 }
 
+// SanitizeFriendRequestMessage returns the first non-empty candidate greeting
+// after skipping blank strings and serialized JSON object/array metadata
+// (for example, Zalo suggestion payloads in recommInfo.customText).
+func SanitizeFriendRequestMessage(candidates ...string) string {
+	for _, raw := range candidates {
+		trimmed := strings.TrimSpace(strings.Trim(raw, " \t\r\n\v\f\ufeff"))
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var obj map[string]any
+			if json.Unmarshal([]byte(trimmed), &obj) == nil {
+				continue
+			}
+		} else if strings.HasPrefix(trimmed, "[") {
+			var arr []any
+			if json.Unmarshal([]byte(trimmed), &arr) == nil {
+				continue
+			}
+		}
+		return trimmed
+	}
+	return ""
+}
+
 func parseFriendRequestList(data []byte) ([]FriendRequestItem, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -432,7 +457,7 @@ func parseFriendRequestList(data []byte) ([]FriendRequestItem, error) {
 				UID:         uid,
 				DisplayName: firstNonEmptyStr(it.DataInfo.DisplayName, it.DataInfo.ZaloName, uid),
 				AvatarURL:   it.DataInfo.Avatar,
-				Message:     firstNonEmptyStr(infoMsg, infoCustom, it.DataInfo.Desc, it.Message, it.Desc),
+				Message:     SanitizeFriendRequestMessage(infoMsg, infoCustom, it.DataInfo.Desc, it.Message, it.Desc),
 				Source:      firstNonZero(it.DataInfo.RecommSrc, infoSrc, it.DataInfo.Src, it.Source),
 				Type:        firstNonZero(it.DataInfo.RecommType, it.RecommType, it.Type),
 				IsSeen:      bool(it.DataInfo.IsSeenFriendReq) || bool(it.DataInfo.IsSeen) || bool(it.IsSeenFriendReq) || bool(it.IsSeen),
@@ -443,11 +468,11 @@ func parseFriendRequestList(data []byte) ([]FriendRequestItem, error) {
 		if uid == "" {
 			return FriendRequestItem{}, false
 		}
-		msg := firstNonEmptyStr(it.Message, it.Desc)
+		msg := SanitizeFriendRequestMessage(it.Message, it.Desc)
 		src := it.Source
 		created := int64(it.CreatedAt)
 		if it.FReqInfo != nil {
-			msg = firstNonEmptyStr(it.FReqInfo.Message, msg)
+			msg = SanitizeFriendRequestMessage(it.FReqInfo.Message, it.Message, it.Desc)
 			if src == 0 {
 				src = it.FReqInfo.Src
 			}

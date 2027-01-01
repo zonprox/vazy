@@ -542,4 +542,648 @@ test.describe("Vazy M4 Features (Rich Inbox, Reconnect, Proxy Test, Group Contro
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  test("covers multi-account strip, non-sticky pinned bar, auto-scroll history, empty-thread auto-cloud, CircleOffIcon, Kbd removal, quote resolution, and GroupsTab silent leave", async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(150_000);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    const historyCalls: string[] = [];
+    const leaveCalls: Array<{ groupId: string; silent: boolean }> = [];
+    const now = Date.now();
+
+    const accountsState = [
+      {
+        id: "acc-1",
+        zalo_uid: "1001",
+        label: "Work Zalo",
+        color_tag: "blue",
+        display_name: "Minh Work",
+        avatar_url: "",
+        has_proxy: false,
+        has_session: true,
+        auto_recover_kick: false,
+        ws_last_alive_ms: now - 2000,
+        status: "connected",
+        last_error: "",
+        enabled: true,
+        last_connected_at: Math.floor(now / 1000) - 60,
+      },
+      {
+        id: "acc-2",
+        zalo_uid: "1002",
+        label: "Personal Zalo",
+        color_tag: "teal",
+        display_name: "Minh Personal",
+        avatar_url: "",
+        has_proxy: false,
+        has_session: true,
+        auto_recover_kick: false,
+        ws_last_alive_ms: now - 2000,
+        status: "connected",
+        last_error: "",
+        enabled: true,
+        last_connected_at: Math.floor(now / 1000) - 120,
+      },
+    ];
+
+    const threadsState = [
+      {
+        account_id: "acc-1",
+        account_label: "Work Zalo",
+        thread_id: "g-2",
+        thread_type: "group",
+        display_name: "Product Squad",
+        avatar_url: "",
+        mode: "copilot",
+        takeover_until: 0,
+        last_message: "Pinned update",
+        last_sent_at: now - 10_000,
+        unread_count: 2,
+        pending_approvals: 0,
+        labels: [],
+      },
+      {
+        account_id: "acc-2",
+        account_label: "Personal Zalo",
+        thread_id: "t-short",
+        thread_type: "user",
+        display_name: "Short Thread Friend",
+        avatar_url: "",
+        mode: "observe",
+        takeover_until: 0,
+        last_message: "Latest short message",
+        last_sent_at: now - 40_000,
+        unread_count: 0,
+        pending_approvals: 0,
+        labels: [],
+      },
+      {
+        account_id: "acc-2",
+        account_label: "Personal Zalo",
+        thread_id: "t-empty",
+        thread_type: "user",
+        display_name: "Cloud Only Friend",
+        avatar_url: "",
+        mode: "observe",
+        takeover_until: 0,
+        last_message: "Older cloud ping",
+        last_sent_at: now - 50_000,
+        unread_count: 1,
+        pending_approvals: 0,
+        labels: [],
+      },
+    ];
+
+    const page1Messages = Array.from({ length: 24 }, (_, idx) => {
+      const n = idx + 1;
+      const sentAt = now - (30 - n) * 60_000;
+      if (n === 22) {
+        return {
+          id: "m-quote-blank",
+          account_id: "acc-1",
+          thread_id: "g-2",
+          zalo_msg_id: "m-quote-blank",
+          sender_uid: "9001",
+          sender_name: "Minh Member",
+          msg_type: "text",
+          content_text: "Blank quote author check",
+          media_extract: "",
+          is_self: false,
+          is_bot_sent: false,
+          sent_at: sentAt,
+          reply_quote: {
+            msg_id: "m-1",
+            sender_uid: "   ",
+            sender_name: "Owner",
+            text: "Quoted message without author",
+          },
+        };
+      }
+      if (n === 23) {
+        return {
+          id: "m-quote-self",
+          account_id: "acc-1",
+          thread_id: "g-2",
+          zalo_msg_id: "m-quote-self",
+          sender_uid: "9001",
+          sender_name: "Minh Member",
+          msg_type: "text",
+          content_text: "Confirmed your note",
+          media_extract: "",
+          is_self: false,
+          is_bot_sent: false,
+          sent_at: sentAt,
+          reply_quote: {
+            msg_id: "m-1",
+            sender_uid: "1001",
+            sender_name: "",
+            is_self: true,
+            text: "Original self text",
+          },
+        };
+      }
+      if (n === 24) {
+        return {
+          id: "m-quote-member",
+          account_id: "acc-1",
+          thread_id: "g-2",
+          zalo_msg_id: "m-quote-member",
+          sender_uid: "1001",
+          sender_name: "Minh Work",
+          msg_type: "text",
+          content_text: "Got it, thanks",
+          media_extract: "",
+          is_self: true,
+          is_bot_sent: false,
+          sent_at: sentAt,
+          reply_quote: {
+            msg_id: "m-2",
+            sender_uid: "9001",
+            sender_name: "Owner",
+            text: "Non-friend member note",
+          },
+        };
+      }
+      return {
+        id: `m-${n}`,
+        account_id: "acc-1",
+        thread_id: "g-2",
+        zalo_msg_id: `m-${n}`,
+        sender_uid: "9001",
+        sender_name: "Minh Member",
+        msg_type: "text",
+        content_text: `Message number ${n} in history`,
+        media_extract: "",
+        is_self: false,
+        is_bot_sent: false,
+        sent_at: sentAt,
+      };
+    });
+
+    const localOlderMessages = [
+      {
+        id: "m-local-0",
+        account_id: "acc-1",
+        thread_id: "g-2",
+        zalo_msg_id: "m-local-0",
+        sender_uid: "9001",
+        sender_name: "Minh Member",
+        msg_type: "text",
+        content_text: "Local older history entry",
+        media_extract: "",
+        is_self: false,
+        is_bot_sent: false,
+        sent_at: now - 40 * 60_000,
+      },
+    ];
+
+    const cloudOlderMessages = [
+      {
+        id: "m-cloud-0",
+        account_id: "acc-1",
+        thread_id: "g-2",
+        zalo_msg_id: "m-cloud-0",
+        sender_uid: "9001",
+        sender_name: "Minh Member",
+        msg_type: "text",
+        content_text: "Cloud older history entry",
+        media_extract: "",
+        is_self: false,
+        is_bot_sent: false,
+        sent_at: now - 60 * 60_000,
+      },
+    ];
+
+    await page.route("**/*", async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const p = url.pathname;
+
+      if (!p.startsWith("/api/") && p !== "/healthz") {
+        const res = await route.fetch();
+        const headers = { ...res.headers(), "content-security-policy": STRICT_CSP };
+        await route.fulfill({ response: res, headers });
+        return;
+      }
+
+      if (p === "/api/v1/auth/status") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            initialized: true,
+            authenticated: true,
+            requires_setup_code: false,
+            turnstile_site_key: "",
+            allow_mic_recording: false,
+            admin: { username: "admin", display_name: "Admin", preferred_locale: "en" },
+          }),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/events/stream") {
+        await route.fulfill({
+          status: 200,
+          contentType: "text/event-stream",
+          body: "event: ping\ndata: {}\n\n",
+        });
+        return;
+      }
+
+      if (p === "/api/v1/zalo/accounts") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ accounts: accountsState }),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/inbox/threads") {
+        const accFilter = url.searchParams.get("account_id");
+        const filtered = accFilter
+          ? threadsState.filter((th) => th.account_id === accFilter)
+          : threadsState;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ threads: filtered, has_more: false }),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/inbox/threads/acc-1/g-2/messages" && req.method() === "GET") {
+        const beforeSentAt = url.searchParams.get("before_sent_at");
+        if (beforeSentAt) {
+          historyCalls.push(`local:${beforeSentAt}`);
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ messages: localOlderMessages, has_more: false }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ messages: page1Messages, has_more: true }),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/zalo/accounts/acc-1/threads/g-2/history/older" && req.method() === "POST") {
+        historyCalls.push("ws_older");
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ messages: [], has_more: false }),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/zalo/accounts/acc-1/threads/g-2/history/cloud" && req.method() === "POST") {
+        historyCalls.push("cloud:g-2");
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ messages: cloudOlderMessages, has_more: false }),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/inbox/threads/acc-2/t-short/messages" && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            messages: [
+              {
+                id: "m-short-1",
+                account_id: "acc-2",
+                thread_id: "t-short",
+                zalo_msg_id: "m-short-1",
+                sender_uid: "7777",
+                sender_name: "Short Thread Friend",
+                msg_type: "text",
+                content_text: "Latest short message",
+                media_extract: "",
+                is_self: false,
+                is_bot_sent: false,
+                sent_at: now - 40_000,
+              },
+            ],
+            has_more: false,
+          }),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/zalo/accounts/acc-2/threads/t-short/history/older" && req.method() === "POST") {
+        historyCalls.push("ws_older:t-short");
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            messages: [
+              {
+                id: "m-short-0",
+                account_id: "acc-2",
+                thread_id: "t-short",
+                zalo_msg_id: "m-short-0",
+                sender_uid: "7777",
+                sender_name: "Short Thread Friend",
+                msg_type: "text",
+                content_text: "Auto-loaded short thread older message",
+                media_extract: "",
+                is_self: false,
+                is_bot_sent: false,
+                sent_at: now - 90_000,
+              },
+            ],
+            has_more: false,
+          }),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/inbox/threads/acc-2/t-empty/messages" && req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ messages: [], has_more: false }),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/zalo/accounts/acc-2/threads/t-empty/history/cloud" && req.method() === "POST") {
+        historyCalls.push("cloud:t-empty");
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            messages: [
+              {
+                id: "m-empty-cloud-1",
+                account_id: "acc-2",
+                thread_id: "t-empty",
+                zalo_msg_id: "m-empty-cloud-1",
+                sender_uid: "8888",
+                sender_name: "Cloud Only Friend",
+                msg_type: "text",
+                content_text: "Fetched automatically from cloud",
+                media_extract: "",
+                is_self: false,
+                is_bot_sent: false,
+                sent_at: now - 45_000,
+              },
+            ],
+            has_more: false,
+          }),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/zalo/accounts/acc-1/threads/g-2/boards") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            boards: [
+              {
+                id: "board-pin-1",
+                board_type: "pinned_msg",
+                title: "Pinned team kickoff",
+                is_pinned: true,
+                created_at: now - 60_000,
+                payload: { msg_id: "m-20" },
+              },
+            ],
+          }),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/zalo/accounts/acc-1/groups/g-2" || p === "/api/v1/zalo/accounts/acc-1/groups") {
+        const groupObj = {
+          account_id: "acc-1",
+          group_id: "g-2",
+          name: "Product Squad",
+          description: "Weekly roadmap",
+          group_type: 1,
+          avatar_url: "",
+          creator_uid: "1001",
+          admin_uids: ["1001"],
+          settings: {
+            block_name: false,
+            sign_admin_msg: false,
+            add_member_only: false,
+            set_topic_only: false,
+            enable_msg_history: false,
+            join_appr: false,
+            lock_create_post: false,
+            lock_create_poll: false,
+            lock_send_msg: false,
+            lock_view_member: false,
+          },
+          invite_link: "",
+          invite_link_enabled: false,
+          total_members: 2,
+          max_members: 1000,
+          global_id: "",
+          members: [
+            { user_id: "1001", display_name: "Minh Work", role: "owner", avatar_url: "" },
+            { user_id: "9001", display_name: "Minh Member", role: "member", avatar_url: "" },
+          ],
+        };
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(
+            p.endsWith("/groups") ? { groups: [groupObj] } : { group: groupObj },
+          ),
+        });
+        return;
+      }
+
+      if (p === "/api/v1/zalo/accounts/acc-1/groups/g-2/leave" && req.method() === "POST") {
+        const body = req.postDataJSON() as { silent?: boolean };
+        leaveCalls.push({ groupId: "g-2", silent: Boolean(body?.silent) });
+        await route.fulfill({ status: 204, body: "" });
+        return;
+      }
+
+      if (p === "/api/v1/settings/chat") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            settings: {
+              block_seen: false,
+              block_typing: false,
+              block_delivered: false,
+              preserve_recalled: true,
+              enter_to_send: true,
+              show_link_previews: true,
+              updated_at: 0,
+            },
+          }),
+        });
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({}),
+      });
+    });
+
+    await page.goto("/inbox");
+    await expect(page.getByRole("heading", { name: "Product Squad" })).toBeVisible();
+
+    // Item 5: Zero <Kbd> shortcut badges next to send button
+    await expect(
+      page.getByRole("button", { name: "Send" }).locator("..").locator("kbd"),
+    ).toHaveCount(0);
+
+    // Item 6: Sending-as cue in composer + inline account indicator in header
+    await expect(page.getByText("Sending as Work Zalo")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Work Zalo", exact: true })).toBeVisible();
+
+    // Item 2: Quote author resolution ("You" for is_self + member fallback filtering "Owner" + blank sender_uid fallback)
+    await expect(page.getByText("Replying to You")).toBeVisible();
+    await expect(page.getByText("Replying to Minh Member")).toBeVisible();
+    await expect(page.getByText("Replying to Owner")).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Reply Quoted message without author" }),
+    ).toBeVisible();
+
+    // Item 4: Icon-only remove-reaction button with CircleOffIcon + tooltip
+    const reactBtn = page.getByRole("button", { name: "React" }).last();
+    await reactBtn.click();
+    const removeRxBtn = page.getByRole("button", { name: "Remove reaction" });
+    await expect(removeRxBtn).toBeVisible();
+    await expect(removeRxBtn).toHaveText("");
+    if (testInfo.project.name === "desktop-chromium") {
+      await removeRxBtn.hover();
+      await expect(
+        page.locator('[data-slot="tooltip-content"]', { hasText: "Remove reaction" }),
+      ).toBeVisible();
+    }
+    await page.keyboard.press("Escape");
+
+    // Item 7 Option A: Non-sticky pinned bar inside MessageScrollerViewport + Header PinIcon shortcut
+    const viewport = page.locator('[data-slot="message-scroller-viewport"]');
+    await expect(viewport.getByText("Pinned team kickoff")).toBeVisible();
+    const pinnedPosition = await viewport
+      .getByText("Pinned team kickoff")
+      .evaluate((el) => {
+        let cur: HTMLElement | null = el as HTMLElement;
+        while (cur && cur.dataset.slot !== "message-scroller-viewport") {
+          const pos = window.getComputedStyle(cur).position;
+          if (pos === "sticky" || pos === "fixed") return pos;
+          cur = cur.parentElement;
+        }
+        return "static";
+      });
+    expect(pinnedPosition).toBe("static");
+
+    await page.getByRole("button", { name: "Pinned messages (1)" }).click();
+    await expect(page.getByRole("tab", { name: "Pinned" })).toHaveAttribute("aria-selected", "true");
+    // Close drawer if mobile sheet or desktop drawer is open before testing scroll
+    const closeDetailsBtn = page.getByRole("button", { name: "Toggle details panel" });
+    if (await closeDetailsBtn.isVisible()) {
+      await closeDetailsBtn.click();
+    } else {
+      await page.keyboard.press("Escape");
+    }
+
+    // Item 3: No manual history buttons; no pre-scroll fetch; auto-scroll to top chains local -> WS -> cloud -> Beginning
+    await expect(page.getByRole("button", { name: /Load older|Load from cloud|Load more/i })).toHaveCount(0);
+    await page.waitForTimeout(250);
+    expect(historyCalls).toEqual([]);
+
+    await viewport.evaluate((el) => {
+      el.scrollTop = 0;
+    });
+    await expect(page.getByText("Local older history entry")).toBeVisible();
+    await expect(page.getByText("Cloud older history entry")).toBeVisible();
+    await expect(page.getByText("Beginning of conversation")).toBeVisible();
+    expect(historyCalls).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^local:/), "ws_older", "cloud:g-2"]),
+    );
+
+    // Item 6: ThreadRail multi-account filter strip + AccountCornerAvatar + Tier-1 toggle
+    const conversationsBtn = page.getByRole("button", { name: /Conversations/i });
+    if (await conversationsBtn.isVisible()) {
+      await conversationsBtn.click();
+    }
+    const filterGroup = page.getByRole("group", { name: "Filter by account" });
+    await expect(filterGroup).toBeVisible();
+    await expect(filterGroup.getByRole("button", { name: "All" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(
+      page.locator('[data-slot="item-media"] [data-slot="avatar"] .sr-only', {
+        hasText: "Work Zalo",
+      }),
+    ).toBeVisible();
+
+    // Filter to Work Zalo -> Tier 1 hides AccountCornerAvatar and header AccountInlineIndicator
+    await filterGroup.getByRole("button", { name: /Work Zalo/ }).click();
+    await expect(
+      page.locator('[data-slot="item-media"] [data-slot="avatar"] .sr-only', {
+        hasText: "Work Zalo",
+      }),
+    ).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Work Zalo", exact: true })).toHaveCount(0);
+    await expect(page.getByText("Sending as Work Zalo")).toBeVisible();
+
+    // Reset to All -> open short non-scrollable thread to verify auto-load without wheel/scroll, then open empty thread
+    await filterGroup.getByRole("button", { name: "All" }).click();
+    await page.getByText("Short Thread Friend").click();
+    await expect(page.getByText("Auto-loaded short thread older message")).toBeVisible();
+    expect(historyCalls).toContain("ws_older:t-short");
+
+    if (await conversationsBtn.isVisible()) {
+      await conversationsBtn.click();
+    }
+    await page.getByText("Cloud Only Friend").click();
+    await expect(page.getByText("Fetched automatically from cloud")).toBeVisible();
+    expect(historyCalls).toContain("cloud:t-empty");
+
+    // Item 8: GroupsTab CardAction Leave & Silent Leave + creator notice
+    await page.goto("/contacts");
+    await page.getByRole("tab", { name: "Groups" }).click();
+    await page.getByRole("button", { name: "Actions for Product Squad" }).click();
+    await expect(page.getByRole("menuitem", { name: "Leave group" })).toBeVisible();
+    await page.getByRole("menuitem", { name: "Leave silently" }).click();
+    const alertDialog = page.getByRole("alertdialog");
+    await expect(alertDialog.getByText("Leave Product Squad silently?")).toBeVisible();
+    await expect(
+      alertDialog.getByText("You are the group owner. Transfer ownership before leaving if needed."),
+    ).toBeVisible();
+    await expect(alertDialog.getByRole("switch", { name: "Leave silently" })).toBeChecked();
+    await alertDialog.getByRole("button", { name: "Leave silently" }).click();
+    await expect.poll(() => leaveCalls.some((c) => c.groupId === "g-2" && c.silent)).toBe(true);
+
+    const axeRes = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(axeRes.violations).toEqual([]);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });

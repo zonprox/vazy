@@ -2,20 +2,21 @@ import * as React from "react"
 import { Avatar as AvatarPrimitive } from "@base-ui/react/avatar"
 import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "cn"
+import { resignAvatarProxyUrl } from "@/lib/avatar-resign"
 
 function Avatar({
   className,
   size = "default",
   ...props
 }: AvatarPrimitive.Root.Props & {
-  size?: "default" | "sm" | "lg" | "xl" | "2xl"
+  size?: "xs" | "sm" | "default" | "lg" | "xl" | "2xl"
 }) {
   return (
     <AvatarPrimitive.Root
       data-slot="avatar"
       data-size={size}
       className={cn(
-        "group/avatar relative flex size-8 shrink-0 rounded-full select-none after:absolute after:inset-0 after:rounded-full after:border after:border-border after:mix-blend-darken data-[size=2xl]:size-16 data-[size=lg]:size-10 data-[size=sm]:size-6 data-[size=xl]:size-12 dark:after:mix-blend-lighten",
+        "group/avatar relative flex size-8 shrink-0 rounded-full select-none after:absolute after:inset-0 after:rounded-full after:border after:border-border after:mix-blend-darken data-[size=2xl]:size-16 data-[size=lg]:size-10 data-[size=sm]:size-6 data-[size=xl]:size-12 data-[size=xs]:size-4 dark:after:mix-blend-lighten",
         className
       )}
       {...props}
@@ -25,17 +26,50 @@ function Avatar({
 
 function AvatarImage({
   className,
-  loading = "lazy",
-  decoding = "async",
+  loading = "eager",
+  src,
+  onError,
   ...props
 }: AvatarPrimitive.Image.Props) {
+  const normalizedSrc = typeof src === "string" ? src.trim() || undefined : undefined
+  const [prevNormalizedSrc, setPrevNormalizedSrc] = React.useState(normalizedSrc)
+  const [effectiveSrc, setEffectiveSrc] = React.useState<string | undefined>(normalizedSrc)
+  const srcRef = React.useRef<string | undefined>(normalizedSrc)
+
+  if (prevNormalizedSrc !== normalizedSrc) {
+    setPrevNormalizedSrc(normalizedSrc)
+    setEffectiveSrc(normalizedSrc)
+  }
+
+  React.useLayoutEffect(() => {
+    srcRef.current = normalizedSrc
+  }, [normalizedSrc])
+
+  if (!effectiveSrc) {
+    return null
+  }
+
+  const handleError: NonNullable<AvatarPrimitive.Image.Props["onError"]> = (e) => {
+    onError?.(e)
+    const failedSrc = effectiveSrc
+    if (!failedSrc || failedSrc !== normalizedSrc) return
+    void resignAvatarProxyUrl(failedSrc).then((nextUrl) => {
+      if (srcRef.current !== failedSrc) return
+      if (nextUrl && nextUrl !== failedSrc) {
+        setEffectiveSrc(nextUrl)
+      }
+    })
+  }
+
   return (
     <AvatarPrimitive.Image
       data-slot="avatar-image"
+      keepMounted
       loading={loading}
-      decoding={decoding}
+      src={effectiveSrc}
+      onError={handleError}
       className={cn(
-        "aspect-square size-full rounded-full object-cover",
+        "aspect-square size-full rounded-full object-cover data-loading:absolute data-loading:inset-0 data-loading:opacity-0 data-error:hidden",
         className
       )}
       {...props}
@@ -51,7 +85,7 @@ function AvatarFallback({
     <AvatarPrimitive.Fallback
       data-slot="avatar-fallback"
       className={cn(
-        "flex size-full items-center justify-center rounded-full bg-muted text-sm text-muted-foreground group-data-[size=2xl]/avatar:text-lg group-data-[size=sm]/avatar:text-xs group-data-[size=xl]/avatar:text-base [&>svg]:size-4 group-data-[size=2xl]/avatar:[&>svg]:size-6 group-data-[size=sm]/avatar:[&>svg]:size-3 group-data-[size=xl]/avatar:[&>svg]:size-5",
+        "flex size-full items-center justify-center rounded-full bg-muted text-sm text-muted-foreground group-data-[size=2xl]/avatar:text-lg group-data-[size=sm]/avatar:text-xs group-data-[size=xl]/avatar:text-base group-data-[size=xs]/avatar:text-xs [&>svg]:size-4 group-data-[size=2xl]/avatar:[&>svg]:size-6 group-data-[size=sm]/avatar:[&>svg]:size-3 group-data-[size=xl]/avatar:[&>svg]:size-5 group-data-[size=xs]/avatar:[&>svg]:size-2.5",
         className
       )}
       {...props}
@@ -60,7 +94,7 @@ function AvatarFallback({
 }
 
 const avatarBadgeVariants = cva(
-  "absolute end-0 bottom-0 z-10 inline-flex items-center justify-center rounded-full bg-blend-color ring-2 ring-background select-none in-data-[slot=card]:ring-card in-data-[slot=hover-card-content]:ring-popover in-data-[slot=popover-content]:ring-popover group-data-[size=sm]/avatar:size-2 group-data-[size=sm]/avatar:[&>svg]:hidden group-data-[size=default]/avatar:size-2.5 group-data-[size=default]/avatar:[&>svg]:size-2 group-data-[size=lg]/avatar:size-3 group-data-[size=lg]/avatar:[&>svg]:size-2 group-data-[size=xl]/avatar:size-3.5 group-data-[size=xl]/avatar:[&>svg]:size-2.5 group-data-[size=2xl]/avatar:size-4 group-data-[size=2xl]/avatar:[&>svg]:size-3",
+  "absolute end-0 bottom-0 z-10 inline-flex items-center justify-center rounded-full bg-blend-color ring-2 ring-background select-none in-data-[slot=card]:ring-card in-data-[slot=hover-card-content]:ring-popover in-data-[slot=popover-content]:ring-popover group-data-[size=xs]/avatar:size-1.5 group-data-[size=xs]/avatar:[&>svg]:hidden group-data-[size=sm]/avatar:size-2 group-data-[size=sm]/avatar:[&>svg]:hidden group-data-[size=default]/avatar:size-2.5 group-data-[size=default]/avatar:[&>svg]:size-2 group-data-[size=lg]/avatar:size-3 group-data-[size=lg]/avatar:[&>svg]:size-2 group-data-[size=xl]/avatar:size-3.5 group-data-[size=xl]/avatar:[&>svg]:size-2.5 group-data-[size=2xl]/avatar:size-4 group-data-[size=2xl]/avatar:[&>svg]:size-3",
   {
     variants: {
       variant: {

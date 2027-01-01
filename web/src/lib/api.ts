@@ -150,6 +150,7 @@ export interface MessageQuoteDTO {
   sender_name?: string;
   sender_alias?: string;
   sender_original_name?: string;
+  is_self?: boolean;
   msg_type?: string;
   text: string;
   is_encrypted?: boolean;

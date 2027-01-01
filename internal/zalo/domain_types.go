@@ -18,6 +18,7 @@ type QuoteSpec struct {
 	MsgID       string `json:"qmsg_id"`
 	CliMsgID    string `json:"qmsg_cli_id"`
 	OwnerUID    string `json:"qmsg_owner"`
+	OwnerName   string `json:"qmsg_owner_name,omitempty"`
 	MsgType     int    `json:"qmsg_type"`
 	Timestamp   int64  `json:"qmsg_ts"`
 	Text        string `json:"qmsg"`

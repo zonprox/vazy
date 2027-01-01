@@ -17,6 +17,22 @@ const RESOLVED_FRIEND_EVENT_SUB_TYPES = new Set([
   "add",
 ]);
 
+export function sanitizeFriendRequestMessage(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object") {
+        return "";
+      }
+    } catch {
+      // Malformed JSON or plain text starting with '{'/'[' — preserve trimmed text.
+    }
+  }
+  return trimmed;
+}
+
 export function isIncomingFriendRequest(
   req: Pick<ZaloFriendRequestDTO, "direction" | "type">,
 ): boolean {

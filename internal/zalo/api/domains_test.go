@@ -1645,3 +1645,93 @@ func TestPhase1To4APIWirePayloads(t *testing.T) {
 		t.Fatalf("GetProfileExtra = (%+v, %v)", ext, err)
 	}
 }
+
+func TestSanitizeFriendRequestMessageAndParseList(t *testing.T) {
+	t.Parallel()
+
+	if got := SanitizeFriendRequestMessage(
+		"  ",
+		`{"suggestionType":55,"enable_chat_suggestion":0}`,
+		`[{"code":"meta"}]`,
+		"  Xin chào, mình muốn kết bạn  ",
+	); got != "Xin chào, mình muốn kết bạn" {
+		t.Fatalf("SanitizeFriendRequestMessage = %q, want greeting", got)
+	}
+	if got := SanitizeFriendRequestMessage(`{"suggestionType":55}`, `[]`); got != "" {
+		t.Fatalf("SanitizeFriendRequestMessage JSON-only = %q, want empty", got)
+	}
+	if got := SanitizeFriendRequestMessage("\ufeff{\"suggestionType\":55}", "\ufeff  Chào bạn \ufeff"); got != "Chào bạn" {
+		t.Fatalf("SanitizeFriendRequestMessage BOM = %q, want greeting", got)
+	}
+	if got := SanitizeFriendRequestMessage("[VIP] Chào bạn"); got != "[VIP] Chào bạn" {
+		t.Fatalf("SanitizeFriendRequestMessage bracketed text = %q", got)
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"recommItems": []map[string]any{
+			{
+				"dataInfo": map[string]any{
+					"userId":      "u-meta-only",
+					"displayName": "Minh",
+					"recommType":  1,
+					"description": `{"suggestionType":55,"enable_chat_suggestion":0}`,
+					"recommInfo": map[string]any{
+						"message":    `{"suggestionType":55}`,
+						"customText": `{"suggestionType":55,"enable_chat_suggestion":0}`,
+					},
+				},
+			},
+			{
+				"dataInfo": map[string]any{
+					"userId":      "u-fallback-desc",
+					"displayName": "Lan",
+					"recommType":  2,
+					"description": "Em chào anh ạ",
+					"recommInfo": map[string]any{
+						"message":    "",
+						"customText": `{"suggestionType":55,"enable_chat_suggestion":0}`,
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal recommItems: %v", err)
+	}
+	items, err := parseFriendRequestList(raw)
+	if err != nil {
+		t.Fatalf("parseFriendRequestList recommItems: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(items))
+	}
+	if items[0].UID != "u-meta-only" || items[0].Message != "" {
+		t.Fatalf("expected empty sanitized message for u-meta-only, got %+v", items[0])
+	}
+	if items[1].UID != "u-fallback-desc" || items[1].Message != "Em chào anh ạ" {
+		t.Fatalf("expected greeting fallback for u-fallback-desc, got %+v", items[1])
+	}
+
+	reqWireRaw, err := json.Marshal(map[string]any{
+		"list": []map[string]any{
+			{
+				"userId":      "u-wire-1",
+				"displayName": "Hoa",
+				"msg":         "Kết bạn với mình nhé",
+				"fReqInfo": map[string]any{
+					"message": `{"suggestionType":55,"enable_chat_suggestion":0}`,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal reqWire: %v", err)
+	}
+	wireItems, err := parseFriendRequestList(reqWireRaw)
+	if err != nil {
+		t.Fatalf("parseFriendRequestList reqWire: %v", err)
+	}
+	if len(wireItems) != 1 || wireItems[0].Message != "Kết bạn với mình nhé" {
+		t.Fatalf("expected clean reqWire message, got %+v", wireItems)
+	}
+}

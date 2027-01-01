@@ -37,7 +37,6 @@ import {
   ItemGroup,
   ItemHeader,
 } from "@/components/ui/item";
-import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
@@ -53,7 +52,6 @@ import {
   extractApprovalPreviewText,
   isApprovalTextEditableAction,
 } from "@/lib/approval-utils";
-import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 
 export type BusyApprovalState = { id: string; action: "approve" | "reject" } | null;
 
@@ -298,13 +296,7 @@ export const CopilotDock = React.memo(function CopilotDock({
 
                       <ItemFooter className="gap-1.5 pt-0.5">
                         {isEditing ? (
-                          <>
-                            <KbdGroup className="hidden sm:inline-flex">
-                              {SUBMIT_SHORTCUT_KEYS.map((key) => (
-                                <Kbd key={key}>{key}</Kbd>
-                              ))}
-                            </KbdGroup>
-                            <ItemActions className="ms-auto flex-wrap justify-end gap-1.5">
+                          <ItemActions className="ms-auto flex-wrap justify-end gap-1.5">
                               <Button
                                 type="button"
                                 variant="ghost"
@@ -329,7 +321,6 @@ export const CopilotDock = React.memo(function CopilotDock({
                                 <span>{t.approvals.approveSend}</span>
                               </Button>
                             </ItemActions>
-                          </>
                         ) : (
                           <>
                             {canLoadInComposer && canEditText ? (

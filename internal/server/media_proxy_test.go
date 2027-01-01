@@ -1252,3 +1252,422 @@ func TestMediaProxyJXLPathAndExpiredCache(t *testing.T) {
 		t.Fatalf("expected 1 upstream hit for 410 Gone due to negative cache, got %d", expiredHits.Load())
 	}
 }
+
+func TestSignAvatarURLStabilityAndResignTTL(t *testing.T) {
+	t.Parallel()
+
+	masterKey := bytes.Repeat([]byte{0x33}, 32)
+	signer, err := NewMediaProxySigner(masterKey)
+	if err != nil {
+		t.Fatalf("NewMediaProxySigner: %v", err)
+	}
+
+	baseTime := time.Date(2027, 1, 1, 1, 0, 0, 0, time.UTC)
+	signer.SetNowFunc(func() time.Time { return baseTime })
+
+	avatarRaw := "https://s120-ava-talk.zadn.vn/a/b/c/avatar.jpg"
+	url1 := signer.SignAvatarURL("acct-1", avatarRaw)
+	if url1 == "" {
+		t.Fatal("expected non-empty SignAvatarURL")
+	}
+
+	// Same 12h UTC bucket (00:00..12:00) must emit the exact same URL.
+	signer.SetNowFunc(func() time.Time { return baseTime.Add(5 * time.Hour) })
+	url2 := signer.SignAvatarURL("acct-1", avatarRaw)
+	if url2 != url1 {
+		t.Fatalf("expected identical SignAvatarURL within 12h bucket:\nurl1=%s\nurl2=%s", url1, url2)
+	}
+
+	payload, ok := signer.UnwrapProxyPayload(url1, "acct-1", false)
+	if !ok {
+		t.Fatal("UnwrapProxyPayload failed")
+	}
+	if !payload.Avatar {
+		t.Fatal("expected payload.Avatar = true")
+	}
+	ttlRemaining := time.Unix(payload.Exp, 0).UTC().Sub(baseTime)
+	if ttlRemaining < 12*time.Hour || ttlRemaining > 24*time.Hour {
+		t.Fatalf("avatar TTL remaining = %v, want in [12h, 24h]", ttlRemaining)
+	}
+
+	// Regular media URL expires after 3h, while avatar URL remains valid at +18h.
+	regularURL := signer.SignURL("acct-1", "https://cdn.zadn.vn/cover.jpg", false)
+	signer.SetNowFunc(func() time.Time { return baseTime.Add(18 * time.Hour) })
+	regTok := strings.TrimPrefix(regularURL, "/api/v1/zalo/accounts/acct-1/media/proxy?token=")
+	if _, err := signer.VerifyToken(regTok, "acct-1"); !errors.Is(err, ErrMediaTokenExpired) {
+		t.Fatalf("expected regular media token expired at +18h, got %v", err)
+	}
+	avaTok := strings.TrimPrefix(url1, "/api/v1/zalo/accounts/acct-1/media/proxy?token=")
+	if _, err := signer.VerifyToken(avaTok, "acct-1"); err != nil {
+		t.Fatalf("expected avatar token still valid at +18h, got %v", err)
+	}
+
+	// HTTP /media/resign preserves Avatar=true and distinguishes contact avatar vs cover_url.
+	db, ts := setupTestServer(t, nil)
+	cookie := setupAuthedTestSession(t, ts.URL)
+
+	acctID := uuid.NewV7().String()
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, created_at, updated_at)
+		VALUES (?, 'u-self', 'Main', 'imei', 'ua', 'connected', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	contactAvatar := "https://s120-ava-talk.zadn.vn/contact-avatar.jpg"
+	contactCover := "https://cdn.zadn.vn/contact-cover.jpg"
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_contacts (account_id, user_id, display_name, avatar_url, cover_url, updated_at)
+		VALUES (?, 'u-contact', 'Alice', ?, ?, ?)
+	`, acctID, contactAvatar, contactCover, now); err != nil {
+		t.Fatalf("seed contact: %v", err)
+	}
+
+	resignResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/zalo/accounts/"+acctID+"/media/resign", cookie,
+		`{"urls":["`+contactAvatar+`","`+contactCover+`"]}`)
+	var resignBody struct {
+		URLs map[string]string `json:"urls"`
+	}
+	if err := json.UnmarshalRead(resignResp.Body, &resignBody); err != nil {
+		_ = resignResp.Body.Close()
+		t.Fatalf("decode resign response: %v", err)
+	}
+	_ = resignResp.Body.Close()
+	if resignResp.StatusCode != http.StatusOK {
+		t.Fatalf("resign status = %d, want 200", resignResp.StatusCode)
+	}
+
+	decodeTokenPayload := func(proxyURL string) MediaProxyPayload {
+		t.Helper()
+		u, parseErr := url.Parse(proxyURL)
+		if parseErr != nil {
+			t.Fatalf("parse proxy url %q: %v", proxyURL, parseErr)
+		}
+		tok := u.Query().Get("token")
+		pB64, _, ok := strings.Cut(tok, ".")
+		if !ok {
+			t.Fatalf("malformed token %q", tok)
+		}
+		raw, decErr := base64.RawURLEncoding.DecodeString(pB64)
+		if decErr != nil {
+			t.Fatalf("decode payload: %v", decErr)
+		}
+		var p MediaProxyPayload
+		if uErr := json.Unmarshal(raw, &p); uErr != nil {
+			t.Fatalf("unmarshal payload: %v", uErr)
+		}
+		return p
+	}
+
+	avaPayload := decodeTokenPayload(resignBody.URLs[contactAvatar])
+	if !avaPayload.Avatar {
+		t.Fatalf("expected contact avatar resign to have Avatar=true, got %+v", avaPayload)
+	}
+	if avaTTL := avaPayload.Exp - time.Now().UTC().Unix(); avaTTL < int64((11*time.Hour)/time.Second) {
+		t.Fatalf("expected >=11h remaining TTL for resigned avatar, got %ds", avaTTL)
+	}
+	coverPayload := decodeTokenPayload(resignBody.URLs[contactCover])
+	if coverPayload.Avatar {
+		t.Fatalf("expected contact cover resign to keep Avatar=false, got %+v", coverPayload)
+	}
+	if coverTTL := coverPayload.Exp - time.Now().UTC().Unix(); coverTTL > int64((3*time.Hour)/time.Second) {
+		t.Fatalf("expected <=3h TTL for non-avatar cover, got %ds", coverTTL)
+	}
+
+	// Re-signing the signed avatar URL preserves Avatar=true and 24h TTL.
+	reResignResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/zalo/accounts/"+acctID+"/media/resign", cookie,
+		`{"urls":["`+resignBody.URLs[contactAvatar]+`"]}`)
+	var reResignBody struct {
+		URLs map[string]string `json:"urls"`
+	}
+	_ = json.UnmarshalRead(reResignResp.Body, &reResignBody)
+	_ = reResignResp.Body.Close()
+	if reResignResp.StatusCode != http.StatusOK {
+		t.Fatalf("re-resign status = %d, want 200", reResignResp.StatusCode)
+	}
+	reAvaPayload := decodeTokenPayload(reResignBody.URLs[resignBody.URLs[contactAvatar]])
+	if !reAvaPayload.Avatar {
+		t.Fatalf("expected re-resigned avatar to preserve Avatar=true, got %+v", reAvaPayload)
+	}
+}
+
+func TestHandleMediaResignLegacyAvatarUpgrade(t *testing.T) {
+	t.Parallel()
+
+	masterKey := bytes.Repeat([]byte{0x44}, 32)
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "resign_legacy.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	vault, _ := storage.NewVault(db, masterKey)
+	authSvc, _ := auth.NewService(t.Context(), db, auth.Options{RequireSetupCode: false, SetupOutput: io.Discard})
+	policyEng, _ := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	taskSvc, _ := task.NewService(db, nil, nil)
+	appQ, _ := approval.NewQueue(db, nil, policyEng, taskSvc, nil)
+	reg, _ := ai.NewRegistry(t.Context(), db, vault, "")
+	wsHub := NewWSHub(slog.New(slog.DiscardHandler))
+	agent, _ := ai.NewAgent(db, reg, policyEng, appQ, taskSvc, nil, nil, nil, nil, ai.AgentConfig{EventSink: wsHub.Broadcast})
+
+	srv, err := New(Dependencies{
+		Config: config.Config{
+			ListenAddr:     "127.0.0.1:8080",
+			MasterKey:      masterKey,
+			AllowedOrigins: []string{"http://127.0.0.1:8080"},
+			Timezone:       "Asia/Ho_Chi_Minh",
+		},
+		DB:        db,
+		Auth:      authSvc,
+		PolicyEng: policyEng,
+		Approvals: appQ,
+		Tasks:     taskSvc,
+		Agent:     agent,
+		Registry:  reg,
+		WSHub:     wsHub,
+		StaticFS:  fstest.MapFS{"index.html": {Data: []byte(`<!doctype html><html><body></body></html>`)}},
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		ts.Close()
+	})
+	cookie := setupAuthedTestSession(t, ts.URL)
+
+	acctID := uuid.NewV7().String()
+	now := time.Now().UTC().Unix()
+	friendAvatar := "https://s120-ava-talk.zadn.vn/friend-req-ava.jpg"
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, created_at, updated_at)
+		VALUES (?, 'u-self', 'Main', 'imei', 'ua', 'connected', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_friend_requests (account_id, user_id, direction, display_name, avatar_url, message, source, is_seen, created_at, updated_at)
+		VALUES (?, 'u-req', 'received', 'Requester', ?, '', 0, 0, ?, ?)
+	`, acctID, friendAvatar, now, now); err != nil {
+		t.Fatalf("seed friend request: %v", err)
+	}
+
+	// Simulate pre-v0.3.0 signed avatar proxy URL (Avatar=false).
+	legacyProxyURL := srv.mediaSigner.SignURL(acctID, friendAvatar, false)
+	resp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/zalo/accounts/"+acctID+"/media/resign", cookie,
+		`{"urls":["`+legacyProxyURL+`"]}`)
+	var out struct {
+		URLs map[string]string `json:"urls"`
+	}
+	_ = json.UnmarshalRead(resp.Body, &out)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resign status = %d, want 200", resp.StatusCode)
+	}
+	upgraded := out.URLs[legacyProxyURL]
+	p, ok := srv.mediaSigner.UnwrapProxyPayload(upgraded, acctID, true)
+	if !ok || !p.Avatar {
+		t.Fatalf("expected legacy avatar proxy URL to upgrade to Avatar=true, got ok=%v payload=%+v", ok, p)
+	}
+}
+
+func TestMediaProxyJXLNegotiationVaryAcceptAndNonJXL406(t *testing.T) {
+	t.Parallel()
+
+	jpgBytes := append([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01}, []byte("JPEG-SEGMENT-DATA")...)
+	jxlBytes := append([]byte{0xFF, 0x0A, 0xFA, 0x27, 0x10, 0x00, 0x00, 0x00}, []byte("JXL-RAW-BYTES-PAYLOAD")...)
+
+	cert, pool := mustProxyTestCert(t, "cdn.zadn.vn")
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/jpg/ava.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("Content-Length", strconv.Itoa(len(jpgBytes)))
+			_, _ = w.Write(jpgBytes)
+		case "/jxl/ava.jxl", "/jxl/only.jxl", "/raw-mime-jxl.bin":
+			w.Header().Set("Content-Type", "image/jxl")
+			w.Header().Set("Content-Length", strconv.Itoa(len(jxlBytes)))
+			_, _ = w.Write(jxlBytes)
+		case "/stream-jxl.bin":
+			w.Header().Set("Content-Type", "image/jxl")
+			if r.Header.Get("Range") != "" {
+				w.Header().Set("Content-Range", "bytes 0-7/"+strconv.Itoa(len(jxlBytes)))
+				w.Header().Set("Content-Length", "8")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(jxlBytes[:8])
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(jxlBytes)))
+			_, _ = w.Write(jxlBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	upstream.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	srvAddr := upstream.Listener.Addr().String()
+	fetcher := netguard.NewFetcherWithHooks(netguard.FetcherHooks{
+		RootCAs: pool,
+		LookupIP: func(_ context.Context, _ string, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+		DialAddr: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, srvAddr)
+		},
+	})
+
+	db, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "jxl_negotiate.db"))
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	masterKey := bytes.Repeat([]byte{0x66}, 32)
+	vault, _ := storage.NewVault(db, masterKey)
+	authSvc, _ := auth.NewService(t.Context(), db, auth.Options{RequireSetupCode: false, SetupOutput: io.Discard})
+	policyEng, _ := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	taskSvc, _ := task.NewService(db, nil, nil)
+	appQ, _ := approval.NewQueue(db, nil, policyEng, taskSvc, nil)
+	reg, _ := ai.NewRegistry(t.Context(), db, vault, "")
+	wsHub := NewWSHub(slog.New(slog.DiscardHandler))
+	agent, _ := ai.NewAgent(db, reg, policyEng, appQ, taskSvc, nil, nil, nil, nil, ai.AgentConfig{EventSink: wsHub.Broadcast})
+
+	srv, err := New(Dependencies{
+		Config: config.Config{
+			ListenAddr:     "127.0.0.1:8080",
+			MasterKey:      masterKey,
+			AllowedOrigins: []string{"http://127.0.0.1:8080"},
+			Timezone:       "Asia/Ho_Chi_Minh",
+		},
+		DB:        db,
+		Auth:      authSvc,
+		PolicyEng: policyEng,
+		Approvals: appQ,
+		Tasks:     taskSvc,
+		Agent:     agent,
+		Registry:  reg,
+		WSHub:     wsHub,
+		Fetcher:   fetcher,
+		StaticFS:  fstest.MapFS{"index.html": {Data: []byte(`<!doctype html><html><body></body></html>`)}},
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		ts.Close()
+	})
+	cookie := setupAuthedTestSession(t, ts.URL)
+
+	acctID := uuid.NewV7().String()
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, created_at, updated_at)
+		VALUES (?, 'self-jxl-2', 'Main', 'imei', 'ua', 'connected', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+
+	doGet := func(proxyURL, acceptHeader, rangeHeader string) (int, http.Header, []byte) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+proxyURL, nil)
+		req.AddCookie(cookie)
+		if acceptHeader != "" {
+			req.Header.Set("Accept", acceptHeader)
+		}
+		if rangeHeader != "" {
+			req.Header.Set("Range", rangeHeader)
+		}
+		resp, doErr := ts.Client().Do(req)
+		if doErr != nil {
+			t.Fatalf("GET %s: %v", proxyURL, doErr)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.Header, body
+	}
+
+	// 1. Vary: Accept emitted on both cold fetch and RAM cache hit for .jxl -> .jpg rewrite.
+	avaProxy := srv.mediaSigner.SignAvatarURL(acctID, "https://cdn.zadn.vn/jxl/ava.jxl")
+	for _, attempt := range []string{"cold", "cache-hit"} {
+		status, hdr, body := doGet(avaProxy, "image/avif,image/webp,image/png,image/*,*/*;q=0.8", "")
+		if status != http.StatusOK || hdr.Get("Content-Type") != "image/jpeg" || !bytes.Equal(body, jpgBytes) {
+			t.Fatalf("%s: expected 200 image/jpeg, got status=%d ct=%q", attempt, status, hdr.Get("Content-Type"))
+		}
+		if vary := hdr.Get("Vary"); vary != "Accept" {
+			t.Fatalf("%s: Vary = %q, want Accept", attempt, vary)
+		}
+	}
+
+	// Native image/jxl Accept also emits Vary: Accept and gets raw JXL.
+	statusNative, hdrNative, bodyNative := doGet(avaProxy, "image/jxl,image/webp,*/*", "")
+	if statusNative != http.StatusOK || hdrNative.Get("Content-Type") != "image/jxl" || !bytes.Equal(bodyNative, jxlBytes) {
+		t.Fatalf("native JXL: status=%d ct=%q", statusNative, hdrNative.Get("Content-Type"))
+	}
+	if vary := hdrNative.Get("Vary"); vary != "Accept" {
+		t.Fatalf("native JXL Vary = %q, want Accept", vary)
+	}
+
+	// 2. When .jpg sibling is missing on /jxl/only.jxl, non-JXL browser Accept must NOT fall back to raw .jxl,
+	//    and must NOT poison gone cache for image/jxl clients.
+	onlyJXLProxy := srv.mediaSigner.SignURL(acctID, "https://cdn.zadn.vn/jxl/only.jxl", false)
+	statusNoFallback, hdrNoFallback, bodyNoFallback := doGet(onlyJXLProxy, "image/avif,image/webp,image/png,image/*,*/*;q=0.8", "")
+	if statusNoFallback == http.StatusOK || bytes.Contains(bodyNoFallback, []byte("JXL-RAW")) {
+		t.Fatalf("expected non-JXL browser NOT to receive raw JXL fallback, got status=%d body=%q", statusNoFallback, string(bodyNoFallback))
+	}
+	if vary := hdrNoFallback.Get("Vary"); vary != "Accept" {
+		t.Fatalf("non-JXL fallback error Vary = %q, want Accept", vary)
+	}
+	// Empty Accept, Accept: */*, Accept: image/*, and Accept: image/jxl continue to work.
+	for _, accept := range []string{"", "*/*", "image/*", "image/jxl"} {
+		stOK, hOK, bOK := doGet(onlyJXLProxy, accept, "")
+		if stOK != http.StatusOK || hOK.Get("Content-Type") != "image/jxl" || !bytes.Equal(bOK, jxlBytes) {
+			t.Fatalf("Accept=%q expected 200 image/jxl, got status=%d ct=%q", accept, stOK, hOK.Get("Content-Type"))
+		}
+	}
+
+	// 3. When upstream serves Content-Type: image/jxl directly (cacheable path), non-JXL Accept returns 406
+	//    and does NOT cache raw image/jxl bytes.
+	rawMIMEProxy := srv.mediaSigner.SignURL(acctID, "https://cdn.zadn.vn/raw-mime-jxl.bin", false)
+	status406, _, body406 := doGet(rawMIMEProxy, "image/avif,image/webp,image/png,image/*,*/*;q=0.8", "")
+	if status406 != http.StatusNotAcceptable || bytes.Contains(body406, []byte("JXL-RAW")) {
+		t.Fatalf("expected 406 Not Acceptable without raw JXL bytes, got status=%d body=%q", status406, string(body406))
+	}
+	if _, cached := srv.mediaCache.get(acctID+"\x00https://cdn.zadn.vn/raw-mime-jxl.bin", time.Now()); cached {
+		t.Fatal("expected raw image/jxl NOT to be cached on 406 rejection")
+	}
+	// Accept: */* and empty Accept still succeed.
+	for _, accept := range []string{"", "*/*", "image/jxl"} {
+		stOK, hOK, bOK := doGet(rawMIMEProxy, accept, "")
+		if stOK != http.StatusOK || hOK.Get("Content-Type") != "image/jxl" || !bytes.Equal(bOK, jxlBytes) {
+			t.Fatalf("raw-mime Accept=%q expected 200 image/jxl, got status=%d ct=%q", accept, stOK, hOK.Get("Content-Type"))
+		}
+	}
+	// Even after image/jxl populated the RAM cache, non-JXL Accept must still get 406!
+	status406Cached, _, body406Cached := doGet(rawMIMEProxy, "image/avif,image/webp,image/*,*/*;q=0.8", "")
+	if status406Cached != http.StatusNotAcceptable || bytes.Contains(body406Cached, []byte("JXL-RAW")) {
+		t.Fatalf("cached raw-mime non-JXL Accept expected 406, got status=%d", status406Cached)
+	}
+
+	// 4. Stream / Range path (writeMediaProxyStream) also rejects raw image/jxl with 406 for non-JXL Accept.
+	streamProxy := srv.mediaSigner.SignURL(acctID, "https://cdn.zadn.vn/stream-jxl.bin", false)
+	statusStream406, hdrStream406, bodyStream406 := doGet(streamProxy, "image/avif,image/webp,image/*,*/*;q=0.8", "bytes=0-7")
+	if statusStream406 != http.StatusNotAcceptable || bytes.Contains(bodyStream406, []byte("JXL-RAW")) {
+		t.Fatalf("stream path expected 406, got status=%d body=%q", statusStream406, string(bodyStream406))
+	}
+	if vary := hdrStream406.Get("Vary"); vary != "Accept" {
+		t.Fatalf("stream 406 Vary = %q, want Accept", vary)
+	}
+	statusStreamOK, hdrStreamOK, _ := doGet(streamProxy, "*/*", "bytes=0-7")
+	if statusStreamOK != http.StatusPartialContent || hdrStreamOK.Get("Content-Type") != "image/jxl" {
+		t.Fatalf("stream Accept: */* expected 206 image/jxl, got status=%d ct=%q", statusStreamOK, hdrStreamOK.Get("Content-Type"))
+	}
+}

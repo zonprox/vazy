@@ -963,7 +963,7 @@ func (s *Server) handleListReminderResponses(w http.ResponseWriter, r *http.Requ
 		out[i] = map[string]any{
 			keyUserID:      it.UserID,
 			keyDisplayName: name,
-			keyAvatarURL:   s.signMediaURL(accountID, u.AvatarURL, false),
+			keyAvatarURL:   s.signAvatarURL(accountID, u.AvatarURL),
 			keyStatus:      st,
 			"responded_at": 0,
 		}

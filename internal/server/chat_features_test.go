@@ -15,10 +15,15 @@ import (
 
 type spyChatZaloMgr struct {
 	zalo.AccountManager
-	seenCalls   atomic.Int64
-	typingCalls atomic.Int64
-	sendCalls   atomic.Int64
-	noteCalls   atomic.Int64
+	seenCalls    atomic.Int64
+	typingCalls  atomic.Int64
+	sendCalls    atomic.Int64
+	noteCalls    atomic.Int64
+	cloudFetched atomic.Int64
+}
+
+func (s *spyChatZaloMgr) FetchCloudHistory(context.Context, string, string, string) (int, error) {
+	return int(s.cloudFetched.Load()), nil
 }
 
 func (s *spyChatZaloMgr) SendSeenBatch(context.Context, string, string, string, []zalo.ReceiptMessage) error {
@@ -251,5 +256,91 @@ func TestChatSettingsStealthPinMessageCallSelfHealAndCopilotNoAutoPause(t *testi
 	}
 	if _, hasTakeover := sendPayload["takeover_until"]; hasTakeover {
 		t.Fatalf("manual send in Copilot mode must not auto-trigger takeover_until, got %+v", sendPayload)
+	}
+}
+
+func TestCloudHistoryCursorAndHasMore(t *testing.T) {
+	t.Parallel()
+
+	spy := &spyChatZaloMgr{}
+	spy.cloudFetched.Store(5)
+	db, ts := setupTestServerCustom(t, nil, false, false, spy)
+	sessionCookie := setupAuthedTestSession(t, ts.URL)
+
+	now := time.Now().UTC().Unix()
+	acctID := uuid.NewV7().String()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, created_at, updated_at)
+		VALUES (?, 'self-cloud', 'Cloud', 'imei-c', 'ua-c', 'connected', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("insert zalo_account: %v", err)
+	}
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_conversations (account_id, thread_id, thread_type, display_name, last_msg_at, updated_at)
+		VALUES (?, 'u-cloud', 'user', 'Minh', ?, ?)
+	`, acctID, now*1000, now); err != nil {
+		t.Fatalf("insert conversation: %v", err)
+	}
+
+	// Seed 5 chronological messages: z-1 (1000) .. z-5 (5000).
+	for i := 1; i <= 5; i++ {
+		msgRowID := uuid.NewV7().String()
+		zID := "z-" + string(rune('0'+i))
+		if _, err := db.SQL().ExecContext(t.Context(), `
+			INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name, msg_type, content_text, is_self, sent_at, created_at)
+			VALUES (?, ?, 'u-cloud', ?, ?, 'u-cloud', 'Minh', 'text', ?, 0, ?, ?)
+		`, msgRowID, acctID, zID, "c-"+zID, "msg-"+zID, int64(i)*1000, now); err != nil {
+			t.Fatalf("insert message %s: %v", zID, err)
+		}
+	}
+
+	type cloudResp struct {
+		Messages []struct {
+			ZaloMsgID string `json:"zalo_msg_id"`
+			SentAt    int64  `json:"sent_at"`
+		} `json:"messages"`
+		HasMore bool `json:"has_more"`
+	}
+
+	// 1. Cursor global_msg_id=z-4 with count=2 returns strictly older [z-2, z-3] and has_more=true (z-1 still older).
+	resp1 := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/zalo/accounts/"+acctID+"/threads/u-cloud/history/cloud", sessionCookie, `{"global_msg_id":"z-4","count":2}`)
+	defer func() { _ = resp1.Body.Close() }()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("POST history/cloud page 1 status = %d, want 200", resp1.StatusCode)
+	}
+	var p1 cloudResp
+	if err := json.UnmarshalRead(resp1.Body, &p1); err != nil {
+		t.Fatalf("decode page 1: %v", err)
+	}
+	if len(p1.Messages) != 2 || p1.Messages[0].ZaloMsgID != "z-2" || p1.Messages[1].ZaloMsgID != "z-3" || !p1.HasMore {
+		t.Fatalf("unexpected page 1 response: %+v", p1)
+	}
+
+	// 2. Cursor global_msg_id=z-2 with count=2 returns [z-1] and has_more=false even though cloudFetched=5.
+	resp2 := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/zalo/accounts/"+acctID+"/threads/u-cloud/history/cloud", sessionCookie, `{"global_msg_id":"z-2","count":2}`)
+	defer func() { _ = resp2.Body.Close() }()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("POST history/cloud page 2 status = %d, want 200", resp2.StatusCode)
+	}
+	var p2 cloudResp
+	if err := json.UnmarshalRead(resp2.Body, &p2); err != nil {
+		t.Fatalf("decode page 2: %v", err)
+	}
+	if len(p2.Messages) != 1 || p2.Messages[0].ZaloMsgID != "z-1" || p2.HasMore {
+		t.Fatalf("unexpected page 2 response: %+v", p2)
+	}
+
+	// 3. Empty thread never reports has_more=true when len(messages)==0, even when cloudFetched > 0.
+	respEmpty := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/zalo/accounts/"+acctID+"/threads/u-empty/history/cloud", sessionCookie, `{"count":20}`)
+	defer func() { _ = respEmpty.Body.Close() }()
+	if respEmpty.StatusCode != http.StatusOK {
+		t.Fatalf("POST history/cloud empty status = %d, want 200", respEmpty.StatusCode)
+	}
+	var pEmpty cloudResp
+	if err := json.UnmarshalRead(respEmpty.Body, &pEmpty); err != nil {
+		t.Fatalf("decode empty response: %v", err)
+	}
+	if len(pEmpty.Messages) != 0 || pEmpty.HasMore {
+		t.Fatalf("expected empty messages and has_more=false, got %+v", pEmpty)
 	}
 }

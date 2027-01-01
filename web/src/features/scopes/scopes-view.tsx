@@ -11,7 +11,7 @@ import {
   UserIcon,
   UsersIcon,
 } from "lucide-react";
-import { AccountBadge } from "@/components/account-badge";
+import { AccountInlineIndicator } from "@/components/account-badge";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
 import { ListPagination } from "@/components/list-pagination";
 import { LoadErrorAlert } from "@/components/load-error-alert";
@@ -332,6 +332,7 @@ export default function ScopesView() {
     () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
   );
+  const showAccountIndicator = accounts.length > 1 && activeAccountId === null;
 
   const counts = React.useMemo(() => {
     let checked = 0;
@@ -675,7 +676,9 @@ export default function ScopesView() {
               <TableRow>
                 <TableHead className="w-12">{t.scopes.colRead}</TableHead>
                 <TableHead>{t.scopes.colThread}</TableHead>
-                <TableHead>{t.scopes.colAccount}</TableHead>
+                {showAccountIndicator ? (
+                  <TableHead>{t.scopes.colAccount}</TableHead>
+                ) : null}
                 <TableHead>{t.scopes.colMode}</TableHead>
                 <TableHead>{t.scopes.colPersona}</TableHead>
                 <TableHead>{t.scopes.colPermissions}</TableHead>
@@ -765,13 +768,20 @@ export default function ScopesView() {
                         </div>
                       </div>
                     </TableCell>
-                    <TableCell>
-                      <AccountBadge
-                        label={accountMap.get(scope.account_id)?.label ?? scope.account_id}
-                        colorTag={accountMap.get(scope.account_id)?.color_tag}
-                        account={accountMap.get(scope.account_id)}
-                      />
-                    </TableCell>
+                    {showAccountIndicator ? (
+                      <TableCell>
+                        {(() => {
+                          const scopeAccount = accountMap.get(scope.account_id);
+                          return scopeAccount ? (
+                            <AccountInlineIndicator account={scopeAccount} />
+                          ) : (
+                            <span className="truncate text-xs text-muted-foreground">
+                              {scope.account_id}
+                            </span>
+                          );
+                        })()}
+                      </TableCell>
+                    ) : null}
                     <TableCell>
                       {isChecked ? (
                         <ToggleGroup<ThreadMode>

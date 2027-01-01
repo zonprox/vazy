@@ -78,6 +78,7 @@ const (
 	keyZaloMsgID                         = "zalo_msg_id"
 	keyCliMsgID                          = "cli_msg_id"
 	defaultContactSender                 = "contact"
+	ownerSenderPlaceholder               = "Owner"
 )
 
 // KBDocument models a persisted Knowledge Base entry matching SPEC.md §9.1 KBDocumentDTO.
@@ -2712,6 +2713,12 @@ func (a *Agent) persistIncomingMessage(ctx context.Context, ev *zalo.IncomingEve
 			keyText:      qText,
 			"ts":         ev.ReplyQuote.Timestamp,
 		}
+		if qCliID := strings.TrimSpace(ev.ReplyQuote.CliMsgID); qCliID != "" {
+			qMap[keyCliMsgID] = qCliID
+		}
+		if qName := strings.TrimSpace(ev.ReplyQuote.OwnerName); qName != "" && qName != strings.TrimSpace(ev.ReplyQuote.OwnerUID) && qName != ownerSenderPlaceholder {
+			qMap["sender_name"] = qName
+		}
 		if qEnc {
 			qMap["is_encrypted"] = true
 		}
@@ -2865,7 +2872,16 @@ type agentContactName struct {
 	displayName  string
 }
 
-func (a *Agent) lookupContactNames(ctx context.Context, accountID string, uids ...string) map[string]agentContactName {
+func isValidActorName(name, uid string) bool {
+	n := strings.TrimSpace(name)
+	return n != "" && n != strings.TrimSpace(uid) && n != ownerSenderPlaceholder
+}
+
+func (c agentContactName) hasAnyName(uid string) bool {
+	return isValidActorName(c.alias, uid) || isValidActorName(c.displayName, uid) || isValidActorName(c.originalName, uid)
+}
+
+func (a *Agent) resolveActorNames(ctx context.Context, accountID, threadID string, uids ...string) map[string]agentContactName {
 	out := make(map[string]agentContactName, len(uids))
 	if a.db == nil || strings.TrimSpace(accountID) == "" {
 		return out
@@ -2885,49 +2901,190 @@ func (a *Agent) lookupContactNames(ctx context.Context, accountID string, uids .
 	if len(clean) == 0 {
 		return out
 	}
-	placeholders := make([]string, len(clean))
-	args := make([]any, 0, len(clean)+1)
-	args = append(args, accountID)
-	for i, u := range clean {
-		placeholders[i] = "?"
-		args = append(args, u)
+
+	buildInClause := func(items []string) (string, []any) {
+		placeholders := make([]string, len(items))
+		args := make([]any, 0, len(items))
+		for i, u := range items {
+			placeholders[i] = "?"
+			args = append(args, u)
+		}
+		return strings.Join(placeholders, ","), args
 	}
-	rows, err := a.db.SQL().QueryContext(ctx, `
-		SELECT user_id, alias, zalo_name, display_name
-		FROM zalo_contacts
-		WHERE account_id = ? AND user_id IN (`+strings.Join(placeholders, ",")+`)
-	`, args...)
-	if err != nil {
-		return out
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var uid, alias, zaloName, displayName string
-		if rows.Scan(&uid, &alias, &zaloName, &displayName) == nil && uid != "" {
-			out[uid] = agentContactName{
-				alias:        strings.TrimSpace(alias),
-				originalName: strings.TrimSpace(zaloName),
-				displayName:  strings.TrimSpace(displayName),
+	unresolved := func() []string {
+		var rem []string
+		for _, u := range clean {
+			if !out[u].hasAnyName(u) {
+				rem = append(rem, u)
 			}
 		}
+		return rem
 	}
+
+	// Level 1: zalo_contacts (alias > display_name > zalo_name).
+	func() {
+		inSQL, inArgs := buildInClause(clean)
+		args1 := make([]any, 0, len(inArgs)+1)
+		args1 = append(args1, accountID)
+		args1 = append(args1, inArgs...)
+		rows, err := a.db.SQL().QueryContext(ctx, `
+			SELECT user_id, alias, zalo_name, display_name
+			FROM zalo_contacts
+			WHERE account_id = ? AND user_id IN (`+inSQL+`)
+		`, args1...)
+		if err != nil {
+			return
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var uid, alias, zaloName, displayName string
+			if rows.Scan(&uid, &alias, &zaloName, &displayName) == nil && uid != "" {
+				uid = strings.TrimSpace(uid)
+				entry := agentContactName{
+					alias:        strings.TrimSpace(alias),
+					originalName: strings.TrimSpace(zaloName),
+					displayName:  strings.TrimSpace(displayName),
+				}
+				if entry.hasAnyName(uid) {
+					out[uid] = entry
+				}
+			}
+		}
+	}()
+
+	// Level 2: zalo_group_members (preferring group_id = threadID, then account-wide).
+	if rem := unresolved(); len(rem) > 0 {
+		func() {
+			inSQL, inArgs := buildInClause(rem)
+			var (
+				rows *sql.Rows
+				err  error
+			)
+			if tid := strings.TrimSpace(threadID); tid != "" {
+				args2 := make([]any, 0, len(inArgs)+2)
+				args2 = append(args2, accountID)
+				args2 = append(args2, inArgs...)
+				args2 = append(args2, tid)
+				rows, err = a.db.SQL().QueryContext(ctx, `
+					SELECT user_id, display_name
+					FROM zalo_group_members
+					WHERE account_id = ? AND user_id IN (`+inSQL+`)
+					  AND display_name != '' AND display_name != user_id
+					ORDER BY CASE WHEN group_id = ? THEN 0 ELSE 1 END ASC, updated_at DESC
+				`, args2...)
+			} else {
+				args2 := make([]any, 0, len(inArgs)+1)
+				args2 = append(args2, accountID)
+				args2 = append(args2, inArgs...)
+				rows, err = a.db.SQL().QueryContext(ctx, `
+					SELECT user_id, display_name
+					FROM zalo_group_members
+					WHERE account_id = ? AND user_id IN (`+inSQL+`)
+					  AND display_name != '' AND display_name != user_id
+					ORDER BY updated_at DESC
+				`, args2...)
+			}
+			if err != nil {
+				return
+			}
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+				var uid, displayName string
+				if rows.Scan(&uid, &displayName) == nil && uid != "" {
+					uid = strings.TrimSpace(uid)
+					dn := strings.TrimSpace(displayName)
+					if isValidActorName(dn, uid) && !out[uid].hasAnyName(uid) {
+						out[uid] = agentContactName{displayName: dn}
+					}
+				}
+			}
+		}()
+	}
+
+	// Level 3: zalo_conversations (1-1 user threads).
+	if rem := unresolved(); len(rem) > 0 {
+		func() {
+			inSQL, inArgs := buildInClause(rem)
+			args3 := make([]any, 0, len(inArgs)+1)
+			args3 = append(args3, accountID)
+			args3 = append(args3, inArgs...)
+			rows, err := a.db.SQL().QueryContext(ctx, `
+				SELECT thread_id, display_name
+				FROM zalo_conversations
+				WHERE account_id = ? AND thread_id IN (`+inSQL+`)
+				  AND thread_type = 'user' AND display_name != '' AND display_name != thread_id
+			`, args3...)
+			if err != nil {
+				return
+			}
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+				var uid, displayName string
+				if rows.Scan(&uid, &displayName) == nil && uid != "" {
+					uid = strings.TrimSpace(uid)
+					dn := strings.TrimSpace(displayName)
+					if isValidActorName(dn, uid) && !out[uid].hasAnyName(uid) {
+						out[uid] = agentContactName{displayName: dn}
+					}
+				}
+			}
+		}()
+	}
+
 	return out
 }
 
+func (a *Agent) lookupQuotedMessageAuthor(ctx context.Context, accountID, quoteMsgID, quoteCliID string) (string, bool) {
+	if a.db == nil || strings.TrimSpace(accountID) == "" {
+		return "", false
+	}
+	qMsgID := strings.TrimSpace(quoteMsgID)
+	qCliID := strings.TrimSpace(quoteCliID)
+	if qMsgID == "" && qCliID == "" {
+		return "", false
+	}
+	var senderUID, senderName string
+	var isSelf int
+	err := a.db.SQL().QueryRowContext(ctx, `
+		SELECT sender_uid, sender_name, is_self
+		FROM messages
+		WHERE account_id = ?
+		  AND (
+		       (? != '' AND (zalo_msg_id = ? OR cli_msg_id = ? OR id = ?))
+		    OR (? != '' AND (zalo_msg_id = ? OR cli_msg_id = ? OR id = ?))
+		  )
+		ORDER BY sent_at DESC
+		LIMIT 1
+	`, accountID, qMsgID, qMsgID, qMsgID, qMsgID, qCliID, qCliID, qCliID, qCliID).Scan(&senderUID, &senderName, &isSelf)
+	if err != nil {
+		return "", false
+	}
+	if isSelf == 1 {
+		return "", true
+	}
+	sn := strings.TrimSpace(senderName)
+	su := strings.TrimSpace(senderUID)
+	if !isValidActorName(sn, su) {
+		return "", false
+	}
+	return sn, false
+}
+
 func applyAgentContactNames(target map[string]any, uid, fallbackName string, contacts map[string]agentContactName) {
-	if c, ok := contacts[strings.TrimSpace(uid)]; ok {
+	uid = strings.TrimSpace(uid)
+	if c, ok := contacts[uid]; ok {
 		switch {
-		case c.alias != "":
+		case isValidActorName(c.alias, uid):
 			target["sender_name"] = c.alias
 			target["sender_alias"] = c.alias
-		case c.displayName != "":
+		case isValidActorName(c.displayName, uid):
 			target["sender_name"] = c.displayName
-		case c.originalName != "":
+		case isValidActorName(c.originalName, uid):
 			target["sender_name"] = c.originalName
 		}
-		if c.originalName != "" {
+		if isValidActorName(c.originalName, uid) {
 			target["sender_original_name"] = c.originalName
-		} else if fb := strings.TrimSpace(fallbackName); fb != "" && c.alias != "" && !strings.EqualFold(fb, c.alias) {
+		} else if fb := strings.TrimSpace(fallbackName); isValidActorName(fb, uid) && isValidActorName(c.alias, uid) && !strings.EqualFold(fb, c.alias) {
 			target["sender_original_name"] = fb
 		}
 	}
@@ -3005,7 +3162,16 @@ func (a *Agent) buildWSMessagePayload(ctx context.Context, msgID string, ev zalo
 	if ev.QuoteMsgID != "" {
 		payload["reply_to_msg_id"] = ev.QuoteMsgID
 	}
+	var ownUID string
+	if ev.ReplyQuote != nil && a.db != nil && strings.TrimSpace(ev.AccountID) != "" {
+		_ = a.db.SQL().QueryRowContext(ctx, `
+			SELECT COALESCE(zalo_uid, '') FROM zalo_accounts WHERE id = ?
+		`, ev.AccountID).Scan(&ownUID)
+		ownUID = strings.TrimSpace(ownUID)
+	}
 	var quoteOwnerUID string
+	var quoteFallbackName string
+	var isSelfQuote bool
 	if ev.ReplyQuote != nil {
 		qText, qEnc := zalo.SanitizeQuoteText(ev.ReplyQuote.Text)
 		if ev.ReplyQuote.IsEncrypted || qEnc {
@@ -3013,6 +3179,10 @@ func (a *Agent) buildWSMessagePayload(ctx context.Context, msgID string, ev zalo
 			qEnc = true
 		}
 		quoteOwnerUID = strings.TrimSpace(ev.ReplyQuote.OwnerUID)
+		quoteFallbackName = strings.TrimSpace(ev.ReplyQuote.OwnerName)
+		if !isValidActorName(quoteFallbackName, quoteOwnerUID) {
+			quoteFallbackName = ""
+		}
 		rq := map[string]any{
 			keyMsgID:     ev.ReplyQuote.MsgID,
 			keySenderUID: ev.ReplyQuote.OwnerUID,
@@ -3022,8 +3192,18 @@ func (a *Agent) buildWSMessagePayload(ctx context.Context, msgID string, ev zalo
 		if ev.ReplyQuote.CliMsgID != "" {
 			rq[keyCliMsgID] = ev.ReplyQuote.CliMsgID
 		}
+		if quoteFallbackName != "" {
+			rq["sender_name"] = quoteFallbackName
+		}
 		if qEnc {
 			rq["is_encrypted"] = true
+		}
+		isSelfQuote = quoteOwnerUID == "self" || (ownUID != "" && quoteOwnerUID == ownUID)
+		if isSelfQuote {
+			rq["is_self"] = true
+			if rawName, _ := rq["sender_name"].(string); !isValidActorName(rawName, quoteOwnerUID) {
+				delete(rq, "sender_name")
+			}
 		}
 		payload["reply_quote"] = rq
 	}
@@ -3031,16 +3211,34 @@ func (a *Agent) buildWSMessagePayload(ctx context.Context, msgID string, ev zalo
 	if !ev.IsSelf && strings.TrimSpace(ev.SenderUID) != "" {
 		lookupUIDs = append(lookupUIDs, ev.SenderUID)
 	}
-	if quoteOwnerUID != "" {
+	if !isSelfQuote && quoteOwnerUID != "" {
 		lookupUIDs = append(lookupUIDs, quoteOwnerUID)
 	}
 	if len(lookupUIDs) > 0 {
-		contacts := a.lookupContactNames(ctx, ev.AccountID, lookupUIDs...)
+		contacts := a.resolveActorNames(ctx, ev.AccountID, ev.ThreadID, lookupUIDs...)
 		if !ev.IsSelf {
 			applyAgentContactNames(payload, ev.SenderUID, ev.SenderName, contacts)
 		}
-		if rq, ok := payload["reply_quote"].(map[string]any); ok && quoteOwnerUID != "" {
-			applyAgentContactNames(rq, quoteOwnerUID, "", contacts)
+		if rq, ok := payload["reply_quote"].(map[string]any); ok && !isSelfQuote && quoteOwnerUID != "" {
+			applyAgentContactNames(rq, quoteOwnerUID, quoteFallbackName, contacts)
+		}
+	}
+	if rq, ok := payload["reply_quote"].(map[string]any); ok && ev.ReplyQuote != nil {
+		if !isSelfQuote {
+			curName, _ := rq["sender_name"].(string)
+			if !isValidActorName(curName, quoteOwnerUID) {
+				if msgName, msgSelf := a.lookupQuotedMessageAuthor(ctx, ev.AccountID, ev.ReplyQuote.MsgID, ev.ReplyQuote.CliMsgID); msgSelf {
+					rq["is_self"] = true
+					delete(rq, "sender_name")
+				} else if isValidActorName(msgName, quoteOwnerUID) {
+					rq["sender_name"] = msgName
+				}
+			} else if _, msgSelf := a.lookupQuotedMessageAuthor(ctx, ev.AccountID, ev.ReplyQuote.MsgID, ev.ReplyQuote.CliMsgID); msgSelf {
+				rq["is_self"] = true
+			}
+		}
+		if rawName, ok := rq["sender_name"].(string); ok && !isValidActorName(rawName, quoteOwnerUID) {
+			delete(rq, "sender_name")
 		}
 	}
 	if ev.IsRecalled {

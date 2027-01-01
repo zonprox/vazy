@@ -98,6 +98,7 @@ const (
 	keyOriginalName        = "original_name"
 	keySenderName          = "sender_name"
 	keySenderAlias         = "sender_alias"
+	defaultOwnerSenderName = "Owner"
 	keySenderOriginalName  = "sender_original_name"
 	keyIsEncrypted         = "is_encrypted"
 	keyHydrated            = "hydrated"
@@ -211,7 +212,7 @@ func (s *Server) handleListScopes(w http.ResponseWriter, r *http.Request) {
 	unnamedAccounts := make(map[string]struct{})
 	for i := range scopes {
 		if scopes[i].AvatarURL != "" {
-			scopes[i].AvatarURL = s.signMediaURL(scopes[i].AccountID, scopes[i].AvatarURL, false)
+			scopes[i].AvatarURL = s.signAvatarURL(scopes[i].AccountID, scopes[i].AvatarURL)
 		}
 		if dn := strings.TrimSpace(scopes[i].DisplayName); dn == "" || dn == scopes[i].ThreadID {
 			unnamedAccounts[scopes[i].AccountID] = struct{}{}
@@ -245,7 +246,7 @@ func (s *Server) handleGetScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if scope.AvatarURL != "" {
-		scope.AvatarURL = s.signMediaURL(scope.AccountID, scope.AvatarURL, false)
+		scope.AvatarURL = s.signAvatarURL(scope.AccountID, scope.AvatarURL)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{keyScope: scope, "found": found})
 }
@@ -294,7 +295,7 @@ func (s *Server) handleUpdateScope(w http.ResponseWriter, r *http.Request) {
 	`, updated.AccountID, updated.ThreadID, updated.ThreadType, convDisplayName, s.unwrapMediaURL(updated.AccountID, updated.AvatarURL), time.Now().UTC().Unix())
 	s.db.MarkDirty()
 	if updated.AvatarURL != "" {
-		updated.AvatarURL = s.signMediaURL(updated.AccountID, updated.AvatarURL, false)
+		updated.AvatarURL = s.signAvatarURL(updated.AccountID, updated.AvatarURL)
 	}
 	if s.wsHub != nil {
 		s.wsHub.Broadcast(ai.RealtimeEvent{
@@ -590,7 +591,7 @@ func (s *Server) scanInboxThreadRow(scanner rowScanner, preserveRecalled bool, t
 			t.Bucket = bucketPriority
 		}
 	}
-	t.AvatarURL = s.signMediaURL(t.AccountID, t.AvatarURL, false)
+	t.AvatarURL = s.signAvatarURL(t.AccountID, t.AvatarURL)
 	trimmedMsg := strings.TrimSpace(t.LastMessage)
 	needsPreviewResolve := false
 	switch {
@@ -1090,39 +1091,36 @@ type contactNameEntry struct {
 	displayName  string
 }
 
-func applyContactNamesToMessage(dto map[string]any, senderUID, fallbackName string, contacts map[string]contactNameEntry) {
+func hasResolvedActorName(c contactNameEntry, uid string) bool {
+	return (c.alias != "" && c.alias != uid && c.alias != defaultOwnerSenderName) ||
+		(c.displayName != "" && c.displayName != uid && c.displayName != defaultOwnerSenderName) ||
+		(c.originalName != "" && c.originalName != uid && c.originalName != defaultOwnerSenderName)
+}
+
+func applyActorNamesToSender(dto map[string]any, senderUID, fallbackName string, contacts map[string]contactNameEntry) {
 	if c, ok := contacts[senderUID]; ok {
 		switch {
-		case c.alias != "":
+		case c.alias != "" && c.alias != senderUID && c.alias != defaultOwnerSenderName:
 			dto[keySenderName] = c.alias
 			dto[keySenderAlias] = c.alias
-		case c.displayName != "":
+		case c.displayName != "" && c.displayName != senderUID && c.displayName != defaultOwnerSenderName:
 			dto[keySenderName] = c.displayName
-		case c.originalName != "":
+		case c.originalName != "" && c.originalName != senderUID && c.originalName != defaultOwnerSenderName:
 			dto[keySenderName] = c.originalName
 		}
-		if c.originalName != "" {
+		if c.originalName != "" && c.originalName != senderUID && c.originalName != defaultOwnerSenderName {
 			dto[keySenderOriginalName] = c.originalName
 		} else if fb := strings.TrimSpace(fallbackName); fb != "" && c.alias != "" && !strings.EqualFold(fb, c.alias) {
 			dto[keySenderOriginalName] = fb
 		}
 	}
+}
+
+func applyContactNamesToMessage(dto map[string]any, senderUID, fallbackName string, contacts map[string]contactNameEntry) {
+	applyActorNamesToSender(dto, senderUID, fallbackName, contacts)
 	if rq, ok := dto["reply_quote"].(map[string]any); ok {
-		qUID, _ := rq["sender_uid"].(string)
-		if c, ok := contacts[strings.TrimSpace(qUID)]; ok {
-			switch {
-			case c.alias != "":
-				rq[keySenderName] = c.alias
-				rq[keySenderAlias] = c.alias
-			case c.displayName != "":
-				rq[keySenderName] = c.displayName
-			case c.originalName != "":
-				rq[keySenderName] = c.originalName
-			}
-			if c.originalName != "" {
-				rq[keySenderOriginalName] = c.originalName
-			}
-		}
+		qUID, _ := rq[keySenderUID].(string)
+		applyActorNamesToSender(rq, strings.TrimSpace(qUID), "", contacts)
 	}
 }
 
@@ -1164,6 +1162,260 @@ func (s *Server) loadContactNamesForUIDs(ctx context.Context, accountID string, 
 		queryChunk(chunk)
 	}
 	return out
+}
+
+// loadActorNamesForThread resolves actor display names across:
+// 1. zalo_contacts (alias > display_name > zalo_name)
+// 2. zalo_group_members (preferring group_id = threadID, then account-wide)
+// 3. zalo_conversations (thread_type = 'user')
+func (s *Server) loadActorNamesForThread(ctx context.Context, accountID, threadID, ownUID string, uids []string) map[string]contactNameEntry {
+	clean := make([]string, 0, len(uids))
+	seen := make(map[string]struct{}, len(uids))
+	for _, raw := range uids {
+		u := strings.TrimSpace(raw)
+		if u == "" || u == keySelf || (ownUID != "" && u == ownUID) {
+			continue
+		}
+		if _, dup := seen[u]; !dup {
+			seen[u] = struct{}{}
+			clean = append(clean, u)
+		}
+	}
+	out := s.loadContactNamesForUIDs(ctx, accountID, clean)
+	if len(clean) == 0 || s.db == nil {
+		return out
+	}
+
+	remaining := make([]string, 0, len(clean))
+	for _, u := range clean {
+		if !hasResolvedActorName(out[u], u) {
+			remaining = append(remaining, u)
+		}
+	}
+	if len(remaining) == 0 {
+		return out
+	}
+
+	const chunkSize = 200
+	queryGroupMemberChunk := func(chunk []string) {
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, accountID)
+		for i, u := range chunk {
+			placeholders[i] = "?"
+			args = append(args, u)
+		}
+		args = append(args, threadID)
+		rows, err := s.db.SQL().QueryContext(ctx, `
+			SELECT user_id, display_name
+			FROM zalo_group_members
+			WHERE account_id = ? AND user_id IN (`+strings.Join(placeholders, ",")+`)
+			  AND display_name != '' AND display_name != user_id
+			ORDER BY CASE WHEN group_id = ? THEN 0 ELSE 1 END, updated_at DESC
+		`, args...)
+		if err != nil {
+			return
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var uid, dn string
+			if rows.Scan(&uid, &dn) == nil {
+				uid = strings.TrimSpace(uid)
+				dn = strings.TrimSpace(dn)
+				if uid != "" && dn != "" && dn != uid && dn != defaultOwnerSenderName && !hasResolvedActorName(out[uid], uid) {
+					entry := out[uid]
+					entry.displayName = dn
+					out[uid] = entry
+				}
+			}
+		}
+	}
+	for chunk := range slices.Chunk(remaining, chunkSize) {
+		queryGroupMemberChunk(chunk)
+	}
+
+	stillMissing := remaining[:0]
+	for _, u := range remaining {
+		if !hasResolvedActorName(out[u], u) {
+			stillMissing = append(stillMissing, u)
+		}
+	}
+	if len(stillMissing) == 0 {
+		return out
+	}
+
+	queryConversationChunk := func(chunk []string) {
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, accountID)
+		for i, u := range chunk {
+			placeholders[i] = "?"
+			args = append(args, u)
+		}
+		rows, err := s.db.SQL().QueryContext(ctx, `
+			SELECT thread_id, display_name
+			FROM zalo_conversations
+			WHERE account_id = ? AND thread_id IN (`+strings.Join(placeholders, ",")+`)
+			  AND thread_type = 'user' AND display_name != '' AND display_name != thread_id
+		`, args...)
+		if err != nil {
+			return
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var uid, dn string
+			if rows.Scan(&uid, &dn) == nil {
+				uid = strings.TrimSpace(uid)
+				dn = strings.TrimSpace(dn)
+				if uid != "" && dn != "" && dn != uid && dn != defaultOwnerSenderName && !hasResolvedActorName(out[uid], uid) {
+					entry := out[uid]
+					entry.displayName = dn
+					out[uid] = entry
+				}
+			}
+		}
+	}
+	for chunk := range slices.Chunk(stillMissing, chunkSize) {
+		queryConversationChunk(chunk)
+	}
+
+	return out
+}
+
+type quoteMsgAuthorFallback struct {
+	senderUID  string
+	senderName string
+	isSelf     bool
+	found      bool
+}
+
+func (s *Server) lookupQuotedMessageAuthor(ctx context.Context, accountID string, lookupID string, cache map[string]quoteMsgAuthorFallback) quoteMsgAuthorFallback {
+	lookupID = strings.TrimSpace(lookupID)
+	if lookupID == "" || s.db == nil {
+		return quoteMsgAuthorFallback{}
+	}
+	if cache != nil {
+		if cached, ok := cache[lookupID]; ok {
+			return cached
+		}
+	}
+	var uid, name string
+	var isSelf int
+	var res quoteMsgAuthorFallback
+	if err := s.db.SQL().QueryRowContext(ctx, `
+		SELECT sender_uid, sender_name, is_self
+		FROM messages
+		WHERE account_id = ? AND (zalo_msg_id = ? OR cli_msg_id = ? OR id = ?)
+		ORDER BY sent_at DESC
+		LIMIT 1
+	`, accountID, lookupID, lookupID, lookupID).Scan(&uid, &name, &isSelf); err == nil {
+		res = quoteMsgAuthorFallback{
+			senderUID:  strings.TrimSpace(uid),
+			senderName: strings.TrimSpace(name),
+			isSelf:     isSelf == 1,
+			found:      true,
+		}
+	}
+	if cache != nil {
+		cache[lookupID] = res
+	}
+	return res
+}
+
+func (s *Server) enrichQuoteAuthor(ctx context.Context, accountID, threadID, ownUID string, dto map[string]any, actorNames map[string]contactNameEntry, quoteCache map[string]quoteMsgAuthorFallback) {
+	rq, ok := dto["reply_quote"].(map[string]any)
+	if !ok {
+		return
+	}
+	qUID, _ := rq[keySenderUID].(string)
+	qUID = strings.TrimSpace(qUID)
+	isSelfVal, _ := rq["is_self"].(bool)
+	isSelfQuote := isSelfVal || qUID == keySelf || (ownUID != "" && qUID == ownUID)
+
+	if rawName, _ := rq[keySenderName].(string); strings.TrimSpace(rawName) == "" ||
+		strings.TrimSpace(rawName) == qUID || strings.TrimSpace(rawName) == defaultOwnerSenderName {
+		delete(rq, keySenderName)
+	} else {
+		rq[keySenderName] = strings.TrimSpace(rawName)
+	}
+
+	if isSelfQuote {
+		rq["is_self"] = true
+		return
+	}
+
+	if qUID != "" && hasResolvedActorName(actorNames[qUID], qUID) {
+		applyActorNamesToSender(rq, qUID, "", actorNames)
+		return
+	}
+
+	// Level 4: messages quote fallback by message ID (zalo_msg_id / cli_msg_id / id).
+	var qFallback quoteMsgAuthorFallback
+	for _, candID := range []string{
+		func() string { v, _ := rq["msg_id"].(string); return v }(),
+		func() string { v, _ := rq[keyCliMsgID].(string); return v }(),
+		func() string { v, _ := dto["reply_to_msg_id"].(string); return v }(),
+	} {
+		candID = strings.TrimSpace(candID)
+		if candID == "" {
+			continue
+		}
+		if res := s.lookupQuotedMessageAuthor(ctx, accountID, candID, quoteCache); res.found {
+			qFallback = res
+			break
+		}
+	}
+	if qFallback.found {
+		if qFallback.isSelf || qFallback.senderUID == keySelf || (ownUID != "" && qFallback.senderUID == ownUID) {
+			rq["is_self"] = true
+			if curName, _ := rq[keySenderName].(string); curName == defaultOwnerSenderName || curName == qUID || curName == qFallback.senderUID {
+				delete(rq, keySenderName)
+			}
+			return
+		}
+		if qUID == "" && qFallback.senderUID != "" {
+			qUID = qFallback.senderUID
+			rq[keySenderUID] = qUID
+			if !hasResolvedActorName(actorNames[qUID], qUID) {
+				if resolved := s.loadActorNamesForThread(ctx, accountID, threadID, ownUID, []string{qUID}); len(resolved) > 0 {
+					if actorNames == nil {
+						actorNames = resolved
+					} else if entry, ok := resolved[qUID]; ok {
+						actorNames[qUID] = entry
+					}
+				}
+			}
+			if hasResolvedActorName(actorNames[qUID], qUID) {
+				applyActorNamesToSender(rq, qUID, "", actorNames)
+				return
+			}
+		}
+		if curName, _ := rq[keySenderName].(string); curName == "" &&
+			qFallback.senderName != "" &&
+			qFallback.senderName != qFallback.senderUID &&
+			qFallback.senderName != qUID &&
+			qFallback.senderName != defaultOwnerSenderName {
+			rq[keySenderName] = qFallback.senderName
+			return
+		}
+	}
+
+	// Secondary Level 4 fallback: latest message from the same sender_uid in this account.
+	if curName, _ := rq[keySenderName].(string); curName == "" && qUID != "" && s.db != nil {
+		var senderName string
+		if err := s.db.SQL().QueryRowContext(ctx, `
+			SELECT sender_name
+			FROM messages
+			WHERE account_id = ? AND sender_uid = ? AND is_self = 0
+			  AND sender_name != '' AND sender_name != sender_uid AND sender_name != 'Owner'
+			ORDER BY sent_at DESC
+			LIMIT 1
+		`, accountID, qUID).Scan(&senderName); err == nil {
+			if sn := strings.TrimSpace(senderName); sn != "" && sn != qUID && sn != defaultOwnerSenderName {
+				rq[keySenderName] = sn
+			}
+		}
+	}
 }
 
 type rawThreadMsgRow struct {
@@ -1317,7 +1569,8 @@ func (s *Server) loadThreadMessagesPageDTO(ctx context.Context, accountID, threa
 	}
 
 	blobLookup := s.batchLoadMessageBlobs(ctx, accountID, msgIDs)
-	contactNames := s.loadContactNamesForUIDs(ctx, accountID, uidList)
+	contactNames := s.loadActorNamesForThread(ctx, accountID, threadID, ownUID, uidList)
+	quoteCache := make(map[string]quoteMsgAuthorFallback)
 	messages := make([]map[string]any, len(rawMsgs))
 	for i, r := range rawMsgs {
 		dto := s.buildMessageDTO(
@@ -1329,9 +1582,10 @@ func (s *Server) loadThreadMessagesPageDTO(ctx context.Context, accountID, threa
 			r.deliveryStatus, r.seenByJSON, r.ttlMs, r.urgency, ownUID, blobLookup[r.id],
 		)
 		if r.isSelf == 0 {
-			applyContactNamesToMessage(dto, r.senderUID, r.senderName, contactNames)
-		} else if _, hasRQ := dto["reply_quote"]; hasRQ {
-			applyContactNamesToMessage(dto, "", "", contactNames)
+			applyActorNamesToSender(dto, r.senderUID, r.senderName, contactNames)
+		}
+		if _, hasRQ := dto["reply_quote"]; hasRQ {
+			s.enrichQuoteAuthor(ctx, accountID, threadID, ownUID, dto, contactNames, quoteCache)
 		}
 		messages[i] = dto
 	}
@@ -2346,21 +2600,31 @@ func (s *Server) persistAndBroadcastOutboundMessageWithClientID(
 	replyQuoteJSON := "{}"
 	var quoteSenderUID string
 	if quoteMsgID != "" {
-		var qSender, qText string
+		var qSender, qSenderName, qText string
+		var qIsSelf int
 		var qTs int64
 		if err := s.db.SQL().QueryRowContext(ctx, `
-			SELECT sender_uid, content_text, sent_at
+			SELECT sender_uid, sender_name, is_self, content_text, sent_at
 			FROM messages
-			WHERE account_id = ? AND (zalo_msg_id = ? OR id = ?)
+			WHERE account_id = ? AND (zalo_msg_id = ? OR cli_msg_id = ? OR id = ?)
+			ORDER BY sent_at DESC
 			LIMIT 1
-		`, accountID, quoteMsgID, quoteMsgID).Scan(&qSender, &qText, &qTs); err == nil {
+		`, accountID, quoteMsgID, quoteMsgID, quoteMsgID).Scan(&qSender, &qSenderName, &qIsSelf, &qText, &qTs); err == nil {
 			quoteSenderUID = strings.TrimSpace(qSender)
-			if b, mErr := json.Marshal(map[string]any{
+			qName := strings.TrimSpace(qSenderName)
+			qMap := map[string]any{
 				"msg_id":     quoteMsgID,
-				keySenderUID: qSender,
+				keySenderUID: quoteSenderUID,
 				keyText:      qText,
 				"ts":         qTs,
-			}); mErr == nil {
+			}
+			if qIsSelf == 1 {
+				qMap["is_self"] = true
+			}
+			if qName != "" && qName != quoteSenderUID && qName != defaultOwnerSenderName {
+				qMap[keySenderName] = qName
+			}
+			if b, mErr := json.Marshal(qMap); mErr == nil {
 				replyQuoteJSON = string(b)
 			}
 		}
@@ -2449,15 +2713,21 @@ func (s *Server) persistAndBroadcastOutboundMessageWithClientID(
 	`, accountID, threadID, threadType, zaloMsgID, zaloMsgID, msgType, preview, sentAt, now.Unix())
 	s.db.MarkDirty()
 
+	var ownUID string
+	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COALESCE(zalo_uid, '') FROM zalo_accounts WHERE id = ?`, accountID).Scan(&ownUID)
+
 	blobLookup := s.batchLoadMessageBlobs(ctx, accountID, []string{msgID})
 	dto := s.buildMessageDTO(
-		msgID, accountID, threadID, zaloMsgID, zaloMsgID, keySelf, "Owner", msgType, contentText, "",
+		msgID, accountID, threadID, zaloMsgID, zaloMsgID, keySelf, defaultOwnerSenderName, msgType, contentText, "",
 		true, false, sentAt, quoteMsgID, replyQuoteJSON, mentionsJSON, stylesJSON,
-		attsJSON, attsJSON, "[]", false, 0, "", false, false, false, "sent", "[]", ttlMs, urgency, keySelf, blobLookup[msgID],
+		attsJSON, attsJSON, "[]", false, 0, "", false, false, false, "sent", "[]", ttlMs, urgency, ownUID, blobLookup[msgID],
 	)
-	if quoteSenderUID != "" && quoteSenderUID != keySelf {
-		contactNames := s.loadContactNamesForUIDs(ctx, accountID, []string{quoteSenderUID})
-		applyContactNamesToMessage(dto, "", "", contactNames)
+	if _, hasRQ := dto["reply_quote"]; hasRQ {
+		var actorNames map[string]contactNameEntry
+		if quoteSenderUID != "" {
+			actorNames = s.loadActorNamesForThread(ctx, accountID, threadID, ownUID, []string{quoteSenderUID})
+		}
+		s.enrichQuoteAuthor(ctx, accountID, threadID, ownUID, dto, actorNames, nil)
 	}
 	if cleanClientMsgID := strings.TrimSpace(clientMsgID); cleanClientMsgID != "" {
 		dto["client_msg_id"] = cleanClientMsgID

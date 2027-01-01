@@ -275,7 +275,7 @@ func (s *Server) loadPersistedGroupDetail(ctx context.Context, accountID, groupI
 			keyUserID:      uid,
 			keyRole:        role,
 			keyDisplayName: dname,
-			keyAvatarURL:   s.signMediaURL(accountID, av, false),
+			keyAvatarURL:   s.signAvatarURL(accountID, av),
 			keyStatus:      "active",
 		}
 		if strings.TrimSpace(alias) != "" {
@@ -372,7 +372,7 @@ func (s *Server) handleGetGroupDetail(w http.ResponseWriter, r *http.Request) {
 					keyUserID:      uid,
 					keyRole:        role,
 					keyDisplayName: dname,
-					keyAvatarURL:   s.signMediaURL(accountID, u.AvatarURL, false),
+					keyAvatarURL:   s.signAvatarURL(accountID, u.AvatarURL),
 					keyStatus:      "active",
 				}
 				if c.alias != "" {
@@ -542,7 +542,7 @@ func (s *Server) handleChangeGroupAvatar(w http.ResponseWriter, r *http.Request)
 	}
 	var avatarURL string
 	if groups, err := s.zaloMgr.GetGroupInfo(r.Context(), accountID, []string{groupID}); err == nil && len(groups) > 0 {
-		avatarURL = s.signMediaURL(accountID, groups[0].AvatarURL, false)
+		avatarURL = s.signAvatarURL(accountID, groups[0].AvatarURL)
 	}
 	s.broadcastGroupEvent(accountID, groupID, "update_avatar")
 	writeJSON(w, http.StatusOK, map[string]string{keyAvatarURL: avatarURL})
@@ -761,7 +761,7 @@ func (s *Server) loadPersistedGroupStatusMembers(ctx context.Context, accountID,
 			keyUserID:      uid,
 			keyRole:        roleMember,
 			keyDisplayName: name,
-			keyAvatarURL:   s.signMediaURL(accountID, av, false),
+			keyAvatarURL:   s.signAvatarURL(accountID, av),
 			keyStatus:      status,
 		}
 		if strings.TrimSpace(alias) != "" {
@@ -1042,7 +1042,7 @@ func (s *Server) handlePreviewGroupLink(w http.ResponseWriter, r *http.Request) 
 		keyGroupID:         info.GroupID,
 		keyName:            info.Name,
 		keyDescription:     info.Description,
-		keyAvatarURL:       s.signMediaURL(accountID, info.AvatarURL, false),
+		keyAvatarURL:       s.signAvatarURL(accountID, info.AvatarURL),
 		keyTotalMembers:    total,
 		"is_member":        false,
 		"require_approval": settingsDTO["join_appr"],
@@ -1095,7 +1095,7 @@ func (s *Server) handleListGroupInvites(w http.ResponseWriter, r *http.Request) 
 			paramAccountID:  accountID,
 			keyGroupID:      inv.GroupID,
 			"group_name":    inv.GroupName,
-			keyAvatarURL:    s.signMediaURL(accountID, inv.AvatarURL, false),
+			keyAvatarURL:    s.signAvatarURL(accountID, inv.AvatarURL),
 			"inviter_uid":   inv.InviterUID,
 			keyTotalMembers: inv.TotalMembers,
 		}
@@ -1214,7 +1214,7 @@ func (s *Server) resolveGroupMemberDTOs(r *http.Request, accountID string, uids 
 			keyUserID:      uid,
 			keyRole:        roleMember,
 			keyDisplayName: name,
-			keyAvatarURL:   s.signMediaURL(accountID, u.AvatarURL, false),
+			keyAvatarURL:   s.signAvatarURL(accountID, u.AvatarURL),
 			keyStatus:      status,
 		}
 		if c.alias != "" {
@@ -1250,7 +1250,7 @@ func (s *Server) toGroupDTO(accountID string, g zalo.GroupInfo, linkURL string, 
 		keyName:               g.Name,
 		keyDescription:        desc,
 		"group_type":          groupType,
-		keyAvatarURL:          s.signMediaURL(accountID, g.AvatarURL, false),
+		keyAvatarURL:          s.signAvatarURL(accountID, g.AvatarURL),
 		keyCreatorUID:         g.CreatorUID,
 		"admin_uids":          admins,
 		keySettings:           mapGroupSettingsDTO(g.Settings),

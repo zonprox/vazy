@@ -8,6 +8,7 @@ import {
   isResolvedFriendEventSubType,
   pruneFriendRequestsByUids,
   removeResolvedRequest,
+  sanitizeFriendRequestMessage,
 } from "../src/features/contacts/request-helpers.ts";
 
 function makeRequest(
@@ -171,5 +172,22 @@ describe("friend request helpers", () => {
       pruned.map((r) => r.user_id),
       ["u-req-1"],
     );
+  });
+
+  it("strips raw JSON payloads from friend request messages while preserving human text", () => {
+    assert.equal(sanitizeFriendRequestMessage(undefined), "");
+    assert.equal(sanitizeFriendRequestMessage(null), "");
+    assert.equal(sanitizeFriendRequestMessage("   "), "");
+    assert.equal(
+      sanitizeFriendRequestMessage('{"suggestionType":55,"enable_chat_suggestion":0}'),
+      "",
+    );
+    assert.equal(sanitizeFriendRequestMessage('  [1, 2, 3]  '), "");
+    assert.equal(
+      sanitizeFriendRequestMessage("  Xin chào, kết bạn nhé!  "),
+      "Xin chào, kết bạn nhé!",
+    );
+    assert.equal(sanitizeFriendRequestMessage("[Zalo] Mình là An"), "[Zalo] Mình là An");
+    assert.equal(sanitizeFriendRequestMessage("{not valid json"), "{not valid json");
   });
 });

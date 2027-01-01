@@ -3570,6 +3570,12 @@ func (m *Manager) persistIncomingMessageDB(ctx context.Context, ev *IncomingEven
 			msgTypeText:  qText,
 			"ts":         ev.ReplyQuote.Timestamp,
 		}
+		if qCliID := strings.TrimSpace(ev.ReplyQuote.CliMsgID); qCliID != "" {
+			qMap["cli_msg_id"] = qCliID
+		}
+		if qName := strings.TrimSpace(ev.ReplyQuote.OwnerName); qName != "" && qName != strings.TrimSpace(ev.ReplyQuote.OwnerUID) && qName != "Owner" {
+			qMap["sender_name"] = qName
+		}
 		if qEnc {
 			qMap["is_encrypted"] = true
 		}
@@ -4631,6 +4637,9 @@ func parseWireQuote(raw jsontext.Value) (string, *QuoteSpec) {
 		GlobalMsgID wire.FlexibleString `json:"globalMsgId"`
 		CliMsgID    wire.FlexibleString `json:"cliMsgId"`
 		OwnerID     wire.FlexibleString `json:"ownerId"`
+		FromD       string              `json:"fromD"`
+		DName       string              `json:"dName"`
+		SenderName  string              `json:"senderName"`
 		MsgType     int                 `json:"msgType"`
 		TS          wire.FlexibleInt64  `json:"ts"`
 		Msg         string              `json:"msg"`
@@ -4647,11 +4656,21 @@ func parseWireQuote(raw jsontext.Value) (string, *QuoteSpec) {
 	if id == "" && q.CliMsgID == "" && q.Msg == "" {
 		return "", nil
 	}
+	ownerUID := strings.TrimSpace(string(q.OwnerID))
+	var ownerName string
+	for _, cand := range []string{q.FromD, q.DName, q.SenderName} {
+		cand = strings.TrimSpace(cand)
+		if cand != "" && cand != ownerUID && cand != "Owner" {
+			ownerName = cand
+			break
+		}
+	}
 	cleanText, isEncrypted := SanitizeQuoteText(q.Msg)
 	return id, &QuoteSpec{
 		MsgID:       id,
 		CliMsgID:    string(q.CliMsgID),
 		OwnerUID:    string(q.OwnerID),
+		OwnerName:   ownerName,
 		MsgType:     q.MsgType,
 		Timestamp:   int64(q.TS),
 		Text:        cleanText,

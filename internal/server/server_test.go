@@ -2180,3 +2180,190 @@ func TestPatchPartialUpdateBankAutoReplyAndProduct(t *testing.T) {
 		t.Fatalf("PATCH product zeroed omitted fields: %+v", stubMgr.lastProductReq)
 	}
 }
+
+func TestQuoteAuthorResolutionAndOutboundPersistence(t *testing.T) {
+	t.Parallel()
+
+	db, ts := setupTestServer(t, nil)
+	cookie := setupAuthedTestSession(t, ts.URL)
+
+	acctID := uuid.NewV7().String()
+	now := time.Now().UTC().Unix()
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_accounts (id, zalo_uid, label, imei, user_agent, status, created_at, updated_at)
+		VALUES (?, 'u-own', 'Main', 'imei-q', 'ua-q', 'connected', ?, ?)
+	`, acctID, now, now); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+
+	// Level 1: zalo_contacts
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_contacts (account_id, user_id, zalo_name, display_name, alias, updated_at)
+		VALUES (?, 'u-friend', 'Friend Orig', 'Friend Display', 'Best Friend', ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("seed contact: %v", err)
+	}
+
+	// Level 2: zalo_group_members (both thread-specific and account-wide fallback)
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_group_members (account_id, group_id, user_id, role, display_name, status, updated_at)
+		VALUES
+			(?, 'group-other', 'u-member', 'member', 'Other Bob', 'active', ?),
+			(?, 'group-1', 'u-member', 'member', 'Group Bob', 'active', ?),
+			(?, 'group-other', 'u-other-group', 'member', 'Other Group Carol', 'active', ?)
+	`, acctID, now-10, acctID, now, acctID, now); err != nil {
+		t.Fatalf("seed group members: %v", err)
+	}
+
+	// Level 3: zalo_conversations (thread_type='user')
+	if _, err := db.SQL().ExecContext(t.Context(), `
+		INSERT INTO zalo_conversations (account_id, thread_id, thread_type, display_name, updated_at)
+		VALUES (?, 'u-conv', 'user', 'DM Dave', ?)
+	`, acctID, now); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+
+	// Seed target messages (self quotes, cli_msg_id quote, non-friend message-only quote)
+	seedMsg := func(id, threadID, zID, cliID, senderUID, senderName string, isSelf int, text, replyTo, replyQuoteJSON string, sentAt int64) {
+		t.Helper()
+		if _, err := db.SQL().ExecContext(t.Context(), `
+			INSERT INTO messages (
+				id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name,
+				msg_type, content_text, is_self, sent_at, created_at, reply_to_msg_id, reply_quote_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, 'text', ?, ?, ?, ?, ?, ?)
+		`, id, acctID, threadID, zID, cliID, senderUID, senderName, text, isSelf, sentAt, now, replyTo, replyQuoteJSON); err != nil {
+			t.Fatalf("seed message %s: %v", id, err)
+		}
+	}
+
+	baseTs := now * 1000
+	seedMsg("m-self-1", "group-1", "z-self-1", "cli-self-1", "u-own", "Owner", 1, "My first message", "", "{}", baseTs+1)
+	seedMsg("m-msg-only", "group-1", "z-msg-only", "", "u-msg-only", "Msg Eve", 0, "From Eve", "", "{}", baseTs+2)
+	seedMsg("m-member-src", "group-1", "z-member-src", "", "u-member", "", 0, "From Group Bob", "", "{}", baseTs+3)
+
+	// Incoming messages with various quote states to resolve in loadThreadMessagesPageDTO
+	seedMsg("m-q-self", "group-1", "z-q-self", "", "u-friend", "Friend", 0, "Reply to self", "z-self-1",
+		`{"msg_id":"z-self-1","sender_uid":"self","sender_name":"Owner","text":"My first message"}`, baseTs+10)
+	seedMsg("m-q-ownuid", "group-1", "z-q-ownuid", "", "u-friend", "Friend", 0, "Reply to ownUID", "z-self-1",
+		`{"msg_id":"z-self-1","sender_uid":"u-own","sender_name":"Owner","text":"My first message"}`, baseTs+11)
+	seedMsg("m-q-member", "group-1", "z-q-member", "", "u-friend", "Friend", 0, "Reply to member", "z-member-src",
+		`{"msg_id":"z-member-src","sender_uid":"u-member","text":"From Group Bob"}`, baseTs+12)
+	seedMsg("m-q-othergrp", "group-1", "z-q-othergrp", "", "u-friend", "Friend", 0, "Reply to other grp", "z-other-grp",
+		`{"msg_id":"z-other-grp","sender_uid":"u-other-group","text":"Hi"}`, baseTs+13)
+	seedMsg("m-q-conv", "group-1", "z-q-conv", "", "u-friend", "Friend", 0, "Reply to conv", "z-conv",
+		`{"msg_id":"z-conv","sender_uid":"u-conv","text":"DM"}`, baseTs+14)
+	seedMsg("m-q-msgonly", "group-1", "z-q-msgonly", "", "u-friend", "Friend", 0, "Reply to msg only", "z-msg-only",
+		`{"msg_id":"z-msg-only","sender_uid":"u-msg-only","text":"From Eve"}`, baseTs+15)
+
+	resp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox/threads/"+acctID+"/group-1/messages?limit=20", cookie, "")
+	var msgList struct {
+		Messages []struct {
+			ID         string         `json:"id"`
+			ReplyQuote map[string]any `json:"reply_quote"`
+		} `json:"messages"`
+	}
+	if err := json.UnmarshalRead(resp.Body, &msgList); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode messages: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET messages status=%d, want 200", resp.StatusCode)
+	}
+
+	byID := make(map[string]map[string]any, len(msgList.Messages))
+	for _, m := range msgList.Messages {
+		byID[m.ID] = m.ReplyQuote
+	}
+
+	// Self-quote & ownUID quote must set is_self=true and strip "Owner".
+	for _, id := range []string{"m-q-self", "m-q-ownuid"} {
+		rq := byID[id]
+		if rq == nil || rq["is_self"] != true {
+			t.Fatalf("%s expected reply_quote.is_self=true, got %+v", id, rq)
+		}
+		if _, hasOwner := rq["sender_name"]; hasOwner {
+			t.Fatalf("%s expected Owner stripped from reply_quote.sender_name, got %+v", id, rq)
+		}
+	}
+
+	// 4-level fallback checks: group_id priority -> account-wide group member -> conversation -> messages.
+	if got := byID["m-q-member"]["sender_name"]; got != "Group Bob" {
+		t.Fatalf("m-q-member sender_name = %v, want Group Bob", got)
+	}
+	if got := byID["m-q-othergrp"]["sender_name"]; got != "Other Group Carol" {
+		t.Fatalf("m-q-othergrp sender_name = %v, want Other Group Carol", got)
+	}
+	if got := byID["m-q-conv"]["sender_name"]; got != "DM Dave" {
+		t.Fatalf("m-q-conv sender_name = %v, want DM Dave", got)
+	}
+	if got := byID["m-q-msgonly"]["sender_name"]; got != "Msg Eve" {
+		t.Fatalf("m-q-msgonly sender_name = %v, want Msg Eve", got)
+	}
+
+	// Test persistAndBroadcastOutboundMessageWithClientID via internal Server instance:
+	// Build a minimal server backed by the same DB? We already have ts; test via POST or direct?
+	// Let's verify via Server directly for persistAndBroadcastOutboundMessageWithClientID with cli_msg_id & non-friend quote.
+	masterKey := bytes.Repeat([]byte{0x77}, 32)
+	vault, _ := storage.NewVault(db, masterKey)
+	authSvc, _ := auth.NewService(t.Context(), db, auth.Options{RequireSetupCode: false, SetupOutput: io.Discard})
+	policyEng, _ := policy.NewEngine(db, "Asia/Ho_Chi_Minh", nil)
+	taskSvc, _ := task.NewService(db, nil, nil)
+	appQ, _ := approval.NewQueue(db, nil, policyEng, taskSvc, nil)
+	reg, _ := ai.NewRegistry(t.Context(), db, vault, "")
+	wsHub := NewWSHub(slog.New(slog.DiscardHandler))
+	agent, _ := ai.NewAgent(db, reg, policyEng, appQ, taskSvc, nil, nil, nil, nil, ai.AgentConfig{EventSink: wsHub.Broadcast})
+	srv, err := New(Dependencies{
+		Config: config.Config{
+			ListenAddr:     "127.0.0.1:8080",
+			MasterKey:      masterKey,
+			AllowedOrigins: []string{"http://127.0.0.1:8080"},
+			Timezone:       "Asia/Ho_Chi_Minh",
+		},
+		DB:        db,
+		Auth:      authSvc,
+		PolicyEng: policyEng,
+		Approvals: appQ,
+		Tasks:     taskSvc,
+		Agent:     agent,
+		Registry:  reg,
+		WSHub:     wsHub,
+		StaticFS:  fstest.MapFS{"index.html": {Data: []byte(`<!doctype html><html><body></body></html>`)}},
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	// 1. Outbound quote matching cli_msg_id of a self message: persists is_self=true without "Owner".
+	selfOutDTO := srv.persistAndBroadcastOutboundMessageWithClientID(
+		t.Context(), acctID, "group-1", "group", "z-out-1", "c-out-1", "text", "Noted!", "cli-self-1",
+		nil, nil, nil, 0, 0, false,
+	)
+	selfRQ, _ := selfOutDTO["reply_quote"].(map[string]any)
+	if selfRQ == nil || selfRQ["is_self"] != true {
+		t.Fatalf("outbound self quote expected is_self=true, got %+v", selfOutDTO["reply_quote"])
+	}
+	if _, hasOwner := selfRQ["sender_name"]; hasOwner {
+		t.Fatalf("outbound self quote expected Owner suppressed, got %+v", selfRQ)
+	}
+	var persistedRQ string
+	if err := db.SQL().QueryRowContext(t.Context(), `
+		SELECT reply_quote_json FROM messages WHERE account_id = ? AND zalo_msg_id = 'z-out-1'
+	`, acctID).Scan(&persistedRQ); err != nil {
+		t.Fatalf("query persisted outbound quote: %v", err)
+	}
+	if !strings.Contains(persistedRQ, `"is_self":true`) || strings.Contains(persistedRQ, `"Owner"`) {
+		t.Fatalf("unexpected persisted reply_quote_json: %s", persistedRQ)
+	}
+
+	// 2. Outbound quote of non-friend group member whose message row had empty sender_name resolves "Group Bob".
+	memOutDTO := srv.persistAndBroadcastOutboundMessageWithClientID(
+		t.Context(), acctID, "group-1", "group", "z-out-2", "c-out-2", "text", "Hi Bob!", "z-member-src",
+		nil, nil, nil, 0, 0, false,
+	)
+	memRQ, _ := memOutDTO["reply_quote"].(map[string]any)
+	if memRQ == nil || memRQ["sender_name"] != "Group Bob" {
+		t.Fatalf("outbound member quote expected sender_name='Group Bob', got %+v", memOutDTO["reply_quote"])
+	}
+}

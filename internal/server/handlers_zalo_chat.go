@@ -102,14 +102,23 @@ func (s *Server) handleFetchCloudHistory(w http.ResponseWriter, r *http.Request)
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	msgs, loadErr := s.loadThreadMessagesDTO(r.Context(), accountID, threadID, limit, 0)
+	var beforeSentAt int64
+	if gid := strings.TrimSpace(req.GlobalMsgID); gid != "" {
+		_ = s.db.SQL().QueryRowContext(r.Context(), `
+			SELECT sent_at FROM messages
+			WHERE account_id = ? AND thread_id = ? AND (zalo_msg_id = ? OR id = ?)
+			LIMIT 1
+		`, accountID, threadID, gid, gid).Scan(&beforeSentAt)
+	}
+	msgs, pageHasMore, loadErr := s.loadThreadMessagesPageDTO(r.Context(), accountID, threadID, limit, beforeSentAt, 0)
 	if loadErr != nil {
 		s.writeInternalError(w, "messages_list_failed", "Failed to load messages", loadErr)
 		return
 	}
+	hasMore := len(msgs) > 0 && (pageHasMore || (beforeSentAt == 0 && fetched > 0))
 	writeJSON(w, http.StatusOK, map[string]any{
 		keyMessages: msgs,
-		keyHasMore:  fetched > 0,
+		keyHasMore:  hasMore,
 	})
 }
 

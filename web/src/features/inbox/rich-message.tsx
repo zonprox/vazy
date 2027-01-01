@@ -6,6 +6,7 @@ import {
   CheckCheckIcon,
   CheckIcon,
   CircleCheckIcon,
+  CircleOffIcon,
   ClockIcon,
   ContactRoundIcon,
   CopyIcon,
@@ -2378,17 +2379,26 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                       </Tooltip>
                     );
                   })}
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => {
-                      onReact(message, "NONE");
-                      setReactionPickerOpen(false);
-                    }}
-                  >
-                    {t.inbox.reactionCategories.removeReaction}
-                  </Button>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={t.inbox.reactionCategories.removeReaction}
+                          className="text-muted-foreground hover:text-destructive-text"
+                          onClick={() => {
+                            onReact(message, "NONE");
+                            setReactionPickerOpen(false);
+                          }}
+                        />
+                      }
+                    >
+                      <CircleOffIcon aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent>{t.inbox.reactionCategories.removeReaction}</TooltipContent>
+                  </Tooltip>
                 </div>
 
                 <Separator />
@@ -2683,40 +2693,62 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   {/* Call Bubble (Known Direction) */}
                   {isCallMessage ? renderCallCard(false) : null}
                   {/* Reply Quote Preview (clickable jump) */}
-                  {message.reply_quote ? (
-                    <ItemButton
-                      size="xs"
-                      variant="muted"
-                      onClick={() => onJumpToMessage(message.reply_quote!.msg_id)}
-                      className={cn("max-w-xs", effectiveIsSelf && "self-end")}
-                    >
-                      <ItemMedia variant="icon" tone="brand">
-                        <CornerUpLeftIcon aria-hidden="true" />
-                      </ItemMedia>
-                      <ItemContent className="min-w-0">
-                        <ItemTitle className="truncate text-xs">
-                          {interpolate(t.inbox.quotedByLabel, {
-                            name: formatContactNameText({
-                              displayName: message.reply_quote.sender_name,
-                              alias: message.reply_quote.sender_alias,
-                              originalName: message.reply_quote.sender_original_name,
-                              fallback: message.reply_quote.sender_uid,
-                            }),
-                          })}
-                        </ItemTitle>
-                        <ItemDescription className="line-clamp-1 text-xs">
-                          {message.reply_quote.is_encrypted ? (
-                            <span className="inline-flex items-center gap-1 text-muted-foreground">
-                              <LockIcon className="size-3 shrink-0" aria-hidden="true" />
-                              <span className="truncate">{t.inbox.encryptedMessagePreview}</span>
-                            </span>
-                          ) : (
-                            message.reply_quote.text || t.inbox.attachmentLabel
-                          )}
-                        </ItemDescription>
-                      </ItemContent>
-                    </ItemButton>
-                  ) : null}
+                  {message.reply_quote ? (() => {
+                    const rq = message.reply_quote;
+                    const qSenderUid = rq.sender_uid?.trim() ?? "";
+                    const isSelfQuote =
+                      Boolean(rq.is_self) ||
+                      qSenderUid === "self" ||
+                      (Boolean(activeAccountZaloUID) && qSenderUid === activeAccountZaloUID);
+                    const rawSenderName = rq.sender_name?.trim() ?? "";
+                    const cleanSenderName =
+                      rawSenderName && rawSenderName !== qSenderUid && rawSenderName !== "Owner"
+                        ? rawSenderName
+                        : undefined;
+                    const quoteAuthorName = isSelfQuote
+                      ? t.inbox.youLabel
+                      : formatContactNameText({
+                          displayName:
+                            cleanSenderName || (qSenderUid ? memberNameById?.[qSenderUid] : undefined),
+                          alias:
+                            rq.sender_alias?.trim() ||
+                            (qSenderUid ? mentionAliasByUid?.[qSenderUid] : undefined),
+                          originalName: rq.sender_original_name?.trim(),
+                          fallback: qSenderUid,
+                        }).trim();
+                    const quoteTitle = quoteAuthorName
+                      ? interpolate(t.inbox.quotedByLabel, {
+                          name: quoteAuthorName,
+                        })
+                      : t.inbox.replyAction;
+                    return (
+                      <ItemButton
+                        size="xs"
+                        variant="muted"
+                        onClick={() => onJumpToMessage(rq.msg_id)}
+                        className={cn("max-w-xs", effectiveIsSelf && "self-end")}
+                      >
+                        <ItemMedia variant="icon" tone="brand">
+                          <CornerUpLeftIcon aria-hidden="true" />
+                        </ItemMedia>
+                        <ItemContent className="min-w-0">
+                          <ItemTitle className="truncate text-xs">
+                            {quoteTitle}
+                          </ItemTitle>
+                          <ItemDescription className="line-clamp-1 text-xs">
+                            {rq.is_encrypted ? (
+                              <span className="inline-flex items-center gap-1 text-muted-foreground">
+                                <LockIcon className="size-3 shrink-0" aria-hidden="true" />
+                                <span className="truncate">{t.inbox.encryptedMessagePreview}</span>
+                              </span>
+                            ) : (
+                              rq.text || t.inbox.attachmentLabel
+                            )}
+                          </ItemDescription>
+                        </ItemContent>
+                      </ItemButton>
+                    );
+                  })() : null}
 
                   {/* Text Bubble */}
                   {!isCallMessage && message.content_text ? (

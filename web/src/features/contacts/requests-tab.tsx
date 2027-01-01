@@ -49,6 +49,7 @@ import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
 import {
   type FriendRequestAction,
   groupFriendRequests,
+  sanitizeFriendRequestMessage,
 } from "@/features/contacts/request-helpers";
 import { useI18n } from "@/i18n/context";
 import { formatNumber } from "@/i18n/formatters";
@@ -257,6 +258,7 @@ export function RequestsTab({
               const isRowBusy = isAccepting || isRejecting;
               const name = req.display_name || req.user_id;
               const avatarSrc = sanitizeImageSrc(req.avatar_url);
+              const messageText = sanitizeFriendRequestMessage(req.message);
               return (
                 <ContextMenu key={key}>
                   <ContextMenuTrigger className="select-text" render={<Card size="sm" />}>
@@ -281,11 +283,11 @@ export function RequestsTab({
                         <CopyButton value={name} />
                       </div>
                     </CardHeader>
-                    {req.message ? (
+                    {messageText ? (
                       <CardContent className="flex-1">
                         <Item variant="muted" size="xs">
                           <ItemContent>
-                            <ItemDescription className="line-clamp-3">{req.message}</ItemDescription>
+                            <ItemDescription className="line-clamp-3">{messageText}</ItemDescription>
                           </ItemContent>
                         </Item>
                       </CardContent>
@@ -378,6 +380,7 @@ export function RequestsTab({
               const isUndoing = busyKey === `undo:${req.user_id}`;
               const name = req.display_name || req.user_id;
               const avatarSrc = sanitizeImageSrc(req.avatar_url);
+              const messageText = sanitizeFriendRequestMessage(req.message);
               return (
                 <ContextMenu key={key}>
                   <ContextMenuTrigger className="select-text" render={<Card size="sm" />}>
@@ -402,11 +405,11 @@ export function RequestsTab({
                         <CopyButton value={name} />
                       </div>
                     </CardHeader>
-                    {req.message ? (
+                    {messageText ? (
                       <CardContent className="flex-1">
                         <Item variant="muted" size="xs">
                           <ItemContent>
-                            <ItemDescription className="line-clamp-3">{req.message}</ItemDescription>
+                            <ItemDescription className="line-clamp-3">{messageText}</ItemDescription>
                           </ItemContent>
                         </Item>
                       </CardContent>
@@ -483,6 +486,7 @@ export function RequestsTab({
               const isSending = busyKey === `send:${req.user_id}`;
               const name = req.display_name || req.user_id;
               const avatarSrc = sanitizeImageSrc(req.avatar_url);
+              const messageText = sanitizeFriendRequestMessage(req.message);
               const greeting = greetings[req.user_id] ?? "";
               const greetingInputId = `req-greeting-${req.user_id}`;
               return (
@@ -496,9 +500,9 @@ export function RequestsTab({
                         </Avatar>
                         <div className="min-w-0 flex-1">
                           <CardTitle render={<h3 />} className="truncate">{name}</CardTitle>
-                          {req.message ? (
+                          {messageText ? (
                             <CardDescription className="truncate text-xs">
-                              {req.message}
+                              {messageText}
                             </CardDescription>
                           ) : null}
                         </div>

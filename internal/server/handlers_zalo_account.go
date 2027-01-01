@@ -146,7 +146,7 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	var avatarURL string
 	if prof, err := s.zaloMgr.FetchAccountInfo(r.Context(), accountID); err == nil {
-		avatarURL = s.signMediaURL(accountID, prof.AvatarURL, false)
+		avatarURL = s.signAvatarURL(accountID, prof.AvatarURL)
 	}
 	writeJSON(w, http.StatusOK, map[string]string{keyAvatarURL: avatarURL})
 }
@@ -168,7 +168,7 @@ func (s *Server) handleReuseAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	var avatarURL string
 	if prof, err := s.zaloMgr.FetchAccountInfo(r.Context(), accountID); err == nil {
-		avatarURL = s.signMediaURL(accountID, prof.AvatarURL, false)
+		avatarURL = s.signAvatarURL(accountID, prof.AvatarURL)
 	}
 	writeJSON(w, http.StatusOK, map[string]string{keyAvatarURL: avatarURL})
 }
@@ -511,7 +511,7 @@ func (s *Server) handleListBanks(w http.ResponseWriter, r *http.Request) {
 			"code":       b.Code,
 			keyName:      b.Name,
 			"short_name": b.ShortName,
-			"logo_url":   s.signMediaURL(accountID, b.LogoURL, false),
+			"logo_url":   s.signAvatarURL(accountID, b.LogoURL),
 		}
 	}
 	acctsOut := make([]map[string]any, len(accounts))
@@ -1228,7 +1228,7 @@ func (s *Server) toProfileDTO(ctx context.Context, accountID string, p zalo.Acco
 		keyUserID:      p.UID,
 		"zalo_name":    p.ZaloName,
 		keyDisplayName: p.DisplayName,
-		keyAvatarURL:   s.signMediaURL(accountID, p.AvatarURL, false),
+		keyAvatarURL:   s.signAvatarURL(accountID, p.AvatarURL),
 		"cover_url":    s.signMediaURL(accountID, p.CoverURL, false),
 		"bio":          p.BioStatus,
 		"gender":       p.Gender,
