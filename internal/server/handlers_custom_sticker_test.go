@@ -56,10 +56,12 @@ func (s *spyCustomStickerZaloMgr) UploadAttachment(ctx context.Context, _, _, _,
 		extURL = "https://cdn.zadn.vn/uploads/" + fileName
 	}
 	return zalo.AttachmentResult{
-		FileID:   "fid-" + fileName,
-		FileURL:  extURL,
-		FileName: fileName,
-		FileSize: int64(len(data)),
+		FileID:    "fid-" + fileName,
+		FileURL:   "https://cdn.zadn.vn/uploads/hd-" + fileName,
+		NormalURL: extURL,
+		HdURL:     "https://cdn.zadn.vn/uploads/hd-" + fileName,
+		FileName:  fileName,
+		FileSize:  int64(len(data)),
 	}, nil
 }
 
@@ -321,6 +323,15 @@ func TestArchivedCustomStickerPreservesDistinctThumbnailSigning(t *testing.T) {
 	}
 	if primaryBlobID == thumbBlobID {
 		t.Fatalf("expected distinct primary and thumb blob IDs, got %q", primaryBlobID)
+	}
+	var primaryScopeAcct string
+	if err := h.db.SQL().QueryRowContext(t.Context(), `
+		SELECT account_id FROM media_blobs WHERE id = ?
+	`, primaryBlobID).Scan(&primaryScopeAcct); err != nil {
+		t.Fatalf("query primary blob scope: %v", err)
+	}
+	if primaryScopeAcct != "acct-arc" {
+		t.Fatalf("custom sticker primary blob account_id = %q, want acct-arc (must not leak to global scope)", primaryScopeAcct)
 	}
 
 	// Mark both blobs stored

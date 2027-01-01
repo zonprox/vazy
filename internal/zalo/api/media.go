@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"vazy/internal/zalo/antiban"
@@ -25,13 +24,14 @@ const (
 	minUploadChunkSize     int64 = 256 << 10 // 256 KiB
 )
 
-var uploadSeq atomic.Uint64
-
 // UploadResult describes an uploaded attachment metadata response.
 type UploadResult struct {
 	FileID       string `json:"file_id,omitempty"`
 	ClientFileID string `json:"client_file_id,omitempty"`
 	FileURL      string `json:"file_url"`
+	NormalURL    string `json:"normal_url,omitempty"`
+	HdURL        string `json:"hd_url,omitempty"`
+	ThumbURL     string `json:"thumb_url,omitempty"`
 	FileName     string `json:"file_name"`
 	FileSize     int64  `json:"file_size"`
 	FileType     string `json:"file_type"`
@@ -208,7 +208,12 @@ func (c *Client) UploadAttachmentStream(ctx context.Context, threadID, threadTyp
 	}
 
 	totalChunks := max(int((totalSize+chunkSize-1)/chunkSize), 1)
-	clientFileID := strconv.FormatUint(uploadSeq.Add(1), 10)
+	clientIDNum := nextClientTimestampID()
+	clientFileID := strconv.FormatInt(clientIDNum, 10)
+	typeParam := "2"
+	if isGroup {
+		typeParam = "11"
+	}
 
 	if checksum == "" {
 		h := sha256.New()
@@ -230,21 +235,33 @@ func (c *Client) UploadAttachmentStream(ctx context.Context, threadID, threadTyp
 			return UploadResult{}, fmt.Errorf("read upload chunk %d: %w", chunkIdx+1, err)
 		}
 
-		extra := map[string]string{
-			paramTotalSize: strconv.FormatInt(totalSize, 10),
-			"chunkId":      strconv.Itoa(chunkIdx + 1),
-			"totalChunk":   strconv.Itoa(totalChunks),
+		queryParams := map[string]any{
+			paramTotalSize: totalSize,
+			"chunkId":      chunkIdx + 1,
+			"totalChunk":   totalChunks,
 			paramFileName:  cleanName,
-			"clientFileId": clientFileID,
+			paramClientID:  clientIDNum,
 			paramIMEI:      sess.IMEI,
+			"isE2EE":       0,
+			"jxl":          0,
 		}
 		if isGroup {
-			extra[paramGroupID] = threadID
+			queryParams[paramGroupID] = threadID
 		} else {
-			extra[paramToID] = threadID
+			queryParams[paramToID] = threadID
 		}
 
-		respData, err := c.DoMultipartUpload(ctx, svcFile, uploadPath, "chunkContent", cleanName, chunkBytes, extra)
+		respData, err := c.doMultipartUploadWithQueries(
+			ctx,
+			svcFile,
+			uploadPath,
+			"chunkContent",
+			cleanName,
+			chunkBytes,
+			nil,
+			map[string]string{paramType: typeParam},
+			queryParams,
+		)
 		if err != nil {
 			return UploadResult{}, err
 		}
@@ -252,17 +269,31 @@ func (c *Client) UploadAttachmentStream(ctx context.Context, threadID, threadTyp
 	}
 
 	var parsed struct {
-		NormalURL string              `json:"normalUrl"`
-		HdURL     string              `json:"hdUrl"`
-		FileURL   string              `json:"fileUrl"`
-		URL       string              `json:"url"`
-		FileID    wire.FlexibleString `json:"fileId"`
+		NormalURL    string              `json:"normalUrl"`
+		HdURL        string              `json:"hdUrl"`
+		ThumbURL     string              `json:"thumbUrl"`
+		FileURL      string              `json:"fileUrl"`
+		URL          string              `json:"url"`
+		FileID       wire.FlexibleString `json:"fileId"`
+		PhotoID      wire.FlexibleString `json:"photoId"`
+		ClientFileID wire.FlexibleString `json:"clientFileId"`
 	}
 	if len(lastResp) > 0 {
 		_ = json.Unmarshal(lastResp, &parsed)
 	}
 	urlOut := firstNonEmptyStr(parsed.FileURL, parsed.HdURL, parsed.NormalURL, parsed.URL)
-	fileID := string(parsed.FileID)
+	rawFileID := strings.TrimSpace(string(parsed.FileID))
+	if rawFileID == "-1" {
+		rawFileID = ""
+	}
+	rawPhotoID := strings.TrimSpace(string(parsed.PhotoID))
+	if rawPhotoID == "-1" {
+		rawPhotoID = ""
+	}
+	fileID := firstNonEmptyStr(rawFileID, rawPhotoID)
+	if cfid := strings.TrimSpace(string(parsed.ClientFileID)); cfid != "" {
+		clientFileID = cfid
+	}
 
 	// Async file/video uploads deliver their final CDN URL via WS cmd 601 (act_type: "file")
 	// whenever the HTTP chunk upload ack does not immediately return a URL.
@@ -271,7 +302,8 @@ func (c *Client) UploadAttachmentStream(ctx context.Context, threadID, threadTyp
 		if err != nil {
 			return UploadResult{}, fmt.Errorf("%w: awaiting async upload callback", err)
 		}
-		wsRes, err := wsTr.AwaitUpload(ctx, clientFileID)
+		waitKey := firstNonEmptyStr(fileID, clientFileID)
+		wsRes, err := wsTr.AwaitUpload(ctx, waitKey)
 		if err != nil {
 			return UploadResult{}, err
 		}
@@ -285,6 +317,9 @@ func (c *Client) UploadAttachmentStream(ctx context.Context, threadID, threadTyp
 		FileID:       fileID,
 		ClientFileID: clientFileID,
 		FileURL:      urlOut,
+		NormalURL:    parsed.NormalURL,
+		HdURL:        parsed.HdURL,
+		ThumbURL:     parsed.ThumbURL,
 		FileName:     cleanName,
 		FileSize:     totalSize,
 		FileType:     fileType,
@@ -548,18 +583,18 @@ func (c *Client) SendLinkWithOptions(ctx context.Context, in SendLinkInput) (str
 		}
 	}
 	params := map[string]any{
-		"href":        href,
-		"msg":         msg,
-		paramTitle:    title,
-		"desc":        desc,
-		"thumb":       thumb,
-		paramSrc:      src,
-		paramType:     2,
-		paramMedia:    mediaStr,
-		paramClientID: cliTS,
-		paramTTL:      in.TTL,
-		"toId":        in.ThreadID,
-		"mentionInfo": "",
+		"href":         href,
+		"msg":          msg,
+		paramTitle:     title,
+		"desc":         desc,
+		"thumb":        thumb,
+		paramSrc:       src,
+		paramType:      2,
+		paramMedia:     mediaStr,
+		paramClientID:  cliTS,
+		paramTTL:       in.TTL,
+		paramToIDCamel: in.ThreadID,
+		"mentionInfo":  "",
 	}
 
 	path := "/api/message/link"
@@ -567,7 +602,7 @@ func (c *Client) SendLinkWithOptions(ctx context.Context, in SendLinkInput) (str
 	if in.ThreadType == threadTypeGroup {
 		path = "/api/group/sendlink"
 		svc = svcGroup
-		delete(params, "toId")
+		delete(params, paramToIDCamel)
 		delete(params, "mentionInfo")
 		params[paramGroupID] = in.ThreadID
 		if imei := c.Session().IMEI; imei != "" {
@@ -695,11 +730,11 @@ func (c *Client) SendCard(ctx context.Context, in SendCardInput) (string, error)
 		data, err = c.DoClassEncryptedPOSTExact(ctx, svcGroup, pathGroupForward, antiban.ClassWrite, in.ThreadID, nil, params)
 	} else {
 		params := map[string]any{
-			paramTTL:      in.TTL,
-			paramMsgType:  6,
-			paramClientID: cliID,
-			paramMsgInfo:  string(msgInfoJSON),
-			"toId":        in.ThreadID,
+			paramTTL:       in.TTL,
+			paramMsgType:   6,
+			paramClientID:  cliID,
+			paramMsgInfo:   string(msgInfoJSON),
+			paramToIDCamel: in.ThreadID,
 		}
 		data, err = c.DoClassEncryptedPOST(ctx, svcFile, pathMessageForward, antiban.ClassWrite, in.ThreadID, params)
 	}
@@ -820,47 +855,53 @@ func (c *Client) SendCustomSticker(ctx context.Context, in SendCustomStickerInpu
 		return "", err
 	}
 	extJSON, err := json.Marshal(map[string]any{
-		"sType":     0,
-		paramWidth:  in.Width,
-		paramHeight: in.Height,
+		"sSrcStr":  "",
+		"sSrcType": -1,
 	})
 	if err != nil {
 		return "", err
 	}
 	propsJSON, err := json.Marshal(map[string]any{
+		"subType": 0,
 		"color":   -1,
 		"size":    -1,
 		paramType: 3,
-		"subType": 0,
 		"ext":     string(extJSON),
 	})
 	if err != nil {
 		return "", err
 	}
 
-	cliID := newClientID()
+	clientID := nextClientTimestampID()
+	contentID := nextClientTimestampID()
+	cliID := strconv.FormatInt(clientID, 10)
 	path := "/api/message/photo_url"
 	params := map[string]any{
-		"oriUrl":      animatedURL,
-		"hdUrl":       animatedURL,
-		"thumbUrl":    thumbURL,
-		paramWidth:    in.Width,
-		paramHeight:   in.Height,
-		"webp":        string(webpJSON),
-		"jcp":         string(jcpJSON),
-		"properties":  string(propsJSON),
-		paramClientID: cliID,
-		paramTTL:      in.TTL,
-		paramToID:     threadID,
+		paramClientID:  clientID,
+		paramTitle:     "",
+		"oriUrl":       animatedURL,
+		"hdUrl":        animatedURL,
+		"thumbUrl":     thumbURL,
+		paramWidth:     in.Width,
+		paramHeight:    in.Height,
+		"thumb_width":  in.Width,
+		"thumb_height": in.Height,
+		"contentId":    contentID,
+		"webp":         string(webpJSON),
+		"jcp":          string(jcpJSON),
+		"properties":   string(propsJSON),
+		paramZSource:   -1,
+		paramTTL:       in.TTL,
+		paramToIDCamel: threadID,
 	}
 	if in.ThreadType == threadTypeGroup {
 		path = "/api/group/photo_url"
-		delete(params, paramToID)
+		delete(params, paramToIDCamel)
 		params[paramGroupID] = threadID
 		params["visibility"] = 0
 	}
 
-	data, err := c.DoClassEncryptedPOST(ctx, svcFile, path, antiban.ClassWrite, threadID, params)
+	data, err := c.DoClassEncryptedPOSTExact(ctx, svcFile, path, antiban.ClassWrite, threadID, map[string]string{paramNRetry: "0"}, params)
 	if err != nil {
 		return "", err
 	}

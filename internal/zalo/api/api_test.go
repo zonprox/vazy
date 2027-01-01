@@ -521,6 +521,20 @@ func TestUploadChunkingAndWSWaiterAndImageValidation(t *testing.T) {
 	var chunkCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/group/asyncfile/upload" {
+			if r.URL.Query().Get("type") != "11" {
+				http.Error(w, "missing group type=11", http.StatusBadRequest)
+				return
+			}
+			plain, err := crypto.DecryptSessionPayload(zpwEnk, r.URL.Query().Get("params"))
+			if err != nil {
+				http.Error(w, "invalid encrypted upload params", http.StatusBadRequest)
+				return
+			}
+			var p map[string]any
+			if err := json.Unmarshal(plain, &p); err != nil || p["grid"] != "g1" || p["jxl"] != float64(0) || p["isE2EE"] != float64(0) {
+				http.Error(w, "unexpected upload params", http.StatusBadRequest)
+				return
+			}
 			chunkCount.Add(1)
 			raw, _ := json.Marshal(map[string]any{"fileId": "f-pending"})
 			enc, _ := crypto.EncryptSessionPayload(zpwEnk, raw)
@@ -553,8 +567,14 @@ func TestUploadChunkingAndWSWaiterAndImageValidation(t *testing.T) {
 		t.Fatalf("expected ErrWSNotConnected without WSTransport, got %v", err)
 	}
 
-	// With WSTransport attached, chunked upload succeeds and resolves via AwaitUpload.
-	client.SetWSTransport(&mockWSTransport{})
+	// With WSTransport attached, chunked upload succeeds and resolves via AwaitUpload keyed by server fileId.
+	var awaitedKey string
+	client.SetWSTransport(&mockWSTransport{
+		uploadFn: func(_ context.Context, key string) (ws.UploadResult, error) {
+			awaitedKey = key
+			return ws.UploadResult{FileID: "f-pending", FileURL: "https://cdn.example/ws-file.pdf"}, nil
+		},
+	})
 	chunkCount.Store(0)
 	up, err := client.UploadAttachment(t.Context(), "g1", "group", "doc.pdf", payload)
 	if err != nil {
@@ -562,6 +582,9 @@ func TestUploadChunkingAndWSWaiterAndImageValidation(t *testing.T) {
 	}
 	if chunkCount.Load() != 2 {
 		t.Fatalf("expected 2 chunks, got %d", chunkCount.Load())
+	}
+	if awaitedKey != "f-pending" {
+		t.Fatalf("AwaitUpload key = %q, want f-pending", awaitedKey)
 	}
 	if up.FileURL != "https://cdn.example/ws-file.pdf" || up.FileID != "f-pending" {
 		t.Fatalf("unexpected async upload result: %+v", up)

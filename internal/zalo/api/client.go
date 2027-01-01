@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "golang.org/x/image/webp" // register WebP decoder for ReadImageDimensions
@@ -78,6 +79,7 @@ const (
 	attachmentTypeFile  = "file"
 
 	paramToID           = "toid"
+	paramToIDCamel      = "toId"
 	paramToUID          = "toUid"
 	paramGroupID        = "grid"
 	paramClientID       = "clientId"
@@ -550,6 +552,17 @@ func (c *Client) doMultipartUploadWithQuery(
 	extraFields map[string]string,
 	encryptedQueryParams map[string]any,
 ) (jsontext.Value, error) {
+	return c.doMultipartUploadWithQueries(ctx, serviceKey, path, fieldName, fileName, fileData, extraFields, nil, encryptedQueryParams)
+}
+
+func (c *Client) doMultipartUploadWithQueries(
+	ctx context.Context,
+	serviceKey, path, fieldName, fileName string,
+	fileData []byte,
+	extraFields map[string]string,
+	extraQuery map[string]string,
+	encryptedQueryParams map[string]any,
+) (jsontext.Value, error) {
 	if err := c.limiter.AcquireClass(ctx, antiban.ClassUpload, ""); err != nil {
 		return nil, err
 	}
@@ -587,6 +600,9 @@ func (c *Client) doMultipartUploadWithQuery(
 		return nil, err
 	}
 	q := u.Query()
+	for k, v := range extraQuery {
+		q.Set(k, v)
+	}
 	q.Set("zpw_ver", strconv.Itoa(apiVer))
 	q.Set("zpw_type", strconv.Itoa(apiType))
 	if len(encryptedQueryParams) > 0 {
@@ -769,8 +785,21 @@ func (c *Client) cacheSet(key string, value any) {
 	}
 }
 
+var clientTSSeq atomic.Int64
+
+func nextClientTimestampID() int64 {
+	for {
+		now := time.Now().UnixMilli()
+		prev := clientTSSeq.Load()
+		next := max(now, prev+1)
+		if clientTSSeq.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
 func newClientID() string {
-	return strconv.FormatInt(time.Now().UnixMilli(), 10)
+	return strconv.FormatInt(nextClientTimestampID(), 10)
 }
 
 func boolToInt(b bool) int {

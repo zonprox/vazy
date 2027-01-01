@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -676,5 +677,126 @@ func TestArchiver404And410MarkExpiredAndWatermarkUsesLifecycleContext(t *testing
 	}
 	if arch.watermarkRunning.Load() {
 		t.Fatal("watermark goroutine did not finish")
+	}
+}
+
+func TestCustomStickerArchivedPerAccountIsolatedFromGlobalStickers(t *testing.T) {
+	t.Parallel()
+
+	pngBytes := makeTestPNG(t, 16, 16, color.NRGBA{R: 12, G: 200, B: 140, A: 255})
+	const customStickerURL = "https://f40-zfcloud.zdn.vn/custom-anim-noext"
+	const customThumbURL = "https://f40-zfcloud.zdn.vn/custom-thumb-noext"
+
+	var fetches atomic.Int32
+	cert, pool := mustArchiveTestCert(t, "f40-zfcloud.zdn.vn")
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/custom-anim-noext":
+			fetches.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		case "/custom-thumb-noext":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	upstream.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	srvAddr := upstream.Listener.Addr().String()
+	fetcher := netguard.NewFetcherWithHooks(netguard.FetcherHooks{
+		RootCAs: pool,
+		LookupIP: func(_ context.Context, _ string, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+		DialAddr: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, srvAddr)
+		},
+	})
+
+	arch, db, mv, _ := newTestArchiveEnv(t, fetcher, 2)
+	arch.Start(t.Context())
+	defer func() { _ = arch.Stop(context.Background()) }()
+
+	const acctA = "acct-custom-a"
+	const acctB = "acct-custom-b"
+	seedAccountAndMessage(t, db, acctA, "msg-ca-1")
+	seedAccountAndMessage(t, db, acctB, "msg-cb-1")
+
+	att := zalo.AttachmentMeta{
+		Type:     "sticker",
+		URL:      customStickerURL,
+		ThumbURL: customThumbURL,
+		Payload:  map[string]any{"custom_sticker": true, "p_sticker_type": 1},
+	}
+	arch.EnqueueMessageMediaWithContext(t.Context(), zalo.MediaArchiveRequest{
+		AccountID:   acctA,
+		ThreadID:    "cloud-a",
+		MessageID:   "msg-ca-1",
+		Attachments: []zalo.AttachmentMeta{att},
+	})
+	arch.EnqueueMessageMediaWithContext(t.Context(), zalo.MediaArchiveRequest{
+		AccountID:   acctB,
+		ThreadID:    "cloud-b",
+		MessageID:   "msg-cb-1",
+		Attachments: []zalo.AttachmentMeta{att},
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var pending int
+		_ = db.SQL().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM media_blobs WHERE status IN ('pending', 'downloading')`).Scan(&pending)
+		if pending == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	_, urlHash, _ := canonicalizeHTTPSURL(customStickerURL)
+	var globalCount int
+	if err := db.SQL().QueryRowContext(t.Context(), `
+		SELECT COUNT(*) FROM media_blobs WHERE account_id = '' AND origin_url_hash = ?
+	`, urlHash).Scan(&globalCount); err != nil {
+		t.Fatalf("query global custom sticker blobs: %v", err)
+	}
+	if globalCount != 0 {
+		t.Fatalf("custom sticker must NOT be stored under global account_id='', got %d rows", globalCount)
+	}
+
+	for _, acct := range []string{acctA, acctB} {
+		var key, sha, status string
+		var sz int64
+		if err := db.SQL().QueryRowContext(t.Context(), `
+			SELECT storage_key, sha256, byte_size, status
+			FROM media_blobs
+			WHERE account_id = ? AND origin_url_hash = ? AND kind = 'sticker'
+		`, acct, urlHash).Scan(&key, &sha, &sz, &status); err != nil {
+			t.Fatalf("query isolated custom sticker blob for %s: %v", acct, err)
+		}
+		if status != "stored" {
+			t.Fatalf("account %s custom sticker status = %q, want stored", acct, status)
+		}
+		var out bytes.Buffer
+		if err := mv.ReadRange(t.Context(), key, acct, sha, sz, 0, -1, &out); err != nil {
+			t.Fatalf("vault ReadRange for %s failed: %v", acct, err)
+		}
+		other := acctB
+		if acct == acctB {
+			other = acctA
+		}
+		var bad bytes.Buffer
+		if err := mv.ReadRange(t.Context(), key, other, sha, sz, 0, -1, &bad); err == nil {
+			t.Fatalf("expected vault ReadRange for %s blob with %s AAD to fail", acct, other)
+		}
+	}
+	if fetches.Load() != 2 {
+		t.Fatalf("expected separate account-scoped fetches (2), got %d", fetches.Load())
 	}
 }

@@ -765,7 +765,11 @@ func (s *Server) handleSendCustomSticker(w http.ResponseWriter, r *http.Request)
 		s.writeZaloDomainError(w, "upload_failed", upErr)
 		return
 	}
-	if strings.TrimSpace(webpUpload.FileURL) == "" {
+	webpURL := strings.TrimSpace(webpUpload.NormalURL)
+	if webpURL == "" {
+		webpURL = strings.TrimSpace(webpUpload.FileURL)
+	}
+	if webpURL == "" {
 		writeError(w, http.StatusBadGateway, "upload_failed", "Uploaded sticker WebP returned empty URL")
 		return
 	}
@@ -775,14 +779,18 @@ func (s *Server) handleSendCustomSticker(w http.ResponseWriter, r *http.Request)
 		s.writeZaloDomainError(w, "upload_failed", upErr)
 		return
 	}
-	if strings.TrimSpace(thumbUpload.FileURL) == "" {
+	thumbURL := strings.TrimSpace(thumbUpload.NormalURL)
+	if thumbURL == "" {
+		thumbURL = strings.TrimSpace(thumbUpload.FileURL)
+	}
+	if thumbURL == "" {
 		writeError(w, http.StatusBadGateway, "upload_failed", "Uploaded sticker thumbnail returned empty URL")
 		return
 	}
 
 	zaloMsgID, err := s.zaloMgr.SendCustomSticker(r.Context(), accountID, threadID, threadType, zalo.SendCustomStickerRequest{
-		AnimatedWebPURL: webpUpload.FileURL,
-		StaticThumbURL:  thumbUpload.FileURL,
+		AnimatedWebPURL: webpURL,
+		StaticThumbURL:  thumbURL,
 		Width:           assets.Width,
 		Height:          assets.Height,
 		TTL:             ttlMs,
@@ -800,8 +808,8 @@ func (s *Server) handleSendCustomSticker(w http.ResponseWriter, r *http.Request)
 		r.Context(), accountID, threadID, threadType, zaloMsgID, kindSticker, "",
 		[]richMessageAttachment{{
 			Kind:     kindSticker,
-			URL:      webpUpload.FileURL,
-			ThumbURL: thumbUpload.FileURL,
+			URL:      webpURL,
+			ThumbURL: thumbURL,
 			MIME:     mimeImageWebP,
 			Width:    assets.Width,
 			Height:   assets.Height,

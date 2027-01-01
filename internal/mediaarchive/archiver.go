@@ -432,18 +432,19 @@ func (a *Archiver) EmergencyRescue(ctx context.Context, accountID string, messag
 			continue
 		}
 		var rawAtts []struct {
-			Kind        string `json:"kind"`
-			Type        string `json:"type"`
-			URL         string `json:"url"`
-			ThumbURL    string `json:"thumb_url"`
-			MIME        string `json:"mime_type"`
-			MIMEAlt     string `json:"mime"`
-			Width       int    `json:"width"`
-			Height      int    `json:"height"`
-			DurationMs  int    `json:"duration_ms"`
-			DurationAlt int    `json:"duration"`
-			StickerID   int    `json:"sticker_id"`
-			StickerCat  int    `json:"sticker_cat_id"`
+			Kind        string         `json:"kind"`
+			Type        string         `json:"type"`
+			URL         string         `json:"url"`
+			ThumbURL    string         `json:"thumb_url"`
+			MIME        string         `json:"mime_type"`
+			MIMEAlt     string         `json:"mime"`
+			Width       int            `json:"width"`
+			Height      int            `json:"height"`
+			DurationMs  int            `json:"duration_ms"`
+			DurationAlt int            `json:"duration"`
+			StickerID   int            `json:"sticker_id"`
+			StickerCat  int            `json:"sticker_cat_id"`
+			Payload     map[string]any `json:"payload"`
 		}
 		if json.Unmarshal([]byte(attsJSON), &rawAtts) != nil || len(rawAtts) == 0 {
 			continue
@@ -472,6 +473,7 @@ func (a *Archiver) EmergencyRescue(ctx context.Context, accountID string, messag
 				Duration:   d,
 				StickerID:  ra.StickerID,
 				StickerCat: ra.StickerCat,
+				Payload:    ra.Payload,
 			})
 		}
 		a.enqueueAttachments(ctx, accountID, mid, converted, true, true)
@@ -583,7 +585,7 @@ func (a *Archiver) enqueueAttachments(ctx context.Context, accountID, messageID 
 
 		if primaryKind != "" && primaryURL != "" {
 			scopeAcct := accountID
-			if primaryKind == kindSticker {
+			if primaryKind == kindSticker && isSharedCatalogSticker(att, primaryURL) {
 				scopeAcct = ""
 			}
 			a.ensureAndQueueBlob(ctx, accountID, messageID, idx, rolePrimary, scopeAcct, primaryKind, primaryURL, att.Width, att.Height, att.Duration, pinnedRecall, forceHigh, nowSec)
@@ -663,15 +665,15 @@ func (a *Archiver) ensureAndQueueBlob(
 		ON CONFLICT(message_id, attachment_index, role) DO UPDATE SET blob_id = excluded.blob_id
 	`, messageID, msgAccountID, attIndex, role, blobID)
 
-	// If global sticker already has a stored static_sticker sibling, link it directly to this message too.
+	// If this sticker scope already has a stored static_sticker sibling, link it directly to this message too.
 	if kind == kindSticker {
 		var staticBlobID, staticStatus string
 		if sErr := tx.QueryRowContext(ctx, `
 			SELECT id, status
 			FROM media_blobs
-			WHERE account_id = '' AND origin_url_hash = ? AND kind = 'sticker_static'
+			WHERE account_id = ? AND origin_url_hash = ? AND kind = 'sticker_static'
 			LIMIT 1
-		`, urlHash).Scan(&staticBlobID, &staticStatus); sErr == nil && staticBlobID != "" {
+		`, blobScopeAcct, urlHash).Scan(&staticBlobID, &staticStatus); sErr == nil && staticBlobID != "" {
 			if pinnedRecall {
 				_, _ = tx.ExecContext(ctx, `UPDATE media_blobs SET pinned_recall = 1, expires_at = 0 WHERE id = ?`, staticBlobID)
 			}
@@ -763,7 +765,7 @@ func (a *Archiver) handleJob(ctx context.Context, job archiveJob) {
 	}
 	if curStatus == statusStored {
 		if job.Kind == kindSticker {
-			a.ensureStaticStickerLinked(ctx, job.BlobID, job.OriginHash)
+			a.ensureStaticStickerLinked(ctx, job.BlobID, curScopeAcct, job.OriginHash)
 		}
 		return
 	}
@@ -777,7 +779,7 @@ func (a *Archiver) handleJob(ctx context.Context, job archiveJob) {
 	defer cancel()
 
 	if job.Kind == kindSticker {
-		a.processStickerJob(fetchCtx, job, st, pinned)
+		a.processStickerJob(fetchCtx, job, curScopeAcct, st, pinned)
 		return
 	}
 	a.processStandardMediaJob(fetchCtx, job, st, pinned)
@@ -846,7 +848,7 @@ func (a *Archiver) processStandardMediaJob(ctx context.Context, job archiveJob, 
 	a.triggerWatermarkAsync(ctx)
 }
 
-func (a *Archiver) processStickerJob(ctx context.Context, job archiveJob, st storage.StorageSettings, pinned bool) {
+func (a *Archiver) processStickerJob(ctx context.Context, job archiveJob, scopeAcct string, st storage.StorageSettings, pinned bool) {
 	maxBytes := int64(mediacodec.StickerAPNGMaxZIPBytes)
 	if imgCap := maxBytesForKind(st, kindImage); imgCap > 0 && imgCap < maxBytes {
 		maxBytes = imgCap
@@ -931,7 +933,7 @@ func (a *Archiver) processStickerJob(ctx context.Context, job archiveJob, st sto
 		return
 	}
 
-	sealedAnim, err := a.vault.SealStream(ctx, "", bytes.NewReader(animBytes))
+	sealedAnim, err := a.vault.SealStream(ctx, scopeAcct, bytes.NewReader(animBytes))
 	if err != nil {
 		a.markBlobFailed(ctx, job.BlobID, statusFailed, reasonStorageError)
 		return
@@ -946,7 +948,7 @@ func (a *Archiver) processStickerJob(ctx context.Context, job archiveJob, st sto
 	var staticSealed mediavault.SealedBlob
 	var hasStatic bool
 	if len(staticBytes) > 0 {
-		if sb, sErr := a.vault.SealStream(ctx, "", bytes.NewReader(staticBytes)); sErr == nil {
+		if sb, sErr := a.vault.SealStream(ctx, scopeAcct, bytes.NewReader(staticBytes)); sErr == nil {
 			staticSealed = sb
 			hasStatic = true
 		}
@@ -1001,7 +1003,7 @@ func (a *Archiver) processStickerJob(ctx context.Context, job archiveJob, st sto
 				id, account_id, sha256, origin_url_hash, origin_url, kind,
 				mime_type, byte_size, storage_backend, storage_key, status,
 				pinned_recall, created_at, last_accessed_at, expires_at
-			) VALUES (?, '', ?, ?, ?, 'sticker_static', 'image/png', ?, ?, ?, 'stored', ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, 'sticker_static', 'image/png', ?, ?, ?, 'stored', ?, ?, ?, ?)
 			ON CONFLICT(account_id, origin_url_hash, kind) DO UPDATE SET
 				sha256 = excluded.sha256,
 				mime_type = excluded.mime_type,
@@ -1012,16 +1014,16 @@ func (a *Archiver) processStickerJob(ctx context.Context, job archiveJob, st sto
 				failure_reason = '',
 				pinned_recall = MAX(media_blobs.pinned_recall, excluded.pinned_recall),
 				expires_at = CASE WHEN MAX(media_blobs.pinned_recall, excluded.pinned_recall) = 1 THEN ? ELSE excluded.expires_at END
-		`, staticBlobID, staticSealed.SHA256, job.OriginHash, job.OriginURL, staticSealed.PlaintextSize, backendName, staticSealed.StorageKey, pinnedInt, nowSec, nowSec, staticInitExp, staticRecalledExp)
+		`, staticBlobID, scopeAcct, staticSealed.SHA256, job.OriginHash, job.OriginURL, staticSealed.PlaintextSize, backendName, staticSealed.StorageKey, pinnedInt, nowSec, nowSec, staticInitExp, staticRecalledExp)
 		if err != nil {
 			return
 		}
 		var resolvedStaticID string
 		if qErr := tx.QueryRowContext(ctx, `
 			SELECT id FROM media_blobs
-			WHERE account_id = '' AND origin_url_hash = ? AND kind = 'sticker_static'
+			WHERE account_id = ? AND origin_url_hash = ? AND kind = 'sticker_static'
 			LIMIT 1
-		`, job.OriginHash).Scan(&resolvedStaticID); qErr == nil && resolvedStaticID != "" {
+		`, scopeAcct, job.OriginHash).Scan(&resolvedStaticID); qErr == nil && resolvedStaticID != "" {
 			if err := linkStaticStickerForAllPrimaryRefsTx(ctx, tx, job.BlobID, resolvedStaticID); err != nil {
 				return
 			}
@@ -1052,7 +1054,26 @@ func (a *Archiver) deleteUnreferencedSealedBlob(ctx context.Context, storageKey,
 	_ = a.vault.Backend().Delete(ctx, storageKey)
 }
 
-func (a *Archiver) ensureStaticStickerLinked(ctx context.Context, primaryBlobID, originHash string) {
+func isSharedCatalogSticker(att zalo.AttachmentMeta, rawURL string) bool {
+	if isCustom, _ := att.Payload["custom_sticker"].(bool); isCustom {
+		return false
+	}
+	if !mediacodec.IsZaloStickerAssetURL(rawURL) {
+		return false
+	}
+	if att.StickerID > 0 {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	p := strings.ToLower(u.Path)
+	return strings.Contains(p, "/api/emoticon/") || strings.HasPrefix(host, "stickers.")
+}
+
+func (a *Archiver) ensureStaticStickerLinked(ctx context.Context, primaryBlobID, scopeAcct, originHash string) {
 	tx, err := a.db.BeginImmediate(ctx)
 	if err != nil {
 		return
@@ -1062,9 +1083,9 @@ func (a *Archiver) ensureStaticStickerLinked(ctx context.Context, primaryBlobID,
 	var staticID string
 	if err := tx.QueryRowContext(ctx, `
 		SELECT id FROM media_blobs
-		WHERE account_id = '' AND origin_url_hash = ? AND kind = 'sticker_static' AND status = 'stored'
+		WHERE account_id = ? AND origin_url_hash = ? AND kind = 'sticker_static' AND status = 'stored'
 		LIMIT 1
-	`, originHash).Scan(&staticID); err != nil || staticID == "" {
+	`, scopeAcct, originHash).Scan(&staticID); err != nil || staticID == "" {
 		return
 	}
 	if err := linkStaticStickerForAllPrimaryRefsTx(ctx, tx, primaryBlobID, staticID); err != nil {

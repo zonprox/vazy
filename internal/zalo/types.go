@@ -226,6 +226,9 @@ type AttachmentResult struct {
 	FileID       string `json:"file_id,omitempty"`
 	ClientFileID string `json:"client_file_id,omitempty"`
 	FileURL      string `json:"file_url"`
+	NormalURL    string `json:"normal_url,omitempty"`
+	HdURL        string `json:"hd_url,omitempty"`
+	ThumbURL     string `json:"thumb_url,omitempty"`
 	FileName     string `json:"file_name"`
 	FileSize     int64  `json:"file_size"`
 	FileType     string `json:"file_type"`

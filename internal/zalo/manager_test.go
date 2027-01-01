@@ -964,16 +964,27 @@ func TestManagerWSPipelineEvents601AndAllNineDomainFacades(t *testing.T) {
 			writeEncryptedResp(w, zpwEnk, map[string]any{"msgId": "react-1"})
 		case "/api/message/asyncfile/upload":
 			var clientFileID string
+			if encParams := r.URL.Query().Get("params"); encParams != "" {
+				if dec, decErr := crypto.DecryptSessionPayload(zpwEnk, encParams); decErr == nil {
+					var p struct {
+						ClientID wire.FlexibleString `json:"clientId"`
+					}
+					if json.Unmarshal(dec, &p) == nil {
+						clientFileID = string(p.ClientID)
+					}
+				}
+			}
 			if mr, mrErr := r.MultipartReader(); mrErr == nil {
 				for {
 					part, pErr := mr.NextPart()
 					if pErr != nil {
 						break
 					}
-					if part.FormName() == "clientFileId" {
+					if clientFileID == "" && part.FormName() == "clientFileId" {
 						b, _ := io.ReadAll(io.LimitReader(part, 256))
 						clientFileID = string(b)
 					}
+					_, _ = io.Copy(io.Discard, part)
 					_ = part.Close()
 				}
 			}

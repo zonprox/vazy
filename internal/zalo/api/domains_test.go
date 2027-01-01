@@ -8,6 +8,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1743,6 +1744,8 @@ func TestSendCustomStickerWireFormat(t *testing.T) {
 	var (
 		userParams  map[string]any
 		groupParams map[string]any
+		userNRetry  string
+		groupNRetry string
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1765,9 +1768,11 @@ func TestSendCustomStickerWireFormat(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/message/photo_url":
 			userParams = payload
+			userNRetry = r.URL.Query().Get("nretry")
 			respondEnc(w, zpwEnk, map[string]any{"msgId": "cstick-u-1"})
 		case "/api/group/photo_url":
 			groupParams = payload
+			groupNRetry = r.URL.Query().Get("nretry")
 			respondEnc(w, zpwEnk, map[string]any{"msgId": "cstick-g-1"})
 		default:
 			http.NotFound(w, r)
@@ -1829,9 +1834,15 @@ func TestSendCustomStickerWireFormat(t *testing.T) {
 	if err != nil || uMsgID != "cstick-u-1" {
 		t.Fatalf("SendCustomSticker(user) = (%q, %v)", uMsgID, err)
 	}
-	if userParams["toid"] != "u-10" || userParams["oriUrl"] != "https://f.zdn.vn/sticker.webp" ||
+	if userNRetry != "0" {
+		t.Fatalf("1-1 photo_url nretry = %q, want 0", userNRetry)
+	}
+	if userParams["toId"] != "u-10" || userParams["oriUrl"] != "https://f.zdn.vn/sticker.webp" ||
 		userParams["hdUrl"] != "https://f.zdn.vn/sticker.webp" || userParams["thumbUrl"] != "https://f.zdn.vn/thumb.png" {
 		t.Fatalf("unexpected 1-1 photo_url params: %+v", userParams)
+	}
+	if _, hasLowerToID := userParams["toid"]; hasLowerToID {
+		t.Fatalf("1-1 photo_url must use camelCase toId, not lowercase toid: %+v", userParams)
 	}
 	if _, hasGrid := userParams["grid"]; hasGrid {
 		t.Fatalf("1-1 photo_url must not set grid: %+v", userParams)
@@ -1839,6 +1850,19 @@ func TestSendCustomStickerWireFormat(t *testing.T) {
 
 	verifyStickerPayload := func(label string, params map[string]any) {
 		t.Helper()
+		if _, hasIMEI := params["imei"]; hasIMEI {
+			t.Fatalf("%s: photo_url must not auto-inject imei: %+v", label, params)
+		}
+		if params["title"] != "" || params["zsource"] != float64(-1) ||
+			params["thumb_width"] != float64(256) || params["thumb_height"] != float64(128) {
+			t.Fatalf("%s: missing expected metadata fields: %+v", label, params)
+		}
+		clientIDVal, okClient := params["clientId"].(float64)
+		contentIDVal, okContent := params["contentId"].(float64)
+		if !okClient || !okContent || clientIDVal <= 0 || contentIDVal <= 0 || contentIDVal == clientIDVal {
+			t.Fatalf("%s: expected distinct positive numeric clientId and contentId, got clientId=%#v contentId=%#v", label, params["clientId"], params["contentId"])
+		}
+
 		webpStr, ok := params["webp"].(string)
 		if !ok {
 			t.Fatalf("%s: webp must be JSON string, got %#v", label, params["webp"])
@@ -1874,18 +1898,27 @@ func TestSendCustomStickerWireFormat(t *testing.T) {
 			t.Fatalf("%s: properties must be JSON string, got %#v", label, params["properties"])
 		}
 		var propsObj struct {
-			Type int    `json:"type"`
-			Ext  string `json:"ext"`
+			SubType int    `json:"subType"`
+			Color   int    `json:"color"`
+			Size    int    `json:"size"`
+			Type    int    `json:"type"`
+			Ext     string `json:"ext"`
 		}
 		if err := json.Unmarshal([]byte(propsStr), &propsObj); err != nil {
 			t.Fatalf("%s: unmarshal properties: %v", label, err)
 		}
-		if propsObj.Type != 3 || !strings.HasPrefix(propsObj.Ext, "{") {
+		if propsObj.Type != 3 || propsObj.SubType != 0 || propsObj.Color != -1 || propsObj.Size != -1 || !strings.HasPrefix(propsObj.Ext, "{") {
 			t.Fatalf("%s: unexpected properties JSON: %+v", label, propsObj)
 		}
-		var extObj map[string]any
+		var extObj struct {
+			SSrcStr  string `json:"sSrcStr"`
+			SSrcType int    `json:"sSrcType"`
+		}
 		if err := json.Unmarshal([]byte(propsObj.Ext), &extObj); err != nil {
 			t.Fatalf("%s: properties.ext must be valid JSON string: %v", label, err)
+		}
+		if extObj.SSrcStr != "" || extObj.SSrcType != -1 {
+			t.Fatalf("%s: unexpected properties.ext JSON: %+v", label, extObj)
 		}
 	}
 	verifyStickerPayload("1-1", userParams)
@@ -1902,11 +1935,143 @@ func TestSendCustomStickerWireFormat(t *testing.T) {
 	if err != nil || gMsgID != "cstick-g-1" {
 		t.Fatalf("SendCustomSticker(group) = (%q, %v)", gMsgID, err)
 	}
+	if groupNRetry != "0" {
+		t.Fatalf("group photo_url nretry = %q, want 0", groupNRetry)
+	}
 	if groupParams["grid"] != "g-20" || groupParams["visibility"] != float64(0) {
 		t.Fatalf("unexpected group photo_url params: %+v", groupParams)
 	}
-	if _, hasToID := groupParams["toid"]; hasToID {
+	if _, hasToID := groupParams["toId"]; hasToID {
+		t.Fatalf("group photo_url must not set toId: %+v", groupParams)
+	}
+	if _, hasLowerToID := groupParams["toid"]; hasLowerToID {
 		t.Fatalf("group photo_url must not set toid: %+v", groupParams)
 	}
 	verifyStickerPayload("group", groupParams)
+}
+
+func TestUploadAttachmentEncryptedQueryWireFormat(t *testing.T) {
+	t.Parallel()
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	type capturedUpload struct {
+		path       string
+		queryType  string
+		params     map[string]any
+		formFields int
+		hasChunk   bool
+	}
+	var got []capturedUpload
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plain, err := crypto.DecryptSessionPayload(zpwEnk, r.URL.Query().Get("params"))
+		if err != nil {
+			http.Error(w, "missing/invalid encrypted query params: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		var params map[string]any
+		if err := json.Unmarshal(plain, &params); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mr, err := r.MultipartReader()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var (
+			formFields int
+			hasChunk   bool
+		)
+		for {
+			part, pErr := mr.NextPart()
+			if errors.Is(pErr, io.EOF) {
+				break
+			}
+			if pErr != nil {
+				http.Error(w, pErr.Error(), http.StatusBadRequest)
+				return
+			}
+			if part.FormName() == "chunkContent" {
+				hasChunk = true
+			} else {
+				formFields++
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(part, 1<<20))
+			_ = part.Close()
+		}
+		got = append(got, capturedUpload{
+			path:       r.URL.Path,
+			queryType:  r.URL.Query().Get("type"),
+			params:     params,
+			formFields: formFields,
+			hasChunk:   hasChunk,
+		})
+		respondEnc(w, zpwEnk, map[string]any{
+			"normalUrl":    "https://f40-zfcloud.zdn.vn/anim-normal",
+			"hdUrl":        "https://f40-zfcloud.zdn.vn/anim-hd",
+			"thumbUrl":     "https://f40-zfcloud.zdn.vn/anim-thumb",
+			"photoId":      "pid-123",
+			"clientFileId": "cfid-456",
+		})
+	}))
+	defer srv.Close()
+
+	limiter := antiban.NewLimiter(antiban.Config{Capacity: 50, RefillPerSecond: 50})
+	client, err := NewClient(srv.Client(), limiter, auth.PersistedSession{
+		UID:      "self-1",
+		IMEI:     "imei-upload",
+		ZpwEnk:   zpwEnk,
+		Language: "vi",
+		ServiceMapV3: map[string][]string{
+			svcFile: {srv.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	userRes, err := client.UploadAttachment(t.Context(), "u-55", "user", "sticker.webp", []byte("RIFF\x00\x00\x00\x00WEBP"))
+	if err != nil {
+		t.Fatalf("UploadAttachment(user): %v", err)
+	}
+	if userRes.NormalURL != "https://f40-zfcloud.zdn.vn/anim-normal" ||
+		userRes.HdURL != "https://f40-zfcloud.zdn.vn/anim-hd" ||
+		userRes.FileID != "pid-123" ||
+		userRes.ClientFileID != "cfid-456" {
+		t.Fatalf("unexpected user UploadResult: %+v", userRes)
+	}
+
+	groupRes, err := client.UploadAttachment(t.Context(), "g-77", "group", "sticker.webp", []byte("RIFF\x00\x00\x00\x00WEBP"))
+	if err != nil {
+		t.Fatalf("UploadAttachment(group): %v", err)
+	}
+	if groupRes.NormalURL != "https://f40-zfcloud.zdn.vn/anim-normal" {
+		t.Fatalf("unexpected group UploadResult: %+v", groupRes)
+	}
+
+	if len(got) != 2 {
+		t.Fatalf("expected 2 uploads, got %d", len(got))
+	}
+	uCap, gCap := got[0], got[1]
+	if uCap.path != "/api/message/photo_original/upload" || uCap.queryType != "2" || uCap.formFields != 0 || !uCap.hasChunk {
+		t.Fatalf("unexpected user upload capture: %+v", uCap)
+	}
+	if uCap.params["toid"] != "u-55" || uCap.params["jxl"] != float64(0) || uCap.params["isE2EE"] != float64(0) ||
+		uCap.params["chunkId"] != float64(1) || uCap.params["totalChunk"] != float64(1) || uCap.params["imei"] != "imei-upload" {
+		t.Fatalf("unexpected user upload encrypted params: %+v", uCap.params)
+	}
+	if cid, ok := uCap.params["clientId"].(float64); !ok || cid <= 0 {
+		t.Fatalf("expected positive numeric clientId in upload params, got %#v", uCap.params["clientId"])
+	}
+
+	if gCap.path != "/api/group/photo_original/upload" || gCap.queryType != "11" || gCap.formFields != 0 || !gCap.hasChunk {
+		t.Fatalf("unexpected group upload capture: %+v", gCap)
+	}
+	if gCap.params["grid"] != "g-77" || gCap.params["jxl"] != float64(0) || gCap.params["isE2EE"] != float64(0) {
+		t.Fatalf("unexpected group upload encrypted params: %+v", gCap.params)
+	}
+	if _, hasToID := gCap.params["toid"]; hasToID {
+		t.Fatalf("group upload must not set toid: %+v", gCap.params)
+	}
 }
