@@ -109,10 +109,11 @@ type Server struct {
 	qrMu       sync.RWMutex
 	qrSessions map[string]qrSessionState
 
-	uploadMu         sync.Mutex
-	uploadSlots      map[string]chan struct{}
-	globalUploadSem  chan struct{}
-	customStickerSem chan struct{}
+	uploadMu              sync.Mutex
+	uploadSlots           map[string]chan struct{}
+	globalUploadSem       chan struct{}
+	customStickerSem      chan struct{}
+	customStickerFetchSem chan struct{}
 
 	previewSem chan struct{}
 
@@ -236,6 +237,7 @@ func New(deps Dependencies) (*Server, error) {
 		uploadSlots:           make(map[string]chan struct{}),
 		globalUploadSem:       make(chan struct{}, maxConcurrentUploadsGlobal),
 		customStickerSem:      make(chan struct{}, mediacodec.CustomStickerEncodeConcurrency),
+		customStickerFetchSem: make(chan struct{}, maxConcurrentStickerURLFetches),
 		previewSem:            make(chan struct{}, 2),
 		blobTouchPending:      make(map[string]int64),
 		blobTouchLast:         make(map[string]int64),
@@ -481,11 +483,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-link", s.authedMutationAPI(s.handleSendLink))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-sticker", s.authedMutationAPI(s.handleSendSticker))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-custom-sticker", s.authedMultipartOrJSONAPI(s.handleSendCustomSticker))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/custom-sticker/preview", s.authedMutationAPI(s.handlePreviewCustomStickerURL))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-card", s.authedMutationAPI(s.handleSendCard))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-bank-card", s.authedMutationAPI(s.handleSendBankCard))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/send-gif", s.authedMutationAPI(s.handleSendGIF))
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/threads/{tid}/messages/{mid}/status", s.authedAPI(s.handleGetMessageStatus))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/messages/forward", s.authedMutationAPI(s.handleForwardMessage))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/messages/bulk-delete", s.authedMutationAPI(s.handleBulkDeleteMessages))
+	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/threads/{tid}/messages/bulk-undo", s.authedMutationAPI(s.handleBulkUndoMessages))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/messages/{mid}/reaction", s.authedMutationAPI(s.handleAddReaction))
 	s.mux.HandleFunc("POST /api/v1/zalo/accounts/{id}/messages/{mid}/undo", s.authedMutationAPI(s.handleUndoMessage))
 	s.mux.HandleFunc("DELETE /api/v1/zalo/accounts/{id}/messages/{mid}", s.authedMutationAPI(s.handleDeleteMessage))
@@ -549,7 +554,7 @@ func (s *Server) registerRoutes() {
 	s.preMux.HandleFunc("POST /api/v1/zalo/accounts/{id}/groups/link/join", s.authedMutationAPI(s.handleJoinGroupLink))
 	s.preMux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		s.applyAPISecurityHeaders(w, r)
-		writeError(w, http.StatusNotFound, "not_found", "API route not found")
+		writeError(w, http.StatusNotFound, errCodeNotFound, "API route not found")
 	})
 	s.mux.HandleFunc("GET /api/v1/zalo/accounts/{id}/groups/{gid}", s.authedAPI(s.handleGetGroupDetail))
 	s.mux.HandleFunc("PATCH /api/v1/zalo/accounts/{id}/groups/{gid}", s.authedMutationAPI(s.handleUpdateGroup))
@@ -675,11 +680,11 @@ func (s *Server) registerRoutes() {
 	// Guard unknown /api/ and /webhooks/ routes from falling through to SPA HTML
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		s.applyAPISecurityHeaders(w, r)
-		writeError(w, http.StatusNotFound, "not_found", "API route not found")
+		writeError(w, http.StatusNotFound, errCodeNotFound, "API route not found")
 	})
 	s.mux.HandleFunc("/webhooks/", func(w http.ResponseWriter, r *http.Request) {
 		s.applyAPISecurityHeaders(w, r)
-		writeError(w, http.StatusNotFound, "not_found", "Webhook route not found")
+		writeError(w, http.StatusNotFound, errCodeNotFound, "Webhook route not found")
 	})
 
 	// Embedded SPA static assets + index.html fallback

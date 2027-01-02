@@ -423,8 +423,8 @@ func TestUndoMessageAndDeleteMessageRecallPinning(t *testing.T) {
 		INSERT INTO messages (id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, msg_type, content_text, is_self, sent_at, created_at)
 		VALUES
 		  ('row-u1', ?, ?, 'zm-u1', 'cli-u1', ?, 'text', 'Draft offer', 1, 1700000050000, ?),
-		  ('row-u2', ?, ?, 'zm-u2', 'cli-u2', ?, 'text', 'Older msg', 1, 1700000040000, ?)
-	`, acctID, groupID, selfUID, nowSec, acctID, groupID, selfUID, nowSec); err != nil {
+		  ('row-u2', ?, ?, 'zm-u2', '1700000040000', 'uid-member-2', 'text', 'Older msg', 0, 1700000040000, ?)
+	`, acctID, groupID, selfUID, nowSec, acctID, groupID, nowSec); err != nil {
 		t.Fatalf("seed messages: %v", err)
 	}
 	if _, err := db.SQL().ExecContext(t.Context(), `
@@ -466,13 +466,13 @@ func TestUndoMessageAndDeleteMessageRecallPinning(t *testing.T) {
 		t.Fatalf("conversation state mismatch: preview=%q recalled=%d err=%v", lastPreview, lastRecalled, err)
 	}
 
-	// DeleteMessage(OnlyMe: false) on zm-u2 also persists recall metadata.
+	// DeleteMessage(OnlyMe: false) on another group member's message (zm-u2) also persists recall metadata.
 	if err := mgr.DeleteMessage(t.Context(), acctID, DeleteMessageRequest{
 		ThreadID:   groupID,
 		ThreadType: "group",
 		MsgID:      "zm-u2",
-		CliMsgID:   "cli-u2",
-		OwnerUID:   selfUID,
+		CliMsgID:   "1700000040000",
+		OwnerUID:   "uid-member-2",
 		OnlyMe:     false,
 	}); err != nil {
 		t.Fatalf("DeleteMessage(OnlyMe:false): %v", err)

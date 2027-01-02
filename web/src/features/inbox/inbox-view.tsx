@@ -5,19 +5,24 @@ import {
   ArrowLeftIcon,
   BotIcon,
   BotOffIcon,
+  CheckSquareIcon,
   ChevronRightIcon,
   CirclePauseIcon,
   CirclePlayIcon,
   CloudIcon,
+  CopyIcon,
   EyeIcon,
+  ForwardIcon,
   HistoryIcon,
   MessageSquareIcon,
+  PanelLeftIcon,
   PanelRightIcon,
   PinIcon,
   RefreshCwIcon,
   SearchIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
+  TrashIcon,
   TriangleAlertIcon,
   Undo2Icon,
   XIcon,
@@ -27,7 +32,9 @@ import {
   AccountReconnectBanner,
   isReconnectBannerAccount,
 } from "@/components/account-reconnect-banner";
+import { BulkSelectionBar } from "@/components/bulk-selection-bar";
 import { ContactName, formatContactNameText } from "@/components/contact-name";
+import { useCopyToClipboard } from "@/components/copy-button";
 import { FormattedTimestamp } from "@/components/copyable-table-row";
 import { LoadErrorAlert } from "@/components/load-error-alert";
 import { SectionLoadingSkeleton } from "@/components/loading-state";
@@ -65,6 +72,7 @@ import {
 } from "@/components/ui/drawer";
 import {
   Empty,
+  EmptyContent,
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
@@ -175,6 +183,7 @@ import {
   inferAttachmentKind,
   normalizeEpochMs,
   resolveMentionPayload,
+  resolveMyCloudDisplayName,
   resolveThreadBucket,
   type ComposerModalKind,
   type ConfirmActionState,
@@ -630,6 +639,24 @@ export default function InboxView() {
   const [onlineByAccountUser, setOnlineByAccountUser] = React.useState<Record<string, boolean>>({});
   const [typingByThreadKey, setTypingByThreadKey] = React.useState<Record<string, TypingState>>({});
   const [mobileThreadsOpen, setMobileThreadsOpen] = React.useState(false);
+  const [threadListOpen, setThreadListOpen] = React.useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("vazy:inbox:thread-list-open") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  React.useEffect(() => {
+    try {
+      window.localStorage.setItem("vazy:inbox:thread-list-open", threadListOpen ? "1" : "0");
+    } catch {
+      // Ignore storage quota or private-mode restrictions.
+    }
+  }, [threadListOpen]);
+  const [selectMode, setSelectMode] = React.useState(false);
+  const [selectedMsgIds, setSelectedMsgIds] = React.useState<Set<string>>(() => new Set());
+  const lastSelectedMsgIdRef = React.useRef<string | null>(null);
+  const { copy: copyBulkText } = useCopyToClipboard();
   const [loadingThreads, setLoadingThreads] = React.useState(
     () => getCached<InboxThreadDTO[]>(initialThreadsKey) === null,
   );
@@ -3860,6 +3887,49 @@ export default function InboxView() {
     ],
   );
 
+  const handleSendCustomStickerUrl = React.useCallback(
+    async (url: string) => {
+      const cur = selectedThreadRef.current;
+      if (!cur) return;
+      const { account_id: aid, thread_id: tid } = cur;
+      try {
+        const res = await zaloApi.inbox.sendCustomStickerUrl(aid, tid, {
+          url,
+          ...(ttlMs > 0 ? { ttl_ms: ttlMs } : {}),
+        });
+        upsertMessageInThreadStateAndCache(aid, tid, res.message);
+        patchThreadAfterSend(
+          aid,
+          tid,
+          res.message.content_text || t.inbox.stickerLabel,
+          res.message.sent_at,
+        );
+        if (activeThreadKeyRef.current === `${aid}:${tid}`) {
+          setTtlMs(0);
+          if (isDetachedWindowRef.current) {
+            void handleBackToLatest();
+          }
+        }
+        toast.add({ title: t.inbox.customStickerSentToast, type: "success" });
+      } catch (err) {
+        toast.add({
+          title: err instanceof Error && err.message ? err.message : t.inbox.customStickerError,
+          type: "error",
+        });
+        throw err;
+      }
+    },
+    [
+      ttlMs,
+      upsertMessageInThreadStateAndCache,
+      patchThreadAfterSend,
+      handleBackToLatest,
+      t.inbox.stickerLabel,
+      t.inbox.customStickerSentToast,
+      t.inbox.customStickerError,
+    ],
+  );
+
   const handleSendGif = async (gif: GiphyGifDTO) => {
     if (!selectedThread) return;
     const { account_id: aid, thread_id: tid } = selectedThread;
@@ -4502,7 +4572,8 @@ export default function InboxView() {
       threadId: m.thread_id || cur.thread_id,
       threadType: cur.thread_type,
       message: m,
-      onlyMe,
+      onlyMe: Boolean(cur.is_my_cloud) ? true : onlyMe,
+      isMyCloud: Boolean(cur.is_my_cloud),
     });
   }, []);
 
@@ -4848,6 +4919,107 @@ export default function InboxView() {
         );
         break;
       }
+      case "bulk_delete_messages": {
+        const { accountId: aid, threadId: tid } = state;
+        const msgIds = state.messages.map((m) => m.zalo_msg_id || m.id);
+        const res = await zaloApi.inbox.bulkDeleteMessages(aid, tid, {
+          msg_ids: msgIds,
+          only_me: state.onlyMe,
+        });
+        const succeededWireIds = new Set(res.succeeded_ids);
+        const succeededLocalIds = new Set<string>();
+        for (const m of state.messages) {
+          if (succeededWireIds.has(m.zalo_msg_id || m.id) || succeededWireIds.has(m.id)) {
+            succeededLocalIds.add(m.id);
+          }
+        }
+        if (succeededLocalIds.size > 0) {
+          patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+            prev.filter((m) => !succeededLocalIds.has(m.id)),
+          );
+          setSelectedMsgIds((prev) => {
+            const next = new Set(prev);
+            for (const id of succeededLocalIds) next.delete(id);
+            return next;
+          });
+        }
+        if (res.failed.length === 0) {
+          setSelectMode(false);
+          setSelectedMsgIds(new Set());
+          lastSelectedMsgIdRef.current = null;
+          toast.add({
+            title: interpolate(t.inbox.bulkDeletedToast, {
+              count: formatNumber(succeededLocalIds.size, locale),
+            }),
+            type: "success",
+          });
+        } else {
+          toast.add({
+            title: interpolate(t.inbox.bulkPartialToast, {
+              succeeded: formatNumber(succeededLocalIds.size, locale),
+              failed: formatNumber(res.failed.length, locale),
+            }),
+            type: "warning",
+          });
+        }
+        return;
+      }
+      case "bulk_undo_messages": {
+        const { accountId: aid, threadId: tid } = state;
+        const msgIds = state.messages.map((m) => m.zalo_msg_id || m.id);
+        const res = await zaloApi.inbox.bulkUndoMessages(aid, tid, {
+          msg_ids: msgIds,
+        });
+        const succeededWireIds = new Set(res.succeeded_ids);
+        const succeededLocalIds = new Set<string>();
+        for (const m of state.messages) {
+          if (succeededWireIds.has(m.zalo_msg_id || m.id) || succeededWireIds.has(m.id)) {
+            succeededLocalIds.add(m.id);
+          }
+        }
+        if (succeededLocalIds.size > 0) {
+          const recalledAt = Date.now();
+          patchMessagesInThreadStateAndCache(aid, tid, (prev) =>
+            prev.map((m) => {
+              if (!succeededLocalIds.has(m.id)) return m;
+              const isEnc = Boolean(m.is_encrypted || m.msg_type === "e2ee");
+              const hasContent =
+                !isEnc && (m.content_text.trim().length > 0 || (m.attachments?.length ?? 0) > 0);
+              return {
+                ...m,
+                is_recalled: true,
+                recalled_at: recalledAt,
+                recall_preserved: hasContent,
+              };
+            }),
+          );
+          setSelectedMsgIds((prev) => {
+            const next = new Set(prev);
+            for (const id of succeededLocalIds) next.delete(id);
+            return next;
+          });
+        }
+        if (res.failed.length === 0) {
+          setSelectMode(false);
+          setSelectedMsgIds(new Set());
+          lastSelectedMsgIdRef.current = null;
+          toast.add({
+            title: interpolate(t.inbox.bulkRecalledToast, {
+              count: formatNumber(succeededLocalIds.size, locale),
+            }),
+            type: "success",
+          });
+        } else {
+          toast.add({
+            title: interpolate(t.inbox.bulkPartialToast, {
+              succeeded: formatNumber(succeededLocalIds.size, locale),
+              failed: formatNumber(res.failed.length, locale),
+            }),
+            type: "warning",
+          });
+        }
+        return;
+      }
       case "block_user":
         await zaloApi.contacts.blockUser(state.accountId, state.userId);
         invalidateCache(`inbox:details:contact:${state.accountId}:${state.userId}`);
@@ -5047,6 +5219,247 @@ export default function InboxView() {
     );
   }, [selectedThread, activeGroupDetail, accounts]);
 
+  const selectableMessages = React.useMemo(
+    () => messages.filter((m) => m.msg_type !== "group_event" && !m.is_deleted_local),
+    [messages],
+  );
+
+  // Reset multi-select when switching conversations.
+  React.useEffect(() => {
+    setSelectMode(false);
+    setSelectedMsgIds(new Set());
+    lastSelectedMsgIdRef.current = null;
+  }, [selectedKey]);
+
+  // Prune stale message IDs when messages update.
+  React.useEffect(() => {
+    if (selectedMsgIds.size === 0) return;
+    const valid = new Set(selectableMessages.map((m) => m.id));
+    setSelectedMsgIds((prev) => {
+      let changed = false;
+      for (const id of prev) {
+        if (!valid.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, [selectableMessages, selectedMsgIds.size]);
+
+  // Exit multi-select on Escape when no modal/dialog overlay is open.
+  React.useEffect(() => {
+    if (!selectMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === "Escape" &&
+        !composerModal &&
+        !confirmAction &&
+        !lightboxItem &&
+        !previewDocItem
+      ) {
+        setSelectMode(false);
+        setSelectedMsgIds(new Set());
+        lastSelectedMsgIdRef.current = null;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectMode, composerModal, confirmAction, lightboxItem, previewDocItem]);
+
+  const selectedMessages = React.useMemo(
+    () => selectableMessages.filter((m) => selectedMsgIds.has(m.id)),
+    [selectableMessages, selectedMsgIds],
+  );
+
+  const copyableSelected = React.useMemo(
+    () =>
+      selectedMessages.filter(
+        (m) =>
+          !m.is_encrypted &&
+          m.msg_type !== "e2ee" &&
+          (!m.is_recalled || chatSettings.preserve_recalled) &&
+          m.content_text.trim().length > 0,
+      ),
+    [selectedMessages, chatSettings.preserve_recalled],
+  );
+
+  const forwardableSelected = React.useMemo(
+    () =>
+      selectedMessages.filter(
+        (m) =>
+          !m.is_encrypted &&
+          m.msg_type !== "e2ee" &&
+          !m.is_recalled &&
+          m.content_text.trim().length > 0,
+      ),
+    [selectedMessages],
+  );
+
+  const undoableSelected = React.useMemo(
+    () =>
+      selectedIsMyCloud
+        ? []
+        : selectedMessages.filter((m) => m.is_self && !m.is_recalled && !m.is_deleted_local),
+    [selectedIsMyCloud, selectedMessages],
+  );
+
+  const deletableSelected = React.useMemo(
+    () => selectedMessages.filter((m) => !m.is_deleted_local),
+    [selectedMessages],
+  );
+
+  const allVisibleMsgsSelected =
+    selectableMessages.length > 0 && selectedMessages.length === selectableMessages.length;
+  const someVisibleMsgsSelected =
+    selectedMessages.length > 0 && selectedMessages.length < selectableMessages.length;
+
+  const handleToggleSelectMessage = React.useCallback(
+    (msg: MessageDTO, shiftKey: boolean) => {
+      if (msg.is_deleted_local || msg.msg_type === "group_event") return;
+      setSelectedMsgIds((prev) => {
+        const next = new Set(prev);
+        if (shiftKey && lastSelectedMsgIdRef.current) {
+          const anchorIdx = selectableMessages.findIndex(
+            (m) => m.id === lastSelectedMsgIdRef.current,
+          );
+          const targetIdx = selectableMessages.findIndex((m) => m.id === msg.id);
+          if (anchorIdx !== -1 && targetIdx !== -1) {
+            const start = Math.min(anchorIdx, targetIdx);
+            const end = Math.max(anchorIdx, targetIdx);
+            const shouldSelect = !prev.has(msg.id);
+            for (let i = start; i <= end; i += 1) {
+              const item = selectableMessages[i];
+              if (!item) continue;
+              if (shouldSelect) next.add(item.id);
+              else next.delete(item.id);
+            }
+            return next;
+          }
+        }
+        if (next.has(msg.id)) next.delete(msg.id);
+        else next.add(msg.id);
+        return next;
+      });
+      lastSelectedMsgIdRef.current = msg.id;
+    },
+    [selectableMessages],
+  );
+
+  const handleStartSelectMessage = React.useCallback((msg: MessageDTO) => {
+    if (msg.is_deleted_local || msg.msg_type === "group_event") return;
+    setSelectMode(true);
+    setSelectedMsgIds(new Set([msg.id]));
+    lastSelectedMsgIdRef.current = msg.id;
+  }, []);
+
+  const handleToggleSelectAllMessages = React.useCallback(() => {
+    if (allVisibleMsgsSelected) {
+      setSelectedMsgIds(new Set());
+      lastSelectedMsgIdRef.current = null;
+    } else {
+      setSelectedMsgIds(new Set(selectableMessages.map((m) => m.id)));
+      lastSelectedMsgIdRef.current =
+        selectableMessages[selectableMessages.length - 1]?.id ?? null;
+    }
+  }, [allVisibleMsgsSelected, selectableMessages]);
+
+  const handleClearMessageSelection = React.useCallback(() => {
+    setSelectedMsgIds(new Set());
+    lastSelectedMsgIdRef.current = null;
+  }, []);
+
+  const handleExitSelectMode = React.useCallback(() => {
+    setSelectMode(false);
+    setSelectedMsgIds(new Set());
+    lastSelectedMsgIdRef.current = null;
+  }, []);
+
+  const handleBulkCopyMessages = React.useCallback(async () => {
+    if (copyableSelected.length === 0) {
+      toast.add({ title: t.inbox.bulkNoCopyableWarning, type: "warning" });
+      return;
+    }
+    const text =
+      copyableSelected.length === 1
+        ? copyableSelected[0]!.content_text
+        : copyableSelected
+            .map((m) => {
+              const sender = m.is_self
+                ? t.inbox.youLabel
+                : formatContactNameText({
+                    displayName: m.sender_name,
+                    alias: m.sender_alias,
+                    originalName: m.sender_original_name,
+                    fallback: m.sender_uid,
+                  });
+              return `${sender}: ${m.content_text}`;
+            })
+            .join("\n");
+    await copyBulkText(text, "bulk-messages", {
+      toastTitle: interpolate(t.inbox.bulkCopiedToast, {
+        count: formatNumber(copyableSelected.length, locale),
+      }),
+    });
+  }, [
+    copyBulkText,
+    copyableSelected,
+    locale,
+    t.inbox.bulkCopiedToast,
+    t.inbox.bulkNoCopyableWarning,
+    t.inbox.youLabel,
+  ]);
+
+  const handleBulkForwardMessages = React.useCallback(() => {
+    if (forwardableSelected.length === 0) {
+      toast.add({ title: t.inbox.bulkNoForwardableWarning, type: "warning" });
+      return;
+    }
+    if (forwardableSelected.length > 10) {
+      toast.add({ title: t.inbox.bulkForwardLimitWarning, type: "warning" });
+      return;
+    }
+    setComposerModal({ kind: "forward", messages: forwardableSelected });
+  }, [forwardableSelected, t.inbox.bulkForwardLimitWarning, t.inbox.bulkNoForwardableWarning]);
+
+  const handleBulkUndoMessages = React.useCallback(() => {
+    const cur = selectedThreadRef.current;
+    if (!cur || cur.is_my_cloud || undoableSelected.length === 0) return;
+    if (undoableSelected.length > 20) {
+      toast.add({ title: t.inbox.bulkUndoLimitWarning, type: "warning" });
+      return;
+    }
+    setConfirmAction({
+      kind: "bulk_undo_messages",
+      accountId: cur.account_id,
+      threadId: cur.thread_id,
+      threadType: cur.thread_type,
+      messages: undoableSelected,
+    });
+  }, [t.inbox.bulkUndoLimitWarning, undoableSelected]);
+
+  const handleBulkDeleteMessages = React.useCallback(() => {
+    const cur = selectedThreadRef.current;
+    if (!cur || deletableSelected.length === 0) return;
+    if (deletableSelected.length > 50) {
+      toast.add({ title: t.inbox.bulkDeleteLimitWarning, type: "warning" });
+      return;
+    }
+    setConfirmAction({
+      kind: "bulk_delete_messages",
+      accountId: cur.account_id,
+      threadId: cur.thread_id,
+      threadType: cur.thread_type,
+      messages: deletableSelected,
+      onlyMe: true,
+    });
+  }, [deletableSelected, t.inbox.bulkDeleteLimitWarning]);
+
   const memberNameById = React.useMemo(() => {
     const map: Record<string, string> = {};
     for (const f of selectedFriends) {
@@ -5214,7 +5627,7 @@ export default function InboxView() {
 
   const threadTitle = selectedThread
     ? selectedThread.is_my_cloud
-      ? t.inbox.myCloudTitle
+      ? resolveMyCloudDisplayName(selectedThread, t.inbox.myCloudTitle)
       : activeContactDetail?.alias ||
         activeGroupDetail?.name ||
         selectedThread.display_name ||
@@ -5580,6 +5993,19 @@ export default function InboxView() {
                     <EmptyTitle>{t.inbox.noThreadSelectedTitle}</EmptyTitle>
                     <EmptyDescription>{t.inbox.noThreadSelectedDescription}</EmptyDescription>
                   </EmptyHeader>
+                  {isDesktopSplit && !threadListOpen ? (
+                    <EmptyContent>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setThreadListOpen(true)}
+                      >
+                        <PanelLeftIcon data-icon="inline-start" aria-hidden="true" />
+                        <span>{t.inbox.showThreadListAction}</span>
+                      </Button>
+                    </EmptyContent>
+                  ) : null}
                 </Empty>
               </CardContent>
             ) : (
@@ -5588,7 +6014,28 @@ export default function InboxView() {
                 <CardHeader className="block">
                   <div className="flex flex-col gap-3 @lg/card-header:flex-row @lg/card-header:items-center @lg/card-header:justify-between">
                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                    {!isDesktopSplit ? (
+                    {isDesktopSplit ? (
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Toggle
+                              variant="outline"
+                              size="icon-sm"
+                              pressed={threadListOpen}
+                              aria-label={t.inbox.toggleThreadListAction}
+                              onPressedChange={setThreadListOpen}
+                            />
+                          }
+                        >
+                          <PanelLeftIcon aria-hidden="true" />
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">
+                          {threadListOpen
+                            ? t.inbox.hideThreadListAction
+                            : t.inbox.showThreadListAction}
+                        </TooltipContent>
+                      </Tooltip>
+                    ) : (
                       <Tooltip>
                         <TooltipTrigger
                           render={
@@ -5605,7 +6052,7 @@ export default function InboxView() {
                         </TooltipTrigger>
                         <TooltipContent side="bottom">{t.inbox.conversationsAction}</TooltipContent>
                       </Tooltip>
-                    ) : null}
+                    )}
 
                     <Avatar size="lg" className="shrink-0">
                       {sanitizeImageSrc(selectedThread.avatar_url) ? (
@@ -5671,6 +6118,33 @@ export default function InboxView() {
                   </div>
 
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5 @lg/card-header:shrink-0">
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Toggle
+                            variant="outline"
+                            size="icon-sm"
+                            pressed={selectMode}
+                            disabled={selectableMessages.length === 0 && !selectMode}
+                            aria-label={t.inbox.selectMessagesAction}
+                            onPressedChange={(pressed) => {
+                              if (pressed) {
+                                setSelectMode(true);
+                              } else {
+                                handleExitSelectMode();
+                              }
+                            }}
+                          />
+                        }
+                      >
+                        <CheckSquareIcon aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        {selectMode
+                          ? t.inbox.exitSelectMessagesAction
+                          : t.inbox.selectMessagesAction}
+                      </TooltipContent>
+                    </Tooltip>
                     <Tooltip>
                       <TooltipTrigger
                         render={
@@ -6252,6 +6726,12 @@ export default function InboxView() {
                                               isFirstInGroup={idx === 0}
                                               isLastInGroup={idx === group.length - 1}
                                               threadType={selectedThread.thread_type}
+                                              isMyCloud={selectedIsMyCloud}
+                                              isGroupAdmin={isGroupAdmin}
+                                              selectionMode={selectMode}
+                                              selected={selectedMsgIds.has(msg.id)}
+                                              onToggleSelect={handleToggleSelectMessage}
+                                              onStartSelect={handleStartSelectMessage}
                                               highlighted={
                                                 highlightedMsgId === (msg.zalo_msg_id || msg.id)
                                               }
@@ -6354,6 +6834,80 @@ export default function InboxView() {
                       </MarkerContent>
                     </Marker>
                   ) : null}
+
+                  {selectMode ? (
+                    <div className="pt-2">
+                      <BulkSelectionBar
+                        sticky={false}
+                        ariaLabel={t.inbox.selectMessagesAction}
+                        selectAllAriaLabel={t.inbox.selectAllMessagesAria}
+                        allVisibleSelected={allVisibleMsgsSelected}
+                        someVisibleSelected={someVisibleMsgsSelected}
+                        selectedCount={selectedMessages.length}
+                        selectedCountLabel={interpolate(t.inbox.selectedMessagesCount, {
+                          count: formatNumber(selectedMessages.length, locale),
+                        })}
+                        clearSelectionLabel={t.inbox.clearSelectionAction}
+                        onToggleVisibleSelection={handleToggleSelectAllMessages}
+                        onClearSelection={handleClearMessageSelection}
+                        actions={
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              disabled={copyableSelected.length === 0}
+                              onClick={() => void handleBulkCopyMessages()}
+                            >
+                              <CopyIcon data-icon="inline-start" aria-hidden="true" />
+                              <span>{t.inbox.bulkCopyAction}</span>
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              disabled={forwardableSelected.length === 0}
+                              onClick={handleBulkForwardMessages}
+                            >
+                              <ForwardIcon data-icon="inline-start" aria-hidden="true" />
+                              <span>{t.inbox.bulkForwardAction}</span>
+                            </Button>
+                            {!selectedIsMyCloud ? (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                disabled={undoableSelected.length === 0}
+                                onClick={handleBulkUndoMessages}
+                              >
+                                <Undo2Icon data-icon="inline-start" aria-hidden="true" />
+                                <span>{t.inbox.bulkUndoAction}</span>
+                              </Button>
+                            ) : null}
+                            <Button
+                              type="button"
+                              variant="destructive"
+                              size="xs"
+                              disabled={deletableSelected.length === 0}
+                              onClick={handleBulkDeleteMessages}
+                            >
+                              <TrashIcon data-icon="inline-start" aria-hidden="true" />
+                              <span>{t.inbox.bulkDeleteAction}</span>
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              onClick={handleExitSelectMode}
+                            >
+                              <XIcon data-icon="inline-start" aria-hidden="true" />
+                              <span>{t.inbox.exitSelectMessagesAction}</span>
+                            </Button>
+                          </div>
+                        }
+                      />
+                    </div>
+                  ) : null}
                 </CardContent>
 
                 <Separator />
@@ -6420,6 +6974,7 @@ export default function InboxView() {
                     onSend={() => void handleSend()}
                     onSendSticker={handleSendSticker}
                     onSendCustomSticker={handleSendCustomSticker}
+                    onSendCustomStickerUrl={handleSendCustomStickerUrl}
                     onSendGif={handleSendGif}
                     onSendVoiceBlob={handleSendVoiceBlob}
                     onOpenModal={setComposerModal}
@@ -6499,30 +7054,34 @@ export default function InboxView() {
 
       {isDesktopSplit ? (
         <div className="flex min-h-0 min-w-0 flex-1 gap-3">
-          <ResizablePanelGroup orientation="horizontal" className="min-w-0 flex-1">
-            <ResizablePanel
-              id="inbox-threads"
-              defaultSize="24%"
-              minSize={260}
-              maxSize="38%"
-              className="flex min-h-0 flex-col"
-            >
-              {threadPaneCard}
-            </ResizablePanel>
-            <ResizableHandle
-              withHandle
-              aria-label={t.common.resizePanel}
-              className="mx-1.5 bg-transparent hover:bg-transparent"
-            />
-            <ResizablePanel
-              id="inbox-chat"
-              defaultSize="76%"
-              minSize={360}
-              className="flex min-h-0 flex-col"
-            >
-              {chatPaneCard}
-            </ResizablePanel>
-          </ResizablePanelGroup>
+          {threadListOpen ? (
+            <ResizablePanelGroup orientation="horizontal" className="min-w-0 flex-1">
+              <ResizablePanel
+                id="inbox-threads"
+                defaultSize="24%"
+                minSize={260}
+                maxSize="38%"
+                className="flex min-h-0 flex-col"
+              >
+                {threadPaneCard}
+              </ResizablePanel>
+              <ResizableHandle
+                withHandle
+                aria-label={t.common.resizePanel}
+                className="mx-1.5 bg-transparent hover:bg-transparent"
+              />
+              <ResizablePanel
+                id="inbox-chat"
+                defaultSize="76%"
+                minSize={360}
+                className="flex min-h-0 flex-col"
+              >
+                {chatPaneCard}
+              </ResizablePanel>
+            </ResizablePanelGroup>
+          ) : (
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">{chatPaneCard}</div>
+          )}
           {isDesktopThreePane && shouldRenderInfoDrawer ? (
             <aside
               aria-label={t.inbox.infoDrawerTitle}
@@ -6669,6 +7228,12 @@ export default function InboxView() {
             onClose={() => setComposerModal(null)}
             onSuccessRefresh={handleRefreshDetailsForce}
             onMessageAppended={handleMessageAppendedForce}
+            onSendCustomStickerUrl={handleSendCustomStickerUrl}
+            onForwardComplete={() => {
+              if (selectMode) {
+                handleExitSelectMode();
+              }
+            }}
           />
         ) : null}
 

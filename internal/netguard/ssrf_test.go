@@ -10,12 +10,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -469,11 +471,127 @@ func TestDetectMagicMIMEModernImageFormats(t *testing.T) {
 			data: []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'h', 'e', 'i', 'c', 0x00, 0x00, 0x00, 0x00},
 			want: "image/heic",
 		},
+		{
+			name: "utf8 bom svg",
+			data: append([]byte{0xEF, 0xBB, 0xBF}, []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)...),
+			want: "image/svg+xml",
+		},
+		{
+			name: "utf8 bom html",
+			data: append([]byte{0xEF, 0xBB, 0xBF}, []byte(`<!DOCTYPE html><html><head></head></html>`)...),
+			want: "text/html",
+		},
+		{
+			name: "utf8 bom spoofed gif stays non-gif",
+			data: append([]byte{0xEF, 0xBB, 0xBF}, []byte("GIF89a\x01\x00\x01\x00")...),
+			want: "text/plain",
+		},
 	}
 	for _, tc := range cases {
 		if got := DetectMagicMIME(tc.data); got != tc.want {
 			t.Errorf("%s: DetectMagicMIME = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestFetchWithMetaValidateURLAndPerMIMECap(t *testing.T) {
+	t.Parallel()
+
+	cert, pool := mustSelfSignedCert(t, "*.example.com")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/redirect-port", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://media.example.com:8443/secret.gif", http.StatusFound)
+	})
+	mux.HandleFunc("/redirect-ok", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://media.example.com/final.html", http.StatusFound)
+	})
+	mux.HandleFunc("/final.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!DOCTYPE html><html><head><title>ok</title></head></html>"))
+	})
+	mux.HandleFunc("/big.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!DOCTYPE html><html>" + strings.Repeat("a", 2048) + "</html>"))
+	})
+	mux.HandleFunc("/check-headers", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") != "image/webp,image/gif" || r.Header.Get("User-Agent") != "TestAgent/1.0" {
+			http.Error(w, "bad headers", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte("GIF89a\x01\x00\x01\x00\x00\x00\x00;"))
+	})
+
+	ts := httptest.NewUnstartedServer(mux)
+	ts.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	ts.StartTLS()
+	defer ts.Close()
+
+	srvAddr := ts.Listener.Addr().String()
+	f := NewFetcherWithHooks(FetcherHooks{
+		LookupIP: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+		DialAddr: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, srvAddr)
+		},
+		RootCAs: pool,
+	})
+
+	portOnly := func(u *url.URL) error {
+		if p := u.Port(); p != "" && p != "443" {
+			return fmt.Errorf("%w: non-standard port %q", ErrDisallowedURL, p)
+		}
+		return nil
+	}
+
+	// Redirect to non-443 port must be rejected by ValidateURL inside CheckRedirect.
+	if _, err := f.FetchWithMeta(t.Context(), "https://media.example.com/redirect-port", FetchOptions{
+		MaxBytes:    4096,
+		ValidateURL: portOnly,
+	}); !errors.Is(err, ErrDisallowedURL) {
+		t.Fatalf("redirect to :8443 err = %v, want ErrDisallowedURL", err)
+	}
+
+	// Redirect returns FinalURL metadata.
+	res, err := f.FetchWithMeta(t.Context(), "https://media.example.com/redirect-ok", FetchOptions{
+		MaxBytes:     4096,
+		AllowedMIMEs: []string{"text/html"},
+		ValidateURL:  portOnly,
+	})
+	if err != nil {
+		t.Fatalf("redirect-ok failed: %v", err)
+	}
+	if res.FinalURL != "https://media.example.com/final.html" || res.DetectedMIME != "text/html" {
+		t.Fatalf("unexpected FetchResult: %+v", res)
+	}
+
+	// Per-MIME cap rejects oversized HTML even when overall MaxBytes is larger.
+	if _, err := f.FetchWithMeta(t.Context(), "https://media.example.com/big.html", FetchOptions{
+		MaxBytes:     8192,
+		AllowedMIMEs: []string{"text/html", "image/gif"},
+		MaxBytesForMIME: func(mime string) int64 {
+			if mime == "text/html" {
+				return 512
+			}
+			return 8192
+		},
+	}); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("big.html err = %v, want ErrTooLarge", err)
+	}
+
+	// Custom Accept and UserAgent headers are sent cleanly.
+	hdrRes, err := f.FetchWithMeta(t.Context(), "https://media.example.com/check-headers", FetchOptions{
+		MaxBytes:     4096,
+		AllowedMIMEs: []string{"image/gif"},
+		Accept:       "image/webp,image/gif",
+		UserAgent:    "TestAgent/1.0",
+	})
+	if err != nil {
+		t.Fatalf("check-headers failed: %v", err)
+	}
+	if hdrRes.DetectedMIME != "image/gif" {
+		t.Fatalf("DetectedMIME = %q, want image/gif", hdrRes.DetectedMIME)
 	}
 }
 

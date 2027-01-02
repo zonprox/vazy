@@ -14,7 +14,11 @@ import (
 	"vazy/internal/zalo/wire"
 )
 
-const maxReceiptBatchSize = 50
+const (
+	maxReceiptBatchSize = 50
+	paramOnlyMe         = "onlyMe"
+	literalNull         = "null"
+)
 
 // TextStyleName enumerates the 13 Zalo rich-text formatting styles.
 type TextStyleName string
@@ -165,6 +169,25 @@ type ForwardMessageInput struct {
 	TTL        int64
 }
 
+// ErrDeleteForAllUnsupported indicates a 1-on-1 chat cannot use only_me=false deletion
+// (Zalo requires UndoMessage to recall one's own message for everyone).
+var ErrDeleteForAllUnsupported = errors.New("delete for everyone is only supported in group chats; use undo to recall your own message")
+
+// DeleteMessageItem identifies one message inside a batched DeleteMessagesBatch request.
+type DeleteMessageItem struct {
+	MsgID    string
+	CliMsgID string
+	OwnerUID string
+}
+
+// DeleteMessagesBatchInput specifies parameters for DeleteMessagesBatch.
+type DeleteMessagesBatchInput struct {
+	ThreadID   string
+	ThreadType string // "user" | "group"
+	Items      []DeleteMessageItem
+	OnlyMe     bool
+}
+
 // DeleteMessageInput specifies parameters for DeleteMessage.
 type DeleteMessageInput struct {
 	ThreadID   string
@@ -288,9 +311,21 @@ func (c *Client) SendMessage(ctx context.Context, in SendMessageInput) (SendMess
 	return result, nil
 }
 
+func isNumericDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Client) sendTextPayload(ctx context.Context, in SendMessageInput) (string, error) {
 	cliID := strings.TrimSpace(in.ClientMsgID)
-	if cliID == "" {
+	if !isNumericDigits(cliID) {
 		cliID = newClientID()
 	}
 	isGroup := in.ThreadType == threadTypeGroup
@@ -416,38 +451,86 @@ func (c *Client) ForwardMessage(ctx context.Context, in ForwardMessageInput) ([]
 		msgType = "1"
 	}
 
-	var path string
-	params := map[string]any{
-		paramMsgInfo:  in.MsgInfo,
-		paramMessage:  in.Message,
-		paramMsgType:  msgType,
-		paramClientID: cliID,
-		paramTTL:      in.TTL,
-		"fwLvl":       in.FwLvl,
-	}
-	if in.Reference != "" {
-		params["reference"] = in.Reference
+	msgInfoStr := strings.TrimSpace(in.MsgInfo)
+	if msgInfoStr == "" {
+		infoMap := map[string]any{
+			paramMessage: in.Message,
+		}
+		if strings.TrimSpace(in.Reference) != "" {
+			infoMap["reference"] = in.Reference
+		}
+		encoded, err := json.Marshal(infoMap)
+		if err != nil {
+			return nil, err
+		}
+		msgInfoStr = string(encoded)
 	}
 
 	threadScope := in.ThreadIDs[0]
+	var (
+		data jsontext.Value
+		err  error
+	)
 	if in.ThreadType == threadTypeGroup {
-		path = "/api/group/mforward"
-		params["grid"] = in.ThreadIDs
-		params["visibility"] = 0
+		grids := make([]map[string]any, 0, len(in.ThreadIDs))
+		for _, gid := range in.ThreadIDs {
+			grids = append(grids, map[string]any{
+				paramClientID: newClientID(),
+				paramGroupID:  gid,
+				paramTTL:      in.TTL,
+			})
+		}
+		params := map[string]any{
+			"grids":      grids,
+			paramTTL:     in.TTL,
+			paramMsgType: msgType,
+			"totalIds":   len(grids),
+			paramMsgInfo: msgInfoStr,
+			"decorLog":   literalNull,
+		}
+		data, err = c.DoClassEncryptedPOSTExact(ctx, svcFile, "/api/group/mforward", class, threadScope, nil, params)
 	} else {
-		path = "/api/message/mforward"
-		params["toIds"] = in.ThreadIDs
+		toIDs := make([]map[string]any, 0, len(in.ThreadIDs))
+		for _, tid := range in.ThreadIDs {
+			toIDs = append(toIDs, map[string]any{
+				paramClientID: newClientID(),
+				paramToUID:    tid,
+				paramTTL:      in.TTL,
+			})
+		}
+		params := map[string]any{
+			"toIds":      toIDs,
+			paramTTL:     in.TTL,
+			paramMsgType: msgType,
+			"totalIds":   len(toIDs),
+			paramMsgInfo: msgInfoStr,
+			"decorLog":   literalNull,
+		}
+		data, err = c.DoClassEncryptedPOST(ctx, svcFile, "/api/message/mforward", class, threadScope, params)
 	}
-
-	data, err := c.DoClassEncryptedPOST(ctx, svcFile, path, class, threadScope, params)
 	if err != nil {
 		return nil, err
 	}
 	var res struct {
-		MsgID wire.FlexibleString   `json:"msgId"`
-		List  []wire.FlexibleString `json:"msgIds"`
+		MsgID   wire.FlexibleString   `json:"msgId"`
+		List    []wire.FlexibleString `json:"msgIds"`
+		Success []struct {
+			ClientID wire.FlexibleString `json:"clientId"`
+			MsgID    wire.FlexibleString `json:"msgId"`
+		} `json:"success"`
 	}
 	if err := json.Unmarshal(data, &res); err == nil {
+		if len(res.Success) > 0 {
+			out := make([]string, 0, len(res.Success))
+			for _, item := range res.Success {
+				if item.MsgID != "" {
+					out = append(out, string(item.MsgID))
+				}
+			}
+			if len(out) > 0 {
+				return out, nil
+			}
+		}
 		if len(res.List) > 0 {
 			out := make([]string, len(res.List))
 			for i, id := range res.List {
@@ -696,39 +779,94 @@ func (c *Client) UndoMessage(ctx context.Context, threadID, threadType, msgID, c
 
 // DeleteMessage deletes a message locally (onlyMe) or for everyone when allowed (group admin).
 func (c *Client) DeleteMessage(ctx context.Context, in DeleteMessageInput) error {
-	onlyMe := 0
-	if in.OnlyMe {
-		onlyMe = 1
+	return c.DeleteMessagesBatch(ctx, DeleteMessagesBatchInput{
+		ThreadID:   in.ThreadID,
+		ThreadType: in.ThreadType,
+		OnlyMe:     in.OnlyMe,
+		Items: []DeleteMessageItem{{
+			MsgID:    in.MsgID,
+			CliMsgID: in.CliMsgID,
+			OwnerUID: in.OwnerUID,
+		}},
+	})
+}
+
+// DeleteMessagesBatch deletes one or more messages in a thread in a single Zalo API call.
+// For My Documents (send2me_id), onlyMe is always coerced to 1 and ownerId is normalized to
+// the authenticated Zalo UID (never literal "self" or "0").
+func (c *Client) DeleteMessagesBatch(ctx context.Context, in DeleteMessagesBatchInput) error {
+	threadID := strings.TrimSpace(in.ThreadID)
+	if threadID == "" {
+		return errors.New("thread_id is required")
 	}
-	cliMsgID := in.CliMsgID
-	if cliMsgID == "" {
-		cliMsgID = in.MsgID
-	}
-	ownerUID := in.OwnerUID
-	if ownerUID == "" {
-		ownerUID = c.Session().UID
+	if len(in.Items) == 0 {
+		return errors.New("at least one message item is required")
 	}
 
-	path := "/api/message/delete"
-	svc := svcChat
-	params := map[string]any{
-		paramToID:     in.ThreadID,
-		paramCliMsgID: time.Now().UnixMilli(),
-		"onlyMe":      onlyMe,
-		"msgs": []map[string]any{{
+	sess := c.Session()
+	selfUID := strings.TrimSpace(sess.UID)
+	isGroup := in.ThreadType == threadTypeGroup
+	isMyDocuments := sess.Send2MeID != "" && threadID == strings.TrimSpace(sess.Send2MeID)
+
+	onlyMe := 0
+	switch {
+	case isMyDocuments, in.OnlyMe:
+		onlyMe = 1
+	case !isGroup:
+		return ErrDeleteForAllUnsupported
+	}
+
+	msgs := make([]map[string]any, 0, len(in.Items))
+	for _, item := range in.Items {
+		msgID := strings.TrimSpace(item.MsgID)
+		if msgID == "" {
+			continue
+		}
+		cliMsgID := strings.TrimSpace(item.CliMsgID)
+		if !isNumericDigits(cliMsgID) {
+			cliMsgID = msgID
+		}
+		ownerUID := strings.TrimSpace(item.OwnerUID)
+		if isMyDocuments || ownerUID == "" || ownerUID == "0" || strings.EqualFold(ownerUID, "self") {
+			ownerUID = selfUID
+		}
+		if onlyMe == 0 && ownerUID == selfUID {
+			return ErrDeleteForAllUnsupported
+		}
+		msgs = append(msgs, map[string]any{
 			paramCliMsgID:    cliMsgID,
-			paramGlobalMsgID: in.MsgID,
+			paramGlobalMsgID: msgID,
 			"ownerId":        ownerUID,
-			"destId":         in.ThreadID,
-		}},
+			"destId":         threadID,
+		})
 	}
-	if in.ThreadType == threadTypeGroup {
-		path = "/api/group/deletemsg"
-		svc = svcGroup
-		delete(params, paramToID)
-		params[paramGroupID] = in.ThreadID
+	if len(msgs) == 0 {
+		return errors.New("at least one valid message ID is required")
 	}
-	_, err := c.DoClassEncryptedPOST(ctx, svc, path, antiban.ClassWrite, in.ThreadID, params)
+
+	class := antiban.ClassWrite
+	if len(msgs) > 1 {
+		class = antiban.ClassDestructive
+	}
+
+	if isGroup {
+		params := map[string]any{
+			paramGroupID:  threadID,
+			paramCliMsgID: time.Now().UnixMilli(),
+			paramOnlyMe:   onlyMe,
+			"msgs":        msgs,
+		}
+		_, err := c.DoClassEncryptedPOSTExact(ctx, svcGroup, "/api/group/deletemsg", class, threadID, nil, params)
+		return err
+	}
+
+	params := map[string]any{
+		paramToID:     threadID,
+		paramCliMsgID: time.Now().UnixMilli(),
+		paramOnlyMe:   onlyMe,
+		"msgs":        msgs,
+	}
+	_, err := c.DoClassEncryptedPOST(ctx, svcChat, "/api/message/delete", class, threadID, params)
 	return err
 }
 

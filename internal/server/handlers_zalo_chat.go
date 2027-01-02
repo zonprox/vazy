@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"strconv"
@@ -18,6 +20,7 @@ import (
 	"vazy/internal/mediacodec"
 	"vazy/internal/netguard"
 	"vazy/internal/policy"
+	"vazy/internal/stickerfetch"
 	"vazy/internal/zalo"
 	"vazy/internal/zalo/antiban"
 	"vazy/internal/zalo/api"
@@ -30,12 +33,36 @@ const (
 	attachmentUploadMemSpoolBytes  = 2 << 20   // spool uploads > 2 MiB to temp file
 	maxConcurrentUploadsPerAccount = 2
 	maxConcurrentUploadsGlobal     = 2
+	maxConcurrentStickerURLFetches = 4
 	keySafe                        = "safe"
+	keyWidth                       = "width"
+	keyHeight                      = "height"
+	keyIsDeletedLocal              = "is_deleted_local"
+	keySucceededIDs                = "succeeded_ids"
+	keyFailed                      = "failed"
+	errCodeNotFound                = "not_found"
 	mimeImageGIF                   = "image/gif"
 )
 
 type attachmentStreamUploader interface {
 	UploadAttachmentStream(ctx context.Context, accountID, threadID, threadType, fileName string, r io.ReaderAt, totalSize int64, checksum string) (zalo.AttachmentResult, error)
+}
+
+type batchMessageDeleter interface {
+	DeleteMessagesBatch(ctx context.Context, accountID string, req zalo.DeleteMessagesBatchRequest) error
+}
+
+const (
+	maxBulkDeleteMessages  = 50
+	maxBulkUndoMessages    = 20
+	maxBulkForwardMessages = 10
+	maxForwardTargets      = 10
+)
+
+type bulkMessageFailureDTO struct {
+	ID      string `json:"id"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 func (s *Server) acquireUploadSlot(accountID string) (func(), bool) {
@@ -371,8 +398,8 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		"file_name": outFileName,
 		"file_size": fileSize,
 		"mime_type": detectedMIME,
-		"width":     res.Width,
-		"height":    res.Height,
+		keyWidth:    res.Width,
+		keyHeight:   res.Height,
 		"checksum":  checksum,
 	})
 }
@@ -643,6 +670,136 @@ func isAllowedCustomStickerMIME(detected string) bool {
 	}
 }
 
+func (s *Server) resolveCustomStickerFromURL(
+	w http.ResponseWriter,
+	r *http.Request,
+	accountID, rawURL string,
+) (stickerfetch.ResolvedSticker, bool) {
+	if s.fetcher == nil {
+		writeError(w, http.StatusServiceUnavailable, "sticker_fetch_unavailable", "Remote sticker fetcher unavailable")
+		return stickerfetch.ResolvedSticker{}, false
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		writeError(w, http.StatusBadRequest, "invalid_sticker_url", "Sticker URL is required")
+		return stickerfetch.ResolvedSticker{}, false
+	}
+	targetURL := s.unwrapMediaURL(accountID, trimmed)
+	if _, err := stickerfetch.ValidateURL(targetURL); err != nil {
+		s.writeStickerFetchError(w, err)
+		return stickerfetch.ResolvedSticker{}, false
+	}
+
+	if s.customStickerFetchSem != nil {
+		select {
+		case s.customStickerFetchSem <- struct{}{}:
+			defer func() { <-s.customStickerFetchSem }()
+		default:
+			writeError(w, http.StatusTooManyRequests, "fetch_busy", "Custom sticker link fetcher is busy")
+			return stickerfetch.ResolvedSticker{}, false
+		}
+	}
+
+	resolved, err := stickerfetch.Resolve(r.Context(), s.fetcher, targetURL)
+	if err != nil {
+		s.writeStickerFetchError(w, err)
+		return stickerfetch.ResolvedSticker{}, false
+	}
+	if !isAllowedCustomStickerMIME(resolved.DetectedMIME) {
+		writeError(w, http.StatusUnsupportedMediaType, "disallowed_upload_mime", "Unsupported custom sticker image type: "+resolved.DetectedMIME)
+		return stickerfetch.ResolvedSticker{}, false
+	}
+	return resolved, true
+}
+
+func (s *Server) writeStickerFetchError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, stickerfetch.ErrInvalidURL):
+		writeError(w, http.StatusBadRequest, "invalid_sticker_url", "Enter a valid public HTTPS sticker link")
+	case errors.Is(err, stickerfetch.ErrBlockedURL):
+		writeError(w, http.StatusForbidden, "blocked_sticker_url", "Only public internet HTTPS links are allowed")
+	case errors.Is(err, stickerfetch.ErrTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
+	case errors.Is(err, stickerfetch.ErrUnsupportedMedia):
+		writeError(w, http.StatusUnsupportedMediaType, "disallowed_upload_mime", "Link did not return a supported GIF, WebP, or PNG image")
+	case errors.Is(err, stickerfetch.ErrNoMediaFound):
+		writeError(w, http.StatusUnprocessableEntity, "no_sticker_media_found", "No animated GIF, WebP, or PNG sticker was found at this link")
+	default:
+		writeError(w, http.StatusBadGateway, "sticker_fetch_failed", "Could not download sticker from link")
+	}
+}
+
+func (s *Server) encodeCustomStickerBytes(w http.ResponseWriter, rawBytes []byte) (mediacodec.CustomStickerAssets, bool) {
+	detectedMIME := netguard.DetectMagicMIME(rawBytes)
+	if !isAllowedCustomStickerMIME(detectedMIME) {
+		writeError(w, http.StatusUnsupportedMediaType, "disallowed_upload_mime", "Unsupported custom sticker image type: "+detectedMIME)
+		return mediacodec.CustomStickerAssets{}, false
+	}
+
+	if s.customStickerSem != nil {
+		select {
+		case s.customStickerSem <- struct{}{}:
+			defer func() { <-s.customStickerSem }()
+		default:
+			writeError(w, http.StatusTooManyRequests, "encode_busy", "Custom sticker encoder is busy")
+			return mediacodec.CustomStickerAssets{}, false
+		}
+	}
+
+	assets, encErr := mediacodec.EncodeCustomSticker(rawBytes, mediacodec.CustomStickerOptions{})
+	if encErr != nil {
+		if errors.Is(encErr, mediacodec.ErrInvalidSticker) {
+			writeError(w, http.StatusBadRequest, "invalid_sticker", encErr.Error())
+			return mediacodec.CustomStickerAssets{}, false
+		}
+		writeError(w, http.StatusUnprocessableEntity, "sticker_encode_failed", encErr.Error())
+		return mediacodec.CustomStickerAssets{}, false
+	}
+	return assets, true
+}
+
+func (s *Server) handlePreviewCustomStickerURL(w http.ResponseWriter, r *http.Request) {
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthJSONBodyBytes)
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	resolved, ok := s.resolveCustomStickerFromURL(w, r, accountID, req.URL)
+	if !ok {
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+
+	assets, ok := s.encodeCustomStickerBytes(w, resolved.Data)
+	if !ok {
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"preview_data_url": "data:image/webp;base64," + base64.StdEncoding.EncodeToString(assets.WebPData),
+		"thumb_data_url":   "data:image/png;base64," + base64.StdEncoding.EncodeToString(assets.ThumbPNG),
+		keyWidth:           assets.Width,
+		keyHeight:          assets.Height,
+		"frame_count":      assets.FrameCount,
+		"animated":         assets.Animated,
+		"byte_size":        len(assets.WebPData),
+		"source_host":      resolved.SourceHost,
+		"resolved_url":     resolved.ResolvedURL,
+	})
+}
+
 func (s *Server) handleSendCustomSticker(w http.ResponseWriter, r *http.Request) {
 	if s.zaloMgr == nil {
 		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
@@ -659,107 +816,123 @@ func (s *Server) handleSendCustomSticker(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	const maxStickerBodyBytes = mediacodec.CustomStickerMaxInputBytes + maxAttachmentMultipartOverhead
-	if r.ContentLength > maxStickerBodyBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
-		return
-	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, maxStickerBodyBytes)
-	reader, err := r.MultipartReader()
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_multipart", "Expected multipart/form-data upload")
-		return
-	}
-
 	var (
-		rawBytes []byte
-		ttlMs    int64
+		rawBytes   []byte
+		ttlMs      int64
+		sourceHost string
 	)
-	for {
-		part, partErr := reader.NextPart()
-		if errors.Is(partErr, io.EOF) {
-			break
+
+	mediaType, _, _ := mime.ParseMediaType(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if mediaType == "application/json" {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAuthJSONBodyBytes)
+		var req struct {
+			URL   string `json:"url"`
+			TTLMs int64  `json:"ttl_ms"`
 		}
-		if partErr != nil {
-			if _, isMax := errors.AsType[*http.MaxBytesError](partErr); isMax {
-				writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
-				return
-			}
-			writeError(w, http.StatusBadRequest, "invalid_multipart", partErr.Error())
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+		if req.TTLMs < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_ttl_ms", "ttl_ms must be a non-negative integer")
+			return
+		}
+		ttlMs = req.TTLMs
+
+		resolved, ok := s.resolveCustomStickerFromURL(w, r, accountID, req.URL)
+		if !ok {
+			return
+		}
+		rawBytes = resolved.Data
+		sourceHost = resolved.SourceHost
+	} else {
+		const maxStickerBodyBytes = mediacodec.CustomStickerMaxInputBytes + maxAttachmentMultipartOverhead
+		if r.ContentLength > maxStickerBodyBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
 			return
 		}
 
-		formName := part.FormName()
-		switch formName {
-		case "ttl_ms":
-			ttlRaw, readErr := io.ReadAll(io.LimitReader(part, 64))
-			_ = part.Close()
-			if readErr != nil {
-				writeError(w, http.StatusBadRequest, "invalid_ttl_ms", "Failed to read ttl_ms")
-				return
+		r.Body = http.MaxBytesReader(w, r.Body, maxStickerBodyBytes)
+		reader, err := r.MultipartReader()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_multipart", "Expected multipart/form-data upload or application/json link payload")
+			return
+		}
+
+		for {
+			part, partErr := reader.NextPart()
+			if errors.Is(partErr, io.EOF) {
+				break
 			}
-			if trimmedTTL := strings.TrimSpace(string(ttlRaw)); trimmedTTL != "" {
-				parsedTTL, convErr := strconv.ParseInt(trimmedTTL, 10, 64)
-				if convErr != nil || parsedTTL < 0 {
-					writeError(w, http.StatusBadRequest, "invalid_ttl_ms", "ttl_ms must be a non-negative integer")
-					return
-				}
-				ttlMs = parsedTTL
-			}
-		case keyFile:
-			data, readErr := io.ReadAll(io.LimitReader(part, mediacodec.CustomStickerMaxInputBytes+1))
-			_ = part.Close()
-			if readErr != nil {
-				if _, isMax := errors.AsType[*http.MaxBytesError](readErr); isMax {
+			if partErr != nil {
+				if _, isMax := errors.AsType[*http.MaxBytesError](partErr); isMax {
 					writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
 					return
 				}
-				writeError(w, http.StatusBadRequest, "upload_read_failed", readErr.Error())
+				writeError(w, http.StatusBadRequest, "invalid_multipart", partErr.Error())
 				return
 			}
-			if int64(len(data)) > mediacodec.CustomStickerMaxInputBytes {
-				writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
-				return
+
+			formName := part.FormName()
+			switch formName {
+			case "ttl_ms":
+				ttlRaw, readErr := io.ReadAll(io.LimitReader(part, 64))
+				_ = part.Close()
+				if readErr != nil {
+					writeError(w, http.StatusBadRequest, "invalid_ttl_ms", "Failed to read ttl_ms")
+					return
+				}
+				if trimmedTTL := strings.TrimSpace(string(ttlRaw)); trimmedTTL != "" {
+					parsedTTL, convErr := strconv.ParseInt(trimmedTTL, 10, 64)
+					if convErr != nil || parsedTTL < 0 {
+						writeError(w, http.StatusBadRequest, "invalid_ttl_ms", "ttl_ms must be a non-negative integer")
+						return
+					}
+					ttlMs = parsedTTL
+				}
+			case keyFile:
+				data, readErr := io.ReadAll(io.LimitReader(part, mediacodec.CustomStickerMaxInputBytes+1))
+				_ = part.Close()
+				if readErr != nil {
+					if _, isMax := errors.AsType[*http.MaxBytesError](readErr); isMax {
+						writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
+						return
+					}
+					writeError(w, http.StatusBadRequest, "upload_read_failed", readErr.Error())
+					return
+				}
+				if int64(len(data)) > mediacodec.CustomStickerMaxInputBytes {
+					writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Custom sticker exceeds 8 MiB upload limit")
+					return
+				}
+				rawBytes = data
+			default:
+				_ = part.Close()
 			}
-			rawBytes = data
-		default:
-			_ = part.Close()
 		}
-	}
 
-	if len(rawBytes) == 0 {
-		writeError(w, http.StatusBadRequest, "missing_file", "Multipart form field 'file' is required")
-		return
-	}
-
-	detectedMIME := netguard.DetectMagicMIME(rawBytes)
-	if !isAllowedCustomStickerMIME(detectedMIME) {
-		writeError(w, http.StatusUnsupportedMediaType, "disallowed_upload_mime", "Unsupported custom sticker image type: "+detectedMIME)
-		return
-	}
-
-	if s.customStickerSem != nil {
-		select {
-		case s.customStickerSem <- struct{}{}:
-			defer func() { <-s.customStickerSem }()
-		default:
-			writeError(w, http.StatusTooManyRequests, "encode_busy", "Custom sticker encoder is busy")
+		if len(rawBytes) == 0 {
+			writeError(w, http.StatusBadRequest, "missing_file", "Multipart form field 'file' is required")
 			return
 		}
 	}
 
-	assets, encErr := mediacodec.EncodeCustomSticker(rawBytes, mediacodec.CustomStickerOptions{})
-	if encErr != nil {
-		if errors.Is(encErr, mediacodec.ErrInvalidSticker) {
-			writeError(w, http.StatusBadRequest, "invalid_sticker", encErr.Error())
-			return
-		}
-		writeError(w, http.StatusUnprocessableEntity, "sticker_encode_failed", encErr.Error())
+	assets, ok := s.encodeCustomStickerBytes(w, rawBytes)
+	if !ok {
 		return
 	}
 
 	threadType := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	if sourceHost != "" {
+		s.logger.Debug("zalo custom sticker link resolved",
+			"account_id", accountID,
+			"thread_type", threadType,
+			"source_host", sourceHost,
+			"animated", assets.Animated,
+			"frame_count", assets.FrameCount,
+			"byte_size", len(assets.WebPData),
+		)
+	}
 	webpUpload, upErr := s.zaloMgr.UploadAttachment(r.Context(), accountID, threadID, threadType, "sticker.webp", assets.WebPData)
 	if upErr != nil {
 		s.writeZaloDomainError(w, "upload_failed", upErr)
@@ -1067,9 +1240,11 @@ func (s *Server) handleForwardMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthJSONBodyBytes)
 	var req struct {
 		TargetThreadIDs []string `json:"target_thread_ids"`
 		MsgID           string   `json:"msg_id"`
+		MsgIDs          []string `json:"msg_ids"`
 		Message         string   `json:"message"`
 		TTLMs           int64    `json:"ttl_ms"`
 	}
@@ -1077,20 +1252,23 @@ func (s *Server) handleForwardMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if len(req.TargetThreadIDs) == 0 {
-		writeError(w, http.StatusBadRequest, "missing_targets", "target_thread_ids must not be empty")
+	if req.TTLMs < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_ttl_ms", "ttl_ms must be a non-negative integer")
 		return
 	}
 
-	forwardText := strings.TrimSpace(req.Message)
-	if forwardText == "" && strings.TrimSpace(req.MsgID) != "" {
-		_ = s.db.SQL().QueryRowContext(r.Context(), `
-			SELECT content_text FROM messages WHERE account_id = ? AND (zalo_msg_id = ? OR id = ?) LIMIT 1
-		`, accountID, req.MsgID, req.MsgID).Scan(&forwardText)
+	targets := dedupeNonEmptyStrings(req.TargetThreadIDs)
+	if len(targets) == 0 {
+		writeError(w, http.StatusBadRequest, "missing_targets", "target_thread_ids must not be empty")
+		return
+	}
+	if len(targets) > maxForwardTargets {
+		writeError(w, http.StatusBadRequest, "too_many_targets", "At most 10 target conversations can be selected per forward")
+		return
 	}
 
 	var userTargets, groupTargets []string
-	for _, tid := range req.TargetThreadIDs {
+	for _, tid := range targets {
 		if s.resolveThreadType(r.Context(), accountID, tid, "") == threadTypeGroup {
 			groupTargets = append(groupTargets, tid)
 		} else {
@@ -1098,38 +1276,136 @@ func (s *Server) handleForwardMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	dispatchGroup := func(ctx context.Context, targets []string, tt string) error {
-		if len(targets) == 0 {
+	dispatchText := func(ctx context.Context, text string) error {
+		dispatchGroup := func(groupTargetsList []string, tt string) error {
+			if len(groupTargetsList) == 0 {
+				return nil
+			}
+			ids, err := s.zaloMgr.ForwardMessage(ctx, accountID, zalo.ForwardMessageRequest{
+				ThreadIDs:  groupTargetsList,
+				ThreadType: tt,
+				Message:    text,
+				TTL:        req.TTLMs,
+			})
+			if err != nil {
+				return err
+			}
+			for i, tid := range groupTargetsList {
+				mid := ""
+				if i < len(ids) {
+					mid = ids[i]
+				}
+				scope, _, _ := s.policyEng.GetScope(ctx, accountID, tid, tt)
+				_ = s.persistAndBroadcastOutboundMessage(
+					ctx, accountID, tid, tt, mid, keyText, text,
+					nil, req.TTLMs, scope.Mode != policy.ModeIgnore,
+				)
+			}
 			return nil
 		}
-		ids, err := s.zaloMgr.ForwardMessage(ctx, accountID, zalo.ForwardMessageRequest{
-			ThreadIDs:  targets,
-			ThreadType: tt,
-			Message:    forwardText,
-			TTL:        req.TTLMs,
-		})
-		if err != nil {
+		if err := dispatchGroup(userTargets, threadTypeUser); err != nil {
 			return err
 		}
-		for i, tid := range targets {
-			mid := ""
-			if i < len(ids) {
-				mid = ids[i]
-			}
-			scope, _, _ := s.policyEng.GetScope(ctx, accountID, tid, tt)
-			_ = s.persistAndBroadcastOutboundMessage(
-				ctx, accountID, tid, tt, mid, keyText, forwardText,
-				nil, req.TTLMs, scope.Mode != policy.ModeIgnore,
-			)
-		}
-		return nil
+		return dispatchGroup(groupTargets, threadTypeGroup)
 	}
 
-	if err := dispatchGroup(r.Context(), userTargets, threadTypeUser); err != nil {
-		s.writeZaloDomainError(w, "forward_failed", err)
+	// Multi-message forward mode (msg_ids array).
+	msgIDs := dedupeNonEmptyStrings(req.MsgIDs)
+	if len(msgIDs) > 0 {
+		if len(msgIDs) > maxBulkForwardMessages {
+			writeError(w, http.StatusBadRequest, "too_many_messages", "At most 10 messages can be forwarded at once")
+			return
+		}
+		noteText := strings.TrimSpace(req.Message)
+		type forwardCandidate struct {
+			id   string
+			text string
+		}
+		candidates := make([]forwardCandidate, 0, len(msgIDs))
+		failed := make([]bulkMessageFailureDTO, 0)
+		for _, mid := range msgIDs {
+			var contentText, msgType string
+			var isRecalled, isDeleted int
+			err := s.db.SQL().QueryRowContext(r.Context(), `
+				SELECT content_text, msg_type, is_recalled, is_deleted_local
+				FROM messages
+				WHERE account_id = ? AND (zalo_msg_id = ? OR id = ?)
+				LIMIT 1
+			`, accountID, mid, mid).Scan(&contentText, &msgType, &isRecalled, &isDeleted)
+			if err != nil {
+				failed = append(failed, bulkMessageFailureDTO{ID: mid, Code: errCodeNotFound, Message: "Message not found"})
+				continue
+			}
+			trimmed := strings.TrimSpace(contentText)
+			if isDeleted == 1 || isRecalled == 1 || zalo.IsEncryptedMsgType(msgType) || trimmed == "" {
+				failed = append(failed, bulkMessageFailureDTO{ID: mid, Code: "not_forwardable", Message: "Message has no forwardable text content"})
+				continue
+			}
+			candidates = append(candidates, forwardCandidate{id: mid, text: trimmed})
+		}
+		if len(candidates) == 0 && noteText == "" {
+			writeError(w, http.StatusBadRequest, "no_forwardable_messages", "No selected messages contain forwardable text")
+			return
+		}
+
+		if noteText != "" {
+			if err := dispatchText(r.Context(), noteText); err != nil {
+				s.writeZaloDomainError(w, "forward_failed", err)
+				return
+			}
+		}
+
+		succeededIDs := make([]string, 0, len(candidates))
+		for idx, cand := range candidates {
+			if err := dispatchText(r.Context(), cand.text); err != nil {
+				code, msg := classifyBulkZaloError("forward_failed", err)
+				failed = append(failed, bulkMessageFailureDTO{ID: cand.id, Code: code, Message: msg})
+				if isFatalBatchZaloError(err) {
+					for _, rem := range candidates[idx+1:] {
+						failed = append(failed, bulkMessageFailureDTO{ID: rem.id, Code: code, Message: msg})
+					}
+					break
+				}
+				continue
+			}
+			succeededIDs = append(succeededIDs, cand.id)
+		}
+		if len(succeededIDs) == 0 && noteText == "" && len(failed) > 0 {
+			writeError(w, http.StatusBadGateway, failed[0].Code, failed[0].Message)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              len(failed) == 0,
+			keySucceededIDs:   succeededIDs,
+			"forwarded_count": len(succeededIDs),
+			keyFailed:         failed,
+		})
 		return
 	}
-	if err := dispatchGroup(r.Context(), groupTargets, threadTypeGroup); err != nil {
+
+	// Single-message forward mode (backward-compatible).
+	forwardText := strings.TrimSpace(req.Message)
+	if forwardText == "" && strings.TrimSpace(req.MsgID) != "" {
+		var msgType string
+		var isRecalled, isDeleted int
+		if err := s.db.SQL().QueryRowContext(r.Context(), `
+			SELECT content_text, msg_type, is_recalled, is_deleted_local
+			FROM messages
+			WHERE account_id = ? AND (zalo_msg_id = ? OR id = ?)
+			LIMIT 1
+		`, accountID, req.MsgID, req.MsgID).Scan(&forwardText, &msgType, &isRecalled, &isDeleted); err == nil {
+			if isDeleted == 1 || isRecalled == 1 || zalo.IsEncryptedMsgType(msgType) {
+				writeError(w, http.StatusBadRequest, "no_forwardable_messages", "Message has no forwardable text content")
+				return
+			}
+			forwardText = strings.TrimSpace(forwardText)
+		}
+	}
+	if forwardText == "" {
+		writeError(w, http.StatusBadRequest, "missing_message", "Message content is required for forwarding")
+		return
+	}
+	if err := dispatchText(r.Context(), forwardText); err != nil {
 		s.writeZaloDomainError(w, "forward_failed", err)
 		return
 	}
@@ -1154,6 +1430,10 @@ func (s *Server) handleAddReaction(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if s.isMyCloudConversation(r.Context(), accountID, req.ThreadID) {
+		writeError(w, http.StatusBadRequest, "undo_unsupported_in_my_documents", "Use delete instead of recall in My Documents")
 		return
 	}
 	tt := s.resolveThreadType(r.Context(), accountID, req.ThreadID, req.ThreadType)
@@ -1205,6 +1485,10 @@ func (s *Server) handleUndoMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if s.isMyCloudConversation(r.Context(), accountID, req.ThreadID) {
+		writeError(w, http.StatusBadRequest, "undo_unsupported_in_my_documents", "Use delete instead of recall in My Documents")
 		return
 	}
 	tt := s.resolveThreadType(r.Context(), accountID, req.ThreadID, req.ThreadType)
@@ -1302,45 +1586,435 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	var ownerUID, cliMsgID, dbThreadID string
+	var (
+		ownerUID    string
+		cliMsgID    string
+		dbThreadID  string
+		dbZaloMsgID string
+		isSelf      int
+	)
 	_ = s.db.SQL().QueryRowContext(r.Context(), `
-		SELECT thread_id, cli_msg_id, sender_uid FROM messages
+		SELECT thread_id, zalo_msg_id, cli_msg_id, sender_uid, is_self FROM messages
 		WHERE account_id = ? AND (zalo_msg_id = ? OR id = ?) LIMIT 1
-	`, accountID, msgID, msgID).Scan(&dbThreadID, &cliMsgID, &ownerUID)
+	`, accountID, msgID, msgID).Scan(&dbThreadID, &dbZaloMsgID, &cliMsgID, &ownerUID, &isSelf)
 	if req.ThreadID == "" {
 		req.ThreadID = dbThreadID
+	} else if dbThreadID != "" && strings.TrimSpace(req.ThreadID) != dbThreadID {
+		writeError(w, http.StatusNotFound, errCodeNotFound, "Message not found in conversation")
+		return
+	}
+	if strings.TrimSpace(req.ThreadID) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_thread_id", "thread_id is required")
+		return
+	}
+	globalMsgID := strings.TrimSpace(dbZaloMsgID)
+	if globalMsgID == "" {
+		globalMsgID = msgID
 	}
 	if cliMsgID == "" {
-		cliMsgID = msgID
+		cliMsgID = globalMsgID
 	}
+
+	isMyCloud := s.isMyCloudConversation(r.Context(), accountID, req.ThreadID)
 	tt := s.resolveThreadType(r.Context(), accountID, req.ThreadID, "")
+	ownerUID = normalizeDeleteOwnerUID(ownerUID, isSelf == 1 || isMyCloud)
+	effectiveOnlyMe := req.OnlyMe || isMyCloud
+	if !effectiveOnlyMe && (tt != threadTypeGroup || isSelf == 1) {
+		writeError(w, http.StatusBadRequest, "delete_for_all_unsupported", api.ErrDeleteForAllUnsupported.Error())
+		return
+	}
+
 	if err := s.zaloMgr.DeleteMessage(r.Context(), accountID, zalo.DeleteMessageRequest{
 		ThreadID:   req.ThreadID,
 		ThreadType: tt,
-		MsgID:      msgID,
+		MsgID:      globalMsgID,
 		CliMsgID:   cliMsgID,
 		OwnerUID:   ownerUID,
-		OnlyMe:     req.OnlyMe,
+		OnlyMe:     effectiveOnlyMe,
 	}); err != nil {
 		s.writeZaloDomainError(w, "delete_message_failed", err)
 		return
 	}
-	if req.OnlyMe {
+	if effectiveOnlyMe {
 		s.wsHub.Broadcast(ai.RealtimeEvent{
 			Type:      wsEventMessageUpdated,
 			AccountID: accountID,
 			Timestamp: time.Now().UTC().UnixMilli(),
 			Payload: map[string]any{
-				keyThreadID:        req.ThreadID,
-				keyZaloMsgID:       msgID,
-				keyAction:          actionDelete,
-				"is_deleted_local": true,
+				keyThreadID:       req.ThreadID,
+				keyZaloMsgID:      globalMsgID,
+				keyCliMsgID:       cliMsgID,
+				keyAction:         actionDelete,
+				keyIsDeletedLocal: true,
 			},
 		})
 	} else {
-		s.broadcastRecalledUpdate(r.Context(), accountID, req.ThreadID, msgID, cliMsgID)
+		s.broadcastRecalledUpdate(r.Context(), accountID, req.ThreadID, globalMsgID, cliMsgID)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleBulkDeleteMessages(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	if threadID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_thread_id", "thread_id is required")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthJSONBodyBytes)
+	var req struct {
+		MsgIDs []string `json:"msg_ids"`
+		OnlyMe bool     `json:"only_me"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	ids := dedupeNonEmptyStrings(req.MsgIDs)
+	if len(ids) == 0 || len(ids) > maxBulkDeleteMessages {
+		writeError(w, http.StatusBadRequest, "invalid_msg_ids", "Select between 1 and 50 messages to delete")
+		return
+	}
+
+	isMyCloud := s.isMyCloudConversation(r.Context(), accountID, threadID)
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	effectiveOnlyMe := req.OnlyMe || isMyCloud
+	if !effectiveOnlyMe && tt != threadTypeGroup {
+		writeError(w, http.StatusBadRequest, "delete_for_all_unsupported", api.ErrDeleteForAllUnsupported.Error())
+		return
+	}
+
+	type resolvedDelItem struct {
+		reqID       string
+		rowID       string
+		globalMsgID string
+		cliMsgID    string
+		ownerUID    string
+	}
+	items := make([]resolvedDelItem, 0, len(ids))
+	failed := make([]bulkMessageFailureDTO, 0)
+	for _, rawID := range ids {
+		var (
+			rowID     string
+			zaloMsgID string
+			cliMsgID  string
+			ownerUID  string
+			isSelf    int
+			isDeleted int
+		)
+		err := s.db.SQL().QueryRowContext(r.Context(), `
+			SELECT id, zalo_msg_id, cli_msg_id, sender_uid, is_self, is_deleted_local
+			FROM messages
+			WHERE account_id = ? AND thread_id = ? AND (zalo_msg_id = ? OR id = ?)
+			LIMIT 1
+		`, accountID, threadID, rawID, rawID).Scan(&rowID, &zaloMsgID, &cliMsgID, &ownerUID, &isSelf, &isDeleted)
+		if err != nil {
+			failed = append(failed, bulkMessageFailureDTO{ID: rawID, Code: errCodeNotFound, Message: "Message not found in conversation"})
+			continue
+		}
+		if isDeleted == 1 {
+			failed = append(failed, bulkMessageFailureDTO{ID: rawID, Code: "already_deleted", Message: "Message is already deleted"})
+			continue
+		}
+		if !effectiveOnlyMe && isSelf == 1 {
+			failed = append(failed, bulkMessageFailureDTO{ID: rawID, Code: "delete_for_all_unsupported", Message: api.ErrDeleteForAllUnsupported.Error()})
+			continue
+		}
+		gID := strings.TrimSpace(zaloMsgID)
+		if gID == "" {
+			gID = rawID
+		}
+		cID := strings.TrimSpace(cliMsgID)
+		if cID == "" {
+			cID = gID
+		}
+		items = append(items, resolvedDelItem{
+			reqID:       rawID,
+			rowID:       rowID,
+			globalMsgID: gID,
+			cliMsgID:    cID,
+			ownerUID:    normalizeDeleteOwnerUID(ownerUID, isSelf == 1 || isMyCloud),
+		})
+	}
+	if len(items) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            false,
+			keySucceededIDs: []string{},
+			keyFailed:       failed,
+		})
+		return
+	}
+
+	succeededIDs := make([]string, 0, len(items))
+	broadcastDeleted := func(ctx context.Context, item resolvedDelItem) {
+		if effectiveOnlyMe {
+			s.wsHub.Broadcast(ai.RealtimeEvent{
+				Type:      wsEventMessageUpdated,
+				AccountID: accountID,
+				Timestamp: time.Now().UTC().UnixMilli(),
+				Payload: map[string]any{
+					keyThreadID:       threadID,
+					keyZaloMsgID:      item.globalMsgID,
+					keyCliMsgID:       item.cliMsgID,
+					keyAction:         actionDelete,
+					keyIsDeletedLocal: true,
+				},
+			})
+		} else {
+			s.broadcastRecalledUpdate(ctx, accountID, threadID, item.globalMsgID, item.cliMsgID)
+		}
+	}
+
+	const bulkDeleteChunkSize = 25
+	if batcher, ok := s.zaloMgr.(batchMessageDeleter); ok {
+		for start := 0; start < len(items); start += bulkDeleteChunkSize {
+			end := min(start+bulkDeleteChunkSize, len(items))
+			chunk := items[start:end]
+			zaloItems := make([]zalo.DeleteMessageItem, len(chunk))
+			for i, it := range chunk {
+				zaloItems[i] = zalo.DeleteMessageItem{
+					MsgID:    it.globalMsgID,
+					CliMsgID: it.cliMsgID,
+					OwnerUID: it.ownerUID,
+				}
+			}
+			if err := batcher.DeleteMessagesBatch(r.Context(), accountID, zalo.DeleteMessagesBatchRequest{
+				ThreadID:   threadID,
+				ThreadType: tt,
+				Items:      zaloItems,
+				OnlyMe:     effectiveOnlyMe,
+			}); err != nil {
+				if len(succeededIDs) == 0 && len(failed) == 0 && start == 0 {
+					s.writeZaloDomainError(w, "delete_message_failed", err)
+					return
+				}
+				code, msg := classifyBulkZaloError("delete_message_failed", err)
+				for _, it := range chunk {
+					failed = append(failed, bulkMessageFailureDTO{ID: it.reqID, Code: code, Message: msg})
+				}
+				if isFatalBatchZaloError(err) {
+					for _, rem := range items[end:] {
+						failed = append(failed, bulkMessageFailureDTO{ID: rem.reqID, Code: code, Message: msg})
+					}
+					break
+				}
+				continue
+			}
+			for _, it := range chunk {
+				succeededIDs = append(succeededIDs, it.reqID)
+				broadcastDeleted(r.Context(), it)
+			}
+		}
+	} else {
+		for idx, it := range items {
+			if err := s.zaloMgr.DeleteMessage(r.Context(), accountID, zalo.DeleteMessageRequest{
+				ThreadID:   threadID,
+				ThreadType: tt,
+				MsgID:      it.globalMsgID,
+				CliMsgID:   it.cliMsgID,
+				OwnerUID:   it.ownerUID,
+				OnlyMe:     effectiveOnlyMe,
+			}); err != nil {
+				code, msg := classifyBulkZaloError("delete_message_failed", err)
+				failed = append(failed, bulkMessageFailureDTO{ID: it.reqID, Code: code, Message: msg})
+				if isFatalBatchZaloError(err) {
+					for _, rem := range items[idx+1:] {
+						failed = append(failed, bulkMessageFailureDTO{ID: rem.reqID, Code: code, Message: msg})
+					}
+					break
+				}
+				continue
+			}
+			succeededIDs = append(succeededIDs, it.reqID)
+			broadcastDeleted(r.Context(), it)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            len(failed) == 0,
+		keySucceededIDs: succeededIDs,
+		keyFailed:       failed,
+	})
+}
+
+func (s *Server) handleBulkUndoMessages(w http.ResponseWriter, r *http.Request) {
+	if s.zaloMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "zalo_unavailable", "Zalo manager unavailable")
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("id"))
+	threadID := strings.TrimSpace(r.PathValue("tid"))
+	if !s.accountExists(r.Context(), accountID) {
+		writeError(w, http.StatusNotFound, "account_not_found", "Zalo account not found")
+		return
+	}
+	if threadID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_thread_id", "thread_id is required")
+		return
+	}
+	if s.isMyCloudConversation(r.Context(), accountID, threadID) {
+		writeError(w, http.StatusBadRequest, "undo_unsupported_in_my_documents", "Use delete instead of recall in My Documents")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthJSONBodyBytes)
+	var req struct {
+		MsgIDs []string `json:"msg_ids"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	ids := dedupeNonEmptyStrings(req.MsgIDs)
+	if len(ids) == 0 || len(ids) > maxBulkUndoMessages {
+		writeError(w, http.StatusBadRequest, "invalid_msg_ids", "Select between 1 and 20 messages to recall")
+		return
+	}
+
+	tt := s.resolveThreadType(r.Context(), accountID, threadID, "")
+	type resolvedUndoItem struct {
+		reqID       string
+		globalMsgID string
+		cliMsgID    string
+	}
+	items := make([]resolvedUndoItem, 0, len(ids))
+	failed := make([]bulkMessageFailureDTO, 0)
+	for _, rawID := range ids {
+		var (
+			zaloMsgID  string
+			cliMsgID   string
+			isSelf     int
+			isRecalled int
+			isDeleted  int
+		)
+		err := s.db.SQL().QueryRowContext(r.Context(), `
+			SELECT zalo_msg_id, cli_msg_id, is_self, is_recalled, is_deleted_local
+			FROM messages
+			WHERE account_id = ? AND thread_id = ? AND (zalo_msg_id = ? OR id = ?)
+			LIMIT 1
+		`, accountID, threadID, rawID, rawID).Scan(&zaloMsgID, &cliMsgID, &isSelf, &isRecalled, &isDeleted)
+		if err != nil {
+			failed = append(failed, bulkMessageFailureDTO{ID: rawID, Code: errCodeNotFound, Message: "Message not found in conversation"})
+			continue
+		}
+		if isSelf == 0 {
+			failed = append(failed, bulkMessageFailureDTO{ID: rawID, Code: "not_self", Message: "Only your own messages can be recalled"})
+			continue
+		}
+		if isRecalled == 1 || isDeleted == 1 {
+			failed = append(failed, bulkMessageFailureDTO{ID: rawID, Code: "already_recalled", Message: "Message is already recalled or deleted"})
+			continue
+		}
+		gID := strings.TrimSpace(zaloMsgID)
+		if gID == "" {
+			gID = rawID
+		}
+		cID := strings.TrimSpace(cliMsgID)
+		if cID == "" {
+			cID = gID
+		}
+		items = append(items, resolvedUndoItem{
+			reqID:       rawID,
+			globalMsgID: gID,
+			cliMsgID:    cID,
+		})
+	}
+
+	succeededIDs := make([]string, 0, len(items))
+	for idx, it := range items {
+		if err := s.zaloMgr.UndoMessage(r.Context(), accountID, threadID, tt, it.globalMsgID, it.cliMsgID); err != nil {
+			code, msg := classifyBulkZaloError("undo_failed", err)
+			failed = append(failed, bulkMessageFailureDTO{ID: it.reqID, Code: code, Message: msg})
+			if isFatalBatchZaloError(err) {
+				for _, rem := range items[idx+1:] {
+					failed = append(failed, bulkMessageFailureDTO{ID: rem.reqID, Code: code, Message: msg})
+				}
+				break
+			}
+			continue
+		}
+		succeededIDs = append(succeededIDs, it.reqID)
+		s.broadcastRecalledUpdate(r.Context(), accountID, threadID, it.globalMsgID, it.cliMsgID)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            len(failed) == 0,
+		keySucceededIDs: succeededIDs,
+		keyFailed:       failed,
+	})
+}
+
+func (s *Server) isMyCloudConversation(ctx context.Context, accountID, threadID string) bool {
+	var isCloud int
+	if err := s.db.SQL().QueryRowContext(ctx, `
+		SELECT COALESCE(is_my_cloud, 0) FROM zalo_conversations
+		WHERE account_id = ? AND thread_id = ? LIMIT 1
+	`, accountID, threadID).Scan(&isCloud); err == nil && isCloud == 1 {
+		return true
+	}
+	return false
+}
+
+func normalizeDeleteOwnerUID(raw string, isSelf bool) string {
+	trimmed := strings.TrimSpace(raw)
+	if isSelf || trimmed == "" || trimmed == "0" || strings.EqualFold(trimmed, "self") {
+		return ""
+	}
+	return trimmed
+}
+
+func dedupeNonEmptyStrings(values []string) []string {
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func isFatalBatchZaloError(err error) bool {
+	return errors.Is(err, zalo.ErrSessionExpired) ||
+		errors.Is(err, ws.ErrSessionExpired) ||
+		errors.Is(err, zalo.ErrAccountNotConnected) ||
+		errors.Is(err, antiban.ErrCircuitOpen) ||
+		errors.Is(err, antiban.ErrHourlyQuotaExceeded) ||
+		errors.Is(err, antiban.ErrDestructiveQuotaExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+func classifyBulkZaloError(defaultCode string, err error) (code, msg string) {
+	switch {
+	case errors.Is(err, zalo.ErrSessionExpired), errors.Is(err, ws.ErrSessionExpired):
+		return "session_expired", err.Error()
+	case errors.Is(err, zalo.ErrAccountNotConnected):
+		return "account_not_connected", err.Error()
+	case errors.Is(err, antiban.ErrCircuitOpen),
+		errors.Is(err, antiban.ErrHourlyQuotaExceeded),
+		errors.Is(err, antiban.ErrDestructiveQuotaExceeded):
+		return "zalo_rate_limited", err.Error()
+	case errors.Is(err, context.DeadlineExceeded):
+		return "zalo_timeout", "Zalo request timed out"
+	default:
+		return defaultCode, err.Error()
+	}
 }
 
 func (s *Server) broadcastRecalledUpdate(ctx context.Context, accountID, threadID, msgID, cliMsgID string) {
@@ -1956,8 +2630,8 @@ func (s *Server) signGiphyGifs(accountID string, gifs []zalo.GiphyGif) []map[str
 			keyTitle:      g.Title,
 			keyURL:        s.signMediaURL(accountID, g.URL, false),
 			"preview_url": s.signMediaURL(accountID, g.PreviewURL, false),
-			"width":       g.Width,
-			"height":      g.Height,
+			keyWidth:      g.Width,
+			keyHeight:     g.Height,
 		}
 	}
 	return out
@@ -1987,6 +2661,8 @@ func (s *Server) writeZaloDomainError(w http.ResponseWriter, code string, err er
 		errors.Is(err, antiban.ErrDestructiveQuotaExceeded):
 		s.logger.Warn("zalo API rate/breaker limited", "code", code, "error", err)
 		writeError(w, http.StatusTooManyRequests, "zalo_rate_limited", err.Error())
+	case errors.Is(err, api.ErrDeleteForAllUnsupported):
+		writeError(w, http.StatusBadRequest, "delete_for_all_unsupported", err.Error())
 	case errors.Is(err, context.DeadlineExceeded):
 		s.logger.Warn("zalo API request timed out", "code", code, "error", err)
 		writeError(w, http.StatusGatewayTimeout, "zalo_timeout", "Zalo request timed out")

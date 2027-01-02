@@ -188,6 +188,7 @@ interface ChatComposerProps {
   onSend: () => void;
   onSendSticker: (sticker: StickerItemDTO) => Promise<void>;
   onSendCustomSticker?: ((file: File) => Promise<void>) | undefined;
+  onSendCustomStickerUrl?: ((url: string) => Promise<void>) | undefined;
   onSendGif: (gif: GiphyGifDTO) => Promise<void>;
   onSendVoiceBlob: (blob: Blob, fileName: string, durationMs: number) => Promise<void>;
   onOpenModal: (modal: ComposerModalKind) => void;
@@ -227,6 +228,7 @@ export function ChatComposer({
   onSend,
   onSendSticker,
   onSendCustomSticker,
+  onSendCustomStickerUrl,
   onSendGif,
   onSendVoiceBlob,
   onOpenModal,
@@ -290,6 +292,7 @@ export function ChatComposer({
   const [dismissedPopupKey, setDismissedPopupKey] = React.useState<string | null>(null);
   const [sendingVoice, setSendingVoice] = React.useState(false);
   const [uploadingCustomSticker, setUploadingCustomSticker] = React.useState(false);
+  const [sendingGifStickerId, setSendingGifStickerId] = React.useState<string | null>(null);
   const [sendingAttachmentStickerId, setSendingAttachmentStickerId] = React.useState<
     string | null
   >(null);
@@ -1756,41 +1759,70 @@ export function ChatComposer({
                       placeholder={t.inbox.searchStickers}
                     />
 
-                    {onSendCustomSticker ? (
-                      <div className="flex items-center">
-                        <FileInput
-                          ref={customStickerInputRef}
-                          accept="image/gif,image/webp,image/png"
-                          onFilesChange={(files) => void handleCustomStickerFiles(files)}
-                        />
-                        <Tooltip>
-                          <TooltipTrigger
-                            render={
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="xs"
-                                disabled={uploadingCustomSticker}
-                                className="w-full justify-center"
-                                onClick={() => customStickerInputRef.current?.click()}
-                              />
-                            }
-                          >
-                            {uploadingCustomSticker ? (
-                              <Spinner data-icon="inline-start" />
-                            ) : (
-                              <ImagePlusIcon data-icon="inline-start" aria-hidden="true" />
-                            )}
-                            <span>
-                              {uploadingCustomSticker
-                                ? t.inbox.customStickerUploading
-                                : t.inbox.customStickerAction}
-                            </span>
-                          </TooltipTrigger>
-                          <TooltipContent side="top">
-                            {t.inbox.customStickerTooltip}
-                          </TooltipContent>
-                        </Tooltip>
+                    {onSendCustomSticker || onSendCustomStickerUrl ? (
+                      <div className="flex items-center gap-1.5">
+                        {onSendCustomSticker ? (
+                          <>
+                            <FileInput
+                              ref={customStickerInputRef}
+                              accept="image/gif,image/webp,image/png"
+                              onFilesChange={(files) => void handleCustomStickerFiles(files)}
+                            />
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="xs"
+                                    disabled={uploadingCustomSticker}
+                                    className="flex-1 justify-center"
+                                    onClick={() => customStickerInputRef.current?.click()}
+                                  />
+                                }
+                              >
+                                {uploadingCustomSticker ? (
+                                  <Spinner data-icon="inline-start" />
+                                ) : (
+                                  <ImagePlusIcon data-icon="inline-start" aria-hidden="true" />
+                                )}
+                                <span>
+                                  {uploadingCustomSticker
+                                    ? t.inbox.customStickerUploading
+                                    : t.inbox.customStickerAction}
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent side="top">
+                                {t.inbox.customStickerTooltip}
+                              </TooltipContent>
+                            </Tooltip>
+                          </>
+                        ) : null}
+                        {onSendCustomStickerUrl ? (
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="xs"
+                                  disabled={uploadingCustomSticker}
+                                  className={onSendCustomSticker ? "shrink-0" : "w-full justify-center"}
+                                  onClick={() => {
+                                    setStickerPopoverOpen(false);
+                                    onOpenModal({ kind: "custom_sticker_link" });
+                                  }}
+                                />
+                              }
+                            >
+                              <Link2Icon data-icon="inline-start" aria-hidden="true" />
+                              <span>{t.inbox.customStickerFromLinkAction}</span>
+                            </TooltipTrigger>
+                            <TooltipContent side="top">
+                              {t.inbox.customStickerFromLinkTooltip}
+                            </TooltipContent>
+                          </Tooltip>
+                        ) : null}
                       </div>
                     ) : null}
 
@@ -2056,32 +2088,74 @@ export function ChatComposer({
                         <div className="grid grid-cols-2 gap-1.5 pe-1">
                           {gifs.map((g) => {
                             const safeGifUrl = sanitizeImageSrc(g.preview_url || g.url);
+                            const isSendingAsSticker = sendingGifStickerId === g.id;
                             return (
-                              <Button
-                                key={g.id}
-                                type="button"
-                                variant="outline"
-                                onClick={() => {
-                                  setStickerPopoverOpen(false);
-                                  void onSendGif(g);
-                                }}
-                                className="h-auto w-full overflow-clip rounded-xl p-0"
-                                aria-label={g.title || t.inbox.gifLabel}
-                              >
-                                <AspectRatio ratio="4/3" className="w-full">
-                                  {safeGifUrl ? (
-                                    <img
-                                      src={safeGifUrl}
-                                      alt={g.title || t.inbox.gifLabel}
-                                      width={140}
-                                      height={105}
-                                      loading="lazy"
-                                      decoding="async"
-                                      className="size-full object-cover"
-                                    />
-                                  ) : null}
-                                </AspectRatio>
-                              </Button>
+                              <div key={g.id} className="group/gif relative">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  onClick={() => {
+                                    setStickerPopoverOpen(false);
+                                    void onSendGif(g);
+                                  }}
+                                  className="h-auto w-full overflow-clip rounded-xl p-0"
+                                  aria-label={g.title || t.inbox.gifLabel}
+                                >
+                                  <AspectRatio ratio="4/3" className="w-full">
+                                    {safeGifUrl ? (
+                                      <img
+                                        src={safeGifUrl}
+                                        alt={g.title || t.inbox.gifLabel}
+                                        width={140}
+                                        height={105}
+                                        loading="lazy"
+                                        decoding="async"
+                                        className="size-full object-cover"
+                                      />
+                                    ) : null}
+                                  </AspectRatio>
+                                </Button>
+                                {onSendCustomStickerUrl ? (
+                                  <Tooltip>
+                                    <TooltipTrigger
+                                      render={
+                                        <Button
+                                          type="button"
+                                          variant="secondary"
+                                          size="icon-xs"
+                                          disabled={sendingGifStickerId !== null}
+                                          aria-label={t.inbox.sendAsStickerAction}
+                                          onClick={() => {
+                                            setSendingGifStickerId(g.id);
+                                            void onSendCustomStickerUrl(g.url)
+                                              .then(() => {
+                                                setStickerPopoverOpen(false);
+                                              })
+                                              .catch(() => {
+                                                // Caller handles error toast; keep popover open on failure.
+                                              })
+                                              .finally(() => {
+                                                setSendingGifStickerId((prev) =>
+                                                  prev === g.id ? null : prev,
+                                                );
+                                              });
+                                          }}
+                                          className="absolute top-1 end-1 size-6 opacity-90 sm:opacity-0 sm:group-hover/gif:opacity-100 sm:group-focus-within/gif:opacity-100"
+                                        />
+                                      }
+                                    >
+                                      {isSendingAsSticker ? (
+                                        <Spinner />
+                                      ) : (
+                                        <StickerIcon aria-hidden="true" />
+                                      )}
+                                    </TooltipTrigger>
+                                    <TooltipContent side="top">
+                                      {t.inbox.sendAsStickerAction}
+                                    </TooltipContent>
+                                  </Tooltip>
+                                ) : null}
+                              </div>
                             );
                           })}
                         </div>

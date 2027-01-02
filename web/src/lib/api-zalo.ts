@@ -406,6 +406,37 @@ export interface ZaloQuickMessageDTO {
   version: number;
 }
 
+export interface CustomStickerPreviewDTO {
+  preview_data_url: string;
+  thumb_data_url: string;
+  width: number;
+  height: number;
+  frame_count: number;
+  animated: boolean;
+  byte_size: number;
+  source_host: string;
+  resolved_url: string;
+}
+
+export interface BulkMessageFailureDTO {
+  id: string;
+  code: string;
+  message: string;
+}
+
+export interface BulkMessageResultDTO {
+  ok: boolean;
+  succeeded_ids: string[];
+  failed: BulkMessageFailureDTO[];
+}
+
+export interface ForwardMessagesResultDTO {
+  ok: boolean;
+  succeeded_ids?: string[];
+  forwarded_count?: number;
+  failed?: BulkMessageFailureDTO[];
+}
+
 export interface ZaloBankInfoDTO {
   bin: string;
   code: string;
@@ -719,6 +750,35 @@ export const zaloApi = {
       );
     },
 
+    previewCustomStickerUrl: (
+      accountId: string,
+      body: { url: string },
+      opts?: { signal?: AbortSignal },
+    ) =>
+      requestJSON<CustomStickerPreviewDTO>(
+        `${acctBase(accountId)}/custom-sticker/preview`,
+        {
+          method: "POST",
+          body: JSON.stringify(body),
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        },
+      ),
+
+    sendCustomStickerUrl: (
+      accountId: string,
+      threadId: string,
+      body: { url: string; ttl_ms?: number },
+      opts?: { signal?: AbortSignal },
+    ) =>
+      requestJSON<{ message: MessageDTO }>(
+        `${acctBase(accountId)}/threads/${encodeURIComponent(threadId)}/send-custom-sticker`,
+        {
+          method: "POST",
+          body: JSON.stringify(body),
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        },
+      ),
+
     getMessageStatus: (
       accountId: string,
       threadId: string,
@@ -734,12 +794,13 @@ export const zaloApi = {
       accountId: string,
       body: {
         target_thread_ids: string[];
-        msg_id: string;
+        msg_id?: string;
+        msg_ids?: string[];
         message?: string;
         ttl_ms?: number;
       },
     ) =>
-      requestJSON<{ ok: boolean }>(`${acctBase(accountId)}/messages/forward`, {
+      requestJSON<ForwardMessagesResultDTO>(`${acctBase(accountId)}/messages/forward`, {
         method: "POST",
         body: JSON.stringify(body),
       }),
@@ -773,6 +834,26 @@ export const zaloApi = {
         method: "DELETE",
         ...(body ? { body: JSON.stringify(body) } : {}),
       }),
+
+    bulkDeleteMessages: (
+      accountId: string,
+      threadId: string,
+      body: { msg_ids: string[]; only_me: boolean },
+    ) =>
+      requestJSON<BulkMessageResultDTO>(
+        `${acctBase(accountId)}/threads/${encodeURIComponent(threadId)}/messages/bulk-delete`,
+        { method: "POST", body: JSON.stringify(body) },
+      ),
+
+    bulkUndoMessages: (
+      accountId: string,
+      threadId: string,
+      body: { msg_ids: string[] },
+    ) =>
+      requestJSON<BulkMessageResultDTO>(
+        `${acctBase(accountId)}/threads/${encodeURIComponent(threadId)}/messages/bulk-undo`,
+        { method: "POST", body: JSON.stringify(body) },
+      ),
 
     sendTyping: (accountId: string, threadId: string) =>
       requestJSON<void>(`${acctBase(accountId)}/threads/${encodeURIComponent(threadId)}/typing`, {

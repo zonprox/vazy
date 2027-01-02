@@ -923,6 +923,35 @@ CREATE INDEX IF NOT EXISTS idx_inbox_fts_acct_thread
 			return backfillInboxMessageFTS(ctx, tx)
 		},
 	},
+	{
+		version: 8,
+		fn: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `
+UPDATE zalo_conversations
+SET display_name = 'My Documents'
+WHERE is_my_cloud = 1
+  AND (
+    TRIM(display_name) = ''
+    OR display_name = thread_id
+    OR display_name IN ('My Cloud', 'Cloud của tôi')
+  );
+
+UPDATE thread_policies
+SET display_name = 'My Documents'
+WHERE display_name IN ('My Cloud', 'Cloud của tôi')
+  AND EXISTS (
+    SELECT 1
+    FROM zalo_conversations zc
+    WHERE zc.account_id = thread_policies.account_id
+      AND zc.thread_id = thread_policies.thread_id
+      AND zc.is_my_cloud = 1
+  );
+`); err != nil {
+				return err
+			}
+			return nil
+		},
+	},
 }
 
 func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {

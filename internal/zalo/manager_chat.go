@@ -390,27 +390,68 @@ func (m *Manager) UndoMessage(ctx context.Context, accountID, threadID, threadTy
 }
 
 func (m *Manager) DeleteMessage(ctx context.Context, accountID string, req DeleteMessageRequest) error {
+	return m.DeleteMessagesBatch(ctx, accountID, DeleteMessagesBatchRequest{
+		ThreadID:   req.ThreadID,
+		ThreadType: req.ThreadType,
+		OnlyMe:     req.OnlyMe,
+		Items: []DeleteMessageItem{{
+			MsgID:    req.MsgID,
+			CliMsgID: req.CliMsgID,
+			OwnerUID: req.OwnerUID,
+		}},
+	})
+}
+
+const maxDeleteMessagesPerZaloCall = 25
+
+// DeleteMessagesBatch deletes one or more messages in a single thread using Zalo's native
+// msgs[] payload (chunked safely at 25 messages per call) and persists local delete/recall state.
+func (m *Manager) DeleteMessagesBatch(ctx context.Context, accountID string, req DeleteMessagesBatchRequest) error {
 	cli, err := m.getAPIClient(accountID)
 	if err != nil {
 		return err
 	}
-	if err := cli.DeleteMessage(ctx, api.DeleteMessageInput{
-		ThreadID:   req.ThreadID,
-		ThreadType: req.ThreadType,
-		MsgID:      req.MsgID,
-		CliMsgID:   req.CliMsgID,
-		OwnerUID:   req.OwnerUID,
-		OnlyMe:     req.OnlyMe,
-	}); err != nil {
-		return err
+	if len(req.Items) == 0 {
+		return nil
 	}
-	if req.OnlyMe {
-		m.markMessageDeletedLocalDB(ctx, accountID, req.MsgID, req.CliMsgID)
-	} else {
-		selfUID := m.getSelfUID(accountID)
+
+	sess := cli.Session()
+	isMyDocuments := sess.Send2MeID != "" && strings.TrimSpace(req.ThreadID) == strings.TrimSpace(sess.Send2MeID)
+	effectiveOnlyMe := req.OnlyMe || isMyDocuments
+	selfUID := m.getSelfUID(accountID)
+	if selfUID == "" {
+		selfUID = strings.TrimSpace(sess.UID)
+	}
+
+	for start := 0; start < len(req.Items); start += maxDeleteMessagesPerZaloCall {
+		end := min(start+maxDeleteMessagesPerZaloCall, len(req.Items))
+		chunk := req.Items[start:end]
+		apiItems := make([]api.DeleteMessageItem, len(chunk))
+		for i, item := range chunk {
+			apiItems[i] = api.DeleteMessageItem{
+				MsgID:    item.MsgID,
+				CliMsgID: item.CliMsgID,
+				OwnerUID: item.OwnerUID,
+			}
+		}
+		if err := cli.DeleteMessagesBatch(ctx, api.DeleteMessagesBatchInput{
+			ThreadID:   req.ThreadID,
+			ThreadType: req.ThreadType,
+			Items:      apiItems,
+			OnlyMe:     effectiveOnlyMe,
+		}); err != nil {
+			return err
+		}
+
 		nowMs := m.currentTime().UTC().UnixMilli()
-		affectedIDs, _ := m.markMessageRecalledDB(ctx, accountID, selfUID, req.MsgID, req.CliMsgID, "", selfUID, nowMs)
-		m.triggerEmergencyRescue(ctx, accountID, affectedIDs)
+		for _, item := range chunk {
+			if effectiveOnlyMe {
+				m.markMessageDeletedLocalDB(ctx, accountID, item.MsgID, item.CliMsgID)
+			} else {
+				affectedIDs, _ := m.markMessageRecalledDB(ctx, accountID, selfUID, item.MsgID, item.CliMsgID, "", selfUID, nowMs)
+				m.triggerEmergencyRescue(ctx, accountID, affectedIDs)
+			}
+		}
 	}
 	return nil
 }
@@ -793,8 +834,12 @@ func (m *Manager) FetchCloudHistory(ctx context.Context, accountID, threadID, th
 			attachments = nil
 			preview = ""
 		}
-		isSelf := msg.SenderUID != "" && msg.SenderUID == selfUID
-		if callSelf, _, isCall := ResolveCallDirectionAndSelf(attachments, selfUID, msg.SenderUID); isCall {
+		senderUID := strings.TrimSpace(msg.SenderUID)
+		if senderUID == "0" && selfUID != "" {
+			senderUID = selfUID
+		}
+		isSelf := senderUID != "" && senderUID == selfUID
+		if callSelf, _, isCall := ResolveCallDirectionAndSelf(attachments, selfUID, senderUID); isCall {
 			isSelf = callSelf
 		}
 		ev := IncomingEvent{
@@ -805,7 +850,7 @@ func (m *Manager) FetchCloudHistory(ctx context.Context, accountID, threadID, th
 			ZaloMsgID:    msg.MsgID,
 			CliMsgID:     msg.CliMsgID,
 			RealMsgID:    msg.RealMsgID,
-			SenderUID:    msg.SenderUID,
+			SenderUID:    senderUID,
 			MsgType:      msgType,
 			Text:         text,
 			Attachments:  attachments,

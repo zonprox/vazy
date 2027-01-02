@@ -555,6 +555,16 @@ const inboxThreadSelectBase = `
 	) ap ON ap.account_id = zc.account_id AND ap.thread_id = zc.thread_id
 `
 
+const zaloMyDocumentsName = "My Documents"
+
+func normalizeMyCloudDisplayName(displayName, threadID string) string {
+	trimmed := strings.TrimSpace(displayName)
+	if trimmed == "" || trimmed == threadID || trimmed == "My Cloud" || trimmed == "Cloud của tôi" {
+		return zaloMyDocumentsName
+	}
+	return trimmed
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -575,6 +585,9 @@ func (s *Server) scanInboxThreadRow(scanner rowScanner, preserveRecalled bool, t
 		return inboxThreadRow{}, err
 	}
 	t.IsMyCloud = isMyCloud == 1
+	if t.IsMyCloud {
+		t.DisplayName = normalizeMyCloudDisplayName(t.DisplayName, t.ThreadID)
+	}
 	t.IsPinned = isPinned == 1
 	t.IsArchived = isArchived == 1
 	t.IsHidden = isHidden == 1
@@ -1919,25 +1932,25 @@ func (s *Server) buildMessageDTO(
 		contentText = ""
 	}
 	dto := map[string]any{
-		"id":               id,
-		paramAccountID:     accountID,
-		keyThreadID:        threadID,
-		keyZaloMsgID:       zaloMsgID,
-		"zalo_cli_msg_id":  cliMsgID,
-		keySenderUID:       senderUID,
-		keySenderName:      senderName,
-		"msg_type":         msgType,
-		"content_text":     contentText,
-		"media_extract":    mediaExtract,
-		"is_self":          isSelf,
-		"is_bot_sent":      isBotSent,
-		"sent_at":          sentAt,
-		keyIsRecalled:      isRecalled,
-		"is_deleted_local": isDeletedLocal,
-		keyIsPinned:        isPinned,
-		"delivery_status":  deliveryStatus,
-		"ttl_ms":           ttlMs,
-		"urgency":          urgency,
+		"id":              id,
+		paramAccountID:    accountID,
+		keyThreadID:       threadID,
+		keyZaloMsgID:      zaloMsgID,
+		"zalo_cli_msg_id": cliMsgID,
+		keySenderUID:      senderUID,
+		keySenderName:     senderName,
+		"msg_type":        msgType,
+		"content_text":    contentText,
+		"media_extract":   mediaExtract,
+		"is_self":         isSelf,
+		"is_bot_sent":     isBotSent,
+		"sent_at":         sentAt,
+		keyIsRecalled:     isRecalled,
+		keyIsDeletedLocal: isDeletedLocal,
+		keyIsPinned:       isPinned,
+		"delivery_status": deliveryStatus,
+		"ttl_ms":          ttlMs,
+		"urgency":         urgency,
 	}
 	if isRecalled {
 		if recalledAt > 0 {
@@ -2663,13 +2676,18 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 	}
 
 	var zaloMsgID string
+	var zaloCliMsgID string
 	switch {
 	case text != "" && len(req.Styles) == 0 && req.TTLMs == 0 && len(uploadedAtts) == 0:
+		zaloCliMsgID = strings.TrimSpace(req.ClientMsgID)
+		if !isNumericASCII(zaloCliMsgID) {
+			zaloCliMsgID = strconv.FormatInt(time.Now().UTC().UnixMilli(), 10)
+		}
 		zaloMsgID, err = s.zaloMgr.SendText(r.Context(), accountID, zalo.SendTextRequest{
 			ThreadID:    threadID,
 			ThreadType:  threadType,
 			Text:        text,
-			ClientMsgID: req.ClientMsgID,
+			ClientMsgID: zaloCliMsgID,
 			QuoteMsgID:  req.QuoteMsgID,
 			Mentions:    req.Mentions,
 			Urgency:     urgencyStr,
@@ -2770,6 +2788,13 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 		req.Urgency,
 		scope.Mode != policy.ModeIgnore,
 	)
+	if zaloCliMsgID != "" && zaloMsgID != "" && isNumericASCII(zaloCliMsgID) {
+		_, _ = s.db.SQL().ExecContext(r.Context(), `
+			UPDATE messages
+			SET cli_msg_id = ?
+			WHERE account_id = ? AND zalo_msg_id = ? AND (cli_msg_id = '' OR cli_msg_id = zalo_msg_id)
+		`, zaloCliMsgID, accountID, zaloMsgID)
+	}
 
 	respPayload := map[string]any{keyMessage: dto}
 	if scope.Mode == policy.ModeAutonomous && scope.TakeoverCooldownMinutes > 0 {
@@ -2794,6 +2819,18 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	writeJSON(w, http.StatusCreated, respPayload)
+}
+
+func isNumericASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) persistAndBroadcastOutboundMessage(
@@ -2892,6 +2929,11 @@ func (s *Server) persistAndBroadcastOutboundMessageWithClientID(
 		}
 	}
 
+	effectiveCliMsgID := strings.TrimSpace(clientMsgID)
+	if !isNumericASCII(effectiveCliMsgID) {
+		effectiveCliMsgID = zaloMsgID
+	}
+
 	res, err := s.db.SQL().ExecContext(ctx, `
 		INSERT INTO messages (
 			id, account_id, thread_id, zalo_msg_id, cli_msg_id, sender_uid, sender_name,
@@ -2900,7 +2942,7 @@ func (s *Server) persistAndBroadcastOutboundMessageWithClientID(
 			delivery_status, ttl_ms, urgency
 		) VALUES (?, ?, ?, ?, ?, 'self', 'Owner', ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, 'sent', ?, ?)
 		ON CONFLICT(account_id, zalo_msg_id) DO NOTHING
-	`, msgID, accountID, threadID, zaloMsgID, zaloMsgID, msgType, contentText, attsJSON, sentAt, now.Unix(),
+	`, msgID, accountID, threadID, zaloMsgID, effectiveCliMsgID, msgType, contentText, attsJSON, sentAt, now.Unix(),
 		quoteMsgID, replyQuoteJSON, mentionsJSON, stylesJSON, attsJSON, ttlMs, urgency)
 	if err == nil {
 		if n, _ := res.RowsAffected(); n > 0 {

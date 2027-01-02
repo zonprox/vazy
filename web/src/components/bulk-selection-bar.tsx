@@ -19,6 +19,7 @@ export interface BulkSelectionBarProps {
   onToggleVisibleSelection: () => void;
   onClearSelection: () => void;
   disabled?: boolean;
+  sticky?: boolean;
   className?: string;
   actions: React.ReactNode;
 }
@@ -37,6 +38,7 @@ export function BulkSelectionBar({
   onToggleVisibleSelection,
   onClearSelection,
   disabled = false,
+  sticky = true,
   className,
   actions,
 }: BulkSelectionBarProps) {
@@ -47,7 +49,7 @@ export function BulkSelectionBar({
       role="region"
       aria-label={ariaLabel}
       data-slot="bulk-selection-bar"
-      className={cn("sticky top-16 z-10 justify-between gap-3", className)}
+      className={cn(sticky && "sticky top-16 z-10", "justify-between gap-3", className)}
     >
       <div className="flex flex-wrap items-center gap-2.5">
         <Checkbox

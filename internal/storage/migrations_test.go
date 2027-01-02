@@ -263,8 +263,8 @@ func TestMigrationV6ToV7BackfillAndGuards(t *testing.T) {
 	if err := db.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query version: %v", err)
 	}
-	if version != 7 {
-		t.Fatalf("version = %d, want 7", version)
+	if version != 8 {
+		t.Fatalf("version = %d, want 8", version)
 	}
 
 	var totalIndexed int
@@ -489,5 +489,136 @@ func TestStoragePurgeMessageBatchDeletesInboxFTS(t *testing.T) {
 	}
 	if matchCount != 0 {
 		t.Fatalf("expected 0 inbox_message_fts matches after purge, got %d", matchCount)
+	}
+}
+
+func TestMigrationV8NormalizesMyDocumentsDisplayName(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "v7-mycloud.db")
+	rawDB, err := driver.Open(buildDSN(dbPath), func(conn *sqlite3.Conn) error {
+		return errors.Join(fts5.Register(conn), vec1.Register(conn))
+	})
+	if err != nil {
+		t.Fatalf("driver.Open v7: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	now := time.Now().Unix()
+	for _, m := range migrations {
+		if m.version > 7 {
+			continue
+		}
+		if m.noFKFn != nil {
+			conn, cErr := rawDB.Conn(ctx)
+			if cErr != nil {
+				t.Fatalf("conn v%d: %v", m.version, cErr)
+			}
+			if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;`); err != nil {
+				_ = conn.Close()
+				t.Fatalf("begin v%d: %v", m.version, err)
+			}
+			if err := m.noFKFn(ctx, conn); err != nil {
+				_, _ = conn.ExecContext(ctx, `ROLLBACK;`)
+				_ = conn.Close()
+				t.Fatalf("apply v%d noFKFn: %v", m.version, err)
+			}
+			if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, now); err != nil {
+				_, _ = conn.ExecContext(ctx, `ROLLBACK;`)
+				_ = conn.Close()
+				t.Fatalf("record v%d: %v", m.version, err)
+			}
+			if _, err := conn.ExecContext(ctx, `COMMIT; PRAGMA foreign_keys = ON;`); err != nil {
+				_ = conn.Close()
+				t.Fatalf("commit v%d: %v", m.version, err)
+			}
+			_ = conn.Close()
+			continue
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin v%d: %v", m.version, err)
+		}
+		if m.fn != nil {
+			if err := m.fn(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("apply v%d fn: %v", m.version, err)
+			}
+		} else if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("apply v%d sql: %v", m.version, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, now); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit v%d: %v", m.version, err)
+		}
+	}
+
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO zalo_accounts (id, label, imei, user_agent, created_at, updated_at)
+		VALUES ('acct-1', 'Work', 'imei-1', 'ua-1', ?, ?),
+		       ('acct-2', 'Personal', 'imei-2', 'ua-2', ?, ?),
+		       ('acct-3', 'Native', 'imei-3', 'ua-3', ?, ?)
+	`, now, now, now, now, now, now); err != nil {
+		t.Fatalf("insert accounts: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO zalo_conversations (account_id, thread_id, thread_type, display_name, is_my_cloud, is_pinned, updated_at)
+		VALUES ('acct-1', 'cloud-1', 'user', 'My Cloud', 1, 1, ?),
+		       ('acct-2', 'cloud-2', 'user', 'Cloud của tôi', 1, 1, ?),
+		       ('acct-3', 'cloud-3', 'user', 'Truyền File', 1, 1, ?),
+		       ('acct-1', 'friend-1', 'user', 'My Cloud', 0, 0, ?)
+	`, now, now, now, now); err != nil {
+		t.Fatalf("insert conversations: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO thread_policies (account_id, thread_id, thread_type, display_name, mode, updated_at)
+		VALUES ('acct-1', 'cloud-1', 'user', 'My Cloud', 'ignore', ?)
+	`, now); err != nil {
+		t.Fatalf("insert thread_policy: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw v7 db: %v", err)
+	}
+
+	db, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open upgrade v7->v8: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	checks := []struct {
+		acct, tid, want string
+	}{
+		{"acct-1", "cloud-1", "My Documents"},
+		{"acct-2", "cloud-2", "My Documents"},
+		{"acct-3", "cloud-3", "Truyền File"},
+		{"acct-1", "friend-1", "My Cloud"},
+	}
+	for _, tc := range checks {
+		var got string
+		if err := db.SQL().QueryRowContext(ctx, `
+			SELECT display_name FROM zalo_conversations WHERE account_id = ? AND thread_id = ?
+		`, tc.acct, tc.tid).Scan(&got); err != nil {
+			t.Fatalf("query (%s, %s): %v", tc.acct, tc.tid, err)
+		}
+		if got != tc.want {
+			t.Errorf("(%s, %s) display_name = %q, want %q", tc.acct, tc.tid, got, tc.want)
+		}
+	}
+
+	var tpName string
+	if err := db.SQL().QueryRowContext(ctx, `
+		SELECT display_name FROM thread_policies WHERE account_id = 'acct-1' AND thread_id = 'cloud-1'
+	`).Scan(&tpName); err != nil {
+		t.Fatalf("query thread_policy: %v", err)
+	}
+	if tpName != "My Documents" {
+		t.Fatalf("thread_policies display_name = %q, want My Documents", tpName)
 	}
 }

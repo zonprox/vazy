@@ -150,6 +150,7 @@ import {
   buildScopeDefaults,
   isRecalledMediaUnavailable,
   isThreadMuted,
+  resolveMyCloudDisplayName,
   resolveThreadBucket,
   type ComposerModalKind,
   type ConfirmActionState,
@@ -1117,7 +1118,7 @@ export const InfoDrawer = React.memo(function InfoDrawer({
   );
 
   const displayTitle = thread.is_my_cloud
-    ? t.inbox.myCloudTitle
+    ? resolveMyCloudDisplayName(thread, t.inbox.myCloudTitle)
     : activeGroupDetail?.name ||
       activeContactDetail?.alias ||
       activeContactDetail?.display_name ||

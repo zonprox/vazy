@@ -959,7 +959,7 @@ func (s *Server) collectPersistedQueues(ctx context.Context) (PersistedQueuesSta
 			pq.Approvals.Rejected += cnt
 		case "expired":
 			pq.Approvals.Expired += cnt
-		case "failed":
+		case keyFailed:
 			pq.Approvals.Failed += cnt
 		}
 	}
@@ -1025,7 +1025,7 @@ func (s *Server) collectPersistedQueues(ctx context.Context) (PersistedQueuesSta
 			pq.MediaBlobs.Downloading += cnt
 		case "stored":
 			pq.MediaBlobs.Stored += cnt
-		case "failed":
+		case keyFailed:
 			pq.MediaBlobs.Failed += cnt
 		case "too_large":
 			pq.MediaBlobs.TooLarge += cnt

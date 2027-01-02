@@ -66,6 +66,7 @@ type rawSearchMatchRow struct {
 	threadType      string
 	threadTitle     string
 	threadAvatarURL string
+	isMyCloud       int
 }
 
 type messageSearchQueryParams struct {
@@ -388,7 +389,8 @@ func (s *Server) handleSearchInboxMessages(w http.ResponseWriter, r *http.Reques
 		           NULLIF(NULLIF(TRIM(tp.display_name), ''), m.thread_id),
 		           m.thread_id
 		       ),
-		       COALESCE(NULLIF(zg.avatar_url, ''), NULLIF(zc.avatar_url, ''), NULLIF(zct.avatar_url, ''), COALESCE(tp.avatar_url, ''))
+		       COALESCE(NULLIF(zg.avatar_url, ''), NULLIF(zc.avatar_url, ''), NULLIF(zct.avatar_url, ''), COALESCE(tp.avatar_url, '')),
+		       COALESCE(zc.is_my_cloud, 0)
 		FROM inbox_message_fts_index idx
 		JOIN inbox_message_fts ON inbox_message_fts.rowid = idx.fts_rowid
 		JOIN messages m ON m.id = idx.msg_id
@@ -433,9 +435,12 @@ func (s *Server) handleSearchInboxMessages(w http.ResponseWriter, r *http.Reques
 				&row.id, &row.zaloMsgID, &row.accountID, &row.threadID, &row.senderUID, &row.senderName,
 				&row.msgType, &row.contentText, &row.mediaExtract, &row.attachmentsJSON,
 				&row.isSelf, &row.sentAt, &row.isRecalled,
-				&row.accountLabel, &row.threadType, &row.threadTitle, &row.threadAvatarURL,
+				&row.accountLabel, &row.threadType, &row.threadTitle, &row.threadAvatarURL, &row.isMyCloud,
 			); scanErr != nil {
 				return nil, scanErr
+			}
+			if row.isMyCloud == 1 {
+				row.threadTitle = normalizeMyCloudDisplayName(row.threadTitle, row.threadID)
 			}
 			if isSearchExcludedMessage(row.msgType, row.contentText) {
 				continue

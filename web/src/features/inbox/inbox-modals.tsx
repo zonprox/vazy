@@ -13,6 +13,7 @@ import {
   SearchIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
+  StickerIcon,
   TrashIcon,
 } from "lucide-react";
 import { AccountColorDot } from "@/components/account-badge";
@@ -40,7 +41,7 @@ import {
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Carousel,
   type CarouselApi,
@@ -98,16 +99,23 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SearchInput } from "@/components/search-input";
 import { useImeEnterGuard } from "@/hooks/use-ime-enter-guard";
+import { usePrefersReducedMotion } from "@/hooks/use-prefers-reduced-motion";
 import { interpolate, useI18n } from "@/i18n/context";
+import { formatFileSize, formatNumber } from "@/i18n/formatters";
 import { api, type InboxThreadDTO, type TaskPriority, type ZaloAccountDTO } from "@/lib/api";
 import {
   zaloApi,
+  type CustomStickerPreviewDTO,
   type LinkPreviewDTO,
   type URLScanResultDTO,
   type ZaloBankAccountDTO,
   type ZaloBankInfoDTO,
   type ZaloContactDTO,
 } from "@/lib/api-zalo";
+import {
+  validateCustomStickerUrl,
+  type CustomStickerUrlErrorCode,
+} from "@/lib/custom-sticker-url";
 import { initialsFromName } from "@/lib/initials";
 import { sanitizeImageSrc, sanitizeSameOriginMediaUrl } from "@/lib/media-url";
 import { matchesSearchQuery } from "@/lib/search-normalize";
@@ -115,6 +123,7 @@ import { SUBMIT_SHORTCUT_KEYS } from "@/lib/shortcuts";
 import { invalidateCache } from "@/lib/swr-cache";
 import {
   contactDisplayName,
+  resolveMyCloudDisplayName,
   type ComposerModalKind,
   type ConfirmActionState,
   type HiddenPinIntent,
@@ -749,6 +758,8 @@ export function ComposerToolsDialog({
   onClose,
   onSuccessRefresh,
   onMessageAppended,
+  onSendCustomStickerUrl,
+  onForwardComplete,
 }: {
   modal: ComposerModalKind | null;
   thread: InboxThreadDTO | null;
@@ -757,8 +768,11 @@ export function ComposerToolsDialog({
   onClose: () => void;
   onSuccessRefresh: () => void;
   onMessageAppended: () => void;
+  onSendCustomStickerUrl?: ((url: string) => Promise<void>) | undefined;
+  onForwardComplete?: ((succeededIds: string[]) => void) | undefined;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const prefersReducedMotion = usePrefersReducedMotion();
   const { onCompositionEnd, isImeComposing } = useImeEnterGuard();
   const [submitting, setSubmitting] = React.useState(false);
 
@@ -777,6 +791,22 @@ export function ComposerToolsDialog({
   React.useLayoutEffect(() => {
     latestLinkUrlRef.current = linkUrl;
   });
+
+  // Custom sticker link state
+  const [stickerLinkUrl, setStickerLinkUrl] = React.useState("");
+  const [stickerLinkTouched, setStickerLinkTouched] = React.useState(false);
+  const [stickerLinkPreview, setStickerLinkPreview] =
+    React.useState<CustomStickerPreviewDTO | null>(null);
+  const [stickerLinkPreviewError, setStickerLinkPreviewError] = React.useState<string | null>(null);
+  const [checkingStickerLink, setCheckingStickerLink] = React.useState(false);
+  const stickerPreviewSeqRef = React.useRef(0);
+  const stickerPreviewAbortRef = React.useRef<AbortController | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      stickerPreviewAbortRef.current?.abort();
+    };
+  }, []);
 
   // Contact card state
   const [cardUserId, setCardUserId] = React.useState<string | null>(null);
@@ -839,8 +869,13 @@ export function ComposerToolsDialog({
   const modalIdentity = React.useMemo(() => {
     if (!modal) return null;
     switch (modal.kind) {
-      case "forward":
-        return `forward:${modal.message.id}`;
+      case "forward": {
+        const ids =
+          modal.messages && modal.messages.length > 0
+            ? modal.messages.map((m) => m.id).join(",")
+            : (modal.message?.id ?? "");
+        return `forward:${ids}`;
+      }
       case "note":
         return "note";
       case "edit_note":
@@ -876,6 +911,14 @@ export function ComposerToolsDialog({
     setCheckingLink(false);
     setLinkPreview(null);
     setLinkScan(null);
+    stickerPreviewAbortRef.current?.abort();
+    stickerPreviewAbortRef.current = null;
+    stickerPreviewSeqRef.current += 1;
+    setStickerLinkUrl("");
+    setStickerLinkTouched(false);
+    setStickerLinkPreview(null);
+    setStickerLinkPreviewError(null);
+    setCheckingStickerLink(false);
     setCardUserId(null);
     setBanksError(null);
     setBanksLoading(false);
@@ -968,7 +1011,7 @@ export function ComposerToolsDialog({
       accountThreads.filter((th) =>
         matchesSearchQuery(
           forwardSearch,
-          th.is_my_cloud ? t.inbox.myCloudTitle : undefined,
+          th.is_my_cloud ? resolveMyCloudDisplayName(th, t.inbox.myCloudTitle) : undefined,
           th.display_name,
           th.alias,
           th.original_name,
@@ -1021,6 +1064,71 @@ export function ComposerToolsDialog({
     }
   };
 
+  const getStickerLinkErrorMessage = (code: CustomStickerUrlErrorCode | undefined): string | null => {
+    switch (code) {
+      case "empty":
+        return t.inbox.customStickerLinkErrEmpty;
+      case "too_long":
+        return t.inbox.customStickerLinkErrTooLong;
+      case "https_required":
+        return t.inbox.customStickerLinkErrHttps;
+      case "credentials_not_allowed":
+        return t.inbox.customStickerLinkErrCredentials;
+      case "port_not_allowed":
+        return t.inbox.customStickerLinkErrPort;
+      case "private_host_not_allowed":
+        return t.inbox.customStickerLinkErrPrivateHost;
+      case "invalid_format":
+        return t.inbox.customStickerLinkErrInvalid;
+      default:
+        return null;
+    }
+  };
+
+  const stickerLinkValidation = validateCustomStickerUrl(stickerLinkUrl);
+  const stickerLinkClientError =
+    stickerLinkTouched && !stickerLinkValidation.ok
+      ? getStickerLinkErrorMessage(stickerLinkValidation.errorCode)
+      : null;
+  const stickerLinkErrorText = stickerLinkPreviewError ?? stickerLinkClientError;
+
+  const handlePreviewStickerLink = async () => {
+    setStickerLinkTouched(true);
+    const validation = validateCustomStickerUrl(stickerLinkUrl);
+    if (!validation.ok || !validation.normalizedUrl) {
+      setStickerLinkPreview(null);
+      setStickerLinkPreviewError(null);
+      return;
+    }
+    stickerPreviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    stickerPreviewAbortRef.current = controller;
+    const seq = ++stickerPreviewSeqRef.current;
+    const targetAccountId = activeThread.account_id;
+    setCheckingStickerLink(true);
+    setStickerLinkPreviewError(null);
+    try {
+      const preview = await zaloApi.inbox.previewCustomStickerUrl(
+        targetAccountId,
+        { url: validation.normalizedUrl },
+        { signal: controller.signal },
+      );
+      if (stickerPreviewSeqRef.current !== seq) return;
+      setStickerLinkPreview(preview);
+      setStickerLinkPreviewError(null);
+    } catch (err) {
+      if (controller.signal.aborted || stickerPreviewSeqRef.current !== seq) return;
+      setStickerLinkPreview(null);
+      setStickerLinkPreviewError(
+        err instanceof Error && err.message ? err.message : t.inbox.customStickerError,
+      );
+    } finally {
+      if (stickerPreviewSeqRef.current === seq) {
+        setCheckingStickerLink(false);
+      }
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting || !isOpen) return;
@@ -1029,12 +1137,48 @@ export function ComposerToolsDialog({
       switch (activeModal.kind) {
         case "forward": {
           if (forwardTargets.size === 0) return;
-          await zaloApi.inbox.forwardMessage(activeThread.account_id, {
-            target_thread_ids: [...forwardTargets],
-            msg_id: activeModal.message.zalo_msg_id || activeModal.message.id,
-            ...(forwardNote.trim() ? { message: forwardNote.trim() } : {}),
-          });
-          toast.add({ title: t.inbox.forwardedToast, type: "success" });
+          const forwardList =
+            activeModal.messages && activeModal.messages.length > 0
+              ? activeModal.messages
+              : activeModal.message
+                ? [activeModal.message]
+                : [];
+          if (forwardList.length === 0) return;
+          if (forwardList.length > 1) {
+            const res = await zaloApi.inbox.forwardMessage(activeThread.account_id, {
+              target_thread_ids: [...forwardTargets],
+              msg_ids: forwardList.map((m) => m.zalo_msg_id || m.id),
+              ...(forwardNote.trim() ? { message: forwardNote.trim() } : {}),
+            });
+            const succeededCount = res.forwarded_count ?? res.succeeded_ids?.length ?? forwardList.length;
+            const failedCount = res.failed?.length ?? 0;
+            if (failedCount > 0) {
+              toast.add({
+                title: interpolate(t.inbox.bulkPartialToast, {
+                  succeeded: formatNumber(succeededCount, locale),
+                  failed: formatNumber(failedCount, locale),
+                }),
+                type: "warning",
+              });
+            } else {
+              toast.add({
+                title: interpolate(t.inbox.bulkForwardedToast, {
+                  count: formatNumber(succeededCount, locale),
+                }),
+                type: "success",
+              });
+            }
+            onForwardComplete?.(res.succeeded_ids ?? []);
+          } else {
+            const single = forwardList[0]!;
+            await zaloApi.inbox.forwardMessage(activeThread.account_id, {
+              target_thread_ids: [...forwardTargets],
+              msg_id: single.zalo_msg_id || single.id,
+              ...(forwardNote.trim() ? { message: forwardNote.trim() } : {}),
+            });
+            toast.add({ title: t.inbox.forwardedToast, type: "success" });
+            onForwardComplete?.([single.zalo_msg_id || single.id]);
+          }
           onClose();
           break;
         }
@@ -1051,6 +1195,35 @@ export function ComposerToolsDialog({
           });
           onMessageAppended();
           onClose();
+          break;
+        }
+        case "custom_sticker_link": {
+          setStickerLinkTouched(true);
+          const validation = validateCustomStickerUrl(stickerLinkUrl);
+          if (!validation.ok || !validation.normalizedUrl) return;
+          const targetUrl = stickerLinkPreview?.resolved_url || validation.normalizedUrl;
+          if (onSendCustomStickerUrl) {
+            try {
+              await onSendCustomStickerUrl(targetUrl);
+              onClose();
+            } catch (sendErr) {
+              // onSendCustomStickerUrl already displays an error toast; mirror inline for clarity.
+              setStickerLinkPreviewError(
+                sendErr instanceof Error && sendErr.message
+                  ? sendErr.message
+                  : t.inbox.customStickerError,
+              );
+            }
+          } else {
+            await zaloApi.inbox.sendCustomStickerUrl(
+              activeThread.account_id,
+              activeThread.thread_id,
+              { url: targetUrl },
+            );
+            toast.add({ title: t.inbox.customStickerSentToast, type: "success" });
+            onMessageAppended();
+            onClose();
+          }
           break;
         }
         case "card": {
@@ -1198,6 +1371,7 @@ export function ComposerToolsDialog({
   const titleMap: Record<ComposerModalKind["kind"], string> = {
     forward: t.inbox.forwardedTitle,
     link: t.inbox.linkPreviewLabel,
+    custom_sticker_link: t.inbox.customStickerLinkTitle,
     card: t.inbox.sendCardAction,
     bank_card: t.inbox.sendBankCardAction,
     poll: t.inbox.createPollTitle,
@@ -1246,6 +1420,7 @@ export function ComposerToolsDialog({
   const submitLabelMap: Record<ComposerModalKind["kind"], string> = {
     forward: t.inbox.forwardAction,
     link: t.inbox.sendAction,
+    custom_sticker_link: t.inbox.customStickerSendAction,
     card: t.inbox.sendCardAction,
     bank_card: t.inbox.sendBankCardAction,
     poll: t.common.create,
@@ -1269,6 +1444,8 @@ export function ComposerToolsDialog({
         return forwardTargets.size > 0;
       case "link":
         return linkUrl.trim().length > 0;
+      case "custom_sticker_link":
+        return stickerLinkValidation.ok && !checkingStickerLink;
       case "card":
         return Boolean(cardUserId);
       case "bank_card":
@@ -1298,7 +1475,7 @@ export function ComposerToolsDialog({
           <ResponsiveDialogTitle>{titleMap[activeModal.kind]}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>
             {activeThread.is_my_cloud
-              ? t.inbox.myCloudTitle
+              ? resolveMyCloudDisplayName(activeThread, t.inbox.myCloudTitle)
               : activeThread.thread_type === "user"
                 ? formatContactNameText({
                     displayName: activeThread.display_name,
@@ -1332,8 +1509,21 @@ export function ComposerToolsDialog({
           >
             {activeModal.kind === "forward" ? (
               <>
+                {activeModal.messages && activeModal.messages.length > 1 ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <Badge variant="secondary" className="tabular-nums">
+                      {interpolate(t.inbox.forwardMessagesSummary, {
+                        count: formatNumber(activeModal.messages.length, locale),
+                      })}
+                    </Badge>
+                    <span className="text-xs text-muted-foreground tabular-nums">
+                      {formatNumber(forwardTargets.size, locale)} / 10
+                    </span>
+                  </div>
+                ) : null}
                 <FieldSet className="gap-2.5" disabled={submitting}>
                   <FieldLegend variant="label">{t.inbox.selectTargetThreads}</FieldLegend>
+                  <FieldDescription>{t.inbox.forwardTargetLimitHint}</FieldDescription>
                   {accountThreads.length > 5 ? (
                     <SearchInput
                       value={forwardSearch}
@@ -1356,6 +1546,7 @@ export function ComposerToolsDialog({
                       <FieldGroup className="gap-1.5 pe-1">
                         {filteredForwardThreads.map((th) => {
                           const checked = forwardTargets.has(th.thread_id);
+                          const targetDisabled = submitting || (!checked && forwardTargets.size >= 10);
                           const cid = `fwd-thread-${th.thread_id}`;
                           return (
                             <FieldLabel
@@ -1366,25 +1557,28 @@ export function ComposerToolsDialog({
                             >
                               <Field
                                 orientation="horizontal"
-                                data-disabled={submitting || undefined}
+                                data-disabled={targetDisabled || undefined}
                                 className="items-center"
                               >
                                 <Checkbox
                                   id={cid}
-                                  disabled={submitting}
+                                  disabled={targetDisabled}
                                   checked={checked}
                                   onCheckedChange={() =>
                                     setForwardTargets((prev) => {
                                       const next = new Set(prev);
-                                      if (next.has(th.thread_id)) next.delete(th.thread_id);
-                                      else next.add(th.thread_id);
+                                      if (next.has(th.thread_id)) {
+                                        next.delete(th.thread_id);
+                                      } else if (next.size < 10) {
+                                        next.add(th.thread_id);
+                                      }
                                       return next;
                                     })
                                   }
                                 />
                                 <span className="min-w-0 flex-1 truncate text-sm">
                                   {th.is_my_cloud
-                                    ? t.inbox.myCloudTitle
+                                    ? resolveMyCloudDisplayName(th, t.inbox.myCloudTitle)
                                     : th.thread_type === "user"
                                       ? formatContactNameText({
                                           displayName: th.display_name,
@@ -1510,6 +1704,146 @@ export function ComposerToolsDialog({
                     </CardHeader>
                   </Card>
                 ) : null}
+              </FieldGroup>
+            ) : null}
+
+            {activeModal.kind === "custom_sticker_link" ? (
+              <FieldGroup className="gap-3">
+                <Field
+                  data-invalid={stickerLinkErrorText ? true : undefined}
+                  data-disabled={submitting || undefined}
+                >
+                  <FieldLabel htmlFor="custom-sticker-link-url">
+                    {t.inbox.customStickerLinkLabel}
+                  </FieldLabel>
+                  <InputGroup data-disabled={submitting ? "true" : undefined}>
+                    <InputGroupInput
+                      id="custom-sticker-link-url"
+                      type="url"
+                      inputMode="url"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      disabled={submitting}
+                      value={stickerLinkUrl}
+                      placeholder={t.inbox.customStickerLinkPlaceholder}
+                      aria-invalid={Boolean(stickerLinkErrorText)}
+                      aria-describedby={
+                        stickerLinkErrorText
+                          ? "custom-sticker-link-error"
+                          : "custom-sticker-link-hint"
+                      }
+                      onChange={(e) => {
+                        stickerPreviewAbortRef.current?.abort();
+                        stickerPreviewSeqRef.current += 1;
+                        setCheckingStickerLink(false);
+                        setStickerLinkUrl(e.target.value);
+                        setStickerLinkPreview(null);
+                        setStickerLinkPreviewError(null);
+                      }}
+                      onBlur={() => {
+                        if (stickerLinkUrl.trim().length > 0) {
+                          setStickerLinkTouched(true);
+                        }
+                      }}
+                      onPaste={() => {
+                        setStickerLinkTouched(true);
+                      }}
+                      onCompositionEnd={onCompositionEnd}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && isImeComposing(e)) e.preventDefault();
+                      }}
+                    />
+                    <InputGroupAddon align="inline-end">
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <InputGroupButton
+                              type="button"
+                              size="icon-xs"
+                              aria-label={t.inbox.customStickerPreviewAction}
+                              disabled={submitting || checkingStickerLink || !stickerLinkValidation.ok}
+                              onClick={() => void handlePreviewStickerLink()}
+                            />
+                          }
+                        >
+                          {checkingStickerLink ? <Spinner /> : <EyeIcon aria-hidden="true" />}
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          {checkingStickerLink
+                            ? t.inbox.customStickerPreviewing
+                            : t.inbox.customStickerPreviewAction}
+                        </TooltipContent>
+                      </Tooltip>
+                    </InputGroupAddon>
+                  </InputGroup>
+                  {stickerLinkErrorText ? (
+                    <FieldError id="custom-sticker-link-error">{stickerLinkErrorText}</FieldError>
+                  ) : (
+                    <FieldDescription id="custom-sticker-link-hint">
+                      {t.inbox.customStickerLinkHint}
+                    </FieldDescription>
+                  )}
+                </Field>
+
+                {stickerLinkPreview
+                  ? (() => {
+                      const safePreviewSrc = sanitizeImageSrc(
+                        prefersReducedMotion
+                          ? stickerLinkPreview.thumb_data_url
+                          : stickerLinkPreview.preview_data_url,
+                      );
+                      return (
+                        <Card variant="surface" size="sm">
+                          <CardContent className="flex items-center gap-3">
+                            <div className="flex size-20 shrink-0 items-center justify-center rounded-lg border border-border bg-background p-1.5">
+                              {safePreviewSrc ? (
+                                <img
+                                  src={safePreviewSrc}
+                                  alt={t.inbox.stickerLabel}
+                                  width={72}
+                                  height={72}
+                                  decoding="async"
+                                  className="size-full object-contain"
+                                />
+                              ) : (
+                                <StickerIcon aria-hidden="true" className="text-muted-foreground" />
+                              )}
+                            </div>
+                            <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Badge variant="secondary">
+                                  {stickerLinkPreview.animated
+                                    ? t.inbox.customStickerPreviewAnimated
+                                    : t.inbox.customStickerPreviewStatic}
+                                </Badge>
+                                <span className="truncate text-xs font-medium text-foreground">
+                                  {stickerLinkPreview.source_host}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums text-muted-foreground">
+                                <span>
+                                  {stickerLinkPreview.width}×{stickerLinkPreview.height}
+                                </span>
+                                {stickerLinkPreview.animated &&
+                                stickerLinkPreview.frame_count > 1 ? (
+                                  <span>
+                                    {interpolate(t.inbox.customStickerPreviewFrames, {
+                                      count: stickerLinkPreview.frame_count,
+                                    })}
+                                  </span>
+                                ) : null}
+                                <span>
+                                  {formatFileSize(stickerLinkPreview.byte_size, locale)}
+                                </span>
+                              </div>
+                            </div>
+                          </CardContent>
+                        </Card>
+                      );
+                    })()
+                  : null}
               </FieldGroup>
             ) : null}
 
@@ -2316,7 +2650,7 @@ export function ConfirmActionDialog({
   onClose: () => void;
   onConfirm: (state: ConfirmActionState) => Promise<void>;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [busy, setBusy] = React.useState(false);
   const [leaveSilent, setLeaveSilent] = React.useState(false);
   const [lastState, setLastState] = React.useState<ConfirmActionState | null>(state);
@@ -2359,7 +2693,25 @@ export function ConfirmActionDialog({
     case "delete_message":
       title = t.inbox.confirmDeleteMessageTitle;
       description = t.inbox.confirmDeleteMessageDescription;
-      confirmLabel = activeState.onlyMe ? t.inbox.deleteForMeAction : t.inbox.deleteForAllAction;
+      confirmLabel = activeState.isMyCloud
+        ? t.common.delete
+        : activeState.onlyMe
+          ? t.inbox.deleteForMeAction
+          : t.inbox.deleteForAllAction;
+      break;
+    case "bulk_delete_messages":
+      title = interpolate(t.inbox.bulkDeleteConfirmTitle, {
+        count: formatNumber(activeState.messages.length, locale),
+      });
+      description = t.inbox.bulkDeleteConfirmDescription;
+      confirmLabel = t.inbox.bulkDeleteAction;
+      break;
+    case "bulk_undo_messages":
+      title = interpolate(t.inbox.bulkUndoConfirmTitle, {
+        count: formatNumber(activeState.messages.length, locale),
+      });
+      description = t.inbox.bulkUndoConfirmDescription;
+      confirmLabel = t.inbox.bulkUndoAction;
       break;
     case "block_user":
       title = interpolate(t.inbox.confirmBlockUserTitle, { name: activeState.name });

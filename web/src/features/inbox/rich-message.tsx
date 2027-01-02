@@ -5,6 +5,7 @@ import {
   CalendarClockIcon,
   CheckCheckIcon,
   CheckIcon,
+  CheckSquareIcon,
   CircleCheckIcon,
   CircleOffIcon,
   ClockIcon,
@@ -82,6 +83,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -191,6 +193,12 @@ interface RichMessageRowProps {
   isFirstInGroup: boolean;
   isLastInGroup: boolean;
   threadType: "user" | "group";
+  isMyCloud?: boolean | undefined;
+  isGroupAdmin?: boolean | undefined;
+  selectionMode?: boolean | undefined;
+  selected?: boolean | undefined;
+  onToggleSelect?: ((msg: MessageDTO, shiftKey: boolean) => void) | undefined;
+  onStartSelect?: ((msg: MessageDTO) => void) | undefined;
   highlighted: boolean;
   highlightQuery?: string | undefined;
   isPinned?: boolean;
@@ -1385,6 +1393,12 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   isFirstInGroup,
   isLastInGroup,
   threadType,
+  isMyCloud = false,
+  isGroupAdmin = false,
+  selectionMode = false,
+  selected = false,
+  onToggleSelect,
+  onStartSelect,
   highlighted,
   highlightQuery,
   isPinned = false,
@@ -1427,6 +1441,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
   const [statusLoading, setStatusLoading] = React.useState(false);
   const [statusInfo, setStatusInfo] = React.useState<MessageStatusInfoDTO | null>(null);
   const [statusError, setStatusError] = React.useState<string | null>(null);
+  const shiftKeyRef = React.useRef(false);
 
   const loadDeliveryStatus = React.useCallback(async () => {
     const msgId = message.zalo_msg_id || message.id;
@@ -2018,10 +2033,18 @@ export const RichMessageRow = React.memo(function RichMessageRow({
     const contentAvailable =
       !isEncrypted && !message.is_deleted_local && (!message.is_recalled || showPreservedRecall);
     const allowPin = !message.is_deleted_local && !message.is_recalled;
-    const allowUndo = message.is_self && !message.is_recalled && !message.is_deleted_local;
+    const allowUndo =
+      !isMyCloud && message.is_self && !message.is_recalled && !message.is_deleted_local;
     const allowDeleteForMe = !message.is_deleted_local;
-    const allowDeleteForAll = message.is_self && !message.is_recalled && !message.is_deleted_local;
+    const allowDeleteForAll =
+      threadType === "group" &&
+      Boolean(isGroupAdmin) &&
+      !message.is_self &&
+      !message.is_recalled &&
+      !message.is_deleted_local;
+    const deleteForMeLabel = isMyCloud ? t.common.delete : t.inbox.deleteForMeAction;
     const allowReactions = !message.is_recalled && !isEncrypted && !message.is_deleted_local;
+    const allowStartSelect = !message.is_deleted_local && Boolean(onStartSelect) && !selectionMode;
     const hasDestructiveActions = allowUndo || allowDeleteForMe || allowDeleteForAll;
 
     if (mode === "context") {
@@ -2078,6 +2101,12 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                 <span>{t.inbox.copyTextAction}</span>
               </ContextMenuItem>
             ) : null}
+            {allowStartSelect ? (
+              <ContextMenuItem onClick={() => onStartSelect?.(message)}>
+                <CheckSquareIcon aria-hidden="true" />
+                <span>{t.inbox.selectMessagesAction}</span>
+              </ContextMenuItem>
+            ) : null}
           </ContextMenuGroup>
           {contentAvailable ? (
             <>
@@ -2128,7 +2157,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                     onClick={() => runDialogAction(() => onDelete(message, true))}
                   >
                     <TrashIcon aria-hidden="true" />
-                    <span>{t.inbox.deleteForMeAction}</span>
+                    <span>{deleteForMeLabel}</span>
                   </ContextMenuItem>
                 ) : null}
                 {allowDeleteForAll ? (
@@ -2164,6 +2193,12 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             <DropdownMenuItem onClick={() => void handleCopyText()}>
               <CopyIcon aria-hidden="true" />
               <span>{t.inbox.copyTextAction}</span>
+            </DropdownMenuItem>
+          ) : null}
+          {allowStartSelect ? (
+            <DropdownMenuItem onClick={() => onStartSelect?.(message)}>
+              <CheckSquareIcon aria-hidden="true" />
+              <span>{t.inbox.selectMessagesAction}</span>
             </DropdownMenuItem>
           ) : null}
         </DropdownMenuGroup>
@@ -2214,7 +2249,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
                   onClick={() => runDialogAction(() => onDelete(message, true))}
                 >
                   <TrashIcon aria-hidden="true" />
-                  <span>{t.inbox.deleteForMeAction}</span>
+                  <span>{deleteForMeLabel}</span>
                 </DropdownMenuItem>
               ) : null}
               {allowDeleteForAll ? (
@@ -2380,7 +2415,8 @@ export const RichMessageRow = React.memo(function RichMessageRow({
     );
   };
 
-  const renderInlineActions = (includeReactionsAndAi: boolean) => (
+  const renderInlineActions = (includeReactionsAndAi: boolean) =>
+    selectionMode ? null : (
     <div className="flex shrink-0 items-center gap-0.5 opacity-90 transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message:opacity-100 sm:group-focus-within/message:opacity-100">
       {includeReactionsAndAi && !message.is_recalled && !isEncrypted ? (
         <Popover open={reactionPickerOpen} onOpenChange={setReactionPickerOpen}>
@@ -2583,10 +2619,54 @@ export const RichMessageRow = React.memo(function RichMessageRow({
     </div>
   );
 
+  const isSelectable = !message.is_deleted_local;
+
+  const handleRowSelectClick = (e: React.MouseEvent) => {
+    if (!selectionMode || !isSelectable || !onToggleSelect) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        'a, button, input, textarea, select, audio, video, [role="checkbox"], [data-slot="checkbox"]',
+      )
+    ) {
+      return;
+    }
+    e.preventDefault();
+    onToggleSelect(message, e.shiftKey);
+  };
+
+  const renderSelectionCheckbox = () =>
+    selectionMode ? (
+      <div className="flex shrink-0 items-center self-center pt-0.5">
+        <Checkbox
+          checked={selected}
+          disabled={!isSelectable}
+          aria-label={t.inbox.selectMessageAria}
+          onClick={(e) => {
+            shiftKeyRef.current = e.shiftKey;
+          }}
+          onCheckedChange={() => {
+            if (!isSelectable) return;
+            const shift = shiftKeyRef.current;
+            shiftKeyRef.current = false;
+            onToggleSelect?.(message, shift);
+          }}
+        />
+      </div>
+    ) : null;
+
   if (isCenteredCall && !message.is_deleted_local && (!message.is_recalled || preserveRecalled)) {
     return (
       <ContextMenu open={contextMenuOpen} onOpenChange={setContextMenuOpen}>
-        <ContextMenuTrigger className="group/message flex items-center justify-center gap-1.5">
+        <ContextMenuTrigger
+          onClick={handleRowSelectClick}
+          className={cn(
+            "group/message flex items-center justify-center gap-2 rounded-2xl transition-colors duration-200 motion-reduce:transition-none",
+            selectionMode && "cursor-pointer px-1.5 py-1",
+            selected && "bg-brand/10 ring-1 ring-brand/30",
+          )}
+        >
+          {renderSelectionCheckbox()}
           {renderCallCard(true)}
           {renderInlineActions(true)}
         </ContextMenuTrigger>
@@ -2609,12 +2689,17 @@ export const RichMessageRow = React.memo(function RichMessageRow({
     <ContextMenu open={contextMenuOpen} onOpenChange={setContextMenuOpen}>
       <ContextMenuTrigger
         id={`msg-${message.zalo_msg_id || message.id}`}
+        onClick={handleRowSelectClick}
         className={cn(
           "block w-full min-w-0 rounded-2xl transition-colors duration-300 motion-reduce:transition-none",
+          selectionMode && isSelectable && "cursor-pointer px-1.5 py-0.5 hover:bg-muted/40",
+          selected && "bg-brand/10 ring-1 ring-brand/30",
           highlighted && "bg-brand/10 p-1",
         )}
       >
-        <Message align={align}>
+        <div className="flex w-full min-w-0 items-start gap-2.5">
+          {renderSelectionCheckbox()}
+          <Message align={align} className="min-w-0 flex-1">
           {!effectiveIsSelf && isLastInGroup ? (
             <MessageAvatar>
               <Avatar>
@@ -3129,6 +3214,7 @@ export const RichMessageRow = React.memo(function RichMessageRow({
             ) : null}
           </MessageContent>
         </Message>
+        </div>
       </ContextMenuTrigger>
 
       <ContextMenuContent className="w-56" finalFocus={menuFinalFocus}>

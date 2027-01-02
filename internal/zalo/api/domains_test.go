@@ -2075,3 +2075,246 @@ func TestUploadAttachmentEncryptedQueryWireFormat(t *testing.T) {
 		t.Fatalf("group upload must not set toid: %+v", gCap.params)
 	}
 }
+
+func TestDeleteMessagesBatchAndMyDocumentsWireFormat(t *testing.T) {
+	t.Parallel()
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	type capturedCall struct {
+		path   string
+		params map[string]any
+	}
+	var calls []capturedCall
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		plain, err := crypto.DecryptSessionPayload(zpwEnk, r.PostForm.Get("params"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var params map[string]any
+		if err := json.Unmarshal(plain, &params); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		calls = append(calls, capturedCall{path: r.URL.Path, params: params})
+		respondEnc(w, zpwEnk, map[string]any{"status": 0})
+	}))
+	defer srv.Close()
+
+	limiter := antiban.NewLimiter(antiban.Config{Capacity: 50, RefillPerSecond: 50})
+	client, err := NewClient(srv.Client(), limiter, auth.PersistedSession{
+		UID:       "self-uid-1",
+		Send2MeID: "cloud-send2me-1",
+		IMEI:      "imei-del-1",
+		ZpwEnk:    zpwEnk,
+		Language:  "vi",
+		ServiceMapV3: map[string][]string{
+			svcChat:  {srv.URL},
+			svcGroup: {srv.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// 1. My Documents delete coerces onlyMe=1, normalizes ownerId ("self"/"0"/"") -> selfUID,
+	//    falls back non-numeric cliMsgId ("opt-abc") -> globalMsgId, and includes imei.
+	if err := client.DeleteMessagesBatch(t.Context(), DeleteMessagesBatchInput{
+		ThreadID:   "cloud-send2me-1",
+		ThreadType: "user",
+		OnlyMe:     false,
+		Items: []DeleteMessageItem{
+			{MsgID: "8513950793063", CliMsgID: "opt-bad-id", OwnerUID: "self"},
+			{MsgID: "8513950793064", CliMsgID: "1735000000123", OwnerUID: "0"},
+		},
+	}); err != nil {
+		t.Fatalf("DeleteMessagesBatch(My Documents): %v", err)
+	}
+
+	// 2. Normal 1-on-1 delete with onlyMe=false must fail fast before network call.
+	if err := client.DeleteMessage(t.Context(), DeleteMessageInput{
+		ThreadID:   "friend-2",
+		ThreadType: "user",
+		MsgID:      "9001",
+		OwnerUID:   "friend-2",
+		OnlyMe:     false,
+	}); !errors.Is(err, ErrDeleteForAllUnsupported) {
+		t.Fatalf("1-1 onlyMe=false err = %v, want ErrDeleteForAllUnsupported", err)
+	}
+
+	// 3. Group delete with onlyMe=false on own message must fail fast (use undo instead).
+	if err := client.DeleteMessage(t.Context(), DeleteMessageInput{
+		ThreadID:   "g-50",
+		ThreadType: "group",
+		MsgID:      "9002",
+		OwnerUID:   "self",
+		OnlyMe:     false,
+	}); !errors.Is(err, ErrDeleteForAllUnsupported) {
+		t.Fatalf("group self onlyMe=false err = %v, want ErrDeleteForAllUnsupported", err)
+	}
+
+	// 4. Group batch delete uses /api/group/deletemsg WITHOUT imei.
+	if err := client.DeleteMessagesBatch(t.Context(), DeleteMessagesBatchInput{
+		ThreadID:   "g-50",
+		ThreadType: "group",
+		OnlyMe:     false,
+		Items: []DeleteMessageItem{
+			{MsgID: "9003", CliMsgID: "1735000000999", OwnerUID: "member-88"},
+		},
+	}); err != nil {
+		t.Fatalf("DeleteMessagesBatch(group): %v", err)
+	}
+
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 wire calls, got %d", len(calls))
+	}
+	cloudCall := calls[0]
+	if cloudCall.path != "/api/message/delete" || cloudCall.params["toid"] != "cloud-send2me-1" ||
+		cloudCall.params["onlyMe"] != float64(1) || cloudCall.params["imei"] != "imei-del-1" {
+		t.Fatalf("unexpected My Documents delete wire payload: %+v", cloudCall)
+	}
+	msgs, ok := cloudCall.params["msgs"].([]any)
+	if !ok || len(msgs) != 2 {
+		t.Fatalf("expected 2 msgs in batch, got %#v", cloudCall.params["msgs"])
+	}
+	m0, _ := msgs[0].(map[string]any)
+	m1, _ := msgs[1].(map[string]any)
+	if m0["ownerId"] != "self-uid-1" || m0["cliMsgId"] != "8513950793063" || m0["destId"] != "cloud-send2me-1" {
+		t.Fatalf("unexpected msg[0] wire entry: %+v", m0)
+	}
+	if m1["ownerId"] != "self-uid-1" || m1["cliMsgId"] != "1735000000123" {
+		t.Fatalf("unexpected msg[1] wire entry: %+v", m1)
+	}
+
+	groupCall := calls[1]
+	if groupCall.path != "/api/group/deletemsg" || groupCall.params["grid"] != "g-50" || groupCall.params["onlyMe"] != float64(0) {
+		t.Fatalf("unexpected group delete wire payload: %+v", groupCall)
+	}
+	if _, hasIMEI := groupCall.params["imei"]; hasIMEI {
+		t.Fatalf("group deletemsg must not include imei: %+v", groupCall.params)
+	}
+}
+
+func TestForwardMessageWireFormatAndNumericClientID(t *testing.T) {
+	t.Parallel()
+
+	zpwEnk := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	type capturedCall struct {
+		path   string
+		params map[string]any
+	}
+	var calls []capturedCall
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		plain, err := crypto.DecryptSessionPayload(zpwEnk, r.PostForm.Get("params"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var params map[string]any
+		if err := json.Unmarshal(plain, &params); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		calls = append(calls, capturedCall{path: r.URL.Path, params: params})
+		switch r.URL.Path {
+		case "/api/message/mforward":
+			respondEnc(w, zpwEnk, map[string]any{
+				"success": []map[string]any{
+					{"clientId": "100", "msgId": "fwd-u1"},
+					{"clientId": "100", "msgId": "fwd-u2"},
+				},
+			})
+		case "/api/group/mforward":
+			respondEnc(w, zpwEnk, map[string]any{
+				"success": []map[string]any{
+					{"clientId": "101", "msgId": "fwd-g1"},
+				},
+			})
+		default:
+			respondEnc(w, zpwEnk, map[string]any{"msgId": "sms-1"})
+		}
+	}))
+	defer srv.Close()
+
+	limiter := antiban.NewLimiter(antiban.Config{Capacity: 50, RefillPerSecond: 50})
+	client, err := NewClient(srv.Client(), limiter, auth.PersistedSession{
+		UID:      "self-uid-1",
+		IMEI:     "imei-fwd-1",
+		ZpwEnk:   zpwEnk,
+		Language: "vi",
+		ServiceMapV3: map[string][]string{
+			svcChat: {srv.URL},
+			svcFile: {srv.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	uIDs, err := client.ForwardMessage(t.Context(), ForwardMessageInput{
+		ThreadIDs:  []string{"u-10", "u-20"},
+		ThreadType: "user",
+		Message:    "Forwarded hello",
+		TTL:        60000,
+	})
+	if err != nil || len(uIDs) != 2 || uIDs[0] != "fwd-u1" || uIDs[1] != "fwd-u2" {
+		t.Fatalf("ForwardMessage(user) = (%v, %v)", uIDs, err)
+	}
+
+	gIDs, err := client.ForwardMessage(t.Context(), ForwardMessageInput{
+		ThreadIDs:  []string{"g-90"},
+		ThreadType: "group",
+		Message:    "Group forward",
+	})
+	if err != nil || len(gIDs) != 1 || gIDs[0] != "fwd-g1" {
+		t.Fatalf("ForwardMessage(group) = (%v, %v)", gIDs, err)
+	}
+
+	if _, err := client.SendText(t.Context(), SendMessageInput{
+		ThreadID:    "u-10",
+		ThreadType:  "user",
+		Text:        "Non-numeric client id test",
+		ClientMsgID: "opt-non-numeric-uuid",
+	}); err != nil {
+		t.Fatalf("SendText: %v", err)
+	}
+
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 wire calls, got %d", len(calls))
+	}
+	uCall, gCall, smsCall := calls[0], calls[1], calls[2]
+	if uCall.path != "/api/message/mforward" || uCall.params["totalIds"] != float64(2) ||
+		uCall.params["decorLog"] != "null" || uCall.params["imei"] != "imei-fwd-1" {
+		t.Fatalf("unexpected user mforward params: %+v", uCall)
+	}
+	toIDs, ok := uCall.params["toIds"].([]any)
+	if !ok || len(toIDs) != 2 {
+		t.Fatalf("expected 2 toIds entries, got %#v", uCall.params["toIds"])
+	}
+	t0, _ := toIDs[0].(map[string]any)
+	if t0["toUid"] != "u-10" || t0["ttl"] != float64(60000) || t0["clientId"] == "" {
+		t.Fatalf("unexpected toIds[0]: %+v", t0)
+	}
+
+	if gCall.path != "/api/group/mforward" || gCall.params["totalIds"] != float64(1) || gCall.params["decorLog"] != "null" {
+		t.Fatalf("unexpected group mforward params: %+v", gCall)
+	}
+	if _, hasIMEI := gCall.params["imei"]; hasIMEI {
+		t.Fatalf("group mforward must not include imei: %+v", gCall.params)
+	}
+
+	cliIDStr, _ := smsCall.params["clientId"].(string)
+	if !isNumericDigits(cliIDStr) {
+		t.Fatalf("SendText must coerce non-numeric clientId to numeric timestamp, got %q", cliIDStr)
+	}
+}

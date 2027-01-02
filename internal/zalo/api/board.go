@@ -850,7 +850,7 @@ func cleanBoardMsgID(raw string) string {
 
 func parseBoardParamsMeta(raw jsontext.Value) (title, msgID, globalMsgID, cliMsgID string) {
 	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
+	if trimmed == "" || trimmed == literalNull {
 		return "", "", "", ""
 	}
 	if strings.HasPrefix(trimmed, "\"") {

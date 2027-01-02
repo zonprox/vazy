@@ -14,8 +14,13 @@ import {
 } from "@/lib/api-zalo";
 import type { Messages } from "@/i18n/schema";
 import { normalizeEpochMs } from "@/i18n/formatters";
+import {
+  resolveMyCloudDisplayName,
+  resolveThreadTitleWithCloud,
+  ZALO_MY_DOCUMENTS_TITLE,
+} from "@/lib/my-documents";
 
-export { normalizeEpochMs };
+export { normalizeEpochMs, resolveMyCloudDisplayName, ZALO_MY_DOCUMENTS_TITLE };
 
 export type ThreadFilter = "all" | "unread" | "groups" | "labels" | "hidden";
 
@@ -71,8 +76,11 @@ export interface MediaLightboxItem {
   msgId?: string | undefined;
 }
 
-export function resolveThreadTitle(thread: InboxThreadDTO, myCloudTitle: string): string {
-  return thread.is_my_cloud ? myCloudTitle : thread.display_name || thread.thread_id;
+export function resolveThreadTitle(
+  thread: InboxThreadDTO,
+  myCloudTitle = ZALO_MY_DOCUMENTS_TITLE,
+): string {
+  return resolveThreadTitleWithCloud(thread, myCloudTitle);
 }
 
 export function isRecalledMediaUnavailable(
@@ -112,6 +120,22 @@ export type ConfirmActionState =
       threadType: "user" | "group";
       message: MessageDTO;
       onlyMe: boolean;
+      isMyCloud?: boolean | undefined;
+    }
+  | {
+      kind: "bulk_delete_messages";
+      accountId: string;
+      threadId: string;
+      threadType: "user" | "group";
+      messages: MessageDTO[];
+      onlyMe: boolean;
+    }
+  | {
+      kind: "bulk_undo_messages";
+      accountId: string;
+      threadId: string;
+      threadType: "user" | "group";
+      messages: MessageDTO[];
     }
   | { kind: "block_user"; accountId: string; userId: string; name: string }
   | { kind: "remove_friend"; accountId: string; userId: string; name: string }
@@ -125,6 +149,7 @@ export type ConfirmActionState =
 
 export type ComposerModalKind =
   | { kind: "link" }
+  | { kind: "custom_sticker_link" }
   | { kind: "card" }
   | { kind: "bank_card" }
   | { kind: "poll" }
@@ -140,7 +165,7 @@ export type ComposerModalKind =
     }
   | { kind: "task"; initialText?: string; sourceThreadId: string }
   | { kind: "report"; accountId: string; userId: string; name: string }
-  | { kind: "forward"; message: MessageDTO };
+  | { kind: "forward"; message?: MessageDTO | undefined; messages?: MessageDTO[] | undefined };
 
 export interface DraftStyleState {
   bold: boolean;

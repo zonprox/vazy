@@ -92,6 +92,7 @@ import {
   AUTO_DELETE_TTL_OPTIONS,
   isThreadMuted,
   mergeThreadLabels,
+  resolveMyCloudDisplayName,
   resolveThreadBucket,
   type MutePreset,
   type ThreadBucket,
@@ -413,7 +414,7 @@ const ThreadRow = React.memo(function ThreadRow({
   const unreadCount = thread.unread_count ?? 0;
   const unread = Boolean(thread.unread_marked || unreadCount > 0);
   const title = thread.is_my_cloud
-    ? t.inbox.myCloudTitle
+    ? resolveMyCloudDisplayName(thread, t.inbox.myCloudTitle)
     : thread.thread_type === "user"
       ? formatContactNameText({
           displayName: thread.display_name,
@@ -451,7 +452,7 @@ const ThreadRow = React.memo(function ThreadRow({
         <ItemMedia>
           <Avatar size="lg" className="shrink-0">
             {safeAvatarUrl ? <AvatarImage src={safeAvatarUrl} alt="" /> : null}
-            <AvatarFallback>
+            <AvatarFallback className={thread.is_my_cloud ? "bg-brand/12 text-brand-text" : undefined}>
               {thread.is_my_cloud ? (
                 <CloudIcon aria-hidden="true" />
               ) : (
@@ -806,7 +807,7 @@ export const ThreadRail = React.memo(function ThreadRail({
       }
       return matchesSearchQuery(
         deferredQuery,
-        th.is_my_cloud ? t.inbox.myCloudTitle : undefined,
+        th.is_my_cloud ? resolveMyCloudDisplayName(th, t.inbox.myCloudTitle) : undefined,
         th.display_name,
         th.alias,
         th.original_name,
@@ -825,30 +826,23 @@ export const ThreadRail = React.memo(function ThreadRail({
     t.inbox.myCloudTitle,
   ]);
 
-  const myCloudShortcuts = React.useMemo(() => {
-    if (bucket !== "priority" || (filter !== "all" && filter !== "unread")) return [];
-    return visibleThreads.filter((th) => th.is_my_cloud);
-  }, [visibleThreads, bucket, filter]);
-
-  const myCloudShortcutKeys = React.useMemo(
-    () => new Set(myCloudShortcuts.map((th) => `${th.account_id}:${th.thread_id}`)),
-    [myCloudShortcuts],
-  );
-
   const pinnedThreads = React.useMemo(
     () =>
       visibleThreads
-        .filter((th) => th.is_pinned && !myCloudShortcutKeys.has(`${th.account_id}:${th.thread_id}`))
-        .sort((a, b) => (a.pin_order ?? 0) - (b.pin_order ?? 0)),
-    [visibleThreads, myCloudShortcutKeys],
+        .filter((th) => th.is_my_cloud || th.is_pinned)
+        .sort((a, b) => {
+          const cloudDiff = Number(Boolean(b.is_my_cloud)) - Number(Boolean(a.is_my_cloud));
+          if (cloudDiff !== 0) return cloudDiff;
+          const pinDiff = (a.pin_order ?? 0) - (b.pin_order ?? 0);
+          if (pinDiff !== 0) return pinDiff;
+          return (b.last_sent_at ?? 0) - (a.last_sent_at ?? 0);
+        }),
+    [visibleThreads],
   );
 
   const regularThreads = React.useMemo(
-    () =>
-      visibleThreads.filter(
-        (th) => !th.is_pinned && !myCloudShortcutKeys.has(`${th.account_id}:${th.thread_id}`),
-      ),
-    [visibleThreads, myCloudShortcutKeys],
+    () => visibleThreads.filter((th) => !th.is_my_cloud && !th.is_pinned),
+    [visibleThreads],
   );
 
   const labelsByThreadKey = React.useMemo(() => {
@@ -1036,7 +1030,7 @@ export const ThreadRail = React.memo(function ThreadRail({
     : null;
   const menuTargetTitle = menuTargetThread
     ? menuTargetThread.is_my_cloud
-      ? t.inbox.myCloudTitle
+      ? resolveMyCloudDisplayName(menuTargetThread, t.inbox.myCloudTitle)
       : menuTargetThread.thread_type === "user"
         ? formatContactNameText({
             displayName: menuTargetThread.display_name,
@@ -1340,90 +1334,7 @@ export const ThreadRail = React.memo(function ThreadRail({
       {/* Error State */}
       {error ? <LoadErrorAlert message={error} onRetry={onRetry} /> : null}
 
-      {/* My Cloud Dedicated Shortcuts (all visible accounts) */}
-      {myCloudShortcuts.length > 0 ? (
-        <div className="flex flex-col gap-1.5">
-          {myCloudShortcuts.map((cloudThread) => {
-            const cloudKey = `${cloudThread.account_id}:${cloudThread.thread_id}`;
-            const isActiveCloud = selectedKey === cloudKey;
-            const isMenuOpen = menuTarget?.threadKey === cloudKey;
-            const cloudAccount = accountById[cloudThread.account_id];
-            return (
-              <div
-                key={cloudKey}
-                className="group/thread-row relative flex items-center"
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  const x = e.clientX;
-                  const y = e.clientY;
-                  handleOpenRowMenu(
-                    cloudKey,
-                    { getBoundingClientRect: () => new DOMRect(x, y, 0, 0) },
-                    "context",
-                  );
-                }}
-              >
-                <ItemButton
-                  size="xs"
-                  variant={isActiveCloud ? "selected" : "outline"}
-                  aria-current={isActiveCloud ? "true" : undefined}
-                  onClick={() => onSelectThread(cloudKey)}
-                  className="min-h-11 pe-9"
-                >
-                  <ItemMedia>
-                    <Avatar size="lg" className="shrink-0">
-                      <AvatarFallback className="bg-brand/12 text-brand-text">
-                        <CloudIcon aria-hidden="true" />
-                      </AvatarFallback>
-                      {showMultiAccountOverlay && cloudAccount ? (
-                        <AccountCornerAvatar account={cloudAccount} position="bottom-end" />
-                      ) : null}
-                    </Avatar>
-                  </ItemMedia>
-                  <ItemContent className="min-w-0">
-                    <ItemTitle className="truncate">{t.inbox.myCloudTitle}</ItemTitle>
-                    <ItemDescription className="line-clamp-1 text-xs">
-                      <ThreadMessagePreview
-                        thread={cloudThread}
-                        preserveRecalled={preserveRecalled}
-                        fallback={t.inbox.myCloudTitle}
-                      />
-                    </ItemDescription>
-                  </ItemContent>
-                </ItemButton>
-                <div className="absolute end-1.5 top-2">
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={interpolate(t.common.actionsForAria, {
-                            name: t.inbox.myCloudTitle,
-                          })}
-                          aria-haspopup="menu"
-                          aria-expanded={isMenuOpen}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleOpenRowMenu(cloudKey, e.currentTarget, "button");
-                          }}
-                          className="opacity-80 hover:opacity-100 focus-visible:opacity-100 sm:opacity-0 sm:group-hover/thread-row:opacity-100 sm:group-focus-within/thread-row:opacity-100"
-                        />
-                      }
-                    >
-                      <MoreHorizontalIcon aria-hidden="true" />
-                    </TooltipTrigger>
-                    <TooltipContent side="left">{t.common.actions}</TooltipContent>
-                  </Tooltip>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
-
-      {/* Virtualized Thread List */}
+      {/* Virtualized Thread List (My Documents & pinned threads stay at top of scroll content and scroll away cleanly) */}
       {loading && threads.length === 0 ? (
         <SectionLoadingSkeleton variant="list" rows={6} className="py-1" />
       ) : filter === "hidden" && !hiddenUnlocked ? (

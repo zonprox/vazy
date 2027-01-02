@@ -479,7 +479,7 @@ func (c *Client) DeleteChat(ctx context.Context, threadID, threadType, lastMsgID
 		paramToID:        threadID,
 		paramCliMsgID:    lastCliMsgID,
 		paramGlobalMsgID: lastMsgID,
-		"onlyMe":         1,
+		paramOnlyMe:      1,
 		paramClientID:    cliID,
 	}
 	svc := svcChat

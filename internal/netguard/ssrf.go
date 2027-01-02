@@ -82,12 +82,24 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("fec0::/10"),       // RFC 3879 Deprecated site-local
 }
 
-// FetchOptions configures host allowlisting, size bounds, MIME checks, and request timeout.
+// FetchOptions configures host allowlisting, size bounds, MIME checks, URL policy, and request timeout.
 type FetchOptions struct {
-	AllowedHosts []string
-	MaxBytes     int64
-	AllowedMIMEs []string
-	Timeout      time.Duration
+	AllowedHosts    []string
+	MaxBytes        int64
+	MaxBytesForMIME func(detectedMIME string) int64
+	AllowedMIMEs    []string
+	Timeout         time.Duration
+	ValidateURL     func(u *url.URL) error
+	Accept          string
+	UserAgent       string
+}
+
+// FetchResult contains the downloaded bytes and verified transport/content metadata.
+type FetchResult struct {
+	Data         []byte
+	DetectedMIME string
+	ContentType  string
+	FinalURL     string
 }
 
 // Fetcher performs SSRF-hardened HTTPS fetches with a shared, connection-pooled
@@ -293,9 +305,21 @@ func (f *Fetcher) FetchStreamWithAllowedHosts(ctx context.Context, rawURL string
 
 // Fetch downloads rawURL over HTTPS while enforcing SSRF protections, size limits, and MIME checks.
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string, opts FetchOptions) ([]byte, string, error) {
+	res, err := f.FetchWithMeta(ctx, rawURL, opts)
+	return res.Data, res.DetectedMIME, err
+}
+
+// FetchWithMeta downloads rawURL over HTTPS while enforcing SSRF protections, per-hop URL
+// validation, early magic-byte MIME checks, per-MIME byte caps, and returns final URL metadata.
+func (f *Fetcher) FetchWithMeta(ctx context.Context, rawURL string, opts FetchOptions) (FetchResult, error) {
 	parsed, err := validateTargetURL(rawURL, opts.AllowedHosts)
 	if err != nil {
-		return nil, "", err
+		return FetchResult{}, err
+	}
+	if opts.ValidateURL != nil {
+		if err := opts.ValidateURL(parsed); err != nil {
+			return FetchResult{}, err
+		}
 	}
 
 	maxBytes := opts.MaxBytes
@@ -311,52 +335,89 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string, opts FetchOptions) (
 	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	client := f.newClient(opts.AllowedHosts, timeout)
+	client := f.newClient(opts.AllowedHosts, timeout, opts.ValidateURL)
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		return nil, "", fmt.Errorf("build request: %w", err)
+		return FetchResult{}, fmt.Errorf("build request: %w", err)
+	}
+	if opts.Accept != "" {
+		req.Header.Set("Accept", opts.Accept)
+	}
+	if opts.UserAgent != "" {
+		req.Header.Set("User-Agent", opts.UserAgent)
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", err
+		return FetchResult{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", &HTTPStatusError{StatusCode: resp.StatusCode}
+		return FetchResult{}, &HTTPStatusError{StatusCode: resp.StatusCode}
 	}
 
 	if resp.ContentLength > maxBytes {
-		return nil, "", fmt.Errorf("%w: content-length %d > %d", ErrTooLarge, resp.ContentLength, maxBytes)
+		return FetchResult{}, fmt.Errorf("%w: content-length %d > %d", ErrTooLarge, resp.ContentLength, maxBytes)
 	}
 
+	// Peek up to 512 bytes first so disallowed MIME types and oversized per-MIME responses
+	// (such as huge HTML pages or video files) fail fast without buffering the full payload.
 	limited := io.LimitReader(resp.Body, maxBytes+1)
-	data, err := io.ReadAll(limited)
-	if err != nil {
-		return nil, "", fmt.Errorf("read response body: %w", err)
+	br := bufio.NewReaderSize(limited, 4096)
+	peek, peekErr := br.Peek(512)
+	if peekErr != nil && !errors.Is(peekErr, io.EOF) && !errors.Is(peekErr, bufio.ErrBufferFull) {
+		return FetchResult{}, fmt.Errorf("read response body: %w", peekErr)
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, "", fmt.Errorf("%w: exceeded %d bytes", ErrTooLarge, maxBytes)
+	if int64(len(peek)) > maxBytes {
+		return FetchResult{}, fmt.Errorf("%w: exceeded %d bytes", ErrTooLarge, maxBytes)
 	}
 
-	detectedMIME := DetectMagicMIME(data)
+	detectedMIME := DetectMagicMIME(peek)
 	if len(opts.AllowedMIMEs) > 0 && !matchesAllowedMIME(detectedMIME, opts.AllowedMIMEs) {
-		return nil, detectedMIME, fmt.Errorf("%w: got %q", ErrDisallowedMIME, detectedMIME)
+		return FetchResult{DetectedMIME: detectedMIME}, fmt.Errorf("%w: got %q", ErrDisallowedMIME, detectedMIME)
 	}
 
-	return data, detectedMIME, nil
+	effectiveMax := maxBytes
+	if opts.MaxBytesForMIME != nil {
+		if mimeCap := opts.MaxBytesForMIME(detectedMIME); mimeCap > 0 && mimeCap < effectiveMax {
+			effectiveMax = mimeCap
+		}
+	}
+	if resp.ContentLength > effectiveMax {
+		return FetchResult{DetectedMIME: detectedMIME}, fmt.Errorf("%w: content-length %d > %d", ErrTooLarge, resp.ContentLength, effectiveMax)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(br, effectiveMax+1))
+	if err != nil {
+		return FetchResult{}, fmt.Errorf("read response body: %w", err)
+	}
+	if int64(len(data)) > effectiveMax {
+		return FetchResult{DetectedMIME: detectedMIME}, fmt.Errorf("%w: exceeded %d bytes", ErrTooLarge, effectiveMax)
+	}
+
+	finalURL := parsed.String()
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+
+	return FetchResult{
+		Data:         data,
+		DetectedMIME: detectedMIME,
+		ContentType:  resp.Header.Get("Content-Type"),
+		FinalURL:     finalURL,
+	}, nil
 }
 
-func (f *Fetcher) newClient(allowedHosts []string, timeout time.Duration) *http.Client {
-	return f.buildHTTPClient(allowedHosts, timeout, timeout)
+func (f *Fetcher) newClient(allowedHosts []string, timeout time.Duration, validateURL func(*url.URL) error) *http.Client {
+	return f.buildHTTPClient(allowedHosts, timeout, timeout, validateURL)
 }
 
 func (f *Fetcher) newStreamClient(allowedHosts []string, headerTimeout time.Duration) *http.Client {
-	return f.buildHTTPClient(allowedHosts, headerTimeout, 0)
+	return f.buildHTTPClient(allowedHosts, headerTimeout, 0, nil)
 }
 
-func (f *Fetcher) buildHTTPClient(allowedHosts []string, _ time.Duration, totalTimeout time.Duration) *http.Client {
+func (f *Fetcher) buildHTTPClient(allowedHosts []string, _ time.Duration, totalTimeout time.Duration, validateURL func(*url.URL) error) *http.Client {
 	// Always reuse the shared HTTP/2 connection pool; per-call deadlines are enforced via
 	// context.WithTimeout / http.Client.Timeout without disabling keep-alives.
 	transport := f.getSharedTransport()
@@ -368,8 +429,14 @@ func (f *Fetcher) buildHTTPClient(allowedHosts []string, _ time.Duration, totalT
 			if len(via) >= maxRedirects {
 				return ErrTooManyRedirects
 			}
-			if _, err := validateTargetURL(req.URL.String(), allowedHosts); err != nil {
+			parsed, err := validateTargetURL(req.URL.String(), allowedHosts)
+			if err != nil {
 				return err
+			}
+			if validateURL != nil {
+				if err := validateURL(parsed); err != nil {
+					return err
+				}
 			}
 			return nil
 		},
@@ -550,9 +617,14 @@ func DetectMagicMIME(data []byte) string {
 		}
 	}
 
-	trimmedLower := strings.ToLower(strings.TrimSpace(string(sample)))
+	// Strip optional UTF-8 BOM only for text-based SVG/HTML magic checks (never for binary image signatures).
+	textSample := bytes.TrimPrefix(sample, []byte{0xEF, 0xBB, 0xBF})
+	trimmedLower := strings.ToLower(strings.TrimSpace(string(textSample)))
 	if strings.HasPrefix(trimmedLower, "<svg") || (strings.HasPrefix(trimmedLower, "<?xml") && strings.Contains(trimmedLower, "<svg")) {
 		return "image/svg+xml"
+	}
+	if len(textSample) != len(sample) && (strings.HasPrefix(trimmedLower, "<!doctype html") || strings.HasPrefix(trimmedLower, "<html") || strings.HasPrefix(trimmedLower, "<head")) {
+		return "text/html"
 	}
 
 	detected := http.DetectContentType(sample)

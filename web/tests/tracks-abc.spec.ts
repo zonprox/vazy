@@ -643,6 +643,9 @@ test.describe("Tracks A, B & C E2E Verification (Search, Detached Window, Global
     const listeners = await attachSecurityListeners(page);
     const now = Date.now();
     let customStickerUploads = 0;
+    let customStickerLinkPreviews = 0;
+    const customStickerLinkUrls: string[] = [];
+    const pngDataUrl = `data:image/png;base64,${VALID_1X1_PNG_BYTES.toString("base64")}`;
 
     const accountsState = [
       {
@@ -831,10 +834,38 @@ test.describe("Tracks A, B & C E2E Verification (Search, Detached Window, Global
       }
 
       if (
+        p === "/api/v1/zalo/accounts/acc-1/custom-sticker/preview" &&
+        req.method() === "POST"
+      ) {
+        customStickerLinkPreviews += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            preview_data_url: pngDataUrl,
+            thumb_data_url: pngDataUrl,
+            width: 256,
+            height: 256,
+            frame_count: 18,
+            animated: true,
+            byte_size: 42_000,
+            source_host: "tenor.com",
+            resolved_url: "https://media1.tenor.com/m/cat/vibe.gif",
+          }),
+        });
+        return;
+      }
+
+      if (
         p === "/api/v1/zalo/accounts/acc-1/threads/t-1/send-custom-sticker" &&
         req.method() === "POST"
       ) {
         customStickerUploads += 1;
+        const ct = req.headers()["content-type"] ?? "";
+        if (ct.includes("application/json")) {
+          const parsed = req.postDataJSON() as { url?: string };
+          if (parsed?.url) customStickerLinkUrls.push(parsed.url);
+        }
         const sentId = `m-stk-out-${customStickerUploads}`;
         await route.fulfill({
           status: 200,
@@ -943,6 +974,40 @@ test.describe("Tracks A, B & C E2E Verification (Search, Detached Window, Global
       "src",
       /token=static-out-2/,
     );
+
+    // 4. Open "From link" dialog, verify client validation rejects insecure/private URLs, then preview and send Tenor link
+    await page.getByRole("button", { name: "Stickers" }).click();
+    await page.getByRole("button", { name: "From link", exact: true }).click();
+    const stickerLinkDialog = page.getByRole("dialog", { name: "Sticker from link" });
+    await expect(stickerLinkDialog).toBeVisible();
+    const linkInput = stickerLinkDialog.getByLabel("Sticker or GIF link");
+    const sendStickerBtn = stickerLinkDialog.getByRole("button", { name: "Send sticker" });
+
+    await linkInput.fill("http://media.giphy.com/media/abc/giphy.gif");
+    await linkInput.blur();
+    await expect(stickerLinkDialog.getByText("Use a secure HTTPS link.")).toBeVisible();
+    await expect(sendStickerBtn).toBeDisabled();
+
+    await linkInput.fill("https://127.0.0.1/secret.gif");
+    await linkInput.blur();
+    await expect(
+      stickerLinkDialog.getByText("Only public internet links are supported."),
+    ).toBeVisible();
+    await expect(sendStickerBtn).toBeDisabled();
+
+    await linkInput.fill("https://tenor.com/view/cat-vibe-gif-42");
+    await stickerLinkDialog.getByRole("button", { name: "Preview sticker" }).click();
+    await expect.poll(() => customStickerLinkPreviews).toBe(1);
+    await expect(stickerLinkDialog.getByText("Animated")).toBeVisible();
+    await expect(stickerLinkDialog.getByText("tenor.com")).toBeVisible();
+    await expect(stickerLinkDialog.getByText("18 frames")).toBeVisible();
+    await expect(sendStickerBtn).toBeEnabled();
+
+    await sendStickerBtn.click();
+    await expect.poll(() => customStickerUploads).toBe(3);
+    expect(customStickerLinkUrls).toEqual(["https://media1.tenor.com/m/cat/vibe.gif"]);
+    await expect(stickerLinkDialog).toBeHidden();
+    await expect(viewport.locator('img[alt="Sticker"]')).toHaveCount(4);
 
     const axeRes = await new AxeBuilder({ page })
       .withTags(["wcag2a", "wcag2aa", "wcag22aa"])

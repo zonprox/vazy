@@ -1244,12 +1244,13 @@ connected:
 	rt.apiClient.SetWSTransport(rt.wsListener)
 	rt.mu.Unlock()
 
-	// 1. Verify My Cloud conversation was seeded on bootstrap.
+	// 1. Verify My Documents conversation was seeded on bootstrap with Zalo's original name.
 	var isMyCloud, isPinned int
+	var cloudDisplayName string
 	if err := db.SQL().QueryRowContext(t.Context(), `
-		SELECT is_my_cloud, is_pinned FROM zalo_conversations WHERE account_id = ? AND thread_id = 'cloud-self-99'
-	`, acctID).Scan(&isMyCloud, &isPinned); err != nil || isMyCloud != 1 || isPinned != 1 {
-		t.Fatalf("expected My Cloud seeded & pinned, got (%d, %d, err=%v)", isMyCloud, isPinned, err)
+		SELECT is_my_cloud, is_pinned, display_name FROM zalo_conversations WHERE account_id = ? AND thread_id = 'cloud-self-99'
+	`, acctID).Scan(&isMyCloud, &isPinned, &cloudDisplayName); err != nil || isMyCloud != 1 || isPinned != 1 || cloudDisplayName != "My Documents" {
+		t.Fatalf("expected My Documents seeded & pinned, got (%d, %d, %q, err=%v)", isMyCloud, isPinned, cloudDisplayName, err)
 	}
 
 	// Seed a message row so WS undo, reaction, seen/delivered updates can be verified in SQLite.

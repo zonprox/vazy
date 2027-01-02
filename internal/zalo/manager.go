@@ -1933,18 +1933,25 @@ func (m *Manager) seedMyCloudConversation(ctx context.Context, accountID, send2M
 	if accountID == "" || id == "" {
 		return
 	}
+	const zaloMyDocumentsName = "My Documents"
 	now := m.currentTime().Unix()
 	if _, err := m.db.SQL().ExecContext(ctx, `
 		INSERT INTO zalo_conversations (
 			account_id, thread_id, thread_type, display_name, is_my_cloud, is_pinned, pin_order, updated_at
-		) VALUES (?, ?, 'user', 'My Cloud', 1, 1, 0, ?)
+		) VALUES (?, ?, 'user', ?, 1, 1, 0, ?)
 		ON CONFLICT(account_id, thread_id) DO UPDATE SET
 			is_my_cloud = 1,
 			is_pinned = 1,
-			display_name = CASE WHEN zalo_conversations.display_name = '' THEN 'My Cloud' ELSE zalo_conversations.display_name END,
+			display_name = CASE
+				WHEN TRIM(zalo_conversations.display_name) = ''
+					OR zalo_conversations.display_name = zalo_conversations.thread_id
+					OR zalo_conversations.display_name IN ('My Cloud', 'Cloud của tôi')
+				THEN excluded.display_name
+				ELSE zalo_conversations.display_name
+			END,
 			updated_at = excluded.updated_at
-	`, accountID, id, now); err != nil {
-		m.logger.Warn("failed to seed My Cloud conversation", "account_id", accountID, "error", err)
+	`, accountID, id, zaloMyDocumentsName, now); err != nil {
+		m.logger.Warn("failed to seed My Documents conversation", "account_id", accountID, "error", err)
 		return
 	}
 	m.db.MarkDirty()
@@ -3631,13 +3638,31 @@ func (m *Manager) persistIncomingMessageDB(ctx context.Context, ev *IncomingEven
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
+		cleanCli := strings.TrimSpace(ev.CliMsgID)
+		cleanSender := strings.TrimSpace(ev.SenderUID)
+		if (cleanCli != "" && cleanCli != "0") || (cleanSender != "" && cleanSender != "0" && !strings.EqualFold(cleanSender, "self")) {
+			if _, updErr := tx.ExecContext(ctx, `
+				UPDATE messages
+				SET cli_msg_id = CASE
+				      WHEN ? != '' AND ? != '0' AND (cli_msg_id = '' OR cli_msg_id = zalo_msg_id OR cli_msg_id LIKE 'opt-%') THEN ?
+				      ELSE cli_msg_id
+				    END,
+				    sender_uid = CASE
+				      WHEN ? != '' AND ? != '0' AND lower(?) != 'self' AND (sender_uid = '' OR sender_uid = '0' OR lower(sender_uid) = 'self') THEN ?
+				      ELSE sender_uid
+				    END
+				WHERE account_id = ? AND zalo_msg_id = ?
+			`, cleanCli, cleanCli, cleanCli, cleanSender, cleanSender, cleanSender, cleanSender, ev.AccountID, zaloMsgID); updErr == nil {
+				_ = tx.Commit()
+			}
+		}
 		var (
 			existID         string
 			existRecalled   int
 			existRecalledAt int64
 			existRecalledBy string
 		)
-		_ = tx.QueryRowContext(ctx, `
+		_ = m.db.SQL().QueryRowContext(ctx, `
 			SELECT id, is_recalled, recalled_at, recalled_by
 			FROM messages
 			WHERE account_id = ? AND zalo_msg_id = ?

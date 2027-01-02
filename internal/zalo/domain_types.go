@@ -89,6 +89,21 @@ type DeleteMessageRequest struct {
 	OnlyMe     bool   `json:"only_me"`
 }
 
+// DeleteMessageItem identifies one message inside a DeleteMessagesBatchRequest.
+type DeleteMessageItem struct {
+	MsgID    string `json:"msg_id"`
+	CliMsgID string `json:"cli_msg_id"`
+	OwnerUID string `json:"owner_uid,omitempty"`
+}
+
+// DeleteMessagesBatchRequest deletes multiple messages in one thread via Zalo's native msgs[] API.
+type DeleteMessagesBatchRequest struct {
+	ThreadID   string              `json:"thread_id"`
+	ThreadType string              `json:"thread_type"`
+	Items      []DeleteMessageItem `json:"items"`
+	OnlyMe     bool                `json:"only_me"`
+}
+
 // AddReactionRequest specifies full reaction parameters (56 icons + NONE removal).
 type AddReactionRequest struct {
 	ThreadID   string           `json:"thread_id"`

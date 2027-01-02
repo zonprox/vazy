@@ -1186,4 +1186,626 @@ test.describe("Vazy M4 Features (Rich Inbox, Reconnect, Proxy Test, Group Contro
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  test("renders Zalo original 'My Documents' name and scrolls My Documents + pinned chats away naturally when scrolling down", async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    const now = Date.now();
+    const accountsState = [
+      {
+        id: "acc-1",
+        zalo_uid: "1001",
+        label: "Work Zalo",
+        color_tag: "blue",
+        display_name: "Minh Work",
+        avatar_url: "",
+        has_proxy: false,
+        has_session: true,
+        status: "connected",
+        last_error: "",
+        enabled: true,
+        last_connected_at: Math.floor(now / 1000) - 60,
+      },
+    ];
+
+    const threadsState = [
+      {
+        account_id: "acc-1",
+        account_label: "Work Zalo",
+        thread_id: "cloud-1001",
+        thread_type: "user",
+        display_name: "My Cloud", // Legacy custom name must normalize to Zalo's original "My Documents"
+        avatar_url: "",
+        mode: "ignore",
+        takeover_until: 0,
+        last_message: "Saved notes",
+        last_sent_at: now - 500_000,
+        unread_count: 0,
+        pending_approvals: 0,
+        is_my_cloud: true,
+        is_pinned: true,
+        pin_order: 0,
+        labels: [],
+      },
+      {
+        account_id: "acc-1",
+        account_label: "Work Zalo",
+        thread_id: "pin-1",
+        thread_type: "user",
+        display_name: "Pinned Boss",
+        avatar_url: "",
+        mode: "copilot",
+        takeover_until: 0,
+        last_message: "Quarterly plan",
+        last_sent_at: now - 400_000,
+        unread_count: 0,
+        pending_approvals: 0,
+        is_my_cloud: false,
+        is_pinned: true,
+        pin_order: 1,
+        labels: [],
+      },
+      ...Array.from({ length: 30 }, (_, i) => ({
+        account_id: "acc-1",
+        account_label: "Work Zalo",
+        thread_id: `reg-${i + 1}`,
+        thread_type: "user",
+        display_name: `Regular Contact ${i + 1}`,
+        avatar_url: "",
+        mode: "observe",
+        takeover_until: 0,
+        last_message: `Hello #${i + 1}`,
+        last_sent_at: now - (i + 1) * 1000,
+        unread_count: 0,
+        pending_approvals: 0,
+        is_my_cloud: false,
+        is_pinned: false,
+        pin_order: 0,
+        labels: [],
+      })),
+    ];
+
+    await page.routeWebSocket(/\/api\/v1\/events(?:\?.*)?$/, (ws) => {
+      ws.onMessage(() => {});
+    });
+
+    await page.route("**/api/v1/**", async (route) => {
+      const url = new URL(route.request().url());
+      const p = url.pathname;
+      if (p === "/api/v1/auth/status") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            initialized: true,
+            authenticated: true,
+            requires_setup_code: false,
+            turnstile_site_key: "",
+            allow_mic_recording: false,
+            admin: { username: "admin", display_name: "Owner", preferred_locale: "en" },
+          }),
+        });
+        return;
+      }
+      if (p === "/api/v1/events/stream") {
+        await route.fulfill({
+          status: 200,
+          contentType: "text/event-stream; charset=utf-8",
+          headers: { "cache-control": "no-store" },
+          body: 'event: ready\ndata: {"epoch":"e-cloud","latest_seq":1}\n\n',
+        });
+        return;
+      }
+      if (p === "/api/v1/zalo/accounts") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ accounts: accountsState }),
+        });
+        return;
+      }
+      if (p === "/api/v1/inbox/threads") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ threads: threadsState, has_more: false }),
+        });
+        return;
+      }
+      if (p.endsWith("/messages")) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            messages: [
+              {
+                id: "m-1",
+                account_id: "acc-1",
+                thread_id: "cloud-1001",
+                zalo_msg_id: "zm-1",
+                sender_uid: "1001",
+                sender_name: "Minh Work",
+                msg_type: "text",
+                content_text: "Saved notes",
+                media_extract: "",
+                is_self: true,
+                is_bot_sent: false,
+                sent_at: now - 500_000,
+                attachments: [],
+              },
+            ],
+            has_more: false,
+            has_more_older: false,
+            has_more_newer: false,
+          }),
+        });
+        return;
+      }
+      if (p === "/api/v1/settings/chat") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            settings: {
+              block_seen: false,
+              block_typing: false,
+              block_delivered: false,
+              preserve_recalled: true,
+              enter_to_send: true,
+              show_link_previews: true,
+              updated_at: 0,
+            },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({}),
+      });
+    });
+
+    await page.goto("/inbox");
+
+    if ((page.viewportSize()?.width ?? 1280) < 1024) {
+      await page.getByRole("button", { name: "Conversations" }).click();
+    }
+
+    const threadList = page.getByRole("list", { name: "Conversation list" });
+    await expect(threadList).toBeVisible();
+
+    // 1. Original Zalo name "My Documents" is shown (never custom "My Cloud" / "Cloud của tôi")
+    await expect(page.getByText("My Cloud", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("Cloud của tôi", { exact: true })).toHaveCount(0);
+    await expect(threadList.getByText("My Documents", { exact: true })).toBeVisible();
+    await expect(threadList.getByText("Pinned Boss", { exact: true })).toBeVisible();
+
+    // Verify order at top of list: My Documents (pos 1) -> Pinned Boss (pos 2) -> Regular Contact 1 (pos 3)
+    const firstRow = threadList.locator('[role="listitem"][aria-posinset="1"]');
+    const secondRow = threadList.locator('[role="listitem"][aria-posinset="2"]');
+    await expect(firstRow).toContainText("My Documents");
+    await expect(secondRow).toContainText("Pinned Boss");
+
+    // 2. Scroll down the thread list viewport: BOTH My Documents and Pinned Boss must scroll away (not sticky/fixed!)
+    const scrollViewport = threadList.locator("xpath=ancestor::*[@data-slot='scroll-area-viewport']");
+    await scrollViewport.evaluate((el) => {
+      el.scrollTop = 1400;
+      el.dispatchEvent(new Event("scroll"));
+    });
+
+    await expect(threadList.getByText("My Documents", { exact: true })).toHaveCount(0);
+    await expect(threadList.getByText("Pinned Boss", { exact: true })).toHaveCount(0);
+    await expect(threadList.getByText("Regular Contact 20", { exact: true })).toBeVisible();
+
+    // 3. Scroll back to top: My Documents and Pinned Boss are fixed at the very top again
+    await scrollViewport.evaluate((el) => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await expect(threadList.getByText("My Documents", { exact: true })).toBeVisible();
+    await expect(threadList.getByText("Pinned Boss", { exact: true })).toBeVisible();
+
+    const axeRes = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(axeRes.violations).toEqual([]);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("Favicon 200, desktop left sidebar toggle, My Documents delete permissions, and multi-select batch actions", async ({
+    page,
+    request,
+    baseURL,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    // 1. Both /favicon.svg and /favicon.ico return 200 with zero 404 errors.
+    const svgRes = await request.get(`${baseURL}/favicon.svg`);
+    expect(svgRes.status()).toBe(200);
+    const icoRes = await request.get(`${baseURL}/favicon.ico`);
+    expect(icoRes.status()).toBe(200);
+
+    const now = Date.now();
+    const deletePayloads: Array<{ msgId: string; body: Record<string, unknown> }> = [];
+    const bulkDeletePayloads: Array<{ threadId: string; body: Record<string, unknown> }> = [];
+    const bulkUndoPayloads: Array<{ threadId: string; body: Record<string, unknown> }> = [];
+    const forwardPayloads: Array<Record<string, unknown>> = [];
+
+    const accountsState = [
+      {
+        id: "acc-1",
+        zalo_uid: "1001",
+        label: "Work Zalo",
+        display_name: "Minh Work",
+        avatar_url: "",
+        status: "connected",
+        proxy_url: "",
+        proxy_set: false,
+      },
+    ];
+
+    const threadsState = [
+      {
+        account_id: "acc-1",
+        account_label: "Work Zalo",
+        thread_id: "cloud-1001",
+        thread_type: "user",
+        display_name: "My Documents",
+        avatar_url: "",
+        mode: "ignore",
+        takeover_until: 0,
+        last_message: "Saved doc",
+        last_sent_at: now - 10_000,
+        unread_count: 0,
+        pending_approvals: 0,
+        is_my_cloud: true,
+        is_pinned: true,
+        pin_order: 0,
+        labels: [],
+      },
+      {
+        account_id: "acc-1",
+        account_label: "Work Zalo",
+        thread_id: "u-alice",
+        thread_type: "user",
+        display_name: "Alice Nguyen",
+        avatar_url: "",
+        mode: "observe",
+        takeover_until: 0,
+        last_message: "See you tomorrow",
+        last_sent_at: now - 20_000,
+        unread_count: 0,
+        pending_approvals: 0,
+        is_my_cloud: false,
+        is_pinned: false,
+        pin_order: 0,
+        labels: [],
+      },
+    ];
+
+    const messagesByThread: Record<string, Array<Record<string, unknown>>> = {
+      "cloud-1001": [
+        {
+          id: "cloud-m1",
+          account_id: "acc-1",
+          thread_id: "cloud-1001",
+          zalo_msg_id: "8513950793063",
+          zalo_cli_msg_id: "1735000000001",
+          sender_uid: "1001",
+          sender_name: "Minh Work",
+          msg_type: "text",
+          content_text: "My saved document link",
+          media_extract: "",
+          is_self: true,
+          is_bot_sent: false,
+          sent_at: now - 60_000,
+          attachments: [],
+        },
+      ],
+      "u-alice": [
+        {
+          id: "alice-m1",
+          account_id: "acc-1",
+          thread_id: "u-alice",
+          zalo_msg_id: "zm-a1",
+          zalo_cli_msg_id: "1735000000011",
+          sender_uid: "1001",
+          sender_name: "Minh Work",
+          msg_type: "text",
+          content_text: "First self message",
+          media_extract: "",
+          is_self: true,
+          is_bot_sent: false,
+          sent_at: now - 50_000,
+          attachments: [],
+        },
+        {
+          id: "alice-m2",
+          account_id: "acc-1",
+          thread_id: "u-alice",
+          zalo_msg_id: "zm-a2",
+          zalo_cli_msg_id: "1735000000012",
+          sender_uid: "u-alice",
+          sender_name: "Alice Nguyen",
+          msg_type: "text",
+          content_text: "Middle peer message",
+          media_extract: "",
+          is_self: false,
+          is_bot_sent: false,
+          sent_at: now - 40_000,
+          attachments: [],
+        },
+        {
+          id: "alice-m3",
+          account_id: "acc-1",
+          thread_id: "u-alice",
+          zalo_msg_id: "zm-a3",
+          zalo_cli_msg_id: "1735000000013",
+          sender_uid: "1001",
+          sender_name: "Minh Work",
+          msg_type: "text",
+          content_text: "Third self message",
+          media_extract: "",
+          is_self: true,
+          is_bot_sent: false,
+          sent_at: now - 30_000,
+          attachments: [],
+        },
+      ],
+    };
+
+    await page.routeWebSocket(/\/api\/v1\/events(?:\?.*)?$/, (ws) => {
+      ws.onMessage(() => {});
+    });
+
+    await page.route("**/api/v1/**", async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const p = url.pathname;
+      if (p === "/api/v1/auth/status") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            initialized: true,
+            authenticated: true,
+            requires_setup_code: false,
+            turnstile_site_key: "",
+            allow_mic_recording: false,
+            admin: { username: "admin", display_name: "Owner", preferred_locale: "en" },
+          }),
+        });
+        return;
+      }
+      if (p === "/api/v1/events/stream") {
+        await route.fulfill({
+          status: 200,
+          contentType: "text/event-stream; charset=utf-8",
+          headers: { "cache-control": "no-store" },
+          body: 'event: ready\ndata: {"epoch":"e-bulk","latest_seq":1}\n\n',
+        });
+        return;
+      }
+      if (p === "/api/v1/zalo/accounts") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ accounts: accountsState }),
+        });
+        return;
+      }
+      if (p === "/api/v1/inbox/threads") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ threads: threadsState, has_more: false }),
+        });
+        return;
+      }
+      const msgMatch = p.match(/^\/api\/v1\/inbox\/threads\/acc-1\/([^/]+)\/messages$/);
+      if (msgMatch && req.method() === "GET") {
+        const tid = decodeURIComponent(msgMatch[1]!);
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            messages: messagesByThread[tid] ?? [],
+            has_more: false,
+            has_more_older: false,
+            has_more_newer: false,
+          }),
+        });
+        return;
+      }
+      const delMatch = p.match(/^\/api\/v1\/zalo\/accounts\/acc-1\/messages\/([^/]+)$/);
+      if (delMatch && req.method() === "DELETE") {
+        const body = req.postDataJSON() as Record<string, unknown>;
+        deletePayloads.push({ msgId: decodeURIComponent(delMatch[1]!), body });
+        await route.fulfill({ status: 204, body: "" });
+        return;
+      }
+      const bulkDelMatch = p.match(
+        /^\/api\/v1\/zalo\/accounts\/acc-1\/threads\/([^/]+)\/messages\/bulk-delete$/,
+      );
+      if (bulkDelMatch && req.method() === "POST") {
+        const body = req.postDataJSON() as { msg_ids: string[]; only_me: boolean };
+        bulkDeletePayloads.push({ threadId: decodeURIComponent(bulkDelMatch[1]!), body });
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true, succeeded_ids: body.msg_ids, failed: [] }),
+        });
+        return;
+      }
+      const bulkUndoMatch = p.match(
+        /^\/api\/v1\/zalo\/accounts\/acc-1\/threads\/([^/]+)\/messages\/bulk-undo$/,
+      );
+      if (bulkUndoMatch && req.method() === "POST") {
+        const body = req.postDataJSON() as { msg_ids: string[] };
+        bulkUndoPayloads.push({ threadId: decodeURIComponent(bulkUndoMatch[1]!), body });
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true, succeeded_ids: body.msg_ids, failed: [] }),
+        });
+        return;
+      }
+      if (p === "/api/v1/zalo/accounts/acc-1/messages/forward" && req.method() === "POST") {
+        const body = req.postDataJSON() as Record<string, unknown>;
+        forwardPayloads.push(body);
+        const ids = Array.isArray(body.msg_ids) ? (body.msg_ids as string[]) : [];
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            ok: true,
+            succeeded_ids: ids,
+            forwarded_count: ids.length,
+            failed: [],
+          }),
+        });
+        return;
+      }
+      if (p === "/api/v1/settings/chat") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            settings: {
+              block_seen: false,
+              block_typing: false,
+              block_delivered: false,
+              preserve_recalled: true,
+              enter_to_send: true,
+              show_link_previews: true,
+              updated_at: 0,
+            },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({}),
+      });
+    });
+
+    await page.goto("/inbox");
+
+    const viewport = page.viewportSize();
+    const isDesktop = (viewport?.width ?? 1280) >= 1024;
+
+    if (isDesktop) {
+      // 2. Desktop left sidebar toggle hides & restores conversation list cleanly.
+      const threadList = page.getByRole("list", { name: "Conversation list" });
+      await expect(threadList).toBeVisible();
+      const sidebarToggle = page.getByRole("button", { name: "Toggle conversation list" });
+      await expect(sidebarToggle).toHaveAttribute("aria-pressed", "true");
+      await sidebarToggle.click();
+      await expect(threadList).toBeHidden();
+      await expect(sidebarToggle).toHaveAttribute("aria-pressed", "false");
+      await sidebarToggle.click();
+      await expect(threadList).toBeVisible();
+      await expect(sidebarToggle).toHaveAttribute("aria-pressed", "true");
+    } else {
+      await expect(page.getByRole("heading", { name: "My Documents", level: 2 })).toBeVisible();
+    }
+
+    // 3. My Documents message menu hides Recall & Delete for everyone, and Delete sends only_me: true.
+    await expect(page.getByText("My saved document link")).toBeVisible();
+    const cloudMsgRow = page.locator("#msg-8513950793063");
+    await cloudMsgRow.hover();
+    await cloudMsgRow.getByRole("button", { name: "More" }).click();
+    await expect(page.getByRole("menuitem", { name: "Recall" })).toHaveCount(0);
+    await expect(page.getByRole("menuitem", { name: "Delete for everyone" })).toHaveCount(0);
+    await page.getByRole("menuitem", { name: "Delete" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Delete" }).click();
+    await expect.poll(() => deletePayloads.length).toBe(1);
+    expect(deletePayloads[0]).toEqual({
+      msgId: "8513950793063",
+      body: { thread_id: "cloud-1001", only_me: true },
+    });
+
+    // 4. Switch to Alice Nguyen and test multi-select (Forward, Recall, Delete).
+    if (!isDesktop) {
+      await page.getByRole("button", { name: "Conversations" }).click();
+    }
+    await page.getByRole("list", { name: "Conversation list" }).getByText("Alice Nguyen").click();
+    await expect(page.getByText("First self message")).toBeVisible();
+
+    // Enter select mode via header toggle
+    await page.getByRole("button", { name: "Select messages" }).click();
+    const bulkBar = page.getByRole("region", { name: "Select messages" });
+    await expect(bulkBar).toBeVisible();
+
+    // Select 1st and 3rd messages via checkboxes
+    const checkboxes = page.getByRole("checkbox", { name: "Select message" });
+    await expect(checkboxes).toHaveCount(3);
+    await checkboxes.nth(0).click();
+    await checkboxes.nth(2).click();
+    await expect(bulkBar.getByText("2 selected")).toBeVisible();
+
+    // Multi-message forward sends msg_ids array
+    await bulkBar.getByRole("button", { name: "Forward" }).click();
+    const fwdDialog = page.getByRole("dialog");
+    await expect(fwdDialog.getByText("Forwarding 2 selected messages")).toBeVisible();
+    await fwdDialog.getByRole("checkbox", { name: "My Documents" }).click();
+    await fwdDialog.getByRole("button", { name: "Forward" }).click();
+    await expect.poll(() => forwardPayloads.length).toBe(1);
+    expect(forwardPayloads[0]).toMatchObject({
+      target_thread_ids: ["cloud-1001"],
+      msg_ids: ["zm-a1", "zm-a3"],
+    });
+
+    // Re-enter select mode and test bulk Recall (only self messages eligible)
+    await page.getByRole("button", { name: "Select messages" }).click();
+    await page.getByRole("checkbox", { name: "Select all loaded messages" }).click();
+    await expect(bulkBar.getByText("3 selected")).toBeVisible();
+    await bulkBar.getByRole("button", { name: "Recall" }).click();
+    const undoDialog = page.getByRole("alertdialog");
+    await expect(undoDialog.getByText("Recall 2 messages?")).toBeVisible();
+    await undoDialog.getByRole("button", { name: "Recall" }).click();
+    await expect.poll(() => bulkUndoPayloads.length).toBe(1);
+    expect(bulkUndoPayloads[0]).toEqual({
+      threadId: "u-alice",
+      body: { msg_ids: ["zm-a1", "zm-a3"] },
+    });
+
+    // Re-enter select mode and test bulk Delete
+    await page.getByRole("button", { name: "Select messages" }).click();
+    await page.getByRole("checkbox", { name: "Select all loaded messages" }).click();
+    await bulkBar.getByRole("button", { name: "Delete" }).click();
+    const delDialog = page.getByRole("alertdialog");
+    await expect(delDialog.getByText("Delete 3 messages?")).toBeVisible();
+    await delDialog.getByRole("button", { name: "Delete" }).click();
+    await expect.poll(() => bulkDeletePayloads.length).toBe(1);
+    expect(bulkDeletePayloads[0]).toEqual({
+      threadId: "u-alice",
+      body: { msg_ids: ["zm-a1", "zm-a2", "zm-a3"], only_me: true },
+    });
+
+    const axeRes = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag22aa"])
+      .analyze();
+    expect(axeRes.violations).toEqual([]);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });
